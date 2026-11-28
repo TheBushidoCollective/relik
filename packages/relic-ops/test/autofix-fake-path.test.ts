@@ -28,7 +28,18 @@ beforeAll(async () => {
   await put(join(runner, 'autofix-prompt'), 'fixture prompt\n');
   await put(join(runner, 'omp-19.2.1/omp'), '#!/bin/sh\nexit 0\n', true);
   await put(join(fakeBin, 'sudo'), '#!/bin/sh\nexit 0\n', true);
-  await put(join(fakeBin, 'timeout'), '#!/bin/sh\nshift 2\nexec "$@"\n', true);
+  await put(
+    join(fakeBin, 'timeout'),
+    `#!/bin/bash
+if [[ "\${FAKE_TIMEOUT:-0}" == 1 ]]; then
+  echo "timeout: sending signal TERM to command 'docker'" >&2
+  exit 124
+fi
+shift 3
+exec "$@"
+`,
+    true
+  );
   await put(
     join(fakeBin, 'docker'),
     `#!/usr/bin/env bash
@@ -36,7 +47,11 @@ set -eu
 case "\${1:-} \${2:-}" in
   'network create') exit 0 ;;
   'network inspect') echo '127.0.0.1 127.0.0.0/8'; exit 0 ;;
-  'network rm'|'kill '*) exit 0 ;;
+  'network rm'|'rm -f') exit 0 ;;
+  'inspect --format')
+    [[ "\${FAKE_STATE:-present}" != missing ]] || exit 1
+    echo "\${FAKE_CONTAINER_EXIT:-0} \${FAKE_OOM:-false} exited"
+    exit 0 ;;
 esac
 [[ "$1" == run ]]
 args=" $* "
@@ -47,6 +62,7 @@ args=" $* "
 [[ "$args" == *'--add-host gateway.omp.waldrip.net:127.0.0.1'* ]]
 [[ "$args" == *"src=$RUNNER_TEMP/omp-native,dst=$RUNNER_TEMP/omp-native,readonly"* ]]
 [[ ! -e "$RUNNER_TEMP/omp-agent/agent.db" ]]
+exit "\${FAKE_RUN_EXIT:-0}"
 `,
     true
   );
@@ -65,8 +81,9 @@ afterAll(async () => {
   await rm(temp, { recursive: true, force: true });
 });
 
-test('passes only a token variable to the container and prepares empty agent state', async () => {
-  const result = spawnSync(
+async function runLauncher(overrides: Record<string, string> = {}) {
+  await rm(join(runner, 'omp-agent'), { recursive: true, force: true });
+  return spawnSync(
     'bash',
     [
       launcher,
@@ -75,15 +92,50 @@ test('passes only a token variable to the container and prepares empty agent sta
       join(runner, 'omp-19.2.1/omp'),
       process.execPath,
     ],
-    { env, encoding: 'utf8' }
+    { env: { ...env, ...overrides }, encoding: 'utf8' }
   );
+}
+
+test('passes only a token variable to the container and prepares empty agent state', async () => {
+  const result = await runLauncher();
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout + result.stderr).not.toContain(token);
+  expect(result.stdout).toContain(
+    'docker_exit=0 container_exit=0 oom=false timeout=false'
+  );
   expect((await stat(join(runner, 'omp-agent'))).mode & 0o777).toBe(0o700);
   for (const name of ['RULES.md', 'config.yml', 'models.yml'])
     expect((await stat(join(runner, 'omp-agent', name))).mode & 0o777).toBe(
       0o600
     );
+});
+
+test('reports only bounded exit, OOM and timeout diagnostics', async () => {
+  const oom = await runLauncher({
+    FAKE_RUN_EXIT: '137',
+    FAKE_CONTAINER_EXIT: '137',
+    FAKE_OOM: 'true',
+  });
+  expect(oom.status).not.toBe(0);
+  expect(oom.stdout).toContain(
+    'docker_exit=137 container_exit=137 oom=true timeout=false'
+  );
+  const timeout = await runLauncher({
+    FAKE_TIMEOUT: '1',
+    FAKE_STATE: 'missing',
+  });
+  expect(timeout.status).not.toBe(0);
+  expect(timeout.stdout).toContain(
+    'docker_exit=124 container_exit=unknown oom=unknown timeout=true'
+  );
+  const malformed = await runLauncher({ FAKE_CONTAINER_EXIT: 'not-a-number' });
+  expect(malformed.status).not.toBe(0);
+  expect(malformed.stdout).toContain(
+    'docker_exit=0 container_exit=unknown oom=unknown timeout=false'
+  );
+  expect(
+    oom.stdout + oom.stderr + timeout.stdout + timeout.stderr
+  ).not.toContain(token);
 });
 
 test('the patch scanner rejects a token fragment from the sandbox', async () => {

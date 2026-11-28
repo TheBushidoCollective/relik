@@ -4,6 +4,7 @@ umask 077
 stage=inputs
 proxy_log=''
 proxy_ready=''
+timeout_log=''
 report_failure() {
   local lines=0
   if [[ -n "$proxy_log" && -f "$proxy_log" && ! -L "$proxy_log" ]]; then
@@ -44,7 +45,7 @@ subnet=''
 cleanup() {
   trap - ERR
   set +e
-  docker kill "$container" >/dev/null 2>&1
+  docker rm -f "$container" >/dev/null 2>&1
   if [[ -n "$subnet" ]]; then
     sudo iptables -t nat -D PREROUTING -s "$subnet" -j "$nat_chain" >/dev/null 2>&1
     sudo iptables -t nat -F "$nat_chain" >/dev/null 2>&1
@@ -56,6 +57,7 @@ cleanup() {
   if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" >/dev/null 2>&1; wait "$proxy_pid" 2>/dev/null; fi
   if [[ -n "$proxy_ready" && ! -L "$proxy_ready" ]]; then rm -f -- "$proxy_ready"; fi
   if [[ -n "$proxy_log" && ! -L "$proxy_log" ]]; then rm -f -- "$proxy_log"; fi
+  if [[ -n "$timeout_log" && ! -L "$timeout_log" ]]; then rm -f -- "$timeout_log"; fi
   docker network rm "$network" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -131,7 +133,11 @@ sudo iptables -t nat -I PREROUTING 1 -s "$subnet" -j "$nat_chain"
 # shellcheck disable=SC2016
 stage=container
 echo 'Autofix launcher: start isolated container'
-if ! timeout --kill-after=5s 45m docker run --rm --name "$container" \
+timeout_candidate="$RUNNER_TEMP/autofix-timeout.err"
+[[ ! -e "$timeout_candidate" && ! -L "$timeout_candidate" ]] || { echo 'Autofix timeout log path refused' >&2; exit 1; }
+(set -o noclobber; : > "$timeout_candidate")
+timeout_log="$timeout_candidate"
+if LC_ALL=C timeout --verbose --kill-after=5s 45m docker run --name "$container" \
   --log-driver=none --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
   --security-opt no-new-privileges --pids-limit 256 --memory 3g --cpus 2 \
   --ulimit fsize=1048576:1048576 --network "$network" \
@@ -154,12 +160,29 @@ if ! timeout --kill-after=5s 45m docker run --rm --name "$container" \
     ! command -v sudo >/dev/null 2>&1
     ! env | cut -d= -f1 | grep -Eq "^(ACTIONS_|GITHUB_TOKEN$|GH_TOKEN$|OMP_VAULT_|GOOGLE_APPLICATION_CREDENTIALS$|CLOUDSDK_AUTH_ACCESS_TOKEN_FILE$)"
     set +e
-    timeout --kill-after=5s 45m omp -p --auto-approve --no-title --no-session --max-time 45m \
+    omp -p --auto-approve --no-title --no-session --max-time 46m \
+      --no-tools --tools read,grep,edit,bash --no-skills --no-extensions \
       --config "$PI_CODING_AGENT_DIR/config.yml" --model @task < /prompt > /tmp/agent-output 2>&1
     code=$?
     rm -f /tmp/agent-output
     exit "$code"
-  ' >/dev/null 2>&1; then
+  ' >/dev/null 2>"$timeout_log"; then
+  docker_exit=0
+else
+  docker_exit=$?
+fi
+timed_out=false
+if grep -q '^timeout: sending signal ' "$timeout_log"; then timed_out=true; fi
+container_exit=unknown
+oom=unknown
+state="$(docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Status}}' "$container" 2>/dev/null)" || state=''
+read -r observed_exit observed_oom observed_status <<< "$state" || true
+if [[ "${observed_exit:-}" =~ ^[0-9]{1,3}$ && ( "${observed_oom:-}" == true || "${observed_oom:-}" == false ) ]]; then
+  oom="$observed_oom"
+  if [[ "${observed_status:-}" == exited || "${observed_status:-}" == dead ]]; then container_exit="$observed_exit"; fi
+fi
+printf 'Autofix container result: docker_exit=%s container_exit=%s oom=%s timeout=%s\n' "$docker_exit" "$container_exit" "$oom" "$timed_out"
+if [[ "$docker_exit" -ne 0 || "$container_exit" != 0 || "$oom" != false || "$timed_out" == true ]]; then
   echo 'Autofix sandbox failed' >&2
   report_failure
   exit 1

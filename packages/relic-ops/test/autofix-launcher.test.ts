@@ -50,7 +50,13 @@ test('launcher refuses mutations to container isolation and secret output contro
       '--env GITHUB_TOKEN=x --env HOME=/home/agent'
     ),
     source.replace('docker network create --internal', 'docker network create'),
-    source.replace('timeout --kill-after=5s 45m docker', 'docker'),
+    source.replace('timeout --verbose --kill-after=5s 45m docker', 'docker'),
+    source.replace(
+      '--no-tools --tools read,grep,edit,bash --no-skills --no-extensions',
+      '--tools read,grep,edit,bash,task'
+    ),
+    source.replace('docker rm -f "$container"', 'true'),
+    source.replace('.State.OOMKilled', '.State.Running'),
   ];
   for (const changed of variants) {
     expect(changed).not.toBe(source);
