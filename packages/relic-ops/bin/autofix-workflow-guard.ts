@@ -512,7 +512,7 @@ export function guardLauncherSource(source: string): void {
     'sudo iptables -t nat -I PREROUTING 1 -s "$subnet" -j "$nat_chain"',
     'sudo iptables -t nat -A "$nat_chain" -d "$gateway" -p tcp --dport 443 -j REDIRECT --to-ports "$port"',
     'sudo iptables -t nat -D PREROUTING -s "$subnet" -j "$nat_chain"',
-    'timeout --kill-after=5s 45m docker run',
+    'timeout --verbose --kill-after=5s 45m docker run',
     '--network "$network"',
     '--add-host "gateway.omp.waldrip.net:$gateway"',
     '--log-driver=none',
@@ -520,6 +520,7 @@ export function guardLauncherSource(source: string): void {
     '--security-opt no-new-privileges',
     '--pids-limit 256',
     '--ulimit fsize=1048576:1048576',
+    '--no-tools --tools read,grep,edit,bash --no-skills --no-extensions',
     'agent="$RUNNER_TEMP/omp-agent"',
     'mkdir -m 700 "$agent"',
     'for name in RULES.md config.yml models.yml; do',
@@ -534,7 +535,11 @@ export function guardLauncherSource(source: string): void {
     '[[ $$ == 1',
     '/tmp/agent-output 2>&1',
     'rm -f /tmp/agent-output',
-    "' >/dev/null 2>&1",
+    "docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Status}}'",
+    'docker rm -f "$container"',
+    "grep -q '^timeout: sending signal '",
+    'Autofix container result: docker_exit=%s container_exit=%s oom=%s timeout=%s',
+    `' >/dev/null 2>"$timeout_log"`,
   ])
     requireIt(source.includes(required));
   requireIt(

@@ -45,7 +45,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != '/v1/pi/stream' or not self.authorized():
             self.send_error(403)
             return
-        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        # OMP 19.2.1 serializes runtime fields in every pi-native tool object.
+        # Four permitted tools currently produce about 1.2 MB, not 100 KB.
+        if len(body) > 1_500_000:
+            self.send_error(413)
+            return
+        request = json.loads(body)
+        tools = request.get('context', {}).get('tools', [])
+        if {tool.get('name') for tool in tools} != {'read', 'grep', 'edit', 'bash'}:
+            self.send_error(400)
+            return
         if request.get('modelId') not in (MODEL, 'anthropic/' + MODEL):
             self.send_error(400)
             return
@@ -119,7 +129,8 @@ def main():
             if external:
                 env['NODE_EXTRA_CA_CERTS'] = os.environ['NODE_EXTRA_CA_CERTS']
             result = subprocess.run([sys.argv[1], '-p', '--auto-approve', '--no-title', '--no-session',
-                                     '--config', str(agent / 'config.yml'), '--model', '@task',
+                                     '--no-tools', '--tools', 'read,grep,edit,bash', '--no-skills',
+                                     '--no-extensions', '--config', str(agent / 'config.yml'), '--model', '@task',
                                      'Reply with the requested fixture text.'],
                                     cwd=directory, env=env, text=True, capture_output=True, timeout=60)
             if result.returncode != 0 or 'gateway-stub-ok' not in result.stdout:
