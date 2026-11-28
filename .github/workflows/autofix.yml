@@ -9,9 +9,6 @@ on:
       fingerprint:
         required: true
         type: string
-    secrets:
-      OMP_GATEWAY_TOKEN:
-        required: true
 
 permissions: {}
 
@@ -20,9 +17,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'TheBushidoCollective/relik' && vars.ERROR_REPORTS_MODE == 'live' && vars.AUTOFIX_MODE == 'on'
     permissions:
       contents: read
+      id-token: write
     uses: ./.github/workflows/autofix-sandbox.yml
-    secrets:
-      OMP_GATEWAY_TOKEN: ${{ secrets.OMP_GATEWAY_TOKEN }}
     with:
       issue: ${{ inputs.issue }}
       fingerprint: ${{ inputs.fingerprint }}

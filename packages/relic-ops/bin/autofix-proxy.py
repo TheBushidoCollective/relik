@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""TLS SNI filter forwarding only to the scoped OMP gateway, without request logs."""
-import ipaddress
+"""CONNECT-only gateway for the pinned task model provider, with no request logs."""
 import select
 import socket
 import socketserver
@@ -8,7 +7,7 @@ import sys
 import threading
 import time
 
-PROVIDER = 'gateway.omp.waldrip.net'
+PROVIDER = 'daily-cloudcode-pa.googleapis.com'
 MAX_CONNECTIONS = 8
 MAX_CONNECTION_BYTES = 32 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 10
@@ -83,6 +82,15 @@ class Handler(socketserver.BaseRequestHandler):
         deadline = time.monotonic() + HANDSHAKE_TIMEOUT
         upstream = None
         try:
+            request = bytearray()
+            while not request.endswith(b'\r\n\r\n'):
+                request.extend(exact(client, 1, deadline))
+                if len(request) > 8192:
+                    return
+            first = bytes(request).split(b'\r\n', 1)[0]
+            if first not in (f'CONNECT {PROVIDER}:443 HTTP/1.1'.encode(), f'CONNECT {PROVIDER}:443 HTTP/1.0'.encode()):
+                return
+            client.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             header = exact(client, 5, deadline)
             size = int.from_bytes(header[3:5], 'big')
             if size > 18_432:
@@ -93,11 +101,11 @@ class Handler(socketserver.BaseRequestHandler):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            upstream = socket.create_connection((self.server.upstream_ip, 443), timeout=remaining)
+            upstream = socket.create_connection((PROVIDER, 443), timeout=remaining)
             upstream.settimeout(IDLE_TIMEOUT)
             client.settimeout(IDLE_TIMEOUT)
             upstream.sendall(hello)
-            transferred = len(hello)
+            transferred = len(request) + len(hello)
             while True:
                 ready, _, _ = select.select([client, upstream], [], [], IDLE_TIMEOUT)
                 if not ready:
@@ -120,12 +128,8 @@ class Handler(socketserver.BaseRequestHandler):
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
     daemon_threads = True
-    def __init__(self, address, handler, upstream_ip):
-        ip = ipaddress.ip_address(upstream_ip)
-        if ip.version != 4 or not ip.is_global:
-            raise ValueError('invalid upstream')
-        self.upstream_ip = str(ip)
-        super().__init__(address, handler)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
 
     def process_request(self, request, client_address):
@@ -149,8 +153,7 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 3:
         raise SystemExit(1)
-    with Server((sys.argv[1], int(sys.argv[2])), Handler, sys.argv[3]) as server:
-        print('ready', flush=True)
+    with Server((sys.argv[1], int(sys.argv[2])), Handler) as server:
         server.serve_forever()

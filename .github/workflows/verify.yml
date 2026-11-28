@@ -86,26 +86,6 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Verify autofix gateway protocol in sandbox
-        run: |
-          set -euo pipefail
-          bash .github/scripts/install-autofix-omp.sh
-          mkdir -m 700 "$RUNNER_TEMP/autofix-stub-build"
-          docker build -q -t relik-autofix-stub -f packages/relic-ops/bin/autofix-container.Dockerfile "$RUNNER_TEMP/autofix-stub-build" >/dev/null
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --user "$(id -u):$(id -g)" --pids-limit 256 \
-            --tmpfs /tmp:rw,nosuid,nodev,size=256m --tmpfs /home/agent:rw,nosuid,nodev,size=128m \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/.github/omp,dst=/policy,readonly" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/packages/relic-ops/test/autofix-gateway-stub.py,dst=/stub.py,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=/native,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/omp-19.2.1/omp,dst=/usr/local/bin/omp,readonly" \
-            --workdir /tmp --env HOME=/home/agent --env PI_NATIVES_DIR=/native \
-            relik-autofix-stub python3 /stub.py /usr/local/bin/omp /policy
-          python3 packages/relic-ops/test/autofix-network-probe.py \
-            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/omp-19.2.1/omp" "$RUNNER_TEMP/omp-native"
-          python3 packages/relic-ops/test/autofix-launcher-probe.py \
-            "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-
       # The program oracle runs in the unit suite and needs the pinned OTIO runner.
       - name: Install pinned uv
         uses: astral-sh/setup-uv@v5

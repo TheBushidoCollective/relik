@@ -28,27 +28,35 @@ const step = workflow.jobs.sandbox.steps.find(
   (item) => item.name === 'Remove credential material'
 );
 
-test('always cleanup removes agent state without following links', async () => {
+test('always cleanup removes read-only original and writable copy without following links', async () => {
   expect(step?.if).toBe('always()');
   const root = await mkdtemp(join(tmpdir(), 'relik-agent-cleanup-'));
   try {
     const runner = join(root, 'runner');
     const workspace = join(root, 'workspace');
-    const agent = join(runner, 'omp-agent');
-    await mkdir(agent, { recursive: true });
+    const original = join(runner, 'omp-agent');
+    const copy = join(runner, 'omp-agent-writable');
+    await mkdir(original, { recursive: true });
+    await mkdir(copy, { recursive: true });
     await mkdir(workspace, { recursive: true });
-    await writeFile(join(agent, 'agent.db'), 'fixture state');
+    await writeFile(join(original, 'agent.db'), 'fixture credential');
+    await chmod(join(original, 'agent.db'), 0o400);
+    await chmod(original, 0o500);
+    await writeFile(join(copy, 'agent.db'), 'fixture refreshed credential');
+    await writeFile(join(runner, 'autofix-curl.conf'), 'fixture credential');
     const outside = join(root, 'outside');
     await writeFile(outside, 'untouched');
     await chmod(outside, 0o400);
-    await symlink(outside, join(agent, 'outside-link'));
-    await chmod(agent, 0o000);
+    await symlink(outside, join(copy, 'outside-link'));
+    await chmod(copy, 0o000);
     const result = spawnSync('bash', ['-e', '-c', step!.run!], {
       env: { ...process.env, RUNNER_TEMP: runner, GITHUB_WORKSPACE: workspace },
       encoding: 'utf8',
     });
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(existsSync(agent)).toBe(false);
+    expect(existsSync(original)).toBe(false);
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(join(runner, 'autofix-curl.conf'))).toBe(false);
     expect(await readFile(outside, 'utf8')).toBe('untouched');
     expect((await stat(outside)).mode & 0o777).toBe(0o400);
   } finally {

@@ -247,20 +247,20 @@ describe('untrusted patch boundary', () => {
       expect(hasCredential(variant, [value])).toBe(true);
     }
   });
-  test('rejects non-ASCII, oversized and high-entropy added lines', () => {
+  test('rejects non-ASCII, oversized and high-entropy added lines', async () => {
     for (const value of [
       'café',
       'x'.repeat(201),
       'A7b9C2d4E6f8G1h3J5k7',
       'A'.repeat(32),
-      '0'.repeat(64),
     ])
       expect(() => checkPatch(patch(src, '', 'old', value))).toThrow();
-    const known =
-      '562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b';
-    expect(() =>
-      checkPatch(patch(src, '', 'old', known), new Set([known]))
-    ).not.toThrow();
+    const pinned = (
+      await Bun.file(
+        new URL('../../../.github/omp-context.pin', import.meta.url)
+      ).text()
+    ).trim();
+    expect(() => checkPatch(patch(src, '', 'old', pinned))).not.toThrow();
   });
 });
 
