@@ -24,3 +24,10 @@ if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != sys.arg
 PY
 chmod 0555 "$temporary"
 mv "$temporary" "$install_dir/omp"
+# OMP 19 extracts a large native addon at startup. Prime it without credentials
+# on the runner so the sandbox can mount it read-only with its file limit intact.
+mkdir -m 700 "$RUNNER_TEMP/omp-native" "$RUNNER_TEMP/omp-prime-home"
+env -i PATH="$PATH" HOME="$RUNNER_TEMP/omp-prime-home" \
+  PI_CODING_AGENT_DIR="$RUNNER_TEMP/omp-prime-home/agent" \
+  PI_NATIVES_DIR="$RUNNER_TEMP/omp-native" OMP_SKIP_SETUP=1 \
+  "$install_dir/omp" config path >/dev/null

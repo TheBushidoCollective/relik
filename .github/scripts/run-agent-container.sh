@@ -12,6 +12,7 @@ agent="$RUNNER_TEMP/omp-agent"
 [[ "$omp" == "$RUNNER_TEMP/omp-19.2.1/omp" && -x "$omp" && -x "$bun" ]] || exit 1
 [[ -d "$work/.git" && -f "$prompt" && -n "${OMP_GATEWAY_TOKEN:-}" ]] || exit 1
 [[ ! -L "$work" && ! -L "$prompt" && ! -e "$agent" && ! -L "$agent" ]] || exit 1
+[[ -d "$RUNNER_TEMP/omp-native" && ! -L "$RUNNER_TEMP/omp-native" ]] || exit 1
 
 # Copy only the committed public policy into a fresh, otherwise empty agent dir.
 mkdir -m 700 "$agent"
@@ -23,6 +24,7 @@ done
 
 network="relik-autofix-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$"
 chain="RLK$$"
+nat_chain="RLN$$"
 container="$network"
 proxy_pid=''
 subnet=''
@@ -30,6 +32,9 @@ cleanup() {
   set +e
   docker kill "$container" >/dev/null 2>&1
   if [[ -n "$subnet" ]]; then
+    sudo iptables -t nat -D PREROUTING -s "$subnet" -j "$nat_chain" >/dev/null 2>&1
+    sudo iptables -t nat -F "$nat_chain" >/dev/null 2>&1
+    sudo iptables -t nat -X "$nat_chain" >/dev/null 2>&1
     sudo iptables -D INPUT -s "$subnet" -j "$chain" >/dev/null 2>&1
     sudo iptables -F "$chain" >/dev/null 2>&1
     sudo iptables -X "$chain" >/dev/null 2>&1
@@ -66,6 +71,12 @@ for _ in range(50):
 else:
     raise SystemExit(1)
 PY
+# OMP's native transport does not consistently honor HTTP_PROXY. Map the
+# gateway hostname to the bridge and redirect its TLS port to the SNI filter.
+sudo iptables -t nat -N "$nat_chain"
+sudo iptables -t nat -A "$nat_chain" -d "$gateway" -p tcp --dport 443 -j REDIRECT --to-ports "$port"
+sudo iptables -t nat -I PREROUTING 1 -s "$subnet" -j "$nat_chain"
+
 
 # The inner script expands variables only inside the container.
 # shellcheck disable=SC2016
@@ -73,18 +84,19 @@ if ! timeout --kill-after=5s 45m docker run --rm --name "$container" \
   --log-driver=none --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
   --security-opt no-new-privileges --pids-limit 256 --memory 3g --cpus 2 \
   --ulimit fsize=1048576:1048576 --network "$network" \
+  --add-host "gateway.omp.waldrip.net:$gateway" \
   --tmpfs /tmp:rw,nosuid,nodev,size=256m --tmpfs /home/agent:rw,nosuid,nodev,size=128m \
   --mount "type=bind,src=$work,dst=/workspace" \
   --mount "type=bind,src=$agent,dst=$agent" \
   --mount "type=bind,src=$prompt,dst=/prompt,readonly" \
   --mount "type=bind,src=$omp,dst=/usr/local/bin/omp,readonly" \
+  --mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=$RUNNER_TEMP/omp-native,readonly" \
   --mount "type=bind,src=$bun,dst=/usr/local/bin/bun,readonly" \
   --workdir /workspace \
   --env HOME=/home/agent --env LANG=C.UTF-8 --env GITHUB_REPOSITORY=TheBushidoCollective/relik \
   --env "PI_CODING_AGENT_DIR=$agent" --env OMP_SKIP_SETUP=1 --env PI_NO_TITLE=1 \
   --env OMP_GATEWAY_TOKEN \
-  --env "HTTPS_PROXY=http://$gateway:$port" --env "HTTP_PROXY=http://$gateway:$port" \
-  --env "https_proxy=http://$gateway:$port" --env "http_proxy=http://$gateway:$port" \
+  --env "PI_NATIVES_DIR=$RUNNER_TEMP/omp-native" \
   relik-autofix-sandbox /bin/bash -c '
     set -euo pipefail
     [[ $$ == 1 && "$(id -u)" != 0 && ! -S /var/run/docker.sock ]]

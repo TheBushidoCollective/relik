@@ -97,9 +97,12 @@ jobs:
             --tmpfs /tmp:rw,nosuid,nodev,size=256m --tmpfs /home/agent:rw,nosuid,nodev,size=128m \
             --mount "type=bind,src=$GITHUB_WORKSPACE/.github/omp,dst=/policy,readonly" \
             --mount "type=bind,src=$GITHUB_WORKSPACE/packages/relic-ops/test/autofix-gateway-stub.py,dst=/stub.py,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=/native,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/omp-19.2.1/omp,dst=/usr/local/bin/omp,readonly" \
-            --workdir /tmp --env HOME=/home/agent \
+            --workdir /tmp --env HOME=/home/agent --env PI_NATIVES_DIR=/native \
             relik-autofix-stub python3 /stub.py /usr/local/bin/omp /policy
+          python3 packages/relic-ops/test/autofix-network-probe.py \
+            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/omp-19.2.1/omp" "$RUNNER_TEMP/omp-native"
 
       # The program oracle runs in the unit suite and needs the pinned OTIO runner.
       - name: Install pinned uv

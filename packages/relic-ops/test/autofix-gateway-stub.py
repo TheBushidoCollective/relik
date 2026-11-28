@@ -65,12 +65,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    if len(sys.argv) != 3:
+    external = len(sys.argv) == 4 and sys.argv[3] == '--external'
+    if len(sys.argv) != 3 and not external:
         raise SystemExit('expected OMP executable and policy directory')
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.saw_models = server.saw_stream = False
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server = None if external else http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = None
+    if server:
+        server.saw_models = server.saw_stream = False
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix='relik-gateway-stub-') as directory:
             agent = pathlib.Path(directory) / 'agent'
@@ -83,9 +86,32 @@ def main():
             gateway = 'https://gateway.omp.waldrip.net'
             if source.count(gateway) != 1:
                 raise SystemExit('gateway configuration refused')
-            models.write_text(source.replace(gateway, 'http://127.0.0.1:' + str(server.server_port)))
+            if server:
+                models.write_text(source.replace(gateway, 'http://127.0.0.1:' + str(server.server_port)))
+            else:
+                import socket
+                expected = os.environ['EXPECTED_BRIDGE']
+                if socket.gethostbyname('gateway.omp.waldrip.net') != expected:
+                    raise SystemExit('gateway hostname did not resolve to the bridge')
+                for address in [('192.0.2.1', 443), (expected, 22)]:
+                    try:
+                        with socket.create_connection(address, timeout=2):
+                            raise SystemExit('unexpected network access')
+                    except OSError:
+                        pass
+                import ssl
+                try:
+                    with socket.create_connection((expected, 443), timeout=2) as raw:
+                        ssl.create_default_context().wrap_socket(raw, server_hostname='example.com')
+                    raise SystemExit('non-gateway TLS SNI was accepted')
+                except (OSError, ssl.SSLError):
+                    pass
             env = {'PATH': os.environ['PATH'], 'HOME': directory, 'PI_CODING_AGENT_DIR': str(agent),
                    'OMP_SKIP_SETUP': '1', 'PI_NO_TITLE': '1', 'OMP_GATEWAY_TOKEN': TOKEN}
+            if os.environ.get('PI_NATIVES_DIR'):
+                env['PI_NATIVES_DIR'] = os.environ['PI_NATIVES_DIR']
+            if external:
+                env['NODE_EXTRA_CA_CERTS'] = os.environ['NODE_EXTRA_CA_CERTS']
             result = subprocess.run([sys.argv[1], '-p', '--auto-approve', '--no-title', '--no-session',
                                      '--config', str(agent / 'config.yml'), '--model', '@task',
                                      'Reply with the requested fixture text.'],
@@ -93,16 +119,17 @@ def main():
             if result.returncode != 0 or 'gateway-stub-ok' not in result.stdout:
                 print(result.stdout + result.stderr, file=sys.stderr)
                 raise SystemExit('OMP gateway stub failed')
-            if not server.saw_models or not server.saw_stream:
+            if server and (not server.saw_models or not server.saw_stream):
                 raise SystemExit('OMP did not use both pi-native routes')
             for path in agent.rglob('*'):
                 if path.is_file() and TOKEN.encode() in path.read_bytes():
                     raise SystemExit('OMP wrote the fixture token to agent state')
             print('OMP pi-native gateway stub passed')
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        if server:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
 
 if __name__ == '__main__':

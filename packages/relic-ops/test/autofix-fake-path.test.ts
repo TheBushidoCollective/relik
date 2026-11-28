@@ -23,6 +23,7 @@ beforeAll(async () => {
   runner = join(temp, 'runner');
   const fakeBin = join(temp, 'bin');
   await mkdir(join(runner, 'autofix-work/.git'), { recursive: true });
+  await mkdir(join(runner, 'omp-native'), { recursive: true });
   await mkdir(fakeBin, { recursive: true });
   await put(join(runner, 'autofix-prompt'), 'fixture prompt\n');
   await put(join(runner, 'omp-19.2.1/omp'), '#!/bin/sh\nexit 0\n', true);
@@ -43,6 +44,8 @@ args=" $* "
 [[ "$args" != *"$OMP_GATEWAY_TOKEN"* ]]
 [[ "$args" != *'--env GITHUB_TOKEN'* && "$args" != *'--env ACTIONS_'* ]]
 [[ "$args" == *"src=$RUNNER_TEMP/omp-agent,dst=$RUNNER_TEMP/omp-agent"* ]]
+[[ "$args" == *'--add-host gateway.omp.waldrip.net:127.0.0.1'* ]]
+[[ "$args" == *"src=$RUNNER_TEMP/omp-native,dst=$RUNNER_TEMP/omp-native,readonly"* ]]
 [[ ! -e "$RUNNER_TEMP/omp-agent/agent.db" ]]
 `,
     true

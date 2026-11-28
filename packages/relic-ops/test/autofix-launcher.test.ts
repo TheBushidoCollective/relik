@@ -12,6 +12,18 @@ test('launcher refuses mutations to container isolation and secret output contro
     source.replace('--cap-drop ALL', '--privileged'),
     source.replace('--network "$network"', '--network host'),
     source.replace(
+      '--add-host "gateway.omp.waldrip.net:$gateway"',
+      '--add-host "gateway.omp.waldrip.net:127.0.0.1"'
+    ),
+    source.replace(
+      'sudo iptables -t nat -I PREROUTING 1 -s "$subnet" -j "$nat_chain"',
+      'true'
+    ),
+    source.replace(
+      '--mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=$RUNNER_TEMP/omp-native,readonly"',
+      '--mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=$RUNNER_TEMP/omp-native"'
+    ),
+    source.replace(
       '--mount "type=bind,src=$agent,dst=$agent"',
       '--mount "type=bind,src=$agent,dst=$agent,readonly"'
     ),
