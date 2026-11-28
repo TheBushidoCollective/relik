@@ -3,6 +3,7 @@ set -Eeuo pipefail
 umask 077
 stage=inputs
 proxy_log=''
+proxy_ready=''
 report_failure() {
   local lines=0
   if [[ -n "$proxy_log" && -f "$proxy_log" && ! -L "$proxy_log" ]]; then
@@ -53,6 +54,7 @@ cleanup() {
     sudo iptables -X "$chain" >/dev/null 2>&1
   fi
   if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" >/dev/null 2>&1; wait "$proxy_pid" 2>/dev/null; fi
+  if [[ -n "$proxy_ready" && ! -L "$proxy_ready" ]]; then rm -f -- "$proxy_ready"; fi
   if [[ -n "$proxy_log" && ! -L "$proxy_log" ]]; then rm -f -- "$proxy_log"; fi
   docker network rm "$network" >/dev/null 2>&1
 }
@@ -93,21 +95,26 @@ sudo iptables -I INPUT 1 -s "$subnet" -j "$chain"
 stage=proxy-start
 echo 'Autofix launcher: start TLS listener'
 proxy_log_candidate="$RUNNER_TEMP/autofix-proxy.err"
-[[ ! -e "$proxy_log_candidate" && ! -L "$proxy_log_candidate" ]] || { echo 'Autofix listener log path refused' >&2; exit 1; }
-(set -o noclobber; : > "$proxy_log_candidate")
+proxy_ready_candidate="$RUNNER_TEMP/autofix-proxy.ready"
+[[ ! -e "$proxy_log_candidate" && ! -L "$proxy_log_candidate" && ! -e "$proxy_ready_candidate" && ! -L "$proxy_ready_candidate" ]] || { echo 'Autofix listener log path refused' >&2; exit 1; }
+(set -o noclobber; : > "$proxy_log_candidate"; : > "$proxy_ready_candidate")
 proxy_log="$proxy_log_candidate"
-env -i PATH="$PATH" python3 "$GITHUB_WORKSPACE/packages/relic-ops/bin/autofix-proxy.py" "$gateway" "$port" "$upstream_ip" >/dev/null 2>"$proxy_log" &
+proxy_ready="$proxy_ready_candidate"
+env -i PATH="$PATH" python3 "$GITHUB_WORKSPACE/packages/relic-ops/bin/autofix-proxy.py" "$gateway" "$port" "$upstream_ip" >"$proxy_ready" 2>"$proxy_log" &
 proxy_pid=$!
 stage=proxy-readiness
 echo 'Autofix launcher: check TLS listener readiness'
-python3 - "$gateway" "$port" <<'PY'
-import socket, sys, time
+python3 - "$proxy_pid" "$proxy_ready" <<'PY'
+import os, pathlib, sys, time
+pid, path = int(sys.argv[1]), pathlib.Path(sys.argv[2])
 for _ in range(50):
+    if path.read_text() == 'ready\n':
+        break
     try:
-        with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=.1):
-            break
+        os.kill(pid, 0)
     except OSError:
-        time.sleep(.1)
+        raise SystemExit(1)
+    time.sleep(.1)
 else:
     raise SystemExit(1)
 PY

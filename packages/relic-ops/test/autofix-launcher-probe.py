@@ -60,7 +60,9 @@ def connect(address,*args,**kwargs):
  if address != (sys.argv[3],443): raise OSError('unexpected destination')
  return original(('127.0.0.1',{target.server_port}),*args,**kwargs)
 p.socket.create_connection=connect
-with p.Server((sys.argv[1],int(sys.argv[2])),p.Handler,sys.argv[3]) as server: server.serve_forever()
+with p.Server((sys.argv[1],int(sys.argv[2])),p.Handler,sys.argv[3]) as server:
+ print('ready',flush=True)
+ server.serve_forever()
 ''')
             (temp / 'Dockerfile').write_text('FROM relik-autofix-stub\nCOPY cert.pem /usr/local/share/ca-certificates/fixture.crt\nRUN update-ca-certificates >/dev/null\n')
             subprocess.run(['docker', 'build', '-q', '-t', 'relik-autofix-sandbox', str(temp)],

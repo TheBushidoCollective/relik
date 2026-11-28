@@ -152,4 +152,5 @@ if __name__ == '__main__':
     if len(sys.argv) != 4:
         raise SystemExit(1)
     with Server((sys.argv[1], int(sys.argv[2])), Handler, sys.argv[3]) as server:
+        print('ready', flush=True)
         server.serve_forever()

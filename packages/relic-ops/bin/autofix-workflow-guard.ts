@@ -483,6 +483,7 @@ export function guardLauncherSource(source: string): void {
     "echo 'Autofix launcher: resolve gateway address'",
     "'gateway.omp.waldrip.net', 443, family=socket.AF_INET",
     '"$gateway" "$port" "$upstream_ip"',
+    "if path.read_text() == 'ready\\n':",
     'sudo iptables -I INPUT 1 -s "$subnet" -j "$chain"',
     'sudo iptables -t nat -I PREROUTING 1 -s "$subnet" -j "$nat_chain"',
     'sudo iptables -t nat -A "$nat_chain" -d "$gateway" -p tcp --dport 443 -j REDIRECT --to-ports "$port"',

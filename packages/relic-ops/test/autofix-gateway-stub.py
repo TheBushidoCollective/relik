@@ -93,6 +93,12 @@ def main():
                 expected = os.environ['EXPECTED_BRIDGE']
                 if socket.gethostbyname('gateway.omp.waldrip.net') != expected:
                     raise SystemExit('gateway hostname did not resolve to the bridge')
+                try:
+                    socket.getaddrinfo('example.com', 443)
+                except socket.gaierror:
+                    pass
+                else:
+                    raise SystemExit('external DNS lookup was allowed')
                 for address in [('192.0.2.1', 443), (expected, 22)]:
                     try:
                         with socket.create_connection(address, timeout=2):
