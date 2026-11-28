@@ -59,6 +59,7 @@ test('replay wrapper refuses mutations that expose the host or credentials', () 
     replaySource.replace('constants.O_NONBLOCK', '0'),
     replaySource.replace("'ls-files'", "'status'"),
     replaySource.replace('.filter(isOriginalTestPath)', '.filter(() => true)'),
+    replaySource.replace('verbatimSymlinks: true', 'verbatimSymlinks: false'),
     replaySource.replace('originalPackages.every(', 'originalPackages.some('),
   ];
   for (const mutant of mutants) {
@@ -376,6 +377,22 @@ test('every reusable call passes only the scoped gateway secret', () => {
           ? guard(reusable, changed)
           : guard(reusable, caller, sandbox, proposer, changed)
     ).toThrow();
+  }
+});
+
+test('canary proposal check is fixture-only and cannot write to GitHub', () => {
+  for (const changed of [
+    sandbox.replace(
+      "      - name: Verify canary proposal as data\n        if: inputs.fixture == 'regression'",
+      "      - name: Verify canary proposal as data\n        if: inputs.fixture == ''"
+    ),
+    sandbox.replace(
+      '          node packages/relic-ops/bin/autofix-pr-body.ts ',
+      '          gh pr create --title unsafe\n          node packages/relic-ops/bin/autofix-pr-body.ts '
+    ),
+  ]) {
+    expect(changed).not.toBe(sandbox);
+    expect(() => guard(reusable, caller, changed)).toThrow();
   }
 });
 

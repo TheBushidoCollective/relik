@@ -106,6 +106,13 @@ jobs:
           python3 packages/relic-ops/test/autofix-launcher-probe.py \
             "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
+      - name: Verify autofix replay against real container
+        run: |
+          set -euo pipefail
+          docker build -q -t relik-autofix-sandbox -f packages/relic-ops/bin/autofix-container.Dockerfile "$RUNNER_TEMP/autofix-stub-build" >/dev/null
+          mkdir -m 700 "$RUNNER_TEMP/autofix-replay-proof"
+          bun packages/relic-ops/bin/autofix-repro.ts "$GITHUB_WORKSPACE/packages/relic-ops/fixtures/autofix/replay.patch" "$RUNNER_TEMP/autofix-replay-proof/result.json" --fixture
+
       # The program oracle runs in the unit suite and needs the pinned OTIO runner.
       - name: Install pinned uv
         uses: astral-sh/setup-uv@v5

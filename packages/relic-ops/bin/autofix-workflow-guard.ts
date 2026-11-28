@@ -289,6 +289,7 @@ export function guardWorkflows(
         'actions/download-artifact@v4',
         'Restore scanned canary patch',
         'Verify patch and run targeted replay',
+        'Verify canary proposal as data',
         'Upload fixed test result only',
       ].join('|')
   );
@@ -334,6 +335,28 @@ export function guardWorkflows(
         'fi',
       ].join('\n')
   );
+  const canaryProposal = stepByName(test, 'Verify canary proposal as data');
+  requireIt(
+    canaryProposal.if === "inputs.fixture == 'regression'" &&
+      Object.keys(canaryProposal).sort().join(',') === 'if,name,run' &&
+      typeof canaryProposal.run === 'string' &&
+      canaryProposal.run
+        .trim()
+        .split('\n')
+        .map((line) => line.trim())
+        .join('\n') ===
+        [
+          'set -euo pipefail',
+          'export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1',
+          'mkdir -m 700 "$RUNNER_TEMP/autofix-proposal"',
+          'mkdir -p "$RUNNER_TEMP/autofix-proposal/packages/relic-format/src"',
+          'cp packages/relic-ops/fixtures/autofix/canary.ts "$RUNNER_TEMP/autofix-proposal/packages/relic-format/src/autofix-canary.ts"',
+          'git -C "$RUNNER_TEMP/autofix-proposal" -c core.hooksPath=/dev/null apply --check "$RUNNER_TEMP/autofix-safe/patch.diff"',
+          'node packages/relic-ops/bin/autofix-pr-body.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-result/result.json" \\',
+          '1 0000000000000000 "$GITHUB_RUN_ID" "$RUNNER_TEMP/autofix-proposal/title" "$RUNNER_TEMP/autofix-proposal/body" "$RUNNER_TEMP/autofix-proposal/security"',
+        ].join('\n')
+  );
+  requireIt(testSteps.indexOf(replay) < testSteps.indexOf(canaryProposal));
   const resultUpload = stepByName(test, 'Upload fixed test result only');
   requireIt(testSteps.indexOf(replay) < testSteps.indexOf(resultUpload));
   exactPath(resultUpload, [`\${{ runner.temp }}/autofix-result/result.json`]);
@@ -444,6 +467,7 @@ export function guardReplaySource(source: string): void {
   requireIt(/spawnSync\(\s*'docker'/.test(source));
   requireIt((source.match(/\bexecFileSync\s*\(/g) ?? []).length === 4);
   requireIt((source.match(/execFileSync\(\s*'git'/g) ?? []).length === 4);
+  requireIt((source.match(/verbatimSymlinks: true/g) ?? []).length === 3);
   for (const pattern of [
     /'--network',\s*'none'/,
     /'--read-only'/,
