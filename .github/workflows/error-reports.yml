@@ -68,14 +68,13 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      id-token: write
     strategy:
       max-parallel: 1
       fail-fast: false
       matrix:
         candidate: ${{ fromJSON(needs.file.outputs.autofix) }}
     uses: ./.github/workflows/autofix.yml
-    secrets:
-      OMP_GATEWAY_TOKEN: ${{ secrets.OMP_GATEWAY_TOKEN }}
     with:
       issue: ${{ matrix.candidate.issue }}
       fingerprint: ${{ matrix.candidate.fingerprint }}

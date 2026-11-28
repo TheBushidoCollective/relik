@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TLS SNI filter forwarding only to the scoped OMP gateway, without request logs."""
+"""CONNECT-only gateway for the pinned task model provider, with no request logs."""
 import select
 import socket
 import socketserver
@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-PROVIDER = 'gateway.omp.waldrip.net'
+PROVIDER = 'daily-cloudcode-pa.googleapis.com'
 MAX_CONNECTIONS = 8
 MAX_CONNECTION_BYTES = 32 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 10
@@ -82,6 +82,15 @@ class Handler(socketserver.BaseRequestHandler):
         deadline = time.monotonic() + HANDSHAKE_TIMEOUT
         upstream = None
         try:
+            request = bytearray()
+            while not request.endswith(b'\r\n\r\n'):
+                request.extend(exact(client, 1, deadline))
+                if len(request) > 8192:
+                    return
+            first = bytes(request).split(b'\r\n', 1)[0]
+            if first not in (f'CONNECT {PROVIDER}:443 HTTP/1.1'.encode(), f'CONNECT {PROVIDER}:443 HTTP/1.0'.encode()):
+                return
+            client.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             header = exact(client, 5, deadline)
             size = int.from_bytes(header[3:5], 'big')
             if size > 18_432:
@@ -96,7 +105,7 @@ class Handler(socketserver.BaseRequestHandler):
             upstream.settimeout(IDLE_TIMEOUT)
             client.settimeout(IDLE_TIMEOUT)
             upstream.sendall(hello)
-            transferred = len(hello)
+            transferred = len(request) + len(hello)
             while True:
                 ready, _, _ = select.select([client, upstream], [], [], IDLE_TIMEOUT)
                 if not ready:

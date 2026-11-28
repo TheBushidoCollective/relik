@@ -13,9 +13,6 @@ on:
         required: false
         type: string
         default: ''
-    secrets:
-      OMP_GATEWAY_TOKEN:
-        required: true
 
 permissions: {}
 
@@ -29,6 +26,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      id-token: write
     outputs:
       patch: ${{ steps.canary.outputs.patch }}
       metadata: ${{ steps.canary.outputs.metadata }}
@@ -79,16 +77,39 @@ jobs:
           else
             exit 1
           fi
-      - name: Install pinned OMP
-        run: bash .github/scripts/install-autofix-omp.sh
-      - name: Run isolated fixer
+      - name: Exchange vault identity
         env:
-          OMP_GATEWAY_TOKEN: ${{ secrets.OMP_GATEWAY_TOKEN }}
+          OMP_VAULT_WIF_PROVIDER: ${{ vars.OMP_VAULT_WIF_PROVIDER }}
+        run: python3 .github/scripts/autofix-vault-token.py
+      - name: Fetch pinned context and credential
+        env:
+          VAULT_BUCKET: ${{ vars.OMP_VAULT_BUCKET }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f -- "$RUNNER_TEMP/autofix-curl.conf"' EXIT
+          [[ "$VAULT_BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ ]]
+          pin="$(tr -d '\n' < .github/omp-context.pin)"
+          [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          config="$RUNNER_TEMP/autofix-curl.conf"
+          curl --fail --silent --config "$config" --max-filesize 4194304 \
+            --output "$RUNNER_TEMP/relik-context.tar.gz" \
+            "https://storage.googleapis.com/storage/v1/b/$VAULT_BUCKET/o/relik%2Fcontext%2F$pin.tar.gz?alt=media" || { echo 'Vault download refused' >&2; exit 1; }
+          curl --fail --silent --config "$config" --max-filesize 1048576 \
+            --output "$RUNNER_TEMP/relik-agent.db" \
+            "https://storage.googleapis.com/storage/v1/b/$VAULT_BUCKET/o/relik%2Fagent.db?alt=media" || { echo 'Vault download refused' >&2; exit 1; }
+      - name: Prepare pinned context
+        run: |
+          set -euo pipefail
+          bash .github/scripts/checkout-omp-context.sh "$RUNNER_TEMP/relik-context.tar.gz" "$RUNNER_TEMP/relik-agent.db"
+          env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_RUNTIME_TOKEN \
+            -u OMP_VAULT_ACCESS_TOKEN -u GOOGLE_APPLICATION_CREDENTIALS -u CLOUDSDK_AUTH_ACCESS_TOKEN_FILE \
+            -u GITHUB_TOKEN -u GH_TOKEN -u GITHUB_PATH bash "$RUNNER_TEMP/omp-runtime/install-omp" >/dev/null
+      - name: Run isolated fixer
         run: |
           set -euo pipefail
           bash .github/scripts/run-agent-container.sh "$RUNNER_TEMP/autofix-work" \
-            "$RUNNER_TEMP/autofix-prompt" "$RUNNER_TEMP/omp-19.2.1/omp" "$(readlink -f "$(command -v bun)")"
-      - name: Extract untrusted patch
+            "$RUNNER_TEMP/autofix-prompt" "$RUNNER_TEMP/omp-18.12.6/omp" "$(readlink -f "$(command -v bun)")"
+      - name: Extract and scan untrusted patch
         env:
           FIXTURE: ${{ inputs.fixture }}
         run: |
@@ -105,14 +126,7 @@ jobs:
           git -c core.hooksPath=/dev/null --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$RUNNER_TEMP/autofix-work" add -A -- . >/dev/null 2>&1 || { echo 'Autofix patch extraction refused' >&2; exit 1; }
           git -c core.hooksPath=/dev/null --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$RUNNER_TEMP/autofix-work" \
             diff --cached --binary --no-ext-diff --no-textconv "$base" > "$RUNNER_TEMP/autofix-safe/patch.diff" 2>/dev/null || { echo 'Autofix patch extraction refused' >&2; exit 1; }
-      - name: Scan untrusted patch
-        env:
-          FIXTURE: ${{ inputs.fixture }}
-          OMP_GATEWAY_TOKEN: ${{ secrets.OMP_GATEWAY_TOKEN }}
-        run: |
-          set -euo pipefail
-          bun packages/relic-ops/bin/autofix-scan.ts "$RUNNER_TEMP/autofix-safe/patch.diff"
-          unset OMP_GATEWAY_TOKEN
+          bun packages/relic-ops/bin/autofix-scan.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/omp-agent/agent.db" "$RUNNER_TEMP/omp-agent-writable/agent.db"
           if [[ "$FIXTURE" == regression ]]; then
             bun packages/relic-ops/bin/autofix-check-canary.ts "$RUNNER_TEMP/autofix-safe/patch.diff"
           fi
@@ -120,13 +134,18 @@ jobs:
       - name: Remove credential material
         if: always()
         run: |
-          if [[ -e "$RUNNER_TEMP/omp-agent" || -L "$RUNNER_TEMP/omp-agent" ]]; then
-            [[ -d "$RUNNER_TEMP/omp-agent" && ! -L "$RUNNER_TEMP/omp-agent" ]] || { echo 'Autofix cleanup refused' >&2; exit 1; }
-            chmod -R u+rwX "$RUNNER_TEMP/omp-agent" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
-            rm -rf -- "$RUNNER_TEMP/omp-agent" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
+          if [[ -e "$RUNNER_TEMP/omp-agent-writable" || -L "$RUNNER_TEMP/omp-agent-writable" ]]; then
+            [[ -d "$RUNNER_TEMP/omp-agent-writable" && ! -L "$RUNNER_TEMP/omp-agent-writable" ]] || { echo 'Autofix cleanup refused' >&2; exit 1; }
+            chmod u+rwx "$RUNNER_TEMP/omp-agent-writable" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
+            chmod -R u+rwX "$RUNNER_TEMP/omp-agent-writable" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
+            rm -rf -- "$RUNNER_TEMP/omp-agent-writable" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
           fi
+          if [[ -d "$RUNNER_TEMP/omp-agent" && ! -L "$RUNNER_TEMP/omp-agent" ]]; then
+            chmod u+w "$RUNNER_TEMP/omp-agent" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
+          fi
+          rm -rf -- "$RUNNER_TEMP/omp-agent" "$RUNNER_TEMP/omp-runtime" "$GITHUB_WORKSPACE/.omp-agent-context" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
           rm -rf -- "$RUNNER_TEMP/autofix-work" "$RUNNER_TEMP/autofix-objects" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
-          rm -f -- "$RUNNER_TEMP/autofix-index" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
+          rm -f -- "$RUNNER_TEMP/relik-agent.db" "$RUNNER_TEMP/relik-context.tar.gz" "$RUNNER_TEMP/autofix-curl.conf" "$RUNNER_TEMP/autofix-index" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
           rm -f -- "$RUNNER_TEMP/autofix-seed-index" "$RUNNER_TEMP/autofix-base" >/dev/null 2>&1 || { echo 'Autofix cleanup refused' >&2; exit 1; }
       - id: canary
         if: success() && inputs.fixture == 'regression'
