@@ -13,10 +13,6 @@ const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
 ];
 
-// This digest is already public in .github/omp-context.pin.
-const ALLOWED_LONG_HASHES: Record<string, true> = {
-  '9fa8832a5b1c8eb134d68b397bc07262c9719f20467eafb8c3dcffd57d1b4e92': true,
-};
 const SECRET_WINDOW = 16;
 const MAX_CREDENTIAL_VALUE = 16_384;
 
@@ -67,7 +63,10 @@ function containsControl(text: string): boolean {
   return false;
 }
 
-function safeAddedLine(line: string): boolean {
+function safeAddedLine(
+  line: string,
+  knownHashes: ReadonlySet<string>
+): boolean {
   if (line.length > 200) return false;
   for (const char of line) {
     const code = char.charCodeAt(0);
@@ -75,7 +74,10 @@ function safeAddedLine(line: string): boolean {
   }
   for (const match of line.matchAll(/[A-Za-z0-9+/_=-]{20,}/g)) {
     const token = match[0];
-    if (Object.hasOwn(ALLOWED_LONG_HASHES, token)) continue;
+    if (/^[0-9a-f]{64}$/.test(token)) {
+      if (knownHashes.has(token)) continue;
+      return false;
+    }
     if (token.length >= 32) return false;
     const counts = new Map<string, number>();
     for (const char of token) counts.set(char, (counts.get(char) ?? 0) + 1);
@@ -90,7 +92,10 @@ function safeAddedLine(line: string): boolean {
 }
 
 /** Validate a normal textual git patch as data. git apply --check remains mandatory. */
-export function checkPatch(patch: string): PatchSummary {
+export function checkPatch(
+  patch: string,
+  knownHashes: ReadonlySet<string> = new Set()
+): PatchSummary {
   if (
     typeof patch !== 'string' ||
     new TextEncoder().encode(patch).length > MAX_PATCH_BYTES ||
@@ -157,7 +162,7 @@ export function checkPatch(patch: string): PatchSummary {
         !/^(?:[ +-]|\\ No newline at end of file)/.test(line)
       )
         throw new Error('Patch refused');
-      if (line.startsWith('+') && !safeAddedLine(line.slice(1)))
+      if (line.startsWith('+') && !safeAddedLine(line.slice(1), knownHashes))
         throw new Error('Patch refused');
       i++;
     }
@@ -205,7 +210,7 @@ function normalize(value: string): string {
   return value.replace(/[\s'"`+,.():;[\]{}\-_=\\/%]/g, '');
 }
 
-/** DB contents stay in this process; callers must never log the examined values. */
+/** Credential values stay in this process; callers must never log them. */
 export function hasCredential(
   patch: string,
   databaseValues: readonly unknown[]

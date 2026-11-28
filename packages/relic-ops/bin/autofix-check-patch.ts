@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { baselineHashes } from '../src/baseline-hashes.ts';
 import { checkPatch } from '../src/patch-policy.ts';
 
 try {
@@ -12,9 +13,8 @@ try {
   const stat = await lstat(patchPath!);
   if (!stat.isFile() || stat.size > 200_000) throw new Error('file');
   const bytes = await readFile(patchPath!);
-  const summary = checkPatch(
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  );
+  const patch = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const summary = checkPatch(patch, baselineHashes(patch));
   const metadata = JSON.stringify({
     exit: 0,
     sha256: createHash('sha256').update(bytes).digest('hex'),

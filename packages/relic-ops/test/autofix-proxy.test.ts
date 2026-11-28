@@ -157,16 +157,17 @@ class Sock:
  def sendall(self,b): self.sent.append(b)
  def settimeout(self,n): self.timeouts.append(n)
  def close(self): pass
-request=('CONNECT '+p.PROVIDER+':443 HTTP/1.1\\r\\n\\r\\n').encode()
 hello=bytes([22,3,3,0,1,0])
-client=Sock(request+hello+b'1234567890'); upstream=Sock()
+client=Sock(hello+b'1234567890'); upstream=Sock()
 p.valid_sni=lambda _:True
-p.socket.create_connection=lambda *_args,**_kwargs:upstream
-p.MAX_CONNECTION_BYTES=len(request)+len(hello)+5
+destinations=[]
+p.socket.create_connection=lambda address,**_kwargs:(destinations.append(address) or upstream)
+p.MAX_CONNECTION_BYTES=len(hello)+5
 p.select.select=lambda *_args:([client],[],[])
 handler=object.__new__(p.Handler); handler.request=client; handler.handle()
 assert upstream.sent==[hello]
-client=Sock(request+hello); upstream=Sock(); delays=[]
+assert destinations==[(p.PROVIDER,443)]
+client=Sock(hello); upstream=Sock(); delays=[]
 p.socket.create_connection=lambda *_args,**_kwargs:upstream
 p.select.select=lambda _r,_w,_e,delay:(delays.append(delay) or [],[],[])
 handler=object.__new__(p.Handler); handler.request=client; handler.handle()
@@ -182,6 +183,39 @@ class SlowSock(Sock):
 try: p.exact(SlowSock(b'abc'),3,101.0)
 except TimeoutError: pass
 else: raise AssertionError('absolute handshake deadline was not enforced')
+`;
+  const result = spawnSync('python3', ['-c', script, proxy], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    timeout: 10_000,
+  });
+  expect(result.status, diagnostic(result)).toBe(0);
+});
+
+test('proxy permits only gateway TLS SNI and fixes its upstream destination', () => {
+  const script = `
+import importlib.util, socket, ssl, sys
+s=importlib.util.spec_from_file_location('proxy',sys.argv[1]); p=importlib.util.module_from_spec(s); s.loader.exec_module(p)
+assert p.PROVIDER == 'gateway.omp.waldrip.net'
+def hello(host):
+ incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+ ctx = ssl.create_default_context()
+ client = ctx.wrap_bio(incoming, outgoing, server_hostname=host)
+ try: client.do_handshake()
+ except ssl.SSLWantReadError: pass
+ return outgoing.read()
+assert p.valid_sni(hello(p.PROVIDER))
+assert not p.valid_sni(hello('daily-cloudcode-pa.googleapis.com'))
+assert not p.valid_sni(hello('example.com'))
+class Client:
+ def __init__(self,data): self.data=data
+ def settimeout(self,_): pass
+ def recv(self,n): out,self.data=self.data[:n],self.data[n:]; return out
+for host in ('daily-cloudcode-pa.googleapis.com', 'example.com'):
+ p.socket.create_connection=lambda *_args,**_kwargs: (_ for _ in ()).throw(AssertionError('wrong SNI reached upstream'))
+ handler=object.__new__(p.Handler)
+ handler.request=Client(hello(host))
+ handler.handle()
 `;
   const result = spawnSync('python3', ['-c', script, proxy], {
     encoding: 'utf8',

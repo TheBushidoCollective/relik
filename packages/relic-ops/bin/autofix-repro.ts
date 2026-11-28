@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { baselineHashes } from '../src/baseline-hashes.ts';
 import { checkPatch } from '../src/patch-policy.ts';
 import {
   isOriginalTestPath,
@@ -36,7 +37,7 @@ try {
   if (statSync(patchPath).size > 200_000) throw new Error('size');
   const patchBytes = readFileSync(patchPath);
   const patch = new TextDecoder('utf-8', { fatal: true }).decode(patchBytes);
-  const summary = checkPatch(patch);
+  const summary = checkPatch(patch, baselineHashes(patch));
   if (summary.tests.length === 0) throw new Error('no regression test');
   scratch = mkdtempSync(join(process.env.RUNNER_TEMP, 'autofix-repro-'));
   const baseline = join(scratch, 'baseline');
