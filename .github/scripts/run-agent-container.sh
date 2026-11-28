@@ -8,23 +8,31 @@ prompt="$2"
 omp="$3"
 bun="$4"
 agent="$RUNNER_TEMP/omp-agent"
+agent_copy="$RUNNER_TEMP/omp-agent-writable"
 [[ "$work" == "$RUNNER_TEMP/autofix-work" && "$prompt" == "$RUNNER_TEMP/autofix-prompt" ]] || exit 1
-[[ "$omp" == "$RUNNER_TEMP/omp-19.2.1/omp" && -x "$omp" && -x "$bun" ]] || exit 1
-[[ -d "$work/.git" && -f "$prompt" && -n "${OMP_GATEWAY_TOKEN:-}" ]] || exit 1
-[[ ! -L "$work" && ! -L "$prompt" && ! -e "$agent" && ! -L "$agent" ]] || exit 1
-[[ -d "$RUNNER_TEMP/omp-native" && ! -L "$RUNNER_TEMP/omp-native" ]] || exit 1
+[[ "$omp" == "$RUNNER_TEMP/omp-18.12.6/omp" && -x "$omp" && -x "$bun" ]] || exit 1
+[[ -d "$work/.git" && -d "$agent" && -f "$prompt" ]] || exit 1
+[[ ! -L "$work" && ! -L "$agent" && ! -L "$prompt" ]] || exit 1
 
-# Copy only the committed public policy into a fresh, otherwise empty agent dir.
-mkdir -m 700 "$agent"
-for name in RULES.md config.yml models.yml; do
-  source="$GITHUB_WORKSPACE/.github/omp/$name"
-  [[ -f "$source" && ! -L "$source" ]] || { echo 'Autofix agent setup refused' >&2; exit 1; }
-  install -m 0600 "$source" "$agent/$name"
+# Verify the prepared host directory before copying it. Its config refers to
+# $agent, so the writable copy is mounted at that exact path in the container.
+clean_env=(env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
+  -u ACTIONS_RUNTIME_TOKEN -u OMP_VAULT_ACCESS_TOKEN -u GOOGLE_APPLICATION_CREDENTIALS
+  -u CLOUDSDK_AUTH_ACCESS_TOKEN_FILE -u GITHUB_TOKEN -u GH_TOKEN
+  -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_OAUTH_TOKEN)
+"${clean_env[@]}" python3 "$RUNNER_TEMP/omp-runtime/runtime.py" verify \
+  --agent-dir "$agent" --runtime-dir "$RUNNER_TEMP/omp-runtime" --require-credential
+[[ ! -e "$agent_copy" && ! -L "$agent_copy" ]] || { echo 'Autofix agent copy refused' >&2; exit 1; }
+mkdir -m 700 "$agent_copy"
+for name in RULES.md config.yml mnemopi.db agent.db; do
+  [[ -f "$agent/$name" && ! -L "$agent/$name" ]] || { echo 'Autofix agent copy refused' >&2; exit 1; }
+  chmod 0400 "$agent/$name"
+  install -m 0600 "$agent/$name" "$agent_copy/$name"
 done
+chmod 0500 "$agent"
 
 network="relik-autofix-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$"
 chain="RLK$$"
-nat_chain="RLN$$"
 container="$network"
 proxy_pid=''
 subnet=''
@@ -32,9 +40,6 @@ cleanup() {
   set +e
   docker kill "$container" >/dev/null 2>&1
   if [[ -n "$subnet" ]]; then
-    sudo iptables -t nat -D PREROUTING -s "$subnet" -j "$nat_chain" >/dev/null 2>&1
-    sudo iptables -t nat -F "$nat_chain" >/dev/null 2>&1
-    sudo iptables -t nat -X "$nat_chain" >/dev/null 2>&1
     sudo iptables -D INPUT -s "$subnet" -j "$chain" >/dev/null 2>&1
     sudo iptables -F "$chain" >/dev/null 2>&1
     sudo iptables -X "$chain" >/dev/null 2>&1
@@ -71,12 +76,6 @@ for _ in range(50):
 else:
     raise SystemExit(1)
 PY
-# OMP's native transport does not consistently honor HTTP_PROXY. Map the
-# gateway hostname to the bridge and redirect its TLS port to the SNI filter.
-sudo iptables -t nat -N "$nat_chain"
-sudo iptables -t nat -A "$nat_chain" -d "$gateway" -p tcp --dport 443 -j REDIRECT --to-ports "$port"
-sudo iptables -t nat -I PREROUTING 1 -s "$subnet" -j "$nat_chain"
-
 
 # The inner script expands variables only inside the container.
 # shellcheck disable=SC2016
@@ -84,19 +83,17 @@ if ! timeout --kill-after=5s 45m docker run --rm --name "$container" \
   --log-driver=none --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
   --security-opt no-new-privileges --pids-limit 256 --memory 3g --cpus 2 \
   --ulimit fsize=1048576:1048576 --network "$network" \
-  --add-host "gateway.omp.waldrip.net:$gateway" \
   --tmpfs /tmp:rw,nosuid,nodev,size=256m --tmpfs /home/agent:rw,nosuid,nodev,size=128m \
   --mount "type=bind,src=$work,dst=/workspace" \
-  --mount "type=bind,src=$agent,dst=$agent" \
+  --mount "type=bind,src=$agent_copy,dst=$agent" \
   --mount "type=bind,src=$prompt,dst=/prompt,readonly" \
   --mount "type=bind,src=$omp,dst=/usr/local/bin/omp,readonly" \
-  --mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=$RUNNER_TEMP/omp-native,readonly" \
   --mount "type=bind,src=$bun,dst=/usr/local/bin/bun,readonly" \
   --workdir /workspace \
   --env HOME=/home/agent --env LANG=C.UTF-8 --env GITHUB_REPOSITORY=TheBushidoCollective/relik \
   --env "PI_CODING_AGENT_DIR=$agent" --env OMP_SKIP_SETUP=1 --env PI_NO_TITLE=1 \
-  --env OMP_GATEWAY_TOKEN \
-  --env "PI_NATIVES_DIR=$RUNNER_TEMP/omp-native" \
+  --env "HTTPS_PROXY=http://$gateway:$port" --env "HTTP_PROXY=http://$gateway:$port" \
+  --env "https_proxy=http://$gateway:$port" --env "http_proxy=http://$gateway:$port" \
   relik-autofix-sandbox /bin/bash -c '
     set -euo pipefail
     [[ $$ == 1 && "$(id -u)" != 0 && ! -S /var/run/docker.sock ]]
