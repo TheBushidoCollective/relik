@@ -89,9 +89,17 @@ export function guardWorkflows(
     callProposal.uses === './.github/workflows/autofix-propose.yml' &&
       callProposal.needs === 'sandbox'
   );
+  requireIt(same(callSandbox.permissions, { contents: 'read' }));
   requireIt(
-    same(callSandbox.permissions, { contents: 'read', 'id-token': 'write' })
+    same(callSandbox.secrets, {
+      OMP_GATEWAY_TOKEN: `\${{ secrets.OMP_GATEWAY_TOKEN }}`,
+    })
   );
+  for (const workflow of [orchestrator, runner]) {
+    const declared = object(object(object(workflow.on).workflow_call).secrets);
+    requireIt(Object.keys(declared).join(',') === 'OMP_GATEWAY_TOKEN');
+    requireIt(same(declared.OMP_GATEWAY_TOKEN, { required: true }));
+  }
   requireIt(
     same(callProposal.permissions, {
       contents: 'write',
@@ -106,9 +114,7 @@ export function guardWorkflows(
     "github.ref == 'refs/heads/main' && github.repository == 'TheBushidoCollective/relik' && (inputs.fixture == 'regression' || (inputs.fixture == '' && vars.ERROR_REPORTS_MODE == 'live' && vars.AUTOFIX_MODE == 'on'))";
   for (const job of [sandbox, test])
     requireIt(job.if === runnerGuard && !('environment' in job));
-  requireIt(
-    same(sandbox.permissions, { contents: 'read', 'id-token': 'write' })
-  );
+  requireIt(same(sandbox.permissions, { contents: 'read' }));
   requireIt(
     same(test.permissions, { contents: 'read' }) && test.needs === 'sandbox'
   );
@@ -122,11 +128,10 @@ export function guardWorkflows(
         'jdx/mise-action@v2',
         'Install trusted dependencies and build sandbox',
         'Validate authenticated issue',
-        'Exchange vault identity',
-        'Fetch pinned context and credential',
-        'Prepare pinned context',
+        'Install pinned OMP',
         'Run isolated fixer',
-        'Extract and scan untrusted patch',
+        'Extract untrusted patch',
+        'Scan untrusted patch',
         'Remove credential material',
         'canary',
         'Upload scanned patch only',
@@ -139,47 +144,30 @@ export function guardWorkflows(
         step.uses.startsWith('google-github-actions/auth@')
     )
   );
-  const vault = stepByName(sandbox, 'Exchange vault identity');
+  const installOmp = stepByName(sandbox, 'Install pinned OMP');
   requireIt(
-    Object.keys(vault).sort().join(',') === 'env,name,run' &&
-      same(vault.env, {
-        OMP_VAULT_WIF_PROVIDER: `\${{ vars.OMP_VAULT_WIF_PROVIDER }}`,
-      }) &&
-      vault.run === 'python3 .github/scripts/autofix-vault-token.py'
-  );
-  const fetchContext = stepByName(
-    sandbox,
-    'Fetch pinned context and credential'
-  );
-  requireIt(
-    Object.keys(fetchContext).sort().join(',') === 'env,name,run' &&
-      same(fetchContext.env, {
-        VAULT_BUCKET: `\${{ vars.OMP_VAULT_BUCKET }}`,
-      }) &&
-      typeof fetchContext.run === 'string' &&
-      fetchContext.run.trimEnd() ===
-        [
-          'set -euo pipefail',
-          'trap \'rm -f -- "$RUNNER_TEMP/autofix-curl.conf"\' EXIT',
-          '[[ "$VAULT_BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ ]]',
-          'pin="$(tr -d \'\\n\' < .github/omp-context.pin)"',
-          '[[ "$pin" =~ ^[0-9a-f]{64}$ ]]',
-          'config="$RUNNER_TEMP/autofix-curl.conf"',
-          'curl --fail --silent --config "$config" --max-filesize 4194304 \\',
-          '  --output "$RUNNER_TEMP/relik-context.tar.gz" \\',
-          '  "https://storage.googleapis.com/storage/v1/b/$VAULT_BUCKET/o/relik%2Fcontext%2F$pin.tar.gz?alt=media" || { echo \'Vault download refused\' >&2; exit 1; }',
-          'curl --fail --silent --config "$config" --max-filesize 1048576 \\',
-          '  --output "$RUNNER_TEMP/relik-agent.db" \\',
-          '  "https://storage.googleapis.com/storage/v1/b/$VAULT_BUCKET/o/relik%2Fagent.db?alt=media" || { echo \'Vault download refused\' >&2; exit 1; }',
-        ].join('\n')
+    Object.keys(installOmp).sort().join(',') === 'name,run' &&
+      installOmp.run === 'bash .github/scripts/install-autofix-omp.sh'
   );
   const fixer = stepByName(sandbox, 'Run isolated fixer');
   requireIt(
-    !('env' in fixer) &&
+    same(fixer.env, {
+      OMP_GATEWAY_TOKEN: `\${{ secrets.OMP_GATEWAY_TOKEN }}`,
+    }) &&
       typeof fixer.run === 'string' &&
-      fixer.run.includes('run-agent-container.sh')
+      fixer.run.trimEnd() ===
+        [
+          'set -euo pipefail',
+          'bash .github/scripts/run-agent-container.sh "$RUNNER_TEMP/autofix-work" \\',
+          '  "$RUNNER_TEMP/autofix-prompt" "$RUNNER_TEMP/omp-19.2.1/omp" "$(readlink -f "$(command -v bun)")"',
+        ].join('\n')
   );
-  const scan = stepByName(sandbox, 'Extract and scan untrusted patch');
+  const extract = stepByName(sandbox, 'Extract untrusted patch');
+  const scan = stepByName(sandbox, 'Scan untrusted patch');
+  for (const step of sandboxSteps) {
+    if (step !== fixer && step !== scan)
+      requireIt(!JSON.stringify(step).includes('secrets.'));
+  }
   const cleanup = stepByName(sandbox, 'Remove credential material');
   const canaryOutput = sandboxSteps.find((step) => step.id === 'canary');
   requireIt(
@@ -187,33 +175,45 @@ export function guardWorkflows(
       canaryOutput.if === "success() && inputs.fixture == 'regression'"
   );
   requireIt(
-    sandboxSteps.indexOf(scan) < sandboxSteps.indexOf(cleanup) &&
+    sandboxSteps.indexOf(extract) < sandboxSteps.indexOf(scan) &&
+      sandboxSteps.indexOf(scan) < sandboxSteps.indexOf(cleanup) &&
       sandboxSteps.indexOf(cleanup) < sandboxSteps.indexOf(canaryOutput)
   );
   requireIt(
-    typeof scan.run === 'string' &&
-      scan.run.includes('autofix-scan.ts') &&
-      scan.run.includes('autofix-check-canary.ts')
+    same(scan.env, {
+      FIXTURE: `\${{ inputs.fixture }}`,
+      OMP_GATEWAY_TOKEN: `\${{ secrets.OMP_GATEWAY_TOKEN }}`,
+    }) &&
+      typeof scan.run === 'string' &&
+      scan.run.trimEnd() ===
+        [
+          'set -euo pipefail',
+          'bun packages/relic-ops/bin/autofix-scan.ts "$RUNNER_TEMP/autofix-safe/patch.diff"',
+          'unset OMP_GATEWAY_TOKEN',
+          'if [[ "$FIXTURE" == regression ]]; then',
+          '  bun packages/relic-ops/bin/autofix-check-canary.ts "$RUNNER_TEMP/autofix-safe/patch.diff"',
+          'fi',
+          'bun packages/relic-ops/bin/autofix-check-patch.ts create "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-safe/metadata.json"',
+        ].join('\n')
   );
   requireIt(
-    scan.run.includes(
-      'autofix-scan.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/omp-agent/agent.db" "$RUNNER_TEMP/omp-agent-writable/agent.db"'
-    )
+    same(extract.env, { FIXTURE: `\${{ inputs.fixture }}` }) &&
+      typeof extract.run === 'string'
   );
   requireIt(
-    scan.run.includes('GIT_TERMINAL_PROMPT=0') &&
-      scan.run.includes(
+    extract.run.includes('GIT_TERMINAL_PROMPT=0') &&
+      extract.run.includes(
         'GIT_OBJECT_DIRECTORY="$RUNNER_TEMP/autofix-objects"'
       ) &&
-      scan.run.includes(
+      extract.run.includes(
         'GIT_ALTERNATE_OBJECT_DIRECTORIES="$GITHUB_WORKSPACE/.git/objects"'
       ) &&
-      scan.run.includes('read-tree "$base" 2>/dev/null') &&
-      scan.run.includes('add -A -- . >/dev/null 2>&1') &&
-      scan.run.includes(
+      extract.run.includes('read-tree "$base" 2>/dev/null') &&
+      extract.run.includes('add -A -- . >/dev/null 2>&1') &&
+      extract.run.includes(
         "2>/dev/null || { echo 'Autofix patch extraction refused'"
       ) &&
-      scan.run.includes(
+      extract.run.includes(
         'trap \'rm -rf -- "$RUNNER_TEMP/autofix-work" "$RUNNER_TEMP/autofix-objects"'
       )
   );
@@ -225,11 +225,7 @@ export function guardWorkflows(
       ) &&
       cleanup.run.includes("|| { echo 'Autofix cleanup refused' >&2; exit 1; }")
   );
-  requireIt(
-    cleanup.run.includes('rm -rf -- "$RUNNER_TEMP/omp-agent-writable"') &&
-      cleanup.run.includes('chmod u+w "$RUNNER_TEMP/omp-agent"') &&
-      cleanup.run.includes('"$RUNNER_TEMP/autofix-curl.conf"')
-  );
+  requireIt(cleanup.run.includes('rm -rf -- "$RUNNER_TEMP/omp-agent"'));
   const install = stepByName(
     sandbox,
     'Install trusted dependencies and build sandbox'
@@ -245,10 +241,10 @@ export function guardWorkflows(
         'GIT_ALTERNATE_OBJECT_DIRECTORIES="$GITHUB_WORKSPACE/.git/objects"'
       )
   );
-  requireIt(!/\bcd\s+["']?\$RUNNER_TEMP\/autofix-work/.test(scan.run));
+  requireIt(!/\bcd\s+["']?\$RUNNER_TEMP\/autofix-work/.test(extract.run));
   requireIt(
     !/(?:^|[;&|]|\n)\s*(?:bun|node|bash|sh|python3|source|eval)\s+["']?\$RUNNER_TEMP\/autofix-work/.test(
-      scan.run
+      extract.run
     )
   );
   const upload = stepByName(sandbox, 'Upload scanned patch only');
@@ -261,6 +257,7 @@ export function guardWorkflows(
     `\${{ runner.temp }}/autofix-safe/metadata.json`,
   ]);
   const testSteps = steps(test);
+  requireIt(!JSON.stringify(testSteps).includes('secrets.'));
   requireIt(
     !testSteps.some(
       (step) =>
@@ -396,6 +393,12 @@ export function guardWorkflows(
   );
   requireIt(call.uses === './.github/workflows/autofix.yml');
   requireIt(
+    same(call.permissions, { contents: 'write', 'pull-requests': 'write' }) &&
+      same(call.secrets, {
+        OMP_GATEWAY_TOKEN: `\${{ secrets.OMP_GATEWAY_TOKEN }}`,
+      })
+  );
+  requireIt(
     object(object(call.strategy).matrix).candidate ===
       `\${{ fromJSON(needs.file.outputs.autofix) }}`
   );
@@ -411,8 +414,11 @@ export function guardWorkflows(
       canaryJob.if ===
         "github.ref == 'refs/heads/main' && github.repository == 'TheBushidoCollective/relik'"
   );
+  requireIt(same(canaryJob.permissions, { contents: 'read' }));
   requireIt(
-    same(canaryJob.permissions, { contents: 'read', 'id-token': 'write' })
+    same(canaryJob.secrets, {
+      OMP_GATEWAY_TOKEN: `\${{ secrets.OMP_GATEWAY_TOKEN }}`,
+    })
   );
   requireIt(canaryJob.uses === './.github/workflows/autofix-sandbox.yml');
   requireIt(
@@ -462,7 +468,7 @@ export function guardReplaySource(source: string): void {
   );
 }
 
-/** The credentialed fixer may execute only under the isolated launcher. */
+/** The scoped-token fixer may execute only under the isolated launcher. */
 export function guardLauncherSource(source: string): void {
   for (const required of [
     'docker network create --internal "$network"',
@@ -474,14 +480,13 @@ export function guardLauncherSource(source: string): void {
     '--security-opt no-new-privileges',
     '--pids-limit 256',
     '--ulimit fsize=1048576:1048576',
-    'agent_copy="$RUNNER_TEMP/omp-agent-writable"',
-    'mkdir -m 700 "$agent_copy"',
-    'chmod 0400 "$agent/$name"',
-    'install -m 0600 "$agent/$name" "$agent_copy/$name"',
-    'chmod 0500 "$agent"',
-    '--mount "type=bind,src=$agent_copy,dst=$agent"',
-    'python3 "$RUNNER_TEMP/omp-runtime/runtime.py" verify',
-    '--agent-dir "$agent" --runtime-dir "$RUNNER_TEMP/omp-runtime" --require-credential',
+    'agent="$RUNNER_TEMP/omp-agent"',
+    'mkdir -m 700 "$agent"',
+    'for name in RULES.md config.yml models.yml; do',
+    'source="$GITHUB_WORKSPACE/.github/omp/$name"',
+    'install -m 0600 "$source" "$agent/$name"',
+    '--mount "type=bind,src=$agent,dst=$agent"',
+    '--env OMP_GATEWAY_TOKEN',
     '! -S /var/run/docker.sock',
     '! command -v sudo',
     '[[ $$ == 1',
@@ -490,22 +495,14 @@ export function guardLauncherSource(source: string): void {
     "' >/dev/null 2>&1",
   ])
     requireIt(source.includes(required));
-  const verified = source.indexOf(
-    'python3 "$RUNNER_TEMP/omp-runtime/runtime.py" verify'
-  );
-  const copied = source.indexOf(
-    'install -m 0600 "$agent/$name" "$agent_copy/$name"'
-  );
-  const mounted = source.indexOf(
-    '--mount "type=bind,src=$agent_copy,dst=$agent"'
-  );
-  requireIt(verified >= 0 && copied > verified && mounted > copied);
   requireIt(
-    !source.includes('--agent-dir "$agent_copy"') &&
-      !/src=\$agent(?:\/|,)/.test(source)
+    source.indexOf('install -m 0600 "$source" "$agent/$name"') <
+      source.indexOf('--mount "type=bind,src=$agent,dst=$agent"')
   );
   requireIt(
-    !/--env\s+["']?(?:ACTIONS_|GITHUB_TOKEN|GH_TOKEN|OMP_VAULT_)/.test(source)
+    !/--env\s+["']?(?:ACTIONS_|GITHUB_TOKEN|GH_TOKEN|OMP_VAULT_)/.test(
+      source
+    ) && !/--env\s+["']?OMP_GATEWAY_TOKEN=/.test(source)
   );
   requireIt(
     !/--privileged|--network[= ]host|src=\/var\/run\/docker\.sock/.test(source)

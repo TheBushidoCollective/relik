@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CONNECT-only gateway for the pinned task model provider, with no request logs."""
+"""CONNECT-only gateway for the scoped OMP client, with no request logs."""
 import select
 import socket
 import socketserver
@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-PROVIDER = 'daily-cloudcode-pa.googleapis.com'
+PROVIDER = 'gateway.omp.waldrip.net'
 MAX_CONNECTIONS = 8
 MAX_CONNECTION_BYTES = 32 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 10

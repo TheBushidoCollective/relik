@@ -190,3 +190,35 @@ else: raise AssertionError('absolute handshake deadline was not enforced')
   });
   expect(result.status, diagnostic(result)).toBe(0);
 });
+
+test('proxy permits only the gateway CONNECT host and TLS SNI', () => {
+  const script = `
+import importlib.util, socket, ssl, sys, threading
+s=importlib.util.spec_from_file_location('proxy',sys.argv[1]); p=importlib.util.module_from_spec(s); s.loader.exec_module(p)
+assert p.PROVIDER == 'gateway.omp.waldrip.net'
+def hello(host):
+ incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+ ctx = ssl.create_default_context()
+ client = ctx.wrap_bio(incoming, outgoing, server_hostname=host)
+ try: client.do_handshake()
+ except ssl.SSLWantReadError: pass
+ return outgoing.read()
+assert p.valid_sni(hello(p.PROVIDER))
+assert not p.valid_sni(hello('daily-cloudcode-pa.googleapis.com'))
+assert not p.valid_sni(hello('example.com'))
+for host in ('daily-cloudcode-pa.googleapis.com', 'example.com'):
+ server = p.Server(('127.0.0.1', 0), p.Handler)
+ thread = threading.Thread(target=server.handle_request)
+ thread.start()
+ client = socket.create_connection(server.server_address)
+ client.sendall(('CONNECT '+host+':443 HTTP/1.1\\r\\n\\r\\n').encode())
+ assert client.recv(1) == b''
+ client.close(); thread.join(); server.server_close()
+`;
+  const result = spawnSync('python3', ['-c', script, proxy], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    timeout: 10_000,
+  });
+  expect(result.status, diagnostic(result)).toBe(0);
+});
