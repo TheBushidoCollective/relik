@@ -1,0 +1,5 @@
+providers:
+  anthropic:
+    baseUrl: https://gateway.omp.waldrip.net
+    transport: pi-native
+    apiKey: OMP_GATEWAY_TOKEN

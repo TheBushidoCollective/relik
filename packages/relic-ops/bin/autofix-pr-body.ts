@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { baselineHashes } from '../src/baseline-hashes.ts';
 import { checkPatch } from '../src/patch-policy.ts';
 
 function exact(
@@ -52,9 +53,8 @@ try {
   )
     throw new Error('file');
   const bytes = await readFile(patchPath);
-  const summary = checkPatch(
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  );
+  const patch = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const summary = checkPatch(patch, baselineHashes(patch));
   const result: unknown = JSON.parse(await readFile(resultPath, 'utf8'));
   if (
     !exact(result, [
