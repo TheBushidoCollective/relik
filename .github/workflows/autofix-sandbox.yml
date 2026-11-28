@@ -198,6 +198,17 @@ jobs:
           else
             bun packages/relic-ops/bin/autofix-repro.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-result/result.json"
           fi
+      - name: Verify canary proposal as data
+        if: inputs.fixture == 'regression'
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+          mkdir -m 700 "$RUNNER_TEMP/autofix-proposal"
+          mkdir -p "$RUNNER_TEMP/autofix-proposal/packages/relic-format/src"
+          cp packages/relic-ops/fixtures/autofix/canary.ts "$RUNNER_TEMP/autofix-proposal/packages/relic-format/src/autofix-canary.ts"
+          git -C "$RUNNER_TEMP/autofix-proposal" -c core.hooksPath=/dev/null apply --check "$RUNNER_TEMP/autofix-safe/patch.diff"
+          node packages/relic-ops/bin/autofix-pr-body.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-result/result.json" \
+            1 0000000000000000 "$GITHUB_RUN_ID" "$RUNNER_TEMP/autofix-proposal/title" "$RUNNER_TEMP/autofix-proposal/body" "$RUNNER_TEMP/autofix-proposal/security"
       - name: Upload fixed test result only
         uses: actions/upload-artifact@v4
         with:

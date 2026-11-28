@@ -25,6 +25,7 @@ import {
 } from '../src/repro.ts';
 
 let scratch: string | undefined;
+let stage = 'arguments';
 try {
   if (
     (process.argv.length !== 4 && process.argv.length !== 5) ||
@@ -39,6 +40,7 @@ try {
   const patch = new TextDecoder('utf-8', { fatal: true }).decode(patchBytes);
   const summary = checkPatch(patch, baselineHashes(patch));
   if (summary.tests.length === 0) throw new Error('no regression test');
+  stage = 'copy-workspaces';
   scratch = mkdtempSync(join(process.env.RUNNER_TEMP, 'autofix-repro-'));
   const baseline = join(scratch, 'baseline');
   const fixed = join(scratch, 'fixed');
@@ -46,14 +48,17 @@ try {
   cpSync(process.env.GITHUB_WORKSPACE, baseline, {
     recursive: true,
     dereference: false,
+    verbatimSymlinks: true,
   });
   cpSync(process.env.GITHUB_WORKSPACE, fixed, {
     recursive: true,
     dereference: false,
+    verbatimSymlinks: true,
   });
   cpSync(process.env.GITHUB_WORKSPACE, original, {
     recursive: true,
     dereference: false,
+    verbatimSymlinks: true,
   });
   if (process.argv[4] === '--fixture') {
     const fixture = join(
@@ -74,6 +79,7 @@ try {
     GIT_ATTR_NOSYSTEM: '1',
     GIT_TERMINAL_PROMPT: '0',
   };
+  stage = 'apply-regression-tests';
   const includes = summary.files
     .filter((path) => path.includes('/test/'))
     .map((path) => `--include=${path}`);
@@ -82,6 +88,7 @@ try {
     ['-c', 'core.hooksPath=/dev/null', 'apply', ...includes, patchPath],
     { cwd: baseline, env: gitEnv, stdio: 'ignore' }
   );
+  stage = 'apply-complete-patch';
   execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'apply', patchPath], {
     cwd: fixed,
     env: gitEnv,
@@ -91,6 +98,7 @@ try {
     .filter((path) => path.includes('/src/'))
     .map((path) => `--include=${path}`);
   if (!sourceIncludes.length) throw new Error('no source change');
+  stage = 'apply-source-only';
   execFileSync(
     'git',
     ['-c', 'core.hooksPath=/dev/null', 'apply', ...sourceIncludes, patchPath],
@@ -100,6 +108,7 @@ try {
       stdio: 'ignore',
     }
   );
+  stage = 'list-original-tests';
   const originalPackages = [
     ...new Set(summary.files.map((path) => path.split('/')[1]!)),
   ].sort();
@@ -132,6 +141,7 @@ try {
     phase: 'baseline' | 'fixed' | 'original',
     tests: readonly string[]
   ) => {
+    stage = `${phase}-tests`;
     const dir = join(scratch!, `${phase}-result`);
     mkdirSync(dir, { mode: 0o700 });
     const work =
@@ -232,6 +242,9 @@ try {
     } catch {
       /* An absent or invalid report is a test error, not reproduction. */
     }
+    process.stderr.write(
+      `Autofix replay ${phase}: exit=${result.exitCode} passed=${result.passed} failed=${result.failed} errors=${result.errors}\n`
+    );
     if (phase === 'baseline') baselineResult = result;
     else if (phase === 'fixed') fixedResult = result;
     return result;
@@ -240,6 +253,7 @@ try {
   if (!accepted || !baselineResult || !fixedResult) throw new Error('unproven');
   const originalResult = await run('original', originalTests);
   if (!passesOriginalTests(originalResult)) throw new Error('original tests');
+  stage = 'write-evidence';
   writeFileSync(
     resultPath,
     `${JSON.stringify({
@@ -254,7 +268,7 @@ try {
     { mode: 0o600, flag: 'wx' }
   );
 } catch {
-  process.stderr.write('Autofix regression proof refused\n');
+  process.stderr.write(`Autofix regression proof refused at ${stage}\n`);
   process.exitCode = 1;
 } finally {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
