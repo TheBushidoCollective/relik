@@ -71,41 +71,53 @@ const mutations: Array<[string, (s: string) => string]> = [
     'sandbox authentication action',
     (s) =>
       s.replace(
-        '      - name: Exchange vault identity\n',
-        '      - name: Exchange vault identity\n        uses: google-github-actions/auth@v2\n'
+        '      - name: Install pinned OMP\n',
+        '      - name: Install pinned OMP\n        uses: google-github-actions/auth@v2\n'
       ),
   ],
   [
-    'untrusted vault exchange source',
+    'untrusted installer',
     (s) =>
       s.replace(
-        'run: python3 .github/scripts/autofix-vault-token.py',
-        'run: python3 "$RUNNER_TEMP/autofix-work/.github/scripts/autofix-vault-token.py"'
+        'bash .github/scripts/install-autofix-omp.sh',
+        'bash "$RUNNER_TEMP/autofix-work/.github/scripts/install-autofix-omp.sh"'
       ),
   ],
   [
-    'wrong vault provider',
+    'missing gateway secret',
     (s) =>
       s.replace(
-        `OMP_VAULT_WIF_PROVIDER: \${{ vars.OMP_VAULT_WIF_PROVIDER }}`,
-        `OMP_VAULT_WIF_PROVIDER: \${{ vars.WRONG_PROVIDER }}`
+        `OMP_GATEWAY_TOKEN: \${{ secrets.OMP_GATEWAY_TOKEN }}`,
+        `OMP_GATEWAY_TOKEN: \${{ secrets.WRONG_TOKEN }}`
       ),
   ],
   [
-    'vault credential printed',
+    'gateway token printed',
     (s) =>
       s.replace(
-        '          config="$RUNNER_TEMP/autofix-curl.conf"\n',
-        '          config="$RUNNER_TEMP/autofix-curl.conf"\n          cat "$config"\n'
+        '          set -euo pipefail\n          bash .github/scripts/run-agent-container.sh',
+        '          set -euo pipefail\n          echo "$OMP_GATEWAY_TOKEN"\n          bash .github/scripts/run-agent-container.sh'
       ),
   ],
   [
-    'vault credential cleanup removed',
+    'token scanning removed',
     (s) =>
       s.replace(
-        '"$RUNNER_TEMP/autofix-curl.conf" "$RUNNER_TEMP/autofix-index"',
-        '"$RUNNER_TEMP/autofix-index"'
+        'bun packages/relic-ops/bin/autofix-scan.ts',
+        'bun packages/relic-ops/bin/not-scanning.ts'
       ),
+  ],
+  [
+    'gateway token exposed during extraction',
+    (s) =>
+      s.replace(
+        `      - name: Extract untrusted patch\n        env:\n          FIXTURE: \${{ inputs.fixture }}`,
+        `      - name: Extract untrusted patch\n        env:\n          FIXTURE: \${{ inputs.fixture }}\n          OMP_GATEWAY_TOKEN: \${{ secrets.OMP_GATEWAY_TOKEN }}`
+      ),
+  ],
+  [
+    'gateway token not cleared after scanner',
+    (s) => s.replace('          unset OMP_GATEWAY_TOKEN\n', ''),
   ],
   [
     'environment',
@@ -119,8 +131,16 @@ const mutations: Array<[string, (s: string) => string]> = [
     'sandbox repo write',
     (s) =>
       s.replace(
-        '      contents: read\n      id-token: write',
-        '      contents: write\n      id-token: write'
+        '      contents: read\n    outputs:',
+        '      contents: write\n    outputs:'
+      ),
+  ],
+  [
+    'sandbox oidc token',
+    (s) =>
+      s.replace(
+        '      contents: read\n    outputs:',
+        '      contents: read\n      id-token: write\n    outputs:'
       ),
   ],
   [
@@ -137,8 +157,8 @@ const mutations: Array<[string, (s: string) => string]> = [
     'agent token',
     (s) =>
       s.replace(
-        '      - name: Run isolated fixer\n',
-        '      - name: Run isolated fixer\n        env:\n          GITHUB_TOKEN: x\n'
+        `          OMP_GATEWAY_TOKEN: \${{ secrets.OMP_GATEWAY_TOKEN }}\n        run: |\n          set -euo pipefail\n          bash .github/scripts/run-agent-container.sh`,
+        `          OMP_GATEWAY_TOKEN: \${{ secrets.OMP_GATEWAY_TOKEN }}\n          GITHUB_TOKEN: x\n        run: |\n          set -euo pipefail\n          bash .github/scripts/run-agent-container.sh`
       ),
   ],
   ['test cache', (s) => s.replaceAll('cache: false', 'cache: true')],
@@ -276,8 +296,8 @@ test('privileged checkout, scan root and disposable git objects are guarded', ()
   const changes = [
     sandbox.replace(`ref: \${{ github.sha }}`, `ref: \${{ github.head_ref }}`),
     sandbox.replace(
-      '      - name: Extract and scan untrusted patch\n',
-      `      - name: Extract and scan untrusted patch\n        working-directory: \${{ runner.temp }}/autofix-work\n`
+      '      - name: Extract untrusted patch\n',
+      `      - name: Extract untrusted patch\n        working-directory: \${{ runner.temp }}/autofix-work\n`
     ),
     sandbox.replace(
       'GIT_OBJECT_DIRECTORY="$RUNNER_TEMP/autofix-objects"',
@@ -328,18 +348,34 @@ test('privileged checkout, scan root and disposable git objects are guarded', ()
   expect(() => guard(reusable, caller, sandbox, changed)).toThrow();
 });
 
-test('workflow scans both original and final writable credentials and always cleans both', () => {
-  const original = '"$RUNNER_TEMP/omp-agent/agent.db"';
-  const writable = '"$RUNNER_TEMP/omp-agent-writable/agent.db"';
-  const copy = '"$RUNNER_TEMP/omp-agent-writable"';
-  expect(sandbox).toContain(`${original} ${writable}`);
-  expect(sandbox).toContain(`rm -rf -- ${copy}`);
+test('workflow scans the scoped token and always removes agent state', () => {
+  expect(sandbox).toContain(
+    'bun packages/relic-ops/bin/autofix-scan.ts "$RUNNER_TEMP/autofix-safe/patch.diff"'
+  );
+  expect(sandbox).toContain('rm -rf -- "$RUNNER_TEMP/omp-agent"');
   for (const changed of [
-    sandbox.replace(`${original} ${writable}`, original),
-    sandbox.replace(`rm -rf -- ${copy}`, 'true'),
+    sandbox.replace('bun packages/relic-ops/bin/autofix-scan.ts', 'true'),
+    sandbox.replace('rm -rf -- "$RUNNER_TEMP/omp-agent"', 'true'),
   ]) {
     expect(changed).not.toBe(sandbox);
     expect(() => guard(reusable, caller, changed)).toThrow();
+  }
+});
+
+test('every reusable call passes only the scoped gateway secret', () => {
+  const secret = `OMP_GATEWAY_TOKEN: \${{ secrets.OMP_GATEWAY_TOKEN }}`;
+  for (const [index, changed] of [
+    reusable.replace(secret, 'OMP_GATEWAY_TOKEN: wrong'),
+    caller.replace(secret, 'OMP_GATEWAY_TOKEN: wrong'),
+    canary.replace(secret, 'OMP_GATEWAY_TOKEN: wrong'),
+  ].entries()) {
+    expect(() =>
+      index === 0
+        ? guard(changed)
+        : index === 1
+          ? guard(reusable, changed)
+          : guard(reusable, caller, sandbox, proposer, changed)
+    ).toThrow();
   }
 });
 
