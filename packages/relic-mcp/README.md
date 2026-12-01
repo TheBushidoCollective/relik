@@ -364,7 +364,7 @@ host name, can appear in the published MP4.
 | `relic_resolve_comment` | `relic_id`, `comment_id`, `resolved` | Settles or reopens a comment as the publisher. |
 | `relic_enroll_device` | optional `label` | Starts device enrollment and returns the approval URL and fingerprint. |
 | `relic_confirm_device` | `owner_fingerprint` | Confirms an approved device and pins its owner. |
-| `relic_bind_owner` | `relic_id` | Binds the confirmed owner to a published public relik. |
+| `relic_bind_owner` | `relic_id` | Binds the confirmed owner to a published public relik. Publishing, republishing and confirming a device do this automatically, so this retries a failure. |
 | `relic_read_decisions` | `relic_id`, optional `version` | Read the approval and rejection decisions recorded for a relik. Decisions are made by a person in the viewer confirmed with a passkey; no tool records them, and comment text never creates one. Returns each decision with its verdict, author address, timestamp, and version digest. Pass an integer version (1 or greater) to read decisions for that version, or `"*"` to read across all versions. Defaults to the current version. Works only on the machine that published the relik. |
 | `relic_describe_client` | none | Explains the encryption path. Reads nothing, sends nothing. |
 

@@ -73,6 +73,10 @@ import {
 } from './publish.ts';
 import { type RepublishAddressEntry, republish } from './republish.ts';
 import {
+  autoBindOwner,
+  type AutoBindOutcome,
+  bindAllPublished,
+  type BindAllResult,
   bindOwner,
   type PrivatePublishInput,
   type PrivatePublishResult,
@@ -2276,7 +2280,7 @@ export const CONFIRM_TOOL_DEFINITION = {
   name: CONFIRM_TOOL_NAME,
   title: "Confirm this machine's device after the owner approves it",
   description:
-    'Pins the owner who approved this device. Type the owner fingerprint the approval page showed after approval. The comparison runs on this machine. A mismatch pins nothing.',
+    'Pins the owner who approved this device, then binds that owner to every public relik already published from this machine. Type the owner fingerprint the approval page showed after approval. The comparison runs on this machine. A mismatch pins nothing.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -2312,7 +2316,7 @@ export const BIND_TOOL_DEFINITION = {
   name: BIND_TOOL_NAME,
   title: 'Bind the owner of a public relik this machine published',
   description:
-    "Records this machine's certified owner on a public relik it published, so the owner can manage it from the dashboard. Needs a confirmed device. Takes the relik id, never the share URL.",
+    "Records this machine's certified owner on a public relik it published, so the owner can manage it from the dashboard. Needs a confirmed device. relic_publish and relic_republish do this automatically once the device is confirmed, and relic_confirm_device binds every relik already published from this machine, so this tool only retries a failure. Takes the relik id, never the share URL.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -3011,6 +3015,7 @@ async function callTool(
       },
       deps
     );
+    const binding = await autoBindOwner(result.relic_id, deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3048,6 +3053,7 @@ async function callTool(
               // page used to carry it to the recipient, who cannot do
               // anything about a font that will not load.
               isolationNote(result.renderer_class) +
+              ownerBindingNote(binding) +
               `What Relik knows: ${result.disclosure_url}`,
           },
           { type: 'text', text: VERSION_HISTORY_DISCLOSURE },
@@ -3269,6 +3275,36 @@ async function callEnroll(
   }
 }
 
+/** One line for the publish text: whether this machine bound an owner to the relik. */
+function ownerBindingNote(outcome: AutoBindOutcome): string {
+  if (outcome.status === 'bound')
+    return 'This machine\u2019s owner is now bound to it, so it can be managed from the dashboard.\n';
+  if (outcome.status === 'failed')
+    return `No owner could be bound to it (${outcome.code ?? 'unknown'}). Call relic_bind_owner to retry.\n`;
+  return '';
+}
+
+/** The sweep never fails the confirmation: the device is already pinned by then. */
+async function bindAllPublishedQuietly(
+  deps: PublishDeps
+): Promise<BindAllResult | string> {
+  try {
+    return await bindAllPublished(deps);
+  } catch (error) {
+    return error instanceof Error ? error.message : 'unexpected error';
+  }
+}
+
+function sweepNote(sweep: BindAllResult | string): string {
+  if (typeof sweep === 'string')
+    return ` Binding owners on reliks already published from this machine failed (${sweep}); relic_bind_owner binds one at a time.`;
+  const failed =
+    sweep.failed.length === 0
+      ? ''
+      : ` ${sweep.failed.length} could not be bound; relic_bind_owner retries each by id.`;
+  return ` Bound the owner on ${sweep.bound} relik${sweep.bound === 1 ? '' : 's'} already published from this machine (${sweep.already_owned} already owned, ${sweep.skipped} skipped as expired or gone).${failed}`;
+}
+
 async function callConfirm(
   id: string | number | null,
   params: Record<string, unknown>,
@@ -3288,6 +3324,7 @@ async function callConfirm(
       { owner_fingerprint: ownerFingerprint },
       deps
     );
+    const sweep = await bindAllPublishedQuietly(deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3297,7 +3334,7 @@ async function callConfirm(
             type: 'text',
             text:
               `Device confirmed. This machine publishes private reliks for ${result.owner.email} ` +
-              `(owner fingerprint ${result.owner.fingerprint}).`,
+              `(owner fingerprint ${result.owner.fingerprint}).${sweepNote(sweep)}`,
           },
         ],
         structuredContent: result,
@@ -3824,6 +3861,7 @@ async function callRepublish(
       },
       deps
     );
+    const binding = await autoBindOwner(relicId, deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3865,6 +3903,7 @@ async function callRepublish(
                 ? 'The relik does not expire; it is kept until it is deleted.'
                 : `Expires ${result.relic_expires_at}.`) +
               '\n' +
+              ownerBindingNote(binding) +
               `What Relik knows: ${result.disclosure_url}`,
           },
           { type: 'text', text: VERSION_HISTORY_DISCLOSURE },
