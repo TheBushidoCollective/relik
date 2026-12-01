@@ -44,7 +44,13 @@ import {
   PublishError,
   publish,
 } from '../src/publish.ts';
-import { bindOwner, publishPrivate, republishPrivate } from '../src/private.ts';
+import {
+  autoBindOwner,
+  bindAllPublished,
+  bindOwner,
+  publishPrivate,
+  republishPrivate,
+} from '../src/private.ts';
 import { loadPrivatePublishState } from '../src/state.ts';
 import {
   DAY_MS,
@@ -635,5 +641,59 @@ describe('relic_bind_owner against the real service (plan 4.7)', () => {
     await expect(
       bindOwner({ relic_id: published.relic_id }, depsFor())
     ).rejects.toMatchObject({ code: 'owner_exists' });
+  });
+});
+
+describe('automatic owner binding (plan 4.7)', () => {
+  test('without a confirmed device nothing is bound and nothing throws', async () => {
+    const published = await publish({ path: SOURCE_PATH }, depsFor());
+    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
+      status: 'no_device',
+    });
+    expect(
+      (await app.store.getRelic(published.relic_id))?.ownerIdentityId
+    ).toBe(undefined);
+  });
+
+  test('a relik published once the device is confirmed binds, and repeating it reports already owned', async () => {
+    const { owner } = await seedOwnerAndDevice();
+    const published = await publish({ path: SOURCE_PATH }, depsFor());
+    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
+      status: 'bound',
+    });
+    expect(
+      (await app.store.getRelic(published.relic_id))?.ownerIdentityId
+    ).toBe(owner.identityId);
+    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
+      status: 'already_owned',
+    });
+  });
+
+  test('reliks published before the device was confirmed are bound in one sweep', async () => {
+    const first = await publish({ path: SOURCE_PATH }, depsFor());
+    const second = await publish(
+      { path: SOURCE_PATH, force_new: true },
+      depsFor(EDITED)
+    );
+    const { owner } = await seedOwnerAndDevice();
+
+    const swept = await bindAllPublished(depsFor());
+    expect(swept).toEqual({
+      bound: 2,
+      already_owned: 0,
+      skipped: 0,
+      failed: [],
+    });
+    for (const { relic_id } of [first, second]) {
+      expect((await app.store.getRelic(relic_id))?.ownerIdentityId).toBe(
+        owner.identityId
+      );
+    }
+    expect(await bindAllPublished(depsFor())).toEqual({
+      bound: 0,
+      already_owned: 2,
+      skipped: 0,
+      failed: [],
+    });
   });
 });

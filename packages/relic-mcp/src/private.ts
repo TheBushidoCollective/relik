@@ -85,6 +85,7 @@ import {
 import {
   loadPrivateInventory,
   loadPrivatePublishState,
+  loadPublishInventory,
   loadPublishState,
   type PrivatePublishState,
   savePrivatePublishState,
@@ -1389,6 +1390,106 @@ export async function bindOwner(
     sig: owner.sig,
   });
   return { relic_id: input.relic_id, owner: await ownerDisplay(session.pin) };
+}
+
+/** How `autoBindOwner` left one public relik. */
+export interface AutoBindOutcome {
+  readonly status:
+    | 'bound'
+    | 'already_owned'
+    | 'no_device'
+    | 'skipped'
+    | 'failed';
+  /** The refusal or error code behind `skipped` and `failed`. */
+  readonly code?: string;
+}
+
+/** Refusals that mean the relik is not claimable, not that something broke. */
+const UNCLAIMABLE: Readonly<Record<string, true>> = {
+  relic_expired: true,
+  relic_removed: true,
+  relic_not_found: true,
+  invalid_publish_token: true,
+  no_local_publish_state: true,
+};
+
+/**
+ * Binds this machine's owner to a public relik it published, when this machine
+ * has a confirmed device, and never throws. A relik that already has an owner
+ * is reported as such rather than as an error, so the call is safe to repeat.
+ */
+export async function autoBindOwner(
+  relicId: string,
+  deps: PublishDeps
+): Promise<AutoBindOutcome> {
+  const entry = await loadDeviceEntry(deps.serviceOrigin);
+  if (entry?.owner === undefined) return { status: 'no_device' };
+  try {
+    await bindOwner({ relic_id: relicId }, deps);
+    return { status: 'bound' };
+  } catch (error) {
+    const code =
+      error instanceof ServerRefusal || error instanceof PublishError
+        ? error.code
+        : 'unexpected_error';
+    if (code === 'owner_exists') return { status: 'already_owned' };
+    return {
+      status: Object.hasOwn(UNCLAIMABLE, code) ? 'skipped' : 'failed',
+      code,
+    };
+  }
+}
+
+/** What `bindAllPublished` did across this machine's public reliks. */
+export interface BindAllResult {
+  readonly bound: number;
+  readonly already_owned: number;
+  readonly skipped: number;
+  readonly failed: readonly {
+    readonly relic_id: string;
+    readonly code: string;
+  }[];
+}
+
+const BIND_CONCURRENCY = 4;
+
+/**
+ * Binds the owner on every public relik this machine published and has not
+ * seen expire. Runs when a device is confirmed, so reliks posted before the
+ * owner was known become manageable without a call per relik.
+ */
+export async function bindAllPublished(
+  deps: PublishDeps,
+  now: number = Date.now()
+): Promise<BindAllResult> {
+  const { records } = await loadPublishInventory();
+  const live = records.filter(({ state }) => {
+    const expires = state.expires_at;
+    return (
+      expires === undefined || expires === null || Date.parse(expires) > now
+    );
+  });
+  const expired = records.length - live.length;
+  const tally = { bound: 0, already_owned: 0, skipped: expired };
+  const failed: { relic_id: string; code: string }[] = [];
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const record = live[next++];
+      if (record === undefined) return;
+      const outcome = await autoBindOwner(record.relic_id, deps);
+      if (outcome.status === 'bound') tally.bound++;
+      else if (outcome.status === 'already_owned') tally.already_owned++;
+      else if (outcome.status === 'skipped') tally.skipped++;
+      else
+        failed.push({
+          relic_id: record.relic_id,
+          code: outcome.code ?? outcome.status,
+        });
+    }
+  };
+  await Promise.all(Array.from({ length: BIND_CONCURRENCY }, worker));
+  return { ...tally, failed };
 }
 
 /** One private relic as the list shows it. It carries no key and no token. */
