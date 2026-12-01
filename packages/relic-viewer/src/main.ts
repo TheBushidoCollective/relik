@@ -280,7 +280,9 @@ import {
   buildLocalDashboardRows,
   type CommentedRelic,
   type DashboardRelicRow,
+  expiryPhrase,
 } from './relic-rows.ts';
+import { createForgetControl } from './forget-confirm.ts';
 import {
   type Anchor,
   applyAnchors,
@@ -11758,6 +11760,10 @@ export function renderReady(
           onSaved: (next: RelicSettingsJSON) => {
             showSingle({ ...activeView, settings: next });
           },
+          onDeleted: () => {
+            // The link now answers that the relik was removed.
+            window.location.reload();
+          },
         });
       });
       built.append(control);
@@ -12828,6 +12834,14 @@ const dashboardCovers = new Map<string, string>();
 /** Ids already asked about, so a repaint never asks again. */
 const dashboardCoversAsked = new Set<string>();
 
+/** When this relik expires, as plain text under its title. */
+function expiryNote(row: DashboardRelicRow): HTMLElement {
+  const note = document.createElement('p');
+  note.className = 'relic-expiry';
+  note.textContent = expiryPhrase(row.expiresAt);
+  return note;
+}
+
 /**
  * A small cover for a dashboard row. It is the relic's own link-preview image
  * when the service has one, and otherwise a tile built only from local/plain
@@ -13033,20 +13047,20 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
       link.textContent = row.title;
       info.appendChild(link);
       const snippet = matchSnippet(match);
+      info.appendChild(expiryNote(row));
       if (snippet !== undefined) info.appendChild(snippet);
 
       const actions = document.createElement('div');
       actions.className = 'dashboard-relic-actions';
-
-      const forgetBtn = document.createElement('button');
-      forgetBtn.type = 'button';
-      forgetBtn.className = 'action action-forget';
-      forgetBtn.textContent = 'Forget';
-      forgetBtn.addEventListener('click', () => {
-        deps.keyVault.forget(row.relicId);
-        paintLocalList();
-      });
-      actions.appendChild(forgetBtn);
+      actions.appendChild(
+        createForgetControl({
+          title: row.title,
+          onForget: () => {
+            deps.keyVault.forget(row.relicId);
+            paintLocalList();
+          },
+        }).element
+      );
 
       li.append(dashboardThumbnail(row), info, actions);
       ul.appendChild(li);
@@ -13275,6 +13289,8 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
           info.append(titleSpan, unopenableNote);
         }
+
+        info.appendChild(expiryNote(row));
 
         li.append(dashboardThumbnail(row), info);
         ul.appendChild(li);

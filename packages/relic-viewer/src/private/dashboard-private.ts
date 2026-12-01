@@ -42,7 +42,8 @@ interface OwnedRelic {
   readonly relic_id: string;
   readonly current_version: number;
   readonly sealed_version: number | null;
-  readonly expires_at: string;
+  /** Null for a relik with no lifetime. */
+  readonly expires_at: string | null;
   readonly pending_requests: number;
   readonly coverage_gaps?: readonly number[];
 }
@@ -50,7 +51,7 @@ interface OwnedRelic {
 interface SharedRelic {
   readonly relic_id: string;
   readonly readable_versions: readonly number[];
-  readonly expires_at: string;
+  readonly expires_at: string | null;
   readonly owner: { readonly email: string };
 }
 
@@ -356,12 +357,12 @@ async function relicSections(
       h(
         'h2',
         { class: 'dashboard-section-title', id: 'owned-title' },
-        'Private reliks you own'
+        'Reliks you own'
       ),
       h(
         'p',
         { class: 'dashboard-section-note' },
-        'Private reliks have no title, so they\u2019re listed by catalog number. Open one to see what it is.'
+        'Owned reliks are listed by catalog number. Open one to see what it is. A public relik you own has its delete and lifetime settings in its own Settings.'
       ),
       gaps.length > 0 && holder
         ? h(
@@ -418,7 +419,7 @@ function ownedRow(relic: OwnedRelic): HTMLElement {
       h(
         'span',
         { class: 'row-meta' },
-        `v${relic.current_version}${waiting} \u00b7 expires ${formatUtcDay(relic.expires_at)}`
+        `v${relic.current_version}${waiting} \u00b7 ${expiryText(relic.expires_at)}`
       )
     )
   );
@@ -443,8 +444,15 @@ function sharedRow(relic: SharedRelic): HTMLElement {
       h(
         'span',
         { class: 'row-meta' },
-        `From ${relic.owner.email} \u00b7 ${versionsPhrase(relic.readable_versions)} \u00b7 expires ${formatUtcDay(relic.expires_at)}`
+        `From ${relic.owner.email} \u00b7 ${versionsPhrase(relic.readable_versions)} \u00b7 ${expiryText(relic.expires_at)}`
       )
     )
   );
+}
+
+/** "expires 11 Nov 2026", or "never expires" for a relik with no lifetime. */
+function expiryText(expiresAt: string | null): string {
+  return expiresAt === null
+    ? 'never expires'
+    : `expires ${formatUtcDay(expiresAt)}`;
 }

@@ -34,6 +34,23 @@ export interface DashboardRelicRow {
   readonly fragment?: string | undefined;
   readonly previewKind: DashboardPreviewKind;
   readonly previewLabel: string;
+  /**
+   * When the relik stops existing, in epoch milliseconds. `null` is a relik with
+   * no lifetime: it is kept until it is deleted.
+   */
+  readonly expiresAt: number | null;
+}
+
+/** The day a relik expires, in UTC, or that it never does. */
+export function expiryPhrase(expiresAt: number | null): string {
+  if (expiresAt === null) return 'Never expires';
+  if (Number.isNaN(expiresAt)) return 'Expiry unknown';
+  return `Expires ${new Date(expiresAt).toISOString().slice(0, 10)} UTC`;
+}
+
+/** The service sends an ISO time, or null for a relik with no lifetime. */
+export function parseExpiry(value: string | null): number | null {
+  return value === null ? null : Date.parse(value);
 }
 
 export function dashboardPreview(renderer: string | undefined): {
@@ -105,6 +122,7 @@ export function buildLocalDashboardRows(
       fragment: canonicalStoredFragment(entry.fragment),
       previewKind: preview.kind,
       previewLabel: preview.label,
+      expiresAt: entry.expiresAt,
     };
   });
 }
@@ -125,6 +143,7 @@ export function buildCommentedDashboardRows(
       fragment,
       previewKind: preview.kind,
       previewLabel: preview.label,
+      expiresAt: parseExpiry(item.expires_at),
     };
   });
 }
