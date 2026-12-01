@@ -1,5 +1,6 @@
 import type { RelicSettingsJSON } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
+import { createDeleteDialog } from './delete.ts';
 import { h, privateApi, problemMessage, waiting } from './fingerprint-input.ts';
 import { nowMs } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
@@ -10,6 +11,8 @@ export function openSettingsPanel(options: {
   settings: RelicSettingsJSON;
   deps: ViewerDeps;
   onSaved(settings: RelicSettingsJSON): void;
+  /** The owner deleted the whole relik from this panel. */
+  onDeleted(): void;
 }): HTMLElement {
   const { relicId, deps } = options;
   const checks = {
@@ -52,6 +55,17 @@ export function openSettingsPanel(options: {
     { type: 'submit', class: 'btn' },
     'Save with passkey'
   );
+  const remove = options.private
+    ? undefined
+    : createDeleteDialog({
+        relicId,
+        deps,
+        onSettled: (_message, whole) => {
+          if (!whole) return;
+          panel.remove();
+          options.onDeleted();
+        },
+      });
   const panel = h(
     'aside',
     {
@@ -139,7 +153,36 @@ export function openSettingsPanel(options: {
       ),
       save,
       notice
-    )
+    ),
+    ...(remove === undefined
+      ? []
+      : [
+          h(
+            'div',
+            { class: 'panel-body' },
+            h(
+              'section',
+              { class: 'panel-section' },
+              h('h3', {}, 'Delete'),
+              h(
+                'p',
+                { class: 'panel-lead' },
+                'Remove the encrypted file from storage now, rather than waiting for the lifetime to run out. Everyone with the link loses access. It can\u2019t be undone.'
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn is-danger',
+                  'data-action': 'delete-relic',
+                  onclick: () => remove.open(),
+                },
+                'Delete the relik'
+              )
+            )
+          ),
+          remove.element,
+        ])
   );
   panel.querySelector('form')?.addEventListener('submit', (event) => {
     event.preventDefault();

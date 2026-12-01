@@ -13,6 +13,7 @@ import {
   buildCommentedDashboardRows,
   buildLocalDashboardRows,
   type CommentedRelic,
+  expiryPhrase,
 } from '../src/relic-rows.ts';
 import type { KeyVault, VaultEntry } from '../src/vault.ts';
 import {
@@ -342,6 +343,7 @@ describe('buildLocalDashboardRows and buildCommentedDashboardRows', () => {
       fragment: 'f1',
       previewKind: 'document',
       previewLabel: 'Document',
+      expiresAt: null,
     });
     expect(rows[1]).toEqual({
       relicId: 'r2',
@@ -350,6 +352,7 @@ describe('buildLocalDashboardRows and buildCommentedDashboardRows', () => {
       fragment: 'f2',
       previewKind: 'code',
       previewLabel: 'Code',
+      expiresAt: null,
     });
   });
 
@@ -370,7 +373,7 @@ describe('buildLocalDashboardRows and buildCommentedDashboardRows', () => {
         renderer_class: 'markdown',
         version: 1,
         published_at: '2026-09-01T00:00:00Z',
-        expires_at: null,
+        expires_at: '2026-12-25T00:00:00Z',
         last_comment_at: '2026-09-02T00:00:00Z',
       },
       {
@@ -390,6 +393,13 @@ describe('buildLocalDashboardRows and buildCommentedDashboardRows', () => {
     expect(rows[0]?.fragment).toBe('fheld');
     expect(rows[0]?.previewKind).toBe('document');
     expect(rows[0]?.previewLabel).toBe('Document');
+    expect(rows[0]?.expiresAt).toBe(Date.parse('2026-12-25T00:00:00Z'));
+    expect(expiryPhrase(rows[0]?.expiresAt ?? NaN)).toBe(
+      'Expires 2026-12-25 UTC'
+    );
+    expect(rows[1]?.expiresAt).toBeNull();
+    expect(expiryPhrase(null)).toBe('Never expires');
+    expect(expiryPhrase(Number.NaN)).toBe('Expiry unknown');
     expect(rows[1]?.hasKey).toBe(false);
     expect(rows[1]?.fragment).toBeUndefined();
   });
@@ -1114,7 +1124,7 @@ describe('Dashboard rendering (DOM)', () => {
       {
         relicId: 'rel2',
         fragment: frag2,
-        expiresAt: null,
+        expiresAt: Date.UTC(2099, 0, 5),
         renderer: 'code',
       },
     ]);
@@ -1170,8 +1180,35 @@ describe('Dashboard rendering (DOM)', () => {
 
     const forgetBtn = items[0]?.querySelector('.action-forget') as ElementStub;
     expect(forgetBtn).not.toBeNull();
-    forgetBtn.click();
+    // Every row says when it expires.
+    expect(items[0]?.querySelector('.relic-expiry')?.textContent).toBe(
+      'Never expires'
+    );
+    expect(items[1]?.querySelector('.relic-expiry')?.textContent).toBe(
+      'Expires 2099-01-05 UTC'
+    );
+
+    const press = (selector: string): void => {
+      (items[0]?.querySelector(selector) as ElementStub).click();
+    };
+    // One click only asks. Cancelling at either question keeps the key.
+    press('.action-forget');
+    expect(vault.recall('rel1')).toBeDefined();
+    press('.forget-cancel');
+    expect(items[0]?.querySelector('.action-forget')).not.toBeNull();
+    press('.action-forget');
+    press('.forget-continue');
+    expect(vault.recall('rel1')).toBeDefined();
+    expect(items[0]?.querySelector('.forget-continue')).toBeNull();
+    press('.forget-cancel');
+    expect(vault.recall('rel1')).toBeDefined();
+    expect(items[0]?.querySelector('.action-forget')).not.toBeNull();
+    // Only the second yes forgets it, and only that relik.
+    press('.action-forget');
+    press('.forget-continue');
+    press('.forget-confirm');
     expect(vault.recall('rel1')).toBeUndefined();
+    expect(vault.recall('rel2')).toBeDefined();
   });
 
   test('dashboard sign-out form renders code entry on 202 without nested form or blocking attributes', async () => {

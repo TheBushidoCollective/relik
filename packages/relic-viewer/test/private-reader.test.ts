@@ -1189,6 +1189,7 @@ describe('settings use the identity attestation ceremony', () => {
         onSaved: () => {
           saved = true;
         },
+        onDeleted: () => {},
       }) as unknown as El;
       const mode = panel.querySelector('[aria-label="Lifetime"]');
       const days = panel.querySelector('input[type="number"]');

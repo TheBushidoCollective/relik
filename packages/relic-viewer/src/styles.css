@@ -5061,6 +5061,38 @@ button.diff-chapter-row:focus-visible {
   background: var(--diff-removed);
 }
 
+.dashboard-relic-actions .forget-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  max-width: 22rem;
+}
+
+.forget-question {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--oxide);
+  text-align: right;
+}
+
+.dashboard-relic-actions .forget-continue,
+.dashboard-relic-actions .forget-confirm,
+.dashboard-relic-actions .forget-cancel {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+  font-family: var(--sans);
+}
+
+.relic-expiry {
+  margin: 0.2rem 0 0;
+  font-size: 0.78rem;
+  color: var(--ink-soft);
+}
+
 .relic-title-unopenable {
   font-weight: 500;
   font-size: 0.95rem;

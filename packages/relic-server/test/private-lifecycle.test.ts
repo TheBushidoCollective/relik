@@ -1055,6 +1055,113 @@ describe('owner hard delete', () => {
   });
 });
 
+describe('owner hard delete of a public relik', () => {
+  const deleteStatement = (owner: Person, versions: 'all' | number[]) => [
+    {
+      kind: 'delete',
+      statement: {
+        at: now,
+        owner_identity_id: owner.identityId,
+        relic_id: RELIC_ID,
+        versions,
+      },
+    },
+  ];
+
+  test('the bound owner removes the stored file and the relik, and leaves an id-only tombstone', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    await store.putRelic(
+      relic({ ownerIdentityId: owner.identityId as string })
+    );
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+
+    const attestation = await attest(
+      owner,
+      'delete',
+      RELIC_ID,
+      deleteStatement(owner, 'all')
+    );
+    const deleted = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation }, owner.cookie)
+    );
+    expect(deleted.status).toBe(200);
+    expect(deleted.body['relic_deleted']).toBe(true);
+    expect(await storage.stat(RELIC_ID)).toBeUndefined();
+    expect(await store.getRelic(RELIC_ID)).toBeUndefined();
+    expect(await store.getTombstone(RELIC_ID)).toEqual({
+      kind: 'owner',
+      id: RELIC_ID,
+      deletedAt: now,
+    });
+  });
+
+  test('someone who is not the bound owner cannot delete it, and the file stays', async () => {
+    const owner = await person('owner@example.com');
+    const stranger = await person('stranger@example.com');
+    await registerIdentity(owner);
+    await registerIdentity(stranger);
+    await store.putRelic(
+      relic({ ownerIdentityId: owner.identityId as string })
+    );
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+
+    const nonce = await send(
+      '/api/attest/nonce',
+      post({ purpose: 'delete', relic_id: RELIC_ID }, stranger.cookie)
+    );
+    expect(nonce.status).toBe(403);
+    expect(nonce.body['code']).toBe('owner_required');
+    const refused = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation: {} }, stranger.cookie)
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.body['code']).toBe('owner_required');
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+    expect(await store.getRelic(RELIC_ID)).toBeDefined();
+  });
+
+  test('a public relik has no versions to prune, so a version list is refused', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    await store.putRelic(
+      relic({ ownerIdentityId: owner.identityId as string })
+    );
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+
+    const attestation = await attest(
+      owner,
+      'delete',
+      RELIC_ID,
+      deleteStatement(owner, [1])
+    );
+    const refused = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation }, owner.cookie)
+    );
+    expect(refused.status).toBe(400);
+    expect(refused.body['statement_check']).toBe('versions');
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+  });
+
+  test('a public relik with no bound owner cannot be deleted by anyone', async () => {
+    const someone = await person('someone@example.com');
+    await registerIdentity(someone);
+    await store.putRelic(relic());
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+    const refused = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation: {} }, someone.cookie)
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.body['code']).toBe('owner_required');
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+  });
+});
+
 describe('private gating: comments, shell, cover and republish', () => {
   test('comments on a private relik are refused to anyone without access, and served to the owner', async () => {
     const owner = await person('owner@example.com');

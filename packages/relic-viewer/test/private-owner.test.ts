@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { UnlockedIdentity } from '../src/private/keys.ts';
 import type { PrivateKeyOps } from '../src/private/ops.ts';
 import { typedFingerprint } from '../src/private/fingerprint-input.ts';
+import { createDeleteDialog } from '../src/private/delete.ts';
 import { createRevokeDialog } from '../src/private/rekey.ts';
 import {
   encodeBase64url,
@@ -852,5 +853,69 @@ describe('rekey with an expired upload grant', () => {
       requests.filter((line) => line.includes('/upload-grant'))
     ).toHaveLength(1);
     expect(service.captured.filter((c) => c.method === 'PUT')).toHaveLength(1);
+  });
+});
+
+describe('delete dialog without an access record', () => {
+  test('offers only the whole relik, signs `all`, and reports the deletion', async () => {
+    let drafts: ReadonlyArray<{ kind: string; statement: unknown }> = [];
+    let sent: { attestation: unknown } | undefined;
+    const deps = {
+      serviceOrigin: 'https://relik.example',
+      now: () => 7,
+      privateKeys: {
+        attest: async (
+          _: unknown,
+          request: {
+            build(identityId: string): ReadonlyArray<{
+              kind: string;
+              statement: unknown;
+            }>;
+          }
+        ) => {
+          drafts = request.build('owner');
+          return { bundle: { nonce: 'n', statements: drafts, credential: {} } };
+        },
+      },
+      fetch: async (_: unknown, init: RequestInit) => {
+        sent = JSON.parse(String(init.body));
+        return Response.json({ deleted_versions: [1], relic_deleted: true });
+      },
+    };
+    let settled: { message: string; whole: boolean } | undefined;
+    const dialog = createDeleteDialog({
+      relicId: RELIC_ID,
+      deps: deps as never,
+      onSettled: (message, whole) => {
+        settled = { message, whole };
+      },
+    });
+    const element = stubOf(dialog.element);
+
+    dialog.open();
+    expect(element.open).toBe(true);
+    expect(element.querySelector('fieldset')?.hidden).toBe(true);
+    expect(element.querySelector('#delete-warning')?.textContent).toContain(
+      'removes the encrypted file from storage at once'
+    );
+    const confirm = element.querySelector('[data-action="confirm-delete"]');
+    if (!confirm) throw new Error('no confirm button');
+    expect(confirm.disabled).toBe(false);
+    confirm.dispatch('click');
+    await waitUntil(() => settled !== undefined);
+
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]).toEqual({
+      kind: 'delete',
+      statement: {
+        at: expect.any(Number),
+        owner_identity_id: 'owner',
+        relic_id: RELIC_ID,
+        versions: 'all',
+      },
+    });
+    expect(sent?.attestation).toBeDefined();
+    expect(settled?.whole).toBe(true);
+    expect(element.open).toBe(false);
   });
 });

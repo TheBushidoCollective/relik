@@ -122,6 +122,7 @@ for (const lifetime of ['keep', 'never', 'days'] as const) {
       onSaved: () => {
         saved = true;
       },
+      onDeleted: () => {},
     }) as unknown as Element;
     const mode = panel.all('select')[0]!;
     mode.value = lifetime;
@@ -170,6 +171,7 @@ test('server refusal is shown in plain words', async () => {
     onSaved: () => {
       throw new Error('refusal was treated as a save');
     },
+    onDeleted: () => {},
   }) as unknown as Element;
   panel.querySelector('form')!.dispatch('submit');
   for (let i = 0; i < 50; i++) await Promise.resolve();
@@ -193,6 +195,7 @@ test('private lifetime refuses a value beyond its limit before attesting', () =>
     settings,
     deps: deps as never,
     onSaved: () => {},
+    onDeleted: () => {},
   }) as unknown as Element;
   expect(panel.all('option').some((node) => node.value === 'never')).toBe(
     false
@@ -208,4 +211,25 @@ test('private lifetime refuses a value beyond its limit before attesting', () =>
   expect(
     panel.all('p').some((node) => node.textContent.includes('1 to 365'))
   ).toBe(true);
+});
+
+function deleteButtons(panel: Element): Element[] {
+  return panel
+    .all('button')
+    .filter((node) => node.attributes.get('data-action') === 'delete-relic');
+}
+
+test('a public relik offers the owner a delete, a private one leaves it to its access panel', () => {
+  const deps = { privateKeys: { attest: () => {} } };
+  const open = (isPrivate: boolean) =>
+    openSettingsPanel({
+      relicId: 'id',
+      private: isPrivate,
+      settings,
+      deps: deps as never,
+      onSaved: () => {},
+      onDeleted: () => {},
+    }) as unknown as Element;
+  expect(deleteButtons(open(false))).toHaveLength(1);
+  expect(deleteButtons(open(true))).toHaveLength(0);
 });

@@ -365,6 +365,24 @@ export async function ownedPrivate(
   return { row, owner };
 }
 
+/**
+ * The owner's session, the relic and the owner record, for a relic of either
+ * access. A relic with no bound owner refuses: nobody can prove they own it.
+ */
+export async function ownedRelic(
+  env: PrivateEnv,
+  email: string,
+  relicId: string
+) {
+  const row = await liveRelic(env, relicId);
+  const owner = await ownerRecord(env, row);
+  const me = await currentIdentity(env, email);
+  if (me === undefined || me.identityId !== owner.identityId) {
+    throw new ProblemError('owner_required', { relic_id: row.id });
+  }
+  return { row, owner };
+}
+
 // ---------------------------------------------------------------- grants
 
 /**
@@ -1781,7 +1799,7 @@ export async function deleteRelic(
   relic_deleted: boolean;
   signing_deleted?: number;
 }> {
-  const { row, owner } = await ownedPrivate(env, input.email, input.relicId);
+  const { row, owner } = await ownedRelic(env, input.email, input.relicId);
   const verified = await verifyAttestation(env, {
     bundle: input.attestation,
     purpose: 'delete',
@@ -1794,6 +1812,10 @@ export async function deleteRelic(
   if (s['owner_identity_id'] !== owner.identityId)
     refuseStatement('owner_identity_id');
   const versions = s['versions'];
+  // A public relic has no per-version owner records to prune, so the owner
+  // removes it whole.
+  if (row.access !== 'private' && versions !== 'all')
+    refuseStatement('versions');
 
   if (versions === 'all') {
     await logAccess(env, owner.identityId, row.id, 'delete', {
