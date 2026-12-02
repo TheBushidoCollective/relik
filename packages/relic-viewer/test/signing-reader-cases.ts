@@ -253,6 +253,71 @@ export async function signingReaderCases(): Promise<void> {
     origin: location.origin,
   });
   const request = requestOf(built);
+  for (const badStatement of [null, undefined, []]) {
+    const malformed = {
+      ...request,
+      status: 'open' as const,
+      signers: request.signers.map((entry, index) =>
+        index === 1 && entry.signature
+          ? {
+              ...entry,
+              signature: { ...entry.signature, statement: badStatement },
+            }
+          : index === 0
+            ? { ...entry, status: 'ready' as const, signature: null }
+            : entry
+      ),
+    } as unknown as SigningRequestJSON;
+    const malformedView = await mountCase({ built, request: malformed });
+    malformedView.open();
+    const statusPanel = document.querySelector<HTMLElement>(
+      '[aria-label="Signing"]'
+    );
+    check(statusPanel, 'signing status panel missing');
+    check(
+      statusPanel?.textContent?.includes('Signature unverified'),
+      'a malformed signature statement was not shown as unverified'
+    );
+    check(
+      [...statusPanel.querySelectorAll('button')].some(
+        (button) => button.textContent === 'Sign'
+      ),
+      'a malformed signature statement hid the other signer’s action'
+    );
+    statusPanel
+      .querySelector<HTMLButtonElement>('[aria-label="Close signing"]')
+      ?.click();
+    malformedView.dispose();
+  }
+  const renamed = {
+    ...request,
+    signers: request.signers.map((entry, index) =>
+      index === 0 ? { ...entry, email: 'impostor@example.test' } : entry
+    ),
+  };
+  const renamedView = await mountCase({ built, request: renamed });
+  check(
+    !renamedView.stage.textContent?.includes('impostor@example.test'),
+    'an unsigned signer email appeared in the document'
+  );
+  check(
+    !renamedView.stage
+      .querySelector('.signing-lock')
+      ?.textContent?.includes('signed by everyone'),
+    'an unsigned signer email produced a completion claim'
+  );
+  renamedView.open();
+  const renamedRefusal = document.querySelector<HTMLElement>(
+    '[aria-label="Signing request refused"]'
+  );
+  check(
+    renamedRefusal &&
+      !document.body.textContent?.includes('impostor@example.test'),
+    'an unsigned signer email appeared in the status panel'
+  );
+  renamedRefusal.querySelector<HTMLButtonElement>('button')?.click();
+  renamedView.dispose();
+
   const invalid = {
     ...request,
     request: { ...request.request, signature: 'invalid' },
@@ -286,8 +351,9 @@ export async function signingReaderCases(): Promise<void> {
     const refusal = document.querySelector<HTMLElement>(
       '[aria-label="Signing request refused"]'
     );
+    check(refusal, 'signing refusal panel missing');
     check(
-      refusal && refusal.textContent?.includes('folder'),
+      refusal?.textContent?.includes('folder'),
       `folder member ${index} did not explain the refusal`
     );
     refusal.querySelector<HTMLButtonElement>('button')?.click();
@@ -390,8 +456,9 @@ export async function signingReaderCases(): Promise<void> {
   const refusal = document.querySelector<HTMLElement>(
     '[aria-label="Signing request refused"]'
   );
+  check(refusal, 'signing refusal panel missing');
   check(
-    refusal && refusal.textContent?.includes('newer version'),
+    refusal?.textContent?.includes('newer version'),
     'v2 request did not show the upgrade refusal'
   );
   refusal.querySelector<HTMLButtonElement>('button')?.click();

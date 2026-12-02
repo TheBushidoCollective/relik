@@ -14,6 +14,7 @@ import {
 } from '@relic/format/signing';
 import {
   buildCertificate,
+  identityWire,
   RELIC_ID,
   VERSION,
 } from '../../relic-format/test/support/signing-builder.ts';
@@ -144,7 +145,8 @@ test('a valid signed request opens its layout and rejects changed content', asyn
     version: VERSION,
     request: payload,
     owner: built.cert.owner,
-  } as SigningRequestJSON;
+    signers: [{ index: 0, email: 'signer0@harbor.test', identity: null }],
+  } as unknown as SigningRequestJSON;
   const input = {
     request,
     relicId: RELIC_ID,
@@ -157,6 +159,27 @@ test('a valid signed request opens its layout and rejects changed content', asyn
     pdf: true,
   };
   expect((await verifyViewerSigningRequest(input)).boxes).toHaveLength(1);
+  for (const signers of [
+    [{ index: 0, email: 'impostor@example.test', identity: null }],
+    [
+      {
+        index: 0,
+        email: 'signer0@harbor.test',
+        identity: { identity_id: 'fake' },
+      },
+    ],
+    [{ index: 1, email: 'signer0@harbor.test', identity: null }],
+    [{ index: 0, email: 'signer0@harbor.test' }],
+    [null],
+    [],
+  ]) {
+    await expect(
+      verifyViewerSigningRequest({
+        ...input,
+        request: { ...request, signers } as unknown as SigningRequestJSON,
+      })
+    ).rejects.toThrow('signing_request_invalid');
+  }
   const folderInput = { ...input, folder: true };
   await expect(verifyViewerSigningRequest(folderInput)).rejects.toThrow(
     'signing_layout_ambiguous'
@@ -170,6 +193,60 @@ test('a valid signed request opens its layout and rejects changed content', asyn
       content: contentFromBytes(new Uint8Array([1, 2, 3])),
     })
   ).rejects.toThrow('signing_content_mismatch');
+});
+
+test('private signer row identities match the owner-signed roster', async () => {
+  const built = await buildCertificate({ access: 'private', signers: 1 });
+  const payload = built.cert.request as SigningRequestJSON['request'];
+  const statement = parseStatement('signing_request', payload.statement);
+  const identity = identityWire(
+    built.signerKeys[0]!,
+    statement.signers[0]!.email
+  );
+  const row = { index: 0, email: statement.signers[0]!.email, identity };
+  const request = {
+    request_id: statement.request_id,
+    version: VERSION,
+    request: payload,
+    owner: built.cert.owner,
+    signers: [row],
+  } as unknown as SigningRequestJSON;
+  const input = {
+    request,
+    relicId: RELIC_ID,
+    version: VERSION,
+    digest: built.cert.ciphertext_sha256 as string,
+    content: contentFromBytes(built.content),
+    signingKey: built.signingKey,
+    access: 'private' as const,
+    origin: built.origin,
+    pinnedOwnerIdentityId: built.owner.identityId,
+    pdf: false,
+  };
+  expect(await verifyViewerSigningRequest(input)).toEqual({ v: 1, boxes: [] });
+  for (const changed of [
+    { ...identity, identity_id: '0'.repeat(64) },
+    { ...identity, email: 'impostor@example.test' },
+  ]) {
+    await expect(
+      verifyViewerSigningRequest({
+        ...input,
+        request: {
+          ...request,
+          signers: [{ ...row, identity: changed }],
+        } as unknown as SigningRequestJSON,
+      })
+    ).rejects.toThrow('signing_request_invalid');
+  }
+  expect(
+    await verifyViewerSigningRequest({
+      ...input,
+      request: {
+        ...request,
+        signers: [{ ...row, identity: null }],
+      } as unknown as SigningRequestJSON,
+    })
+  ).toEqual({ v: 1, boxes: [] });
 });
 
 for (const example of [
@@ -262,7 +339,12 @@ for (const example of [
       version: VERSION,
       request: payload,
       owner,
-    } as SigningRequestJSON;
+      signers: statement.signers.map((signer, index) => ({
+        index,
+        email: signer.email,
+        identity: null,
+      })),
+    } as unknown as SigningRequestJSON;
     const digest = built.cert['ciphertext_sha256'] as string;
     const checks = await verifySigningRequest({
       request: payload,

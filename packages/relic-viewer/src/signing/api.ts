@@ -139,6 +139,26 @@ export async function verifyViewerSigningRequest(input: {
   });
   if (checks.some((check) => !check.ok))
     throw new Error('signing_request_invalid');
+  if (
+    !Array.isArray(request.signers) ||
+    request.signers.length !== statement.signers.length ||
+    request.signers.some((row, index) => {
+      const signed = statement.signers[index];
+      return (
+        row === null ||
+        typeof row !== 'object' ||
+        signed === undefined ||
+        row.index !== index ||
+        row.email !== signed.email ||
+        (row.identity !== null &&
+          (typeof row.identity !== 'object' ||
+            row.identity.identity_id !== signed.identity_id ||
+            row.identity.email !== signed.email))
+      );
+    })
+  ) {
+    throw new Error('signing_request_invalid');
+  }
   if (statement.ciphertext_sha256 !== input.digest)
     throw new Error('signing_digest_mismatch');
   const mac = await contentMac(input.signingKey, signingContent(input.content));

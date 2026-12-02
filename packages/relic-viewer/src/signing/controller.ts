@@ -165,14 +165,15 @@ export function mountSigning(input: {
       for (const entry of request.signers) {
         const record = entry.signature;
         if (!record) continue;
-        const signedIndex = record.statement['signer_index'];
-        if (
-          !Number.isSafeInteger(signedIndex) ||
-          signedIndex !== entry.index ||
-          entry.index < 0 ||
-          entry.index >= signedRosterCount
-        )
+        try {
+          if (
+            parseStatement('signature', record.statement).signer_index !==
+            entry.index
+          )
+            continue;
+        } catch {
           continue;
+        }
         const checks = await verifySignatureRecord({
           request: request.request,
           record: {
