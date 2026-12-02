@@ -253,6 +253,28 @@ export async function signingReaderCases(): Promise<void> {
     origin: location.origin,
   });
   const request = requestOf(built);
+  for (const badRoster of [
+    [null, request.signers[1]],
+    { 0: request.signers[0], 1: request.signers[1], length: 2 },
+  ]) {
+    const rejected = {
+      ...request,
+      status: 'open' as const,
+      signers: badRoster,
+    } as unknown as SigningRequestJSON;
+    const mounted = await mountCase({ built, request: rejected });
+    mounted.open();
+    const refusal = document.querySelector<HTMLElement>(
+      '[aria-label="Signing request refused"]'
+    );
+    check(refusal, 'signing refusal panel missing');
+    check(
+      refusal.textContent?.includes('could not be verified'),
+      'a malformed active-signer roster hid the refusal'
+    );
+    refusal.querySelector<HTMLButtonElement>('button')?.click();
+    mounted.dispose();
+  }
   for (const badStatement of [null, undefined, []]) {
     const malformed = {
       ...request,

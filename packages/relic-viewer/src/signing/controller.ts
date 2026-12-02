@@ -199,7 +199,7 @@ export function mountSigning(input: {
     if (disposed) return;
     const signerIndex = state.me?.signer_index;
     const signer =
-      signerIndex === undefined
+      !trusted || signerIndex === undefined
         ? undefined
         : request?.signers.find((entry) => entry.index === signerIndex);
     const paused = view.settings?.signing === false;
