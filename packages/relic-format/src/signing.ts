@@ -1347,7 +1347,11 @@ async function openAppearance(
   } catch {
     refuse('appearance', 'did not open under this key, relik and version');
   }
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
+  // Preserve a leading BOM so JSON parsing refuses noncanonical bytes.
+  const text = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(plaintext);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

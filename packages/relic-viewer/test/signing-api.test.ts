@@ -157,6 +157,10 @@ test('a valid signed request opens its layout and rejects changed content', asyn
     pdf: true,
   };
   expect((await verifyViewerSigningRequest(input)).boxes).toHaveLength(1);
+  const folderInput = { ...input, folder: true };
+  await expect(verifyViewerSigningRequest(folderInput)).rejects.toThrow(
+    'signing_layout_ambiguous'
+  );
   await expect(
     verifyViewerSigningRequest({ ...input, digest: '0'.repeat(64) })
   ).rejects.toThrow('signing_digest_mismatch');

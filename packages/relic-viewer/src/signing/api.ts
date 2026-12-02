@@ -110,6 +110,8 @@ export async function verifyViewerSigningRequest(input: {
   readonly origin: string;
   readonly pinnedOwnerIdentityId?: string;
   readonly pdf: boolean;
+  /** A legacy v1 box cannot identify which PDF member of a folder it belongs to. */
+  readonly folder?: boolean;
 }): Promise<SigningLayout> {
   const { request } = input;
   if (
@@ -156,6 +158,8 @@ export async function verifyViewerSigningRequest(input: {
     signerCount: statement.signers.length,
   });
   if (layout.v !== 1) throw new Error('signing_layout_unsupported');
+  if (input.folder && layout.boxes.length !== 0)
+    throw new Error('signing_layout_ambiguous');
   if (!input.pdf && layout.boxes.length !== 0)
     throw new Error('signing_layout_invalid');
   return layout;

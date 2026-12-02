@@ -388,11 +388,12 @@ describe('v2 layouts', () => {
   const { anchor: _, ...unanchored } = anchored;
   const folderPdf = { v: 2 as const, member: pdf.member, boxes: [unanchored] };
 
-  // Encrypt canonical wire data directly so malformed layouts can reach the
-  // reader without going through the strict writer.
+  // Encrypt wire data directly so malformed appearances can reach the reader.
   async function sealRawLayout(
     value: unknown,
-    signingKey: Uint8Array
+    signingKey: Uint8Array,
+    kind: 'layout' | 'mark' = 'layout',
+    leadingBom = false
   ): Promise<string> {
     const encoder = new TextEncoder();
     const material = await crypto.subtle.importKey(
@@ -414,7 +415,7 @@ describe('v2 layouts', () => {
       false,
       ['encrypt']
     );
-    const prefix = encoder.encode(`layout\0${RELIC_ID}`);
+    const prefix = encoder.encode(`${kind}\0${RELIC_ID}`);
     const aad = new Uint8Array(prefix.length + 4);
     aad.set(prefix);
     new DataView(aad.buffer).setUint32(prefix.length, VERSION);
@@ -431,12 +432,30 @@ describe('v2 layouts', () => {
     const sealed = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: nonce, additionalData: aad },
       key,
-      encoder.encode(json)
+      encoder.encode(`${leadingBom ? '\ufeff' : ''}${json}`)
     );
     const bytes = new Uint8Array(nonce.length + sealed.byteLength);
     bytes.set(nonce);
     bytes.set(new Uint8Array(sealed), nonce.length);
     return encodeBase64url(bytes);
+  }
+
+  for (const [kind, value] of [
+    ['layout', { v: 1, boxes: [] }],
+    ['mark', { v: 1, name: 'Ana \ufeffRuiz', strokes: null }],
+  ] as const) {
+    test(`${kind} refuses a leading UTF-8 BOM but accepts canonical bytes`, async () => {
+      const signingKey = await signingKeyOf();
+      const input = { signingKey, relicId: RELIC_ID, version: VERSION };
+      const open = (ciphertext: string) =>
+        kind === 'layout'
+          ? openSigningLayout({ ...input, ciphertext, signerCount: 1 })
+          : openSignatureMark({ ...input, ciphertext });
+      const canonical = await sealRawLayout(value, signingKey, kind);
+      expect(await open(canonical)).toEqual(value);
+      const withBom = await sealRawLayout(value, signingKey, kind, true);
+      await expect(open(withBom)).rejects.toThrow('not canonical JSON');
+    });
   }
 
   test('seals and opens DOCX, folder PDF, and legacy PDF layouts', async () => {
