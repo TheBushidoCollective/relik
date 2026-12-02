@@ -33,6 +33,7 @@ export async function signerCases(): Promise<void> {
   let badDigest = false;
   let insideClick = false;
   let calledSynchronously = false;
+  let optionCalls = 0;
   const deps = {
     serviceOrigin: location.origin,
     credentials: {
@@ -41,8 +42,9 @@ export async function signerCases(): Promise<void> {
         return Promise.resolve(null);
       },
     },
-    fetch: async () =>
-      Response.json({
+    fetch: async () => {
+      optionCalls++;
+      return Response.json({
         nonce: encodeBase64url(new Uint8Array(32)),
         expires_at: new Date(Date.now() + 300000).toISOString(),
         public_key: {
@@ -62,7 +64,8 @@ export async function signerCases(): Promise<void> {
         signer_identity_id: null,
         opened_receipt_sha256: null,
         consent: { id: SIGN_CONSENT_ID, text: SIGN_CONSENT_TEXT },
-      }),
+      });
+    },
   } as unknown as ViewerDeps;
   const panel = openSignerPanel({
     deps,
@@ -106,9 +109,38 @@ export async function signerCases(): Promise<void> {
   await untilStatus('Your passkey confirms it.');
   if (button.disabled)
     throw new Error('Sign did not enable after valid preparation');
+  const calls = optionCalls;
+  for (const text of ['A', 'An', 'Ana', 'Ana R', 'Ana Ru', 'Ana Ruiz']) {
+    name.value = text;
+    name.dispatchEvent(new Event('input'));
+  }
+  await untilStatus('Your passkey confirms it.');
+  if (optionCalls !== calls)
+    throw new Error(`Typing asked for ${optionCalls - calls} nonces`);
   const tabs = [...panel.querySelectorAll<HTMLButtonElement>('.seg button')];
   tabs.find((entry) => entry.textContent === 'Draw')!.click();
   if (!button.disabled) throw new Error('An empty drawn mark enabled Sign');
+  const canvas = panel.querySelector<HTMLCanvasElement>('canvas')!;
+  const box = canvas.getBoundingClientRect();
+  if (box.width === 0 || box.height === 0)
+    throw new Error('The drawing pad has no size');
+  const at = (type: string, fraction: number): void => {
+    canvas.dispatchEvent(
+      new PointerEvent(type, {
+        pointerId: 1,
+        bubbles: true,
+        clientX: box.left + box.width * fraction,
+        clientY: box.top + box.height * (0.2 + 0.6 * fraction),
+      })
+    );
+  };
+  at('pointerdown', 0.1);
+  for (let step = 1; step <= 60; step++) at('pointermove', 0.1 + step / 80);
+  at('pointerup', 0.9);
+  await untilStatus('Your passkey confirms it.');
+  if (button.disabled) throw new Error('A drawn mark did not enable Sign');
+  if (optionCalls !== calls)
+    throw new Error(`Drawing asked for ${optionCalls - calls} nonces`);
   tabs.find((entry) => entry.textContent === 'Type')!.click();
   await untilStatus('Your passkey confirms it.');
   insideClick = true;

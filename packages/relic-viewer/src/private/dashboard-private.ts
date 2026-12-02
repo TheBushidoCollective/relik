@@ -19,6 +19,7 @@ import {
 import { deviceApprovalSection, devicesSection } from './devices.ts';
 import {
   h,
+  PrivateApiError,
   privateApi,
   problemMessage,
   setChildren,
@@ -302,10 +303,24 @@ async function relicSections(
   state: IdentityStateJSON,
   again: () => void
 ): Promise<HTMLElement[]> {
-  const answer = await privateApi<{
+  let coverageUnavailable = false;
+  type Listing = {
     owned: OwnedRelic[];
     shared_with_me: SharedRelic[];
-  }>(ctx.deps, 'GET', '/api/identity/relics?coverage=1');
+  };
+  // Coverage is the slow part. If the service cannot finish it, the lists
+  // still load and the repair prompt is simply absent.
+  const answer = await privateApi<Listing>(
+    ctx.deps,
+    'GET',
+    '/api/identity/relics?coverage=1'
+  ).catch((error: unknown) => {
+    if (error instanceof PrivateApiError && error.status >= 500) {
+      coverageUnavailable = true;
+      return privateApi<Listing>(ctx.deps, 'GET', '/api/identity/relics');
+    }
+    throw error;
+  });
   const gaps = answer.owned.filter(
     (relic) => (relic.coverage_gaps ?? []).length > 0
   );
@@ -364,6 +379,13 @@ async function relicSections(
         { class: 'dashboard-section-note' },
         'Owned reliks are listed by catalog number. Open one to see what it is. A public relik you own has its delete and lifetime settings in its own Settings.'
       ),
+      coverageUnavailable
+        ? h(
+            'p',
+            { class: 'dashboard-section-note', role: 'status' },
+            "Couldn't check recovery coverage. Try again later."
+          )
+        : null,
       gaps.length > 0 && holder
         ? h(
             'div',
