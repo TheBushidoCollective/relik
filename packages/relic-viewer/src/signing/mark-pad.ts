@@ -68,11 +68,7 @@ export function createMarkPad(
     onStart();
     active = [];
     strokes.push(active);
-    try {
-      canvas.setPointerCapture(event.pointerId);
-    } catch {
-      // A pointer that is no longer active cannot be captured. Drawing still works.
-    }
+    canvas.setPointerCapture(event.pointerId);
     append(event);
   });
   canvas.addEventListener('pointermove', (event) => {

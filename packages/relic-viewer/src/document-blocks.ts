@@ -382,6 +382,7 @@ class Reader {
     depth: number
   ): void {
     if (depth > MAX_NESTING) throw new Unreadable();
+    if (attributeOf(node, 'data-relic-page-chrome') !== undefined) return;
     const tag = tagOf(node);
     if (SKIPPED_TAGS[tag] === true) return;
     // A line break reads as the space it stands for in running text, so

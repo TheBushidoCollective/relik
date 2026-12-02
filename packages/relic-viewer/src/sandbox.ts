@@ -412,7 +412,7 @@ export function wrapFrameQuote(
       const parent = (node as Text).parentElement;
       if (
         parent?.closest(
-          'mark.relic-text-mark, script, style, #relic-frame-overlay'
+          'mark.relic-text-mark, script, style, #relic-frame-overlay, [data-relic-page-chrome]'
         )
       ) {
         return NodeFilter.FILTER_REJECT;
@@ -2177,7 +2177,19 @@ export function setupFrameInteraction(
       reportSelectionCleared();
       return;
     }
-    const raw = sel.toString().trim();
+    const range = sel.getRangeAt(0);
+    const hasPageChrome = Boolean(
+      doc.querySelector('[data-relic-page-chrome]')
+    );
+    const rangeText = (part: Range): string => {
+      if (!hasPageChrome) return part.toString();
+      const fragment = part.cloneContents();
+      fragment
+        .querySelectorAll('[data-relic-page-chrome]')
+        .forEach((node) => node.remove());
+      return fragment.textContent ?? '';
+    };
+    const raw = (hasPageChrome ? rangeText(range) : sel.toString()).trim();
     if (raw.length === 0) {
       reportSelectionCleared();
       return;
@@ -2189,7 +2201,6 @@ export function setupFrameInteraction(
       return;
     }
 
-    const range = sel.getRangeAt(0);
     let prefix = '';
     let suffix = '';
     try {
@@ -2198,7 +2209,7 @@ export function setupFrameInteraction(
         preRange.selectNodeContents(doc.body);
         preRange.setEnd(range.startContainer, range.startOffset);
         prefix = takeTailUtf8(
-          preRange.toString(),
+          rangeText(preRange),
           COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES
         );
 
@@ -2206,7 +2217,7 @@ export function setupFrameInteraction(
         postRange.selectNodeContents(doc.body);
         postRange.setStart(range.endContainer, range.endOffset);
         suffix = takeHeadUtf8(
-          postRange.toString(),
+          rangeText(postRange),
           COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES
         );
       }
@@ -2761,7 +2772,12 @@ export async function mountDocument(
     imageControlsEnabled: boolean,
     imageIdentitySource?: ImageIdentitySource
   ) => FrameInteraction,
-  adopt?: (compared: ComparedDocument) => void
+  adopt?: (compared: ComparedDocument) => void,
+  adoptSigning?: (
+    layer:
+      | { handle(message: unknown): boolean | void; destroy(): void }
+      | undefined
+  ) => void
 ): Promise<void> {
   const comparing = message.compare === true;
   const identity =
@@ -2806,6 +2822,13 @@ export async function mountDocument(
     const state = { ...outcome, type: 'relic:document-state' };
     if (!isDocumentStateMessage(state))
       throw new Error('Invalid renderer outcome');
+    if (!comparing && message.format === 'docx' && outcome.state === 'ready') {
+      adoptSigning?.(
+        module.createSigningLayer?.(root, (data) =>
+          window.parent.postMessage(data, '*')
+        )
+      );
+    }
     identity?.seal();
     window.parent.postMessage(state, '*');
     if (comparing && outcome.state === 'ready')
@@ -3427,6 +3450,9 @@ export function installSandboxContainment(win: Window, _doc?: Document): void {
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   installSandboxContainment(window, document);
   let interaction: FrameInteraction | undefined;
+  let signingLayer:
+    | { handle(message: unknown): boolean | void; destroy(): void }
+    | undefined;
 
   function initInteraction(
     imageControlsEnabled: boolean,
@@ -3503,12 +3529,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       onSetScroll: (fraction) => interaction?.onSetScroll?.(fraction),
     },
     (message) => {
-      void mountDocument(message, initInteraction, annotator.adopt);
+      void mountDocument(message, initInteraction, annotator.adopt, (layer) => {
+        signingLayer?.destroy();
+        signingLayer = layer;
+      });
     }
   );
 
   const onMessage = (event: MessageEvent): void => {
     if (event.source !== window.parent) return;
+    if (signingLayer?.handle(event.data)) return;
     handle(event.data);
   };
 

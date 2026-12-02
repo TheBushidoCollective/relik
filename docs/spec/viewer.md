@@ -1048,7 +1048,7 @@ An owner can request signatures from named addresses. The request is bound to th
 
 Public signing does not look up private grants. Editing, adding or removing a signer invalidates the review and requires the updated list to be reviewed before sending.
 
-PDF signature boxes use coordinates relative to the rendered page. A signer without a box signs in the block after the document, outside any sandboxed frame. The signer types a name, may draw a mark, agrees to sign electronically, and approves with a passkey. The mark is encrypted before it leaves the browser.
+PDF signature boxes use coordinates relative to the rendered page. DOCX boxes also bind to a rendered text block and its digest, so a change in pagination can be detected. When the anchor cannot be resolved, the viewer labels the recorded placement approximate and does not show a verified mark at that unconfirmed position. DOCX pagination is approximate and may differ from Word, especially for complex tables, fields and footnotes. A signer without a box signs in the block after the document, outside any sandboxed frame. The signer types a name, may draw a mark, agrees to sign electronically, and approves with a passkey. The mark is encrypted before it leaves the browser.
 
 After a private version's seal, key commitment and ciphertext are checked, the reader signs an opened receipt with the unlocked identity. A receipt failure does not prevent reading. The owner can inspect the service's delivered record and the reader's signed opened record separately.
 

@@ -1,5 +1,18 @@
 import type { SigningBox } from '@relic/format/signing';
 import { boxFromUnit, rectFromCorners, unitFromPointer } from '../anchoring.ts';
+import { createSignatureMarkSvg, type SignatureMarkInput } from './mark-svg.ts';
+
+/** Signed marks must only be supplied after signature verification and decryption. */
+export type SigningBoxAppearance =
+  | {
+      readonly state: 'signed';
+      readonly mark: SignatureMarkInput;
+      readonly caption: string;
+    }
+  | {
+      readonly state: 'unverified' | 'withheld';
+      readonly caption?: string;
+    };
 
 /** Refuse the whole request if any box names a page the PDF does not contain. */
 export function signingPagesFit(
@@ -21,6 +34,7 @@ export function mountSigningBoxes(input: {
   readonly editable: boolean;
   readonly onChange: (boxes: readonly SigningBox[]) => void;
   readonly onSign?: () => void;
+  readonly appearance?: (signer: number) => SigningBoxAppearance | undefined;
 }): () => void {
   let overlay: HTMLElement | undefined;
   let canvas: HTMLCanvasElement | undefined;
@@ -50,22 +64,67 @@ export function mountSigningBoxes(input: {
       if (box.page !== page()) continue;
       const position = boxFromUnit({ host: parent, content: canvas }, box.rect);
       if (!position) continue;
-      const element = document.createElement('button');
-      element.type = 'button';
+      // The composer keeps the original interactive controls even if a caller
+      // has appearance data; signed and withheld boxes are read-only.
+      const appearance = input.editable
+        ? undefined
+        : input.appearance?.(box.signer);
+      const element: HTMLElement = document.createElement(
+        appearance ? 'div' : 'button'
+      );
+      if (element instanceof HTMLButtonElement) element.type = 'button';
       element.dataset['boxIndex'] = String(index);
       element.className = `signing-box signer-${box.signer % 4}${index === selected ? ' is-selected' : ''}`;
       element.style.left = `${position.left}px`;
       element.style.top = `${position.top}px`;
       element.style.width = `${position.width}px`;
       element.style.height = `${position.height}px`;
-      element.textContent =
-        !input.editable && box.signer === input.signer()
-          ? 'Sign here'
-          : `Signer ${box.signer + 1}`;
-      element.setAttribute(
-        'aria-label',
-        `Signature box for signer ${box.signer + 1}, page ${box.page}`
-      );
+      const label = `Signature box for signer ${box.signer + 1}, page ${box.page}`;
+      if (appearance?.state === 'signed') {
+        element.setAttribute('role', 'img');
+        element.setAttribute(
+          'aria-label',
+          `${label}: signed, ${appearance.caption}`
+        );
+        element.style.display = 'flex';
+        element.style.flexDirection = 'column';
+        element.style.boxSizing = 'border-box';
+        element.style.padding = '2px';
+        element.style.border = '0';
+        element.style.background = 'transparent';
+        element.style.color = '#111';
+        const mark = createSignatureMarkSvg(appearance.mark);
+        mark.style.display = 'block';
+        mark.style.flex = '1 1 0';
+        mark.style.minHeight = '0';
+        mark.style.height = '0';
+        const caption = document.createElement('span');
+        caption.textContent = appearance.caption;
+        caption.title = appearance.caption;
+        caption.style.fontFamily = 'sans-serif';
+        caption.style.fontWeight = 'normal';
+        caption.style.lineHeight = '1.15';
+        caption.style.whiteSpace = 'nowrap';
+        caption.style.overflow = 'hidden';
+        caption.style.fontSize = `${Math.max(1, Math.min(10, position.height * 0.2, (position.width - 4) / Math.max(1, Array.from(appearance.caption).length * 1.1)))}px`;
+        element.append(mark, caption);
+      } else if (appearance) {
+        const status =
+          appearance.state === 'withheld'
+            ? 'Signed (receipt withheld)'
+            : 'Signature unverified';
+        element.textContent = appearance.caption
+          ? `${status}: ${appearance.caption}`
+          : status;
+        element.setAttribute('role', 'img');
+        element.setAttribute('aria-label', `${label}: ${element.textContent}`);
+      } else {
+        element.textContent =
+          !input.editable && box.signer === input.signer()
+            ? 'Sign here'
+            : `Signer ${box.signer + 1}`;
+        element.setAttribute('aria-label', label);
+      }
       element.addEventListener('pointerdown', (event) =>
         event.stopPropagation()
       );
@@ -76,7 +135,8 @@ export function mountSigningBoxes(input: {
           overlay
             ?.querySelector<HTMLElement>(`[data-box-index="${index}"]`)
             ?.focus();
-        } else if (box.signer === input.signer()) input.onSign?.();
+        } else if (!appearance && box.signer === input.signer())
+          input.onSign?.();
       });
       element.addEventListener('keydown', (event) => {
         selected = index;

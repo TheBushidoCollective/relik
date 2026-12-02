@@ -121,6 +121,8 @@ export async function signerCases(): Promise<void> {
   tabs.find((entry) => entry.textContent === 'Draw')!.click();
   if (!button.disabled) throw new Error('An empty drawn mark enabled Sign');
   const canvas = panel.querySelector<HTMLCanvasElement>('canvas')!;
+  // Synthetic pointer events have no active browser pointer to capture.
+  canvas.setPointerCapture = () => {};
   const box = canvas.getBoundingClientRect();
   if (box.width === 0 || box.height === 0)
     throw new Error('The drawing pad has no size');
@@ -137,10 +139,21 @@ export async function signerCases(): Promise<void> {
   at('pointerdown', 0.1);
   for (let step = 1; step <= 60; step++) at('pointermove', 0.1 + step / 80);
   at('pointerup', 0.9);
+  const pixels = canvas
+    .getContext('2d')
+    ?.getImageData(0, 0, canvas.width, canvas.height).data;
+  if (!pixels || !pixels.some((value, index) => index % 4 === 3 && value > 0))
+    throw new Error('The drawn mark produced no visible canvas pixels');
   await untilStatus('Your passkey confirms it.');
   if (button.disabled) throw new Error('A drawn mark did not enable Sign');
   if (optionCalls !== calls)
     throw new Error(`Drawing asked for ${optionCalls - calls} nonces`);
+  at('pointerdown', 0.2);
+  if (!button.disabled)
+    throw new Error('Sign remained enabled during a stroke');
+  at('pointermove', 0.7);
+  at('pointerup', 0.7);
+  await untilStatus('Your passkey confirms it.');
   tabs.find((entry) => entry.textContent === 'Type')!.click();
   await untilStatus('Your passkey confirms it.');
   insideClick = true;

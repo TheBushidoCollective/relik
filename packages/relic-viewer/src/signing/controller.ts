@@ -6,6 +6,7 @@ import {
 } from '@relic/format/private';
 import {
   deriveSigningKey,
+  openSignatureMark,
   verifySignatureRecord,
   type SigningLayout,
 } from '@relic/format/signing';
@@ -17,8 +18,14 @@ import { rosterGrants } from '../private/rekey.ts';
 import { observeRosterFloor } from '../private/roster-floor.ts';
 import { keyForView, type ReadyView, type ViewerDeps } from '../viewer.ts';
 import { signingApi, verifyViewerSigningRequest } from './api.ts';
-import { mountSigningBoxes, signingPagesFit } from './boxes.ts';
+import {
+  mountSigningBoxes,
+  signingPagesFit,
+  type SigningBoxAppearance,
+} from './boxes.ts';
 import { openSigningCertificate } from './certificate.ts';
+import { mountDocxSigningHost } from './docx-host.ts';
+import { createSignatureMarkSvg } from './mark-svg.ts';
 import { openSigningComposer } from './composer.ts';
 import { openSignerPanel } from './panel.ts';
 import { openSigningStatus } from './status.ts';
@@ -68,6 +75,7 @@ export function mountSigning(input: {
   readonly view: ReadyView;
   readonly relicId: string;
   readonly deps: ViewerDeps;
+  readonly usercontentOrigin: string;
   readonly stage: HTMLElement;
   readonly onAvailable: (open: (() => void) | undefined) => void;
   readonly onOpenVersion: (version: number) => void;
@@ -75,11 +83,13 @@ export function mountSigning(input: {
 }): () => void {
   let disposed = false;
   let disposeBoxes: (() => void) | undefined;
+  const printAbort = new AbortController();
   let replacement: (() => void) | undefined;
   const additions: HTMLElement[] = [];
   const view = input.view;
   const refresh = (): void => {
     disposed = true;
+    printAbort.abort();
     disposeBoxes?.();
     for (const addition of additions) addition.remove();
     input.onAvailable(undefined);
@@ -117,6 +127,8 @@ export function mountSigning(input: {
           origin: input.deps.serviceOrigin,
           ...(pin ? { pinnedOwnerIdentityId: pin.identityId } : {}),
           pdf: view.route === 'pdf',
+          docx:
+            view.route === 'sandboxed-document' && view.documentKind === 'docx',
         });
         trusted = true;
       } catch (error) {
@@ -150,6 +162,7 @@ export function mountSigning(input: {
     }
     const verifiedSignatures = new Set<number>();
     const withheldSignatures = new Set<number>();
+    const appearances = new Map<number, SigningBoxAppearance>();
     if (request && trusted) {
       for (const entry of request.signers) {
         const record = entry.signature;
@@ -174,6 +187,27 @@ export function mountSigning(input: {
         );
         if (evidence !== 'invalid') verifiedSignatures.add(entry.index);
         if (evidence === 'withheld') withheldSignatures.add(entry.index);
+        if (evidence === 'withheld') {
+          appearances.set(entry.index, { state: 'withheld' });
+        } else if (evidence === 'invalid') {
+          appearances.set(entry.index, { state: 'unverified' });
+        } else {
+          try {
+            const mark = await openSignatureMark({
+              signingKey,
+              relicId: input.relicId,
+              version: request.version,
+              ciphertext: record.mark_ciphertext,
+            });
+            appearances.set(entry.index, {
+              state: 'signed',
+              mark,
+              caption: `${entry.email} · ${record.recorded_at}`,
+            });
+          } catch {
+            appearances.set(entry.index, { state: 'unverified' });
+          }
+        }
       }
     }
     if (disposed) return;
@@ -254,8 +288,35 @@ export function mountSigning(input: {
           signer: () => signerIndex ?? -1,
           editable: false,
           onChange: () => {},
+          appearance: (index) => appearances.get(index),
           onSign: sign,
         });
+      }
+      if (view.route === 'sandboxed-document' && view.documentKind === 'docx') {
+        const bridge = mountDocxSigningHost({
+          stage: input.stage,
+          editable: false,
+          signer: () => signerIndex ?? 0,
+          boxes: () =>
+            layout!.boxes.map((box, index) => {
+              const appearance = appearances.get(box.signer);
+              return {
+                ...box,
+                index,
+                state:
+                  appearance?.state ??
+                  (box.signer === signerIndex && canSign ? 'mine' : 'other'),
+                ...(appearance?.state === 'signed'
+                  ? { mark: appearance.mark, caption: appearance.caption }
+                  : {}),
+              };
+            }),
+          onMessage: (message) => {
+            if (message.type !== 'relic:signing-box-activate') return;
+            if (layout!.boxes[message.index]?.signer === signerIndex) sign();
+          },
+        });
+        disposeBoxes = () => bridge.dispose();
       }
       if (
         view.route !== 'pdf' ||
@@ -270,6 +331,13 @@ export function mountSigning(input: {
         for (const entry of request.signers) {
           const row = document.createElement('p');
           row.textContent = `${entry.email}: ${entry.status === 'signed' ? (withheldSignatures.has(entry.index) ? 'Signed (receipt withheld)' : verifiedSignatures.has(entry.index) ? 'Signed' : 'Signature unverified') : 'Waiting'}`;
+          const appearance = appearances.get(entry.index);
+          if (appearance?.state === 'signed') {
+            const mark = createSignatureMarkSvg(appearance.mark);
+            mark.style.width = '12rem';
+            mark.style.height = '3.6rem';
+            row.appendChild(mark);
+          }
           if (entry.index === signerIndex && canSign) {
             const button = document.createElement('button');
             button.type = 'button';
@@ -282,6 +350,95 @@ export function mountSigning(input: {
         }
         input.stage.appendChild(block);
         additions.push(block);
+      }
+      if (view.route === 'pdf') {
+        const print = document.createElement('button');
+        print.type = 'button';
+        print.className = 'btn';
+        print.textContent = 'Print with signatures';
+        print.addEventListener('click', () => {
+          print.disabled = true;
+          void import('./print-pdf.ts')
+            .then(async ({ renderPdfPrint }) => {
+              const job = await renderPdfPrint({
+                content,
+                boxes: layout!.boxes,
+                appearance: (index) => appearances.get(index),
+                summary: {
+                  version: request.version,
+                  ciphertextSha256: view.versionDigest,
+                  signers: request.signers.map((entry) => {
+                    const appearance = appearances.get(entry.index);
+                    return {
+                      email: entry.email,
+                      state: appearance?.state ?? 'unsigned',
+                      ...(entry.signature
+                        ? { at: entry.signature.recorded_at }
+                        : {}),
+                    };
+                  }),
+                },
+              });
+              window.addEventListener('afterprint', job.dispose, {
+                once: true,
+              });
+              window.print();
+            })
+            .catch(() => {
+              print.textContent = 'Unable to prepare print';
+            })
+            .finally(() => {
+              print.disabled = false;
+            });
+        });
+        input.stage.appendChild(print);
+        additions.push(print);
+      }
+      if (view.route === 'sandboxed-document' && view.documentKind === 'docx') {
+        const print = document.createElement('button');
+        print.type = 'button';
+        print.className = 'btn';
+        print.textContent = 'Print with signatures';
+        print.addEventListener('click', () => {
+          print.disabled = true;
+          void import('./print-docx.ts')
+            .then(({ printDocx }) =>
+              printDocx({
+                usercontentOrigin: input.usercontentOrigin,
+                content,
+                boxes: layout!.boxes.map((box, index) => {
+                  const appearance = appearances.get(box.signer);
+                  return {
+                    ...box,
+                    index,
+                    state: appearance?.state ?? 'other',
+                    ...(appearance?.state === 'signed'
+                      ? { mark: appearance.mark, caption: appearance.caption }
+                      : {}),
+                  };
+                }),
+                summary: [
+                  `Version ${request.version} · ${view.versionDigest.slice(0, 16)}`,
+                  ...request.signers.map((entry) => {
+                    const appearance = appearances.get(entry.index);
+                    return `${entry.email}: ${appearance?.state ?? 'unsigned'}${entry.signature ? ` · ${entry.signature.recorded_at}` : ''}`;
+                  }),
+                ].join('\n'),
+                signal: printAbort.signal,
+              })
+            )
+            .catch((error: unknown) => {
+              print.textContent =
+                error instanceof Error
+                  ? error.message
+                  : 'Unable to prepare print';
+            })
+            .finally(() => {
+              print.disabled = false;
+            });
+        });
+        input.stage.appendChild(print);
+        additions.push(print);
       }
     }
     if (
@@ -351,6 +508,8 @@ export function mountSigning(input: {
             }),
         grants,
         pdf: view.route === 'pdf',
+        docx:
+          view.route === 'sandboxed-document' && view.documentKind === 'docx',
         stage: input.stage,
         shareUrl: view.shareUrl,
         onSent: refresh,
@@ -427,6 +586,7 @@ export function mountSigning(input: {
     // A server without signing routes leaves the existing document untouched.
   });
   return () => {
+    printAbort.abort();
     disposed = true;
     replacement?.();
     disposeBoxes?.();

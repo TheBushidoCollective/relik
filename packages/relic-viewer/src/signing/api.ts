@@ -7,6 +7,7 @@ import {
 import {
   contentMac,
   openSigningLayout,
+  parseSigningLayout,
   type SigningCertificate,
   type SigningLayout,
   type SigningRequestJSON,
@@ -110,6 +111,7 @@ export async function verifyViewerSigningRequest(input: {
   readonly origin: string;
   readonly pinnedOwnerIdentityId?: string;
   readonly pdf: boolean;
+  readonly docx?: boolean;
 }): Promise<SigningLayout> {
   const { request } = input;
   if (
@@ -155,7 +157,8 @@ export async function verifyViewerSigningRequest(input: {
     ciphertext: request.request.layout_ciphertext,
     signerCount: statement.signers.length,
   });
-  if (!input.pdf && layout.boxes.length !== 0)
-    throw new Error('signing_layout_invalid');
-  return layout;
+  return parseSigningLayout(layout, {
+    signerCount: statement.signers.length,
+    paged: input.pdf ? 'pdf' : input.docx ? 'docx' : null,
+  });
 }

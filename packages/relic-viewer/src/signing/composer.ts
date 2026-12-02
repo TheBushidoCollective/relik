@@ -10,6 +10,7 @@ import {
   contentMac,
   layoutCiphertextSha256,
   sealSigningLayout,
+  type AnchoredSigningBox,
   type SigningBox,
 } from '@relic/format/signing';
 import type { RelicContent } from '../content.ts';
@@ -30,6 +31,7 @@ import { verifiedPartyKeys } from '../private/rekey.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import { signingApi, signingContent } from './api.ts';
 import { mountSigningBoxes } from './boxes.ts';
+import { mountDocxSigningHost, type DocxSigningHost } from './docx-host.ts';
 
 /** The scope a send resolves signers within: who may already open the relik, and the owner. */
 export interface SignerScope {
@@ -123,6 +125,7 @@ export function openSigningComposer(input: {
   /** The owner's own identity, so the owner can be added as a private signer. */
   readonly owner?: { readonly identityId: string; readonly email: string };
   readonly pdf: boolean;
+  readonly docx?: boolean;
   readonly stage: HTMLElement;
   readonly shareUrl: string;
   readonly onSent: () => void;
@@ -201,7 +204,7 @@ export function openSigningComposer(input: {
   openedLabel.hidden = !input.private;
   const placement = document.createElement('section');
   placement.className = 'panel-section';
-  placement.hidden = !input.pdf;
+  placement.hidden = !input.pdf && !input.docx;
   const placementTitle = document.createElement('h3');
   placementTitle.textContent = 'Place with the keyboard';
   const pageSelect = document.createElement('select');
@@ -224,6 +227,13 @@ export function openSigningComposer(input: {
   };
   syncPageSelect();
   pageSelect.addEventListener('change', () => {
+    if (input.docx) {
+      docxHost?.send({
+        type: 'relic:reveal-page',
+        page: Number(pageSelect.value),
+      });
+      return;
+    }
     input.stage.querySelector('.doc-pdf')?.dispatchEvent(
       new CustomEvent('relic:turn-page', {
         detail: { page: Number(pageSelect.value) },
@@ -255,8 +265,9 @@ export function openSigningComposer(input: {
   send.textContent = 'Review and send';
   body.append(lead, list, orderSection, openedLabel, placement, notice, send);
   panel.append(head, body);
-  let boxes: readonly SigningBox[] = [];
+  let boxes: readonly (SigningBox | AnchoredSigningBox)[] = [];
   let current = 0;
+  let docxHost: DocxSigningHost | undefined;
   const emails: HTMLInputElement[] = [];
   let resolved: Resolved | undefined;
   let reviewGeneration = 0;
@@ -283,6 +294,7 @@ export function openSigningComposer(input: {
             ? 'No boxes: signs in the block after the document'
             : `${count} ${count === 1 ? 'box' : 'boxes'}`;
     });
+    docxHost?.update();
   };
   const dispose = input.pdf
     ? mountSigningBoxes({
@@ -291,11 +303,70 @@ export function openSigningComposer(input: {
         signer: () => current,
         editable: true,
         onChange: (next) => {
+          invalidateReview();
           boxes = next;
           updateRows();
         },
       })
     : () => {};
+  if (input.docx) {
+    docxHost = mountDocxSigningHost({
+      stage: input.stage,
+      editable: true,
+      signer: () => current,
+      boxes: () =>
+        boxes.map((box, index) => ({
+          ...box,
+          index,
+          state: 'other' as const,
+        })),
+      onMessage: (message) => {
+        if (message.type === 'relic:document-pages') {
+          const selected = Number(pageSelect.value) || message.current;
+          if (pageSelect.options.length !== message.count) {
+            pageSelect.replaceChildren();
+            for (let page = 1; page <= message.count; page++) {
+              const option = document.createElement('option');
+              option.value = String(page);
+              option.textContent = `Page ${page}`;
+              pageSelect.appendChild(option);
+            }
+          }
+          pageSelect.value = String(Math.min(selected, message.count));
+        } else if (message.type === 'relic:signing-box-drawn') {
+          if (boxes.filter((box) => box.signer === current).length >= 20)
+            return;
+          boxes = [
+            ...boxes,
+            {
+              signer: current,
+              page: message.page,
+              rect: message.rect,
+              anchor: message.anchor,
+            },
+          ];
+          invalidateReview();
+          updateRows();
+        } else if (message.type === 'relic:signing-box-changed') {
+          const next = [...boxes];
+          if ('removed' in message) next.splice(message.index, 1);
+          else {
+            const box = next[message.index];
+            if (!box) return;
+            next[message.index] = {
+              ...box,
+              page: message.page,
+              rect: message.rect,
+              anchor: message.anchor,
+            };
+          }
+          boxes = next;
+          invalidateReview();
+          updateRows();
+        }
+      },
+    });
+  }
   function appendSigner(): void {
     invalidateReview();
     if (emails.length >= 20) return;
@@ -339,6 +410,12 @@ export function openSigningComposer(input: {
   }
   add.addEventListener('click', appendSigner);
   keyboard.addEventListener('click', () => {
+    if (input.docx) {
+      const page = Number(pageSelect.value);
+      if (page > 0)
+        docxHost?.send({ type: 'relic:signing-add', signer: current, page });
+      return;
+    }
     const canvas =
       input.stage.querySelector<HTMLCanvasElement>('canvas.relic-page');
     if (!canvas || boxes.filter((box) => box.signer === current).length >= 20)
@@ -365,6 +442,8 @@ export function openSigningComposer(input: {
   });
   close.addEventListener('click', () => {
     dispose();
+    docxHost?.dispose();
+    input.stage.dispatchEvent(new Event('relic:signing-refresh'));
     pageEvents.abort();
     panel.remove();
   });
@@ -471,9 +550,9 @@ export function openSigningComposer(input: {
         signingKey: input.signingKey,
         relicId: input.relicId,
         version: input.version,
-        layout: { v: 1, boxes },
+        layout: input.docx ? { v: 2, boxes } : { v: 1, boxes },
         signerCount: signers.length,
-        pdf: input.pdf,
+        paged: input.pdf ? 'pdf' : input.docx ? 'docx' : null,
       });
       const mac = await contentMac(
         input.signingKey,
@@ -559,6 +638,7 @@ export function openSigningComposer(input: {
             }
       );
       dispose();
+      docxHost?.dispose();
       pageEvents.abort();
       body.replaceChildren();
       const result = document.createElement('p');

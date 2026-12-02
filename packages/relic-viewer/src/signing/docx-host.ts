@@ -1,0 +1,110 @@
+import type { AnchoredSigningBox } from '@relic/format/signing';
+import {
+  isSigningFrameEvent,
+  type SigningFrameBox,
+  type SigningFrameMessage,
+  type SigningParentMessage,
+} from './frame-protocol.ts';
+
+export interface DocxSigningHost {
+  update(): void;
+  send(message: SigningParentMessage): void;
+  dispose(): void;
+}
+const editingStages = new WeakMap<HTMLElement, number>();
+
+/** Connect only to the currently mounted, ready DOCX frame. */
+export function mountDocxSigningHost(input: {
+  readonly stage: HTMLElement;
+  readonly editable: boolean;
+  readonly signer: () => number;
+  readonly boxes: () => readonly SigningFrameBox[];
+  readonly onMessage: (message: SigningFrameMessage) => void;
+}): DocxSigningHost {
+  let pageCount = 0;
+  let frame: HTMLIFrameElement | null = null;
+  let ready = false;
+  let disposed = false;
+  if (input.editable) {
+    editingStages.set(input.stage, (editingStages.get(input.stage) ?? 0) + 1);
+  }
+  const send = (message: SigningParentMessage): void => {
+    if (ready) frame?.contentWindow?.postMessage(message, '*');
+  };
+  const update = (): void => {
+    if (disposed) return;
+    if (!input.editable && (editingStages.get(input.stage) ?? 0) > 0) return;
+    const documentRoot =
+      input.stage.querySelector<HTMLElement>('.doc-document');
+    const next =
+      documentRoot?.querySelector<HTMLIFrameElement>('iframe') ?? null;
+    if (next !== frame) {
+      frame = next;
+      pageCount = 0;
+      ready = false;
+    }
+    if (!frame || documentRoot?.dataset['renderState'] !== 'ready') return;
+    ready = true;
+    send({
+      type: 'relic:signing-layer',
+      editable: input.editable,
+      signer: Math.max(0, input.signer()),
+      boxes: input.boxes(),
+    });
+    send({ type: 'relic:signing-arm', armed: input.editable });
+  };
+  const onMessage = (event: MessageEvent<unknown>): void => {
+    if (!input.editable && (editingStages.get(input.stage) ?? 0) > 0) return;
+    if (
+      !isSigningFrameEvent(
+        event,
+        frame?.contentWindow ?? null,
+        ready,
+        pageCount,
+        input.boxes().length
+      )
+    )
+      return;
+    if (event.data.type === 'relic:document-pages')
+      pageCount = event.data.count;
+    input.onMessage(event.data);
+  };
+  const onReady = (event: Event): void => {
+    if ((event as CustomEvent<unknown>).detail === 'ready') update();
+  };
+  window.addEventListener('message', onMessage);
+  input.stage.addEventListener('relic:render-state', onReady);
+  input.stage.addEventListener('relic:signing-refresh', update);
+  const observer = new MutationObserver(update);
+  observer.observe(input.stage, { childList: true, subtree: true });
+  update();
+  return {
+    update,
+    send,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (input.editable) {
+        const remaining = (editingStages.get(input.stage) ?? 1) - 1;
+        if (remaining > 0) editingStages.set(input.stage, remaining);
+        else editingStages.delete(input.stage);
+      }
+      if (input.editable || (editingStages.get(input.stage) ?? 0) === 0) {
+        send({ type: 'relic:signing-arm', armed: false });
+        send({
+          type: 'relic:signing-layer',
+          editable: false,
+          signer: 0,
+          boxes: [],
+        });
+      }
+      observer.disconnect();
+      window.removeEventListener('message', onMessage);
+      input.stage.removeEventListener('relic:render-state', onReady);
+      input.stage.removeEventListener('relic:signing-refresh', update);
+    },
+  };
+}
+
+/** A frame box created by an authoring interaction is always anchored. */
+export type DocxBox = AnchoredSigningBox;

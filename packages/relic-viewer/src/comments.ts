@@ -1109,7 +1109,7 @@ export interface QuoteContext {
  */
 const NON_CONTENT =
   '.comment-pins, .comment-region, .mark-bubble, .mark-hint,' +
-  ' .mark-quote-action, .text-window-tools, .popover, ins[data-sg], [data-sg-decoration], script, style, [hidden], pre.raw';
+  ' .mark-quote-action, .text-window-tools, .popover, ins[data-sg], [data-sg-decoration], [data-relic-page-chrome], script, style, [hidden], pre.raw';
 
 /**
  * The document's content text, in order, as the reader sees it.

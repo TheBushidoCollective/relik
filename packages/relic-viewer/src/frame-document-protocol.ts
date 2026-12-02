@@ -118,6 +118,10 @@ export interface DocumentModule {
     hooks?: DocumentRenderHooks
   ): Promise<DocumentOutcome>;
   blocks(root: HTMLElement): DocumentBlockSnapshot | null;
+  createSigningLayer?(
+    root: HTMLElement,
+    post: (message: unknown) => void
+  ): { handle(message: unknown): boolean | void; destroy(): void } | undefined;
   annotate(
     snapshot: DocumentBlockSnapshot,
     marks: readonly Mark[],

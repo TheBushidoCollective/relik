@@ -13,6 +13,7 @@ import {
   openReceiptSha256,
   type CertificateVerifyOptions,
   contentMac,
+  layoutCiphertextSha256,
   deriveSigningKey,
   openSignatureMark,
   openSigningLayout,
@@ -20,8 +21,10 @@ import {
   parseSigningCertificate,
   parseSigningLayout,
   sealSignatureMark,
+  sealSigningLayout,
   SIGN_CONSENT_TEXT,
   SigningInputError,
+  signingRequestSha256,
   type SigningRequestPayload,
   type SignatureRecordJSON,
   verifySignatureRecord,
@@ -41,6 +44,8 @@ import {
   RELIC_ID,
   VERSION,
 } from './support/signing-builder.ts';
+import { sha256Hex } from '../src/sha256.ts';
+import { virtualPasskey } from './support/virtual-passkey.ts';
 import type { SigningCertificateOwner } from '../src/signing.ts';
 import type { IdentityKeys, OpenReceiptStatement } from '../src/private.ts';
 
@@ -62,6 +67,21 @@ const KAT = {
 const KAT_CONTENT = new TextEncoder().encode(
   'Studio lease, Unit 4B. The tenant pays on the first.'
 );
+const DOCX_LAYOUT = {
+  v: 2 as const,
+  boxes: [
+    {
+      signer: 0,
+      page: 2,
+      rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.1 },
+      anchor: {
+        block: 42,
+        offset: -0.125,
+        sha256: sha256Hex(new TextEncoder().encode('Agreed signature block')),
+      },
+    },
+  ],
+};
 const ORIGIN = 'https://relik.link';
 
 function hex(bytes: Uint8Array): string {
@@ -349,10 +369,213 @@ describe('layout parsing', () => {
     ).toThrow('unknown field colour');
   });
 
-  test('a version other than 1 is refused', () => {
+  test('an unknown version is refused', () => {
     expect(() =>
-      parseSigningLayout({ ...ok, v: 2 }, { signerCount: 1, pdf: true })
+      parseSigningLayout({ ...ok, v: 3 }, { signerCount: 1, pdf: true })
     ).toThrow('version');
+  });
+});
+
+describe('anchored DOCX layouts', () => {
+  const docx = { signerCount: 1, paged: 'docx' as const };
+
+  test('accepts anchored boxes on DOCX and preserves their anchors', () => {
+    expect(parseSigningLayout(DOCX_LAYOUT, docx)).toEqual(DOCX_LAYOUT);
+    for (const block of [0, 49_999]) {
+      for (const offset of [-1, 0, 1]) {
+        const box = DOCX_LAYOUT.boxes[0]!;
+        const layout = {
+          v: 2 as const,
+          boxes: [{ ...box, anchor: { ...box.anchor, block, offset } }],
+        };
+        expect(parseSigningLayout(layout, docx)).toEqual(layout);
+      }
+    }
+  });
+
+  test('enforces document class while preserving the old PDF argument', () => {
+    const pdf = {
+      v: 1 as const,
+      boxes: DOCX_LAYOUT.boxes.map(({ anchor: _, ...box }) => box),
+    };
+    for (const context of [
+      { signerCount: 1, paged: 'pdf' as const },
+      { signerCount: 1, pdf: true },
+    ]) {
+      expect(parseSigningLayout(pdf, context)).toEqual(pdf);
+      expect(() => parseSigningLayout(DOCX_LAYOUT, context)).toThrow('DOCX');
+      expect(() => parseSigningLayout({ v: 2, boxes: [] }, context)).toThrow(
+        'DOCX'
+      );
+    }
+    expect(() => parseSigningLayout(pdf, docx)).toThrow('PDF');
+    const none = { signerCount: 1, paged: null };
+    expect(() => parseSigningLayout(pdf, none)).toThrow('PDF');
+    expect(() => parseSigningLayout(DOCX_LAYOUT, none)).toThrow('DOCX');
+    expect(() =>
+      parseSigningLayout(DOCX_LAYOUT, { signerCount: 1, pdf: false })
+    ).toThrow('DOCX');
+    for (const context of [docx, none, { signerCount: 1, pdf: false }]) {
+      expect(parseSigningLayout({ v: 1, boxes: [] }, context)).toEqual({
+        v: 1,
+        boxes: [],
+      });
+    }
+    expect(parseSigningLayout({ v: 2, boxes: [] }, docx)).toEqual({
+      v: 2,
+      boxes: [],
+    });
+  });
+
+  test('requires anchors on every v2 box and forbids them on v1 boxes', () => {
+    const box = DOCX_LAYOUT.boxes[0]!;
+    const { anchor: _, ...unanchored } = box;
+    expect(() =>
+      parseSigningLayout({ v: 2, boxes: [unanchored] }, docx)
+    ).toThrow('missing anchor');
+    expect(() =>
+      parseSigningLayout(
+        { v: 1, boxes: [box] },
+        { signerCount: 1, paged: 'pdf' }
+      )
+    ).toThrow('unknown field anchor');
+    expect(() =>
+      parseSigningLayout({ v: 2, boxes: [{ ...box, anchor: null }] }, docx)
+    ).toThrow('not an object');
+    expect(() =>
+      parseSigningLayout(
+        {
+          v: 2,
+          boxes: [{ ...box, anchor: { ...box.anchor, extra: 1 } }],
+        },
+        docx
+      )
+    ).toThrow('unknown field extra');
+    for (const field of ['block', 'offset', 'sha256'] as const) {
+      const { [field]: _, ...anchor } = box.anchor;
+      expect(() =>
+        parseSigningLayout({ v: 2, boxes: [{ ...box, anchor }] }, docx)
+      ).toThrow(`missing ${field}`);
+    }
+  });
+
+  test('refuses invalid block indices, offsets, and block hashes', () => {
+    const box = DOCX_LAYOUT.boxes[0]!;
+    for (const block of [-1, 50_000, 0.5, NaN, Infinity, '1', null]) {
+      expect(() =>
+        parseSigningLayout(
+          {
+            v: 2,
+            boxes: [{ ...box, anchor: { ...box.anchor, block } }],
+          },
+          docx
+        )
+      ).toThrow('anchor block');
+    }
+    for (const offset of [
+      -1.001,
+      1.001,
+      0.0001,
+      -0.0001,
+      NaN,
+      Infinity,
+      '0',
+      null,
+    ]) {
+      expect(() =>
+        parseSigningLayout(
+          {
+            v: 2,
+            boxes: [{ ...box, anchor: { ...box.anchor, offset } }],
+          },
+          docx
+        )
+      ).toThrow('anchor offset');
+    }
+    for (const sha256 of [
+      'A'.repeat(64),
+      'g'.repeat(64),
+      'a'.repeat(63),
+      'a'.repeat(65),
+      '',
+      null,
+    ]) {
+      expect(() =>
+        parseSigningLayout(
+          {
+            v: 2,
+            boxes: [{ ...box, anchor: { ...box.anchor, sha256 } }],
+          },
+          docx
+        )
+      ).toThrow('anchor sha256');
+    }
+  });
+
+  test('applies signer, page, rectangle, and per-signer limits to v2', () => {
+    const box = DOCX_LAYOUT.boxes[0]!;
+    for (const [change, error] of [
+      [{ signer: 1 }, 'signer'],
+      [{ page: 0 }, 'page'],
+      [{ rect: { x: 0, y: 0, w: 0, h: 1 } }, 'rect'],
+    ] as const) {
+      expect(() =>
+        parseSigningLayout({ v: 2, boxes: [{ ...box, ...change }] }, docx)
+      ).toThrow(error);
+    }
+    expect(() =>
+      parseSigningLayout(
+        { v: 2, boxes: Array.from({ length: 21 }, () => box) },
+        docx
+      )
+    ).toThrow('too many boxes');
+  });
+
+  test('seals and opens v2 without weakening the class or byte limits', async () => {
+    const signingKey = await signingKeyOf();
+    const input = {
+      signingKey,
+      relicId: RELIC_ID,
+      version: VERSION,
+      signerCount: 1,
+    };
+    const ciphertext = await sealSigningLayout({
+      ...input,
+      layout: DOCX_LAYOUT,
+      paged: 'docx',
+    });
+    expect(await openSigningLayout({ ...input, ciphertext })).toEqual(
+      DOCX_LAYOUT
+    );
+    await expect(
+      sealSigningLayout({
+        ...input,
+        layout: DOCX_LAYOUT,
+        pdf: true,
+      })
+    ).rejects.toThrow('DOCX');
+    await expect(
+      openSigningLayout({
+        ...input,
+        version: VERSION + 1,
+        ciphertext,
+      })
+    ).rejects.toThrow('did not open');
+    const large = {
+      v: 2,
+      boxes: Array.from({ length: 200 }, (_, i) => ({
+        ...DOCX_LAYOUT.boxes[0]!,
+        signer: Math.floor(i / 20),
+      })),
+    };
+    await expect(
+      sealSigningLayout({
+        ...input,
+        signerCount: 10,
+        layout: large,
+        paged: 'docx',
+      })
+    ).rejects.toThrow('too large');
   });
 });
 
@@ -724,6 +947,110 @@ describe('one mutation flips exactly its named check', () => {
       req(cert).layout_ciphertext = KAT.layoutSealed;
     });
     expect(failing(report)).toEqual(['request_statement']);
+  });
+
+  test('an anchored DOCX layout survives the full certificate chain and cannot be replaced', async () => {
+    const built = await buildCertificate({ access: 'public', signers: 1 });
+    const cert = clone(built.cert) as Obj;
+    const sealInput = {
+      signingKey: built.signingKey,
+      relicId: RELIC_ID,
+      version: VERSION,
+      signerCount: 1,
+      paged: 'docx' as const,
+    };
+    const ciphertext = await sealSigningLayout({
+      ...sealInput,
+      layout: DOCX_LAYOUT,
+    });
+    expect(await openSigningLayout({ ...sealInput, ciphertext })).toEqual(
+      DOCX_LAYOUT
+    );
+
+    const statement = {
+      ...parseStatement('signing_request', req(cert).statement),
+      layout_sha256: layoutCiphertextSha256(ciphertext),
+    };
+    const requestBytes = statementBytes('signing_request', statement);
+    req(cert).layout_ciphertext = ciphertext;
+    req(cert).statement = { ...statement };
+    req(cert).signature = await signStatement(
+      signerSign(built.owner),
+      requestBytes
+    );
+    const ownerPasskey = await virtualPasskey();
+    const ownerNonce = crypto.getRandomValues(new Uint8Array(32));
+    req(cert).attestation = {
+      nonce: encodeBase64url(ownerNonce),
+      credential: await ownerPasskey.assert({
+        challenge: encodeBase64url(
+          await attestationChallenge(ownerNonce, [requestBytes])
+        ),
+        origin: built.origin,
+        rpId: built.rpId,
+      }),
+      credential_id: ownerPasskey.credentialId,
+      public_key_jwk: ownerPasskey.publicKeyJwk,
+      alg: -7,
+      passkey_registered_at: null,
+    };
+    const signatureStatement = {
+      ...parseStatement('signature', sig(cert, 0).statement),
+      request_sha256: signingRequestSha256(statement),
+    };
+    sig(cert, 0).statement = { ...signatureStatement };
+    const signerPasskey = built.passkeys[0]!;
+    const signerNonce = crypto.getRandomValues(new Uint8Array(32));
+    sig(cert, 0).webauthn = {
+      ...(sig(cert, 0).webauthn as Obj),
+      nonce: encodeBase64url(signerNonce),
+      credential: await signerPasskey.assert({
+        challenge: encodeBase64url(
+          await attestationChallenge(signerNonce, [
+            statementBytes('signature', signatureStatement),
+          ])
+        ),
+        origin: built.origin,
+        rpId: built.rpId,
+      }),
+    };
+    const options = {
+      expectedOrigin: ORIGIN,
+      trustedOwnerIdentityId: built.owner.identityId,
+      signingKey: built.signingKey,
+      content: built.content,
+    };
+    const report = await verifySigningCertificate(cert, options);
+    expect(failing(report)).toEqual([]);
+    expect(report.valid).toBe(true);
+    expect(report.checks.find((check) => check.id === 'appearance')?.ok).toBe(
+      true
+    );
+
+    const box = DOCX_LAYOUT.boxes[0]!;
+    const replacement = await sealSigningLayout({
+      ...sealInput,
+      layout: {
+        v: 2,
+        boxes: [{ ...box, anchor: { ...box.anchor, block: 43 } }],
+      },
+    });
+    req(cert).layout_ciphertext = replacement;
+    const swapped = await verifySigningCertificate(cert, options);
+    expect(failing(swapped)).toEqual(['request_statement']);
+    expect(swapped.checks.find((check) => check.id === 'appearance')?.ok).toBe(
+      true
+    );
+    req(cert).statement = {
+      ...statement,
+      layout_sha256: layoutCiphertextSha256(replacement),
+    };
+    const recommitted = await verifySigningCertificate(cert, options);
+    expect(failing(recommitted)).toEqual([
+      'request_signer',
+      'request_attestation',
+      'signature_binding',
+    ]);
   });
 
   test('a mark ciphertext that does not open under the signing key is caught by appearance', async () => {

@@ -57,6 +57,7 @@ export const SIGNING_CERTIFICATE_FORMAT = 'relic/signing-certificate/v1';
 export const SIGNING_MAX_SIGNERS = 20;
 export const SIGNING_MAX_BOXES_PER_SIGNER = 20;
 export const SIGNING_MAX_PAGE = 10_000;
+export const SIGNING_MAX_ANCHOR_BLOCK = 49_999;
 /** Plaintext caps. The sealed text adds a 12-byte nonce and a 16-byte tag. */
 export const SIGNING_LAYOUT_MAX_BYTES = 16 * 1024;
 export const SIGNING_MARK_MAX_BYTES = 32 * 1024;
@@ -145,17 +146,39 @@ export interface SigningBox {
   readonly rect: AnchorRect;
 }
 
-/** Where each signer signs. A signer with no box signs in the block after the document. */
-export interface SigningLayout {
+/** A DOCX box's position relative to a particular text block. */
+export interface SigningAnchor {
+  readonly block: number;
+  readonly offset: number;
+  readonly sha256: string;
+}
+
+export interface AnchoredSigningBox extends SigningBox {
+  readonly anchor: SigningAnchor;
+}
+
+export interface PdfSigningLayout {
   readonly v: 1;
   readonly boxes: readonly SigningBox[];
 }
 
-/** What a layout is checked against: how many signers there are, and whether the class is PDF. */
-export interface SigningLayoutContext {
-  readonly signerCount: number;
-  readonly pdf: boolean;
+export interface DocxSigningLayout {
+  readonly v: 2;
+  readonly boxes: readonly AnchoredSigningBox[];
 }
+
+/** A signer with no box signs in the block after the document. */
+export type SigningLayout = PdfSigningLayout | DocxSigningLayout;
+
+export type SigningPaged = 'pdf' | 'docx' | null;
+
+/** The legacy `pdf` form remains supported while callers migrate to `paged`. */
+export type SigningLayoutContext = {
+  readonly signerCount: number;
+} & (
+  | { readonly paged: SigningPaged; readonly pdf?: never }
+  | { readonly pdf: boolean; readonly paged?: never }
+);
 
 /** A signer's typed or drawn mark. `strokes` holds flat `[x0,y0,x1,y1,...]` arrays in unit coordinates. */
 export interface SignatureMark {
@@ -165,30 +188,52 @@ export interface SignatureMark {
 }
 
 /**
- * Strictly parse a layout. Unknown fields are refused. Boxes are refused unless
- * `pdf` is true. Each signer index must name a signer, and each rectangle must
- * fit the page it is measured against.
+ * Strictly parse a layout for its document class. PDF boxes use v1 and DOCX
+ * boxes use v2 anchors. An empty v1 layout is valid for every class.
  */
 export function parseSigningLayout(
   value: unknown,
   context: SigningLayoutContext
 ): SigningLayout {
+  const paged =
+    context.paged !== undefined ? context.paged : context.pdf ? 'pdf' : null;
+  return parseSigningLayoutForClass(value, context.signerCount, paged);
+}
+
+function parseSigningLayoutForClass(
+  value: unknown,
+  signerCount: number,
+  paged: SigningPaged | 'any'
+): SigningLayout {
   const object = exactObject(value, 'layout', ['boxes', 'v']);
-  if (object.v !== 1) refuse('layout', 'version');
+  if (object.v !== 1 && object.v !== 2) refuse('layout', 'version');
   if (!Array.isArray(object.boxes)) refuse('layout', 'boxes');
-  if (object.boxes.length > 0 && !context.pdf) {
-    refuse('layout', 'boxes need a PDF');
+  if (paged !== 'any') {
+    if (object.v === 2 && paged !== 'docx')
+      refuse('layout', 'version needs a DOCX');
+    if (object.v === 1 && object.boxes.length > 0 && paged !== 'pdf')
+      refuse('layout', 'boxes need a PDF');
   }
   const perSigner = new Map<number, number>();
-  const boxes = (object.boxes as unknown[]).map((box) => {
-    const parsed = parseBox(box, context.signerCount);
-    const count = (perSigner.get(parsed.signer) ?? 0) + 1;
+  const checkCount = <T extends SigningBox>(box: T): T => {
+    const count = (perSigner.get(box.signer) ?? 0) + 1;
     if (count > SIGNING_MAX_BOXES_PER_SIGNER)
       refuse('layout', 'too many boxes');
-    perSigner.set(parsed.signer, count);
-    return parsed;
-  });
-  return { v: 1, boxes };
+    perSigner.set(box.signer, count);
+    return box;
+  };
+  if (object.v === 1) {
+    return {
+      v: 1,
+      boxes: object.boxes.map((box) =>
+        checkCount(parseBox(box, signerCount, 1))
+      ),
+    };
+  }
+  return {
+    v: 2,
+    boxes: object.boxes.map((box) => checkCount(parseBox(box, signerCount, 2))),
+  };
 }
 
 /**
@@ -235,18 +280,15 @@ export function parseSignatureMark(value: unknown): SignatureMark {
 }
 
 /** Seal a layout under the signing key. The layout is parsed first, so only a valid one is sealed. */
-export async function sealSigningLayout(input: {
-  readonly signingKey: Uint8Array;
-  readonly relicId: string;
-  readonly version: number;
-  readonly layout: unknown;
-  readonly signerCount: number;
-  readonly pdf: boolean;
-}): Promise<string> {
-  const layout = parseSigningLayout(input.layout, {
-    signerCount: input.signerCount,
-    pdf: input.pdf,
-  });
+export async function sealSigningLayout(
+  input: {
+    readonly signingKey: Uint8Array;
+    readonly relicId: string;
+    readonly version: number;
+    readonly layout: unknown;
+  } & SigningLayoutContext
+): Promise<string> {
+  const layout = parseSigningLayout(input.layout, input);
   return sealAppearance(
     input.signingKey,
     'layout',
@@ -273,10 +315,7 @@ export async function openSigningLayout(input: {
     input.ciphertext,
     SIGNING_LAYOUT_MAX_BYTES
   );
-  return parseSigningLayout(parsed, {
-    signerCount: input.signerCount,
-    pdf: true,
-  });
+  return parseSigningLayoutForClass(parsed, input.signerCount, 'any');
 }
 
 /** Seal a mark under the signing key. */
@@ -1325,8 +1364,24 @@ function appearanceAad(
   return concat(utf8(kind), Uint8Array.of(0), utf8(relicId), versionBytes);
 }
 
-function parseBox(value: unknown, signerCount: number): SigningBox {
-  const box = exactObject(value, 'layout', ['page', 'rect', 'signer']);
+function parseBox(value: unknown, signerCount: number, version: 1): SigningBox;
+function parseBox(
+  value: unknown,
+  signerCount: number,
+  version: 2
+): AnchoredSigningBox;
+function parseBox(
+  value: unknown,
+  signerCount: number,
+  version: 1 | 2
+): SigningBox | AnchoredSigningBox {
+  const box = exactObject(
+    value,
+    'layout',
+    version === 1
+      ? ['page', 'rect', 'signer']
+      : ['anchor', 'page', 'rect', 'signer']
+  );
   const signer = box.signer;
   if (
     !Number.isSafeInteger(signer) ||
@@ -1349,10 +1404,43 @@ function parseBox(value: unknown, signerCount: number): SigningBox {
   const w = unitNumber(rect.w);
   const h = unitNumber(rect.h);
   if (w === 0 || h === 0 || x + w > 1 || y + h > 1) refuse('layout', 'rect');
-  return {
+  const parsed = {
     signer: signer as number,
     page: page as number,
     rect: { x, y, w, h },
+  };
+  if (version === 1) return parsed;
+  const anchor = exactObject(box.anchor, 'layout', [
+    'block',
+    'offset',
+    'sha256',
+  ]);
+  if (
+    !Number.isSafeInteger(anchor.block) ||
+    (anchor.block as number) < 0 ||
+    (anchor.block as number) > SIGNING_MAX_ANCHOR_BLOCK
+  ) {
+    refuse('layout', 'anchor block');
+  }
+  if (
+    typeof anchor.offset !== 'number' ||
+    !Number.isFinite(anchor.offset) ||
+    anchor.offset < -1 ||
+    anchor.offset > 1 ||
+    Number(anchor.offset.toFixed(3)) !== anchor.offset
+  ) {
+    refuse('layout', 'anchor offset');
+  }
+  if (typeof anchor.sha256 !== 'string' || !HEX64_RE.test(anchor.sha256)) {
+    refuse('layout', 'anchor sha256');
+  }
+  return {
+    ...parsed,
+    anchor: {
+      block: anchor.block as number,
+      offset: anchor.offset,
+      sha256: anchor.sha256,
+    },
   };
 }
 

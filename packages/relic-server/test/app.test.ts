@@ -229,7 +229,7 @@ describe('the shell', () => {
     expect(response.headers.get('x-robots-tag')).toBe('noindex');
   });
 
-  test('frames only the shim document on the usercontent origin', async () => {
+  test('frames only the reading and DOCX printing shims', async () => {
     const { id } = await publish();
     const csp = await app
       .fetch(req(`/${id}`))
@@ -238,10 +238,9 @@ describe('the shell', () => {
       ?.split(';')
       .map((directive) => directive.trim())
       .filter((directive) => directive.startsWith('frame-src '));
-    // Exact path, one source, nothing else: a same-origin page would be
-    // framed by an origin source, and self-navigation to it is the open route.
+    // Only these exact paths, never the entire usercontent origin.
     expect(frameSrc).toEqual([
-      'frame-src https://relic-usercontent.example/sandbox.html',
+      'frame-src https://relic-usercontent.example/sandbox.html https://relic-usercontent.example/sandbox.html/document',
     ]);
   });
 

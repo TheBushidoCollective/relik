@@ -2145,6 +2145,9 @@ export function reportDocumentState(
     root.removeEventListener('relic-repaint', onRepaint);
   }
   if (accepted) {
+    // A durable marker beside the event, for anything that mounts after the
+    // event has already fired and would otherwise wait for it forever.
+    root.dataset['renderState'] = 'ready';
     root.dispatchEvent(
       new CustomEvent('relic:render-state', {
         detail: 'ready',
@@ -11923,6 +11926,7 @@ export function renderReady(
           view: viewToShow,
           relicId,
           deps,
+          usercontentOrigin,
           stage,
           onAvailable: (open) => {
             if (disposed || activeView !== viewToShow) return;
@@ -12834,6 +12838,36 @@ const dashboardCovers = new Map<string, string>();
 /** Ids already asked about, so a repaint never asks again. */
 const dashboardCoversAsked = new Set<string>();
 
+/** How the dashboard lays out its reliks: rows, or a gallery of covers. */
+type DashboardLayout = 'list' | 'gallery';
+
+/** Where the dashboard layout this reader last pressed for is kept. */
+const DASHBOARD_LAYOUT_KEY = 'relic:dashboard-layout';
+
+/**
+ * The layout this reader last chose, or the list until they choose.
+ *
+ * A preference like the comparison layout, not a credential: it says how the
+ * reader likes to look at their reliks and nothing about which ones they hold.
+ */
+function readDashboardLayout(): DashboardLayout {
+  try {
+    return preferenceStore()?.getItem(DASHBOARD_LAYOUT_KEY) === 'gallery'
+      ? 'gallery'
+      : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function writeDashboardLayout(layout: DashboardLayout): void {
+  try {
+    preferenceStore()?.setItem(DASHBOARD_LAYOUT_KEY, layout);
+  } catch {
+    // Storage denied or full. The press still holds while the page lives.
+  }
+}
+
 /** When this relik expires, as plain text under its title. */
 function expiryNote(row: DashboardRelicRow): HTMLElement {
   const note = document.createElement('p');
@@ -12955,8 +12989,47 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
   const searchStatus = document.createElement('p');
   searchStatus.className = 'dashboard-search-status';
   searchStatus.setAttribute('role', 'status');
-  searchField.append(searchInput, searchStatus);
-  container.appendChild(searchField);
+  searchField.append(searchInput);
+
+  // List or gallery, for both lists at once. The choice sits on the column
+  // rather than on a list, so every repaint (a keystroke in the search, a
+  // cover arriving, a forgotten key) keeps it without being told.
+  const layoutSwitch = document.createElement('div');
+  layoutSwitch.className = 'dashboard-layout';
+  layoutSwitch.setAttribute('role', 'group');
+  layoutSwitch.setAttribute('aria-label', 'Show reliks as');
+  const layoutButtons: HTMLButtonElement[] = [];
+  const setLayout = (next: DashboardLayout): void => {
+    container.dataset['layout'] = next;
+    for (const candidate of layoutButtons) {
+      candidate.setAttribute(
+        'aria-pressed',
+        String(candidate.dataset['layout'] === next)
+      );
+    }
+  };
+  for (const [value, text, path] of [
+    ['list', 'List', ICONS.rendered],
+    ['gallery', 'Gallery', ICONS.grid],
+  ] as const) {
+    const control = button(text, path, () => {
+      setLayout(value);
+      // Written only for a press, so opening the dashboard never overwrites
+      // what the reader last chose.
+      writeDashboardLayout(value);
+    });
+    control.dataset['layout'] = value;
+    layoutButtons.push(control);
+    layoutSwitch.appendChild(control);
+  }
+  setLayout(readDashboardLayout());
+
+  // The status gets a line of its own under both, so on a narrow column the
+  // switch wraps directly under the field rather than under the status.
+  const toolbar = document.createElement('div');
+  toolbar.className = 'dashboard-toolbar';
+  toolbar.append(searchField, layoutSwitch, searchStatus);
+  container.appendChild(toolbar);
 
   const visibleRows = (
     rows: readonly DashboardRelicRow[]

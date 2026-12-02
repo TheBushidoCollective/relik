@@ -73,6 +73,67 @@ export type SelectDocumentParts = (
       readonly reason: 'protected' | 'corrupt' | 'too-large';
     }
 >;
+
+export type ReadDocumentPartsResult =
+  | {
+      readonly ok: true;
+      readonly entries: [string, Uint8Array][];
+      readonly buffers: Transferable[];
+      readonly book?: EpubBook;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'protected' | 'corrupt' | 'too-large';
+    };
+
+/** Read the same checked archive parts for both the reading and print frames. */
+export async function readDocumentParts(
+  content: RelicContent,
+  format: 'docx' | 'epub',
+  selectParts: SelectDocumentParts,
+  signal?: AbortSignal
+): Promise<ReadDocumentPartsResult> {
+  const checkAbort = (): void => {
+    if (signal?.aborted)
+      throw new DOMException('Document loading cancelled', 'AbortError');
+  };
+  checkAbort();
+  const result = await indexZip(content, LIMITS, undefined, signal);
+  checkAbort();
+  if (!result.ok) throw new Error(result.reason);
+  const index = result.index;
+  const selection = await selectParts(index, signal);
+  checkAbort();
+  if (selection.ok === false) return selection;
+  const selected = new Set(selection.parts);
+  if (
+    selected.size !== selection.parts.length ||
+    [...selection.xmlParts].some((name) => !selected.has(name))
+  )
+    throw new Error('Invalid document part selection');
+  const entries: [string, Uint8Array][] = [];
+  const buffers: Transferable[] = [];
+  for (const name of selection.parts) {
+    const info = index.entries.get(name);
+    if (info?.kind !== 'file') throw new Error('Missing document part');
+    const read = await index.read(name);
+    checkAbort();
+    if (!read.ok) throw new Error(read.reason);
+    if (selection.xmlParts.has(name) && scanForbiddenDtd(read.bytes, format))
+      throw new Error('Forbidden DTD');
+    const bytes = read.bytes;
+    if (!(bytes.buffer instanceof ArrayBuffer))
+      throw new Error('Invalid entry buffer');
+    entries.push([name, bytes]);
+    buffers.push(bytes.buffer);
+  }
+  return {
+    ok: true,
+    entries,
+    buffers,
+    ...(selection.book === undefined ? {} : { book: selection.book }),
+  };
+}
 export type DocumentWatchdog = ((state: DocumentStateMessage) => void) & {
   cancel(): void;
 };
@@ -206,19 +267,12 @@ export async function mountDocumentRoute(
       dispose();
       return;
     }
-    const result = await indexZip(
+    const selection = await readDocumentParts(
       content,
-      LIMITS,
-      undefined,
+      format,
+      selectParts,
       controller.signal
     );
-    if (disposed || !root.isConnected) {
-      dispose();
-      return;
-    }
-    if (!result.ok) throw new Error(result.reason);
-    const index = result.index;
-    const selection = await selectParts(index, controller.signal);
     if (disposed || !root.isConnected) {
       dispose();
       return;
@@ -235,31 +289,8 @@ export async function mountDocumentRoute(
       return;
     }
     book = selection.book;
-    const selected = new Set(selection.parts);
-    if (
-      selected.size !== selection.parts.length ||
-      [...selection.xmlParts].some((name) => !selected.has(name))
-    )
-      throw new Error('Invalid document part selection');
-    const entries: [string, Uint8Array][] = [];
-    const buffers: Transferable[] = [];
-    for (const name of selection.parts) {
-      const info = index.entries.get(name);
-      if (info?.kind !== 'file') throw new Error('Missing document part');
-      const read = await index.read(name);
-      if (disposed || !root.isConnected) {
-        dispose();
-        return;
-      }
-      if (!read.ok) throw new Error(read.reason);
-      if (selection.xmlParts.has(name) && scanForbiddenDtd(read.bytes, format))
-        throw new Error('Forbidden DTD');
-      const bytes = read.bytes;
-      if (!(bytes.buffer instanceof ArrayBuffer))
-        throw new Error('Invalid entry buffer');
-      entries.push([name, bytes]);
-      buffers.push(bytes.buffer);
-    }
+    const entries = selection.entries;
+    const buffers = selection.buffers;
     const module = await frameModuleText(format);
     if (disposed || !root.isConnected) {
       dispose();

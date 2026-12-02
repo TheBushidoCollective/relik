@@ -1612,6 +1612,254 @@ describe('Dashboard rendering (DOM)', () => {
     expect(visible).toBe('Reliks');
     expect(ariaLabel).toContain(visible ?? '');
   });
+
+  describe('list or gallery', () => {
+    const LAYOUT_KEY = 'relic:dashboard-layout';
+    const COVER_SHA = 'c'.repeat(64);
+    // Bun has no Web Storage and the viewer reads `globalThis.localStorage`,
+    // so each test installs its own and the original absence is restored.
+    const storageHost = globalThis as { localStorage?: Storage };
+    const originalStorage = storageHost.localStorage;
+
+    afterEach(() => {
+      if (originalStorage === undefined) delete storageHost.localStorage;
+      else storageHost.localStorage = originalStorage;
+    });
+
+    /** In-memory preference storage that records every write. */
+    function installStorage(initial: Record<string, string> = {}): {
+      store: Storage;
+      writes: Array<readonly [string, string]>;
+    } {
+      const entries = new Map(Object.entries(initial));
+      const writes: Array<readonly [string, string]> = [];
+      const store: Storage = {
+        get length() {
+          return entries.size;
+        },
+        key: (index: number) => [...entries.keys()][index] ?? null,
+        getItem: (name: string) => entries.get(name) ?? null,
+        setItem: (name: string, value: string) => {
+          writes.push([name, value]);
+          entries.set(name, value);
+        },
+        removeItem: (name: string) => {
+          entries.delete(name);
+        },
+        clear: () => {
+          entries.clear();
+        },
+      };
+      storageHost.localStorage = store;
+      return { store, writes };
+    }
+
+    /** Signed out, with the named covers; everything else is a 404. */
+    function dashboardDeps(
+      vault: KeyVault,
+      covers: Record<string, string> = {}
+    ): ViewerDeps {
+      return {
+        serviceOrigin: 'https://relic.example',
+        fetch: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/api/auth/session')) {
+            return new Response(JSON.stringify({ email: null }), {
+              status: 200,
+            });
+          }
+          if (url.includes('/api/covers?')) {
+            return new Response(JSON.stringify({ covers }), { status: 200 });
+          }
+          return new Response(null, { status: 404 });
+        }) as unknown as typeof globalThis.fetch,
+        keyVault: vault,
+        takeFragment: () => '',
+        stripFragment: () => {},
+        locationHref: 'https://relic.example/dashboard',
+      };
+    }
+
+    /** The element a selector names, or a failure that says which. */
+    function find(selector: string, within = rootBody): ElementStub {
+      const found = within.querySelector(selector);
+      if (found === null) throw new Error(`nothing matches ${selector}`);
+      return found;
+    }
+
+    function pressed(): { list: string | null; gallery: string | null } {
+      return {
+        list: find('.action[data-layout=list]').getAttribute('aria-pressed'),
+        gallery: find('.action[data-layout=gallery]').getAttribute(
+          'aria-pressed'
+        ),
+      };
+    }
+
+    function localTitles(): string[] {
+      return find('.local-relics-section')
+        .querySelectorAll('.relic-link')
+        .map((link) => link.textContent);
+    }
+
+    test('switching keeps the same rows, their covers, the search and Forget', async () => {
+      const { store } = installStorage();
+      const vault = makeMockVault([
+        {
+          relicId: 'galleryharbor1',
+          fragment: encodeFragment(generateKey()),
+          title: 'Harbor survey, north pier',
+          expiresAt: null,
+          renderer: 'markdown',
+        },
+        {
+          relicId: 'galleryledger2',
+          fragment: encodeFragment(generateKey()),
+          title: 'Quarterly ledger',
+          expiresAt: null,
+          renderer: 'code',
+        },
+        {
+          relicId: 'galleryharbor3',
+          fragment: encodeFragment(generateKey()),
+          title: 'Harbor permit renewal',
+          expiresAt: null,
+          renderer: 'pdf',
+        },
+      ]);
+      await renderDashboard(
+        dashboardDeps(vault, {
+          galleryharbor1: `/galleryharbor1/cover/${COVER_SHA}.png`,
+        })
+      );
+
+      // A first visit is the list, and the switch says so.
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'list'
+      );
+      expect(pressed()).toEqual({ list: 'true', gallery: 'false' });
+      const group = find('.dashboard-layout');
+      expect(group.getAttribute('role')).toBe('group');
+      expect(group.getAttribute('aria-label')).toBe('Show reliks as');
+      // The relik's own link preview arrives from the service.
+      await waitUntil(
+        () => rootBody.querySelector('.relic-thumbnail-cover') !== null
+      );
+
+      // Search in the list, and let the contents index settle so nothing
+      // repaints behind the switch.
+      const input = find('.dashboard-search-input');
+      const status = find('.dashboard-search-status');
+      input.value = 'harbor';
+      input.dispatchEvent({ type: 'input', preventDefault: () => {} });
+      await waitUntil(() =>
+        status.textContent.includes('searched by title only')
+      );
+      expect(localTitles()).toEqual([
+        'Harbor survey, north pier',
+        'Harbor permit renewal',
+      ]);
+
+      // The gallery lays out the same row elements: no rebuild, no refetch.
+      const before = rootBody.querySelectorAll('.dashboard-relic-item');
+      find('.action[data-layout=gallery]').click();
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'gallery'
+      );
+      expect(pressed()).toEqual({ list: 'false', gallery: 'true' });
+      expect(store.getItem(LAYOUT_KEY)).toBe('gallery');
+      const after = rootBody.querySelectorAll('.dashboard-relic-item');
+      expect(after.length).toBe(before.length);
+      expect(after.every((item, index) => item === before[index])).toBe(true);
+      expect(input.value).toBe('harbor');
+      expect(Reflect.get(find('.relic-thumbnail-cover'), 'src')).toBe(
+        `https://relic.example/galleryharbor1/cover/${COVER_SHA}.png`
+      );
+
+      // Forget still asks twice from a gallery plate, and the repaint keeps
+      // both the gallery and the search.
+      const permit = after.find(
+        (item) =>
+          item.querySelector('.relic-link')?.textContent ===
+          'Harbor permit renewal'
+      );
+      if (permit === undefined) throw new Error('no Harbor permit renewal row');
+      find('.action-forget', permit).click();
+      find('.forget-continue', permit).click();
+      expect(vault.recall('galleryharbor3')).toBeDefined();
+      find('.forget-confirm', permit).click();
+      expect(vault.recall('galleryharbor3')).toBeUndefined();
+      expect(vault.recall('galleryledger2')).toBeDefined();
+      expect(localTitles()).toEqual(['Harbor survey, north pier']);
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'gallery'
+      );
+
+      // And back.
+      find('.action[data-layout=list]').click();
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'list'
+      );
+      expect(pressed()).toEqual({ list: 'true', gallery: 'false' });
+      expect(store.getItem(LAYOUT_KEY)).toBe('list');
+      expect(localTitles()).toEqual(['Harbor survey, north pier']);
+    });
+
+    test('the dashboard opens in the layout last pressed, and only a press writes it', async () => {
+      const { store, writes } = installStorage({ [LAYOUT_KEY]: 'gallery' });
+      const deps = dashboardDeps(makeMockVault([]));
+
+      await renderDashboard(deps);
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'gallery'
+      );
+      expect(pressed()).toEqual({ list: 'false', gallery: 'true' });
+      // Opening the dashboard must not overwrite the reader's choice.
+      expect(writes.filter(([name]) => name === LAYOUT_KEY)).toEqual([]);
+
+      find('.action[data-layout=list]').click();
+      expect(store.getItem(LAYOUT_KEY)).toBe('list');
+
+      // The next visit reads it back.
+      await renderDashboard(deps);
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'list'
+      );
+      expect(pressed()).toEqual({ list: 'true', gallery: 'false' });
+    });
+
+    test('an unknown or unreadable preference opens the list, and pressing still works', async () => {
+      installStorage({ [LAYOUT_KEY]: 'grid' });
+      await renderDashboard(dashboardDeps(makeMockVault([])));
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'list'
+      );
+
+      // Safari private mode throws on touch rather than being absent.
+      const denied = (): never => {
+        throw new Error('denied');
+      };
+      storageHost.localStorage = {
+        get length() {
+          return denied();
+        },
+        key: denied,
+        getItem: denied,
+        setItem: denied,
+        removeItem: denied,
+        clear: denied,
+      };
+      await renderDashboard(dashboardDeps(makeMockVault([])));
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'list'
+      );
+      expect(() => find('.action[data-layout=gallery]').click()).not.toThrow();
+      expect(find('.dashboard-container').getAttribute('data-layout')).toBe(
+        'gallery'
+      );
+      expect(pressed()).toEqual({ list: 'false', gallery: 'true' });
+    });
+  });
 });
 
 describe('a jsx relik opened by key', () => {

@@ -130,6 +130,18 @@ jobs:
       - name: Test
         run: bun run test
 
+      # Unwrapped: this workflow does not install stoop; Chrome is the browser under test.
+      - name: Signing and document browser paths
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY \
+            RELIC_CHROME_PATH="$(command -v google-chrome)" RELIC_REQUIRE_CHROME=1 \
+            bun test packages/relic-viewer/test/signing-panel-browser.test.ts \
+              packages/relic-viewer/test/signing-boxes-browser.test.ts \
+              packages/relic-viewer/test/signing-docx-layer-browser.test.ts \
+              packages/relic-viewer/test/signing-docx-bridge-browser.test.ts \
+              packages/relic-viewer/test/docx-pagination-browser.test.ts \
+              packages/relic-viewer/test/print-pdf-browser.test.ts
+
       - name: Deploy smoke read-only path
         run: bun scripts/deploy-smoke-path.ts
 
