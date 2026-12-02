@@ -155,6 +155,7 @@ export async function verifyViewerSigningRequest(input: {
     ciphertext: request.request.layout_ciphertext,
     signerCount: statement.signers.length,
   });
+  if (layout.v !== 1) throw new Error('signing_layout_unsupported');
   if (!input.pdf && layout.boxes.length !== 0)
     throw new Error('signing_layout_invalid');
   return layout;

@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodeKey, encryptRelic } from '@relic/format';
 import {
+  attestationChallenge,
+  decodeBase64url,
+  encodeBase64url,
   identityFingerprint,
   parseStatement,
   signStatement,
@@ -12,8 +15,19 @@ import {
 import {
   contentMac,
   deriveSigningKey,
+  layoutCiphertextSha256,
   parseSigningCertificate,
+  sealSigningLayout,
+  signingRequestSha256,
+  verifySigningCertificate,
+  type SigningLayout,
 } from '@relic/format/signing';
+import {
+  buildCertificate,
+  RELIC_ID,
+  VERSION,
+} from '../../relic-format/test/support/signing-builder.ts';
+import { virtualPasskey } from '../../relic-format/test/support/virtual-passkey.ts';
 import {
   makeDevice,
   makePerson,
@@ -406,4 +420,207 @@ test('reads decrypted marks and writes a private certificate copy exclusively', 
       deps
     )
   ).rejects.toThrow();
+});
+
+async function signedLayoutCertificate(
+  layout: SigningLayout,
+  paged: 'pdf' | 'docx',
+  member: string | null,
+  requestByte: number
+) {
+  const built = await buildCertificate({ access: 'public', signers: 1 });
+  const cert = structuredClone(built.cert);
+  const request = cert['request'] as Record<string, unknown>;
+  const signature = (cert['signatures'] as Record<string, unknown>[])[0]!;
+  const ciphertext = await sealSigningLayout({
+    signingKey: built.signingKey,
+    relicId: RELIC_ID,
+    version: VERSION,
+    signerCount: 1,
+    layout,
+    paged,
+    member,
+  });
+  const statement = {
+    ...parseStatement('signing_request', request['statement']),
+    request_id: encodeBase64url(new Uint8Array(16).fill(requestByte)),
+    layout_sha256: layoutCiphertextSha256(ciphertext),
+  };
+  const requestBytes = statementBytes('signing_request', statement);
+  const ownerPasskey = await virtualPasskey();
+  const ownerNonce = crypto.getRandomValues(new Uint8Array(32));
+  request['statement'] = { ...statement };
+  request['layout_ciphertext'] = ciphertext;
+  request['signature'] = await signStatement(
+    signer(built.owner.sig.privateKey),
+    requestBytes
+  );
+  request['attestation'] = {
+    nonce: encodeBase64url(ownerNonce),
+    credential: await ownerPasskey.assert({
+      challenge: encodeBase64url(
+        await attestationChallenge(ownerNonce, [requestBytes])
+      ),
+      origin: built.origin,
+      rpId: built.rpId,
+    }),
+    credential_id: ownerPasskey.credentialId,
+    public_key_jwk: ownerPasskey.publicKeyJwk,
+    alg: -7,
+    passkey_registered_at: null,
+  };
+
+  const signatureStatement = {
+    ...parseStatement('signature', signature['statement']),
+    request_id: statement.request_id,
+    request_sha256: signingRequestSha256(statement),
+  };
+  const signerNonce = crypto.getRandomValues(new Uint8Array(32));
+  const signerPasskey = built.passkeys[0]!;
+  signature['statement'] = { ...signatureStatement };
+  signature['webauthn'] = {
+    ...(signature['webauthn'] as Record<string, unknown>),
+    nonce: encodeBase64url(signerNonce),
+    credential: await signerPasskey.assert({
+      challenge: encodeBase64url(
+        await attestationChallenge(signerNonce, [
+          statementBytes('signature', signatureStatement),
+        ])
+      ),
+      origin: built.origin,
+      rpId: built.rpId,
+    }),
+  };
+
+  return {
+    certificate: parseSigningCertificate(cert),
+    content: built.content,
+    layout,
+    origin: built.origin,
+    ownerIdentityId: built.owner.identityId,
+    signingKey: built.signingKey,
+  };
+}
+
+test('reads mixed v1 and v2 requests and saves a verifiable v2 certificate', async () => {
+  const box = {
+    signer: 0,
+    page: 1,
+    rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.05 },
+  };
+  const fixtures = await Promise.all([
+    signedLayoutCertificate({ v: 1, boxes: [box] }, 'pdf', null, 1),
+    signedLayoutCertificate(
+      {
+        v: 2,
+        member: null,
+        boxes: [
+          {
+            ...box,
+            anchor: { block: 3, offset: 0.05, sha256: 'a'.repeat(64) },
+          },
+        ],
+      },
+      'docx',
+      null,
+      2
+    ),
+    signedLayoutCertificate(
+      { v: 2, member: 'contracts/lease.pdf', boxes: [box] },
+      'pdf',
+      'contracts/lease.pdf',
+      3
+    ),
+  ]);
+  await savePublishState(RELIC_ID, {
+    key: encodeKey(Uint8Array.from({ length: 16 }, (_, i) => i + 1)),
+    publish_token: 'certificate-token',
+    version: VERSION,
+  });
+  const requests = fixtures.map(({ certificate }) => ({
+    request_id: certificate.request.statement['request_id'],
+    version: certificate.version,
+    status: 'complete',
+    request: certificate.request,
+    owner: certificate.owner,
+    signers: certificate.signatures.map((entry) => ({
+      index: entry.signer_index,
+      email: entry.statement['signer_email'],
+      identity: entry.signer_identity,
+      status: 'signed',
+      served_at: null,
+      opened_at: null,
+      signature: {
+        statement: entry.statement,
+        identity_signature: entry.identity_signature,
+        mark_ciphertext: entry.mark_ciphertext,
+        webauthn: entry.webauthn,
+        recorded_at: entry.recorded_at,
+        opened_receipt: null,
+      },
+    })),
+  }));
+  const docx = fixtures[1]!;
+  deps = {
+    ...deps,
+    fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(url).endsWith('/signing/read')) {
+        expect(body).toEqual({ publish_token: 'certificate-token' });
+        return Response.json({
+          relic_id: RELIC_ID,
+          current_version: VERSION,
+          locked_versions: [VERSION],
+          me: null,
+          requests,
+        });
+      }
+      if (String(url).endsWith('/signing/certificate')) {
+        expect(body).toEqual({
+          publish_token: 'certificate-token',
+          request_id: docx.certificate.request.statement['request_id'],
+        });
+        return Response.json(docx.certificate);
+      }
+      throw new Error(`unexpected route ${String(url)}`);
+    }) as typeof fetch,
+  };
+
+  const state = await readSigning({ relicId: RELIC_ID }, deps);
+  expect(state.requests.map((request) => request.layout)).toEqual(
+    fixtures.map((fixture) => fixture.layout)
+  );
+  expect(state.requests.map((request) => request.signers[0]?.name)).toEqual([
+    'Signer 0',
+    'Signer 0',
+    'Signer 0',
+  ]);
+
+  const destination = join(dir, 'v2-certificate.json');
+  const result = await readSigning(
+    {
+      relicId: RELIC_ID,
+      requestId: docx.certificate.request.statement['request_id'] as string,
+      saveCertificateTo: destination,
+    },
+    deps
+  );
+  const saved = JSON.parse(await readFile(destination, 'utf8'));
+  expect(saved.signing_key).toBe(encodeBase64url(docx.signingKey));
+  expect((await stat(destination)).mode & 0o777).toBe(0o600);
+  expect(JSON.stringify(result)).not.toContain(saved.signing_key);
+  const report = await verifySigningCertificate(saved, {
+    signingKey: decodeBase64url(saved.signing_key),
+    content: docx.content,
+    expectedOrigin: docx.origin,
+    trustedOwnerIdentityId: docx.ownerIdentityId,
+  });
+  expect(report.internal_consistency).toBe(true);
+  expect(report.valid).toBe(true);
+  expect(report.content).toBe('match');
+  expect(report.checks.filter((check) => !check.ok)).toEqual([]);
+  expect(report.checks.find((check) => check.id === 'appearance')?.ok).toBe(
+    true
+  );
+  expect(report.signers[0]?.name).toBe('Signer 0');
 });

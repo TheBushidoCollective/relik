@@ -44,6 +44,8 @@ export function signingRefusalMessage(
     return `This request places a signature box beyond the last page. Don't sign it. Ask ${ownerEmail} (claimed) to send the request again.`;
   if (failure === 'signing_owner_mismatch')
     return "This signing request isn't signed by this relik's owner.";
+  if (failure === 'signing_layout_unsupported')
+    return 'This request was made with a newer version of Relik. Reload the page to view it.';
   return "This signing request could not be verified. Don't sign it.";
 }
 
