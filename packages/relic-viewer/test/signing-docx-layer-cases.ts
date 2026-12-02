@@ -1,4 +1,5 @@
 import { collectBlocks } from '../src/document-blocks.ts';
+import { mountDocxSigningHost } from '../src/signing/docx-host.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
 import type { SigningFrameMessage } from '../src/signing/frame-protocol.ts';
 
@@ -15,7 +16,7 @@ export async function docxSigningCases(): Promise<void> {
     const section = document.createElement('section');
     section.className = 'docx';
     section.style.cssText =
-      'position:relative;box-sizing:border-box;width:600px;height:800px;border:2px solid black;margin:0 0 20px;padding:0;';
+      'position:fixed!important;display:flex!important;all:initial!important;box-sizing:border-box!important;width:600px!important;height:800px!important;border:2px solid black!important;margin:0 0 20px!important;padding:0!important;';
     const article = document.createElement('article');
     article.style.cssText = 'position:absolute;inset:0;';
     if (text !== undefined) {
@@ -32,10 +33,47 @@ export async function docxSigningCases(): Promise<void> {
   wrapper.append(...pages);
   root.appendChild(wrapper);
   document.body.appendChild(root);
+  wrapper.style.cssText = 'opacity:.7;filter:contrast(.8);';
+  root.style.cssText = 'transform:translateX(3px);';
+  const hostile = document.createElement('style');
+  hostile.textContent = `
+    html, body, .docx-wrapper, section.docx {
+      opacity:0 !important; visibility:hidden !important;
+      transform:translateX(30px) !important; clip-path:inset(45%) !important;
+      filter:blur(5px) !important; content-visibility:hidden !important;
+    }
+    section.docx { display:flex !important; position:fixed !important; }
+    .relic-docx-signing-layer, [data-relic-page-chrome], div[data-relic-page-chrome] {
+      display:none !important; opacity:0 !important; position:fixed !important;
+      z-index:-5 !important; visibility:hidden !important; transform:scale(.1) !important;
+    }
+    div, button, svg, span {
+      font-family:serif !important; direction:rtl !important;
+      text-transform:uppercase !important;
+    }
+    button, svg, span { display:none !important; opacity:0 !important; }
+  `;
+  document.head.appendChild(hostile);
+  const previousStyles = new Map<HTMLElement, string | null>();
+  for (const item of pages) {
+    for (
+      let element: HTMLElement | null = item;
+      element;
+      element = element.parentElement
+    )
+      previousStyles.set(element, element.getAttribute('style'));
+  }
   const snapshot = collectBlocks(root, 'docx');
   assert(
     snapshot !== null && snapshot.blocks.length === 2,
     'fixture blocks missing'
+  );
+  assert(
+    document.body.getAttribute('style') === previousStyles.get(document.body),
+    `fixture changed body styles before layer: ${JSON.stringify({
+      before: previousStyles.get(document.body),
+      current: document.body.getAttribute('style'),
+    })}`
   );
   const posts: SigningFrameMessage[] = [];
   const layer = createDocxSigningLayer({
@@ -43,8 +81,38 @@ export async function docxSigningCases(): Promise<void> {
     snapshot,
     post: (message) => posts.push(message),
   });
-  const setLayer = (editable: boolean, boxes: unknown[]) =>
-    layer.handle({ type: 'relic:signing-layer', editable, signer: 0, boxes });
+  let generation = 7;
+  let signer = 0;
+  const setLayer = (
+    editable: boolean,
+    boxes: unknown[],
+    nextGeneration = generation,
+    nextSigner = signer
+  ) => {
+    const handled = layer.handle({
+      type: 'relic:signing-layer',
+      generation: nextGeneration,
+      editable,
+      signer: nextSigner,
+      boxes,
+    });
+    if (handled) {
+      generation = nextGeneration;
+      signer = nextSigner;
+    }
+    return handled;
+  };
+  const shadowFor = (item: HTMLElement): ShadowRoot => {
+    const shadow = item.lastElementChild?.shadowRoot;
+    assert(shadow, 'page overlay shadow missing');
+    return shadow;
+  };
+  const boxOn = (item: HTMLElement) =>
+    shadowFor(item).querySelector<HTMLButtonElement>(
+      '[data-relic-signing-box="0"]'
+    );
+  const hostileAfter = hostile.cloneNode(true);
+  document.head.appendChild(hostileAfter);
   assert(setLayer(true, []), 'initial layer rejected');
   assert(
     posts.some(
@@ -78,7 +146,7 @@ export async function docxSigningCases(): Promise<void> {
     'empty page accepted an unanchored box'
   );
   assert(
-    pages[2]!.textContent?.includes('could not be anchored'),
+    shadowFor(pages[2]!).textContent?.includes('could not be anchored'),
     'empty-page refusal was not visible'
   );
 
@@ -118,7 +186,10 @@ export async function docxSigningCases(): Promise<void> {
   const drawn = drawings[0];
   assert(drawn?.type === 'relic:signing-box-drawn', 'draw message missing');
   assert(
-    drawn.page === 2 && drawn.anchor.block === 1,
+    drawn.page === 2 &&
+      drawn.anchor.block === 1 &&
+      drawn.generation === 7 &&
+      drawn.signer === 0,
     'box anchored to the wrong page/block'
   );
   assert(
@@ -133,6 +204,17 @@ export async function docxSigningCases(): Promise<void> {
       drawn.rect.y < 0.56,
     'drag geometry is not in page units'
   );
+
+  // A gesture begun under one signer cannot complete under a new generation.
+  overlay.dispatchEvent(pointer('pointerdown', 0.2, 0.55));
+  assert(setLayer(true, [], 8, 1), 'new signer generation rejected');
+  overlay.dispatchEvent(pointer('pointerup', 0.5, 0.65));
+  assert(
+    posts.filter((message) => message.type === 'relic:signing-box-drawn')
+      .length === 1,
+    'stale pointer gesture created a box for a different signer'
+  );
+  assert(setLayer(true, [], 9, 0), 'restored signer generation rejected');
   assert(
     layer.handle({ type: 'relic:signing-arm', armed: false }),
     'disarming failed'
@@ -153,9 +235,7 @@ export async function docxSigningCases(): Promise<void> {
     state: 'mine',
   };
   assert(setLayer(true, [entry]), 'editable box rejected');
-  let button = root.querySelector<HTMLButtonElement>(
-    '[data-relic-signing-box="0"]'
-  );
+  let button = boxOn(pages[1]!);
   assert(button, 'editable box missing');
   button.dispatchEvent(
     new KeyboardEvent('keydown', {
@@ -170,15 +250,14 @@ export async function docxSigningCases(): Promise<void> {
   assert(
     changed?.type === 'relic:signing-box-changed' &&
       'rect' in changed &&
+      changed.generation === 9 &&
       changed.rect.x > drawn.rect.x &&
       changed.anchor.sha256 === drawn.anchor.sha256,
     'keyboard move did not re-anchor'
   );
-  button = root.querySelector<HTMLButtonElement>(
-    '[data-relic-signing-box="0"]'
-  );
+  button = boxOn(pages[1]!);
   assert(
-    button && document.activeElement === button,
+    button && shadowFor(pages[1]!).activeElement === button,
     'keyboard move lost focus'
   );
   button.dispatchEvent(
@@ -193,15 +272,14 @@ export async function docxSigningCases(): Promise<void> {
     .at(-1);
   assert(
     removed?.type === 'relic:signing-box-changed' &&
+      removed.generation === 9 &&
       'removed' in removed &&
       removed.removed,
     'delete was not reported'
   );
 
   assert(setLayer(false, [entry]), 'signable box rejected');
-  button = root.querySelector<HTMLButtonElement>(
-    '[data-relic-signing-box="0"]'
-  );
+  button = boxOn(pages[1]!);
   assert(button, 'signable box missing');
   button.click();
   assert(
@@ -220,9 +298,7 @@ export async function docxSigningCases(): Promise<void> {
     caption: 'alice@example.com · 2026-12-02 10:00 UTC',
   };
   assert(setLayer(false, [signed]), 'verified mark rejected');
-  button = root.querySelector<HTMLButtonElement>(
-    '[data-relic-signing-box="0"]'
-  );
+  button = boxOn(pages[1]!);
   assert(button, 'verified signature button missing');
   assert(
     button?.querySelector('svg text')?.textContent === mark.name,
@@ -232,6 +308,90 @@ export async function docxSigningCases(): Promise<void> {
   assert(
     button.textContent?.includes(signed.caption),
     'verified caption missing'
+  );
+
+  for (const item of pages) {
+    const host = item.lastElementChild as HTMLElement;
+    const hostStyle = getComputedStyle(host);
+    const pageStyle = getComputedStyle(item);
+    assert(
+      hostStyle.display === 'block' &&
+        hostStyle.position === 'absolute' &&
+        hostStyle.opacity === '1' &&
+        hostStyle.visibility === 'visible' &&
+        hostStyle.zIndex === '2147483647',
+      `host lost isolation under ${matchMedia('print').matches ? 'print' : 'screen'} CSS`
+    );
+    assert(
+      pageStyle.display === 'block' &&
+        pageStyle.position === 'relative' &&
+        pageStyle.opacity === '1' &&
+        pageStyle.transform === 'none' &&
+        pageStyle.clipPath === 'none' &&
+        pageStyle.filter === 'none',
+      'page effects moved or hid the overlay'
+    );
+  }
+  for (
+    let ancestor = pages[1]!.parentElement;
+    ancestor;
+    ancestor = ancestor.parentElement
+  ) {
+    const style = getComputedStyle(ancestor);
+    assert(
+      style.opacity === '1' &&
+        style.visibility === 'visible' &&
+        style.transform === 'none' &&
+        style.clipPath === 'none' &&
+        style.filter === 'none' &&
+        style.contentVisibility === 'visible',
+      `ancestor effects hid the overlay: ${ancestor.tagName}`
+    );
+  }
+  const pageRect = pages[1]!.getBoundingClientRect();
+  const buttonRect = button.getBoundingClientRect();
+  const expected = {
+    left: pageRect.left + drawn.rect.x * pageRect.width,
+    top: pageRect.top + drawn.rect.y * pageRect.height,
+    width: drawn.rect.w * pageRect.width,
+    height: drawn.rect.h * pageRect.height,
+  };
+  assert(
+    Math.abs(buttonRect.left - expected.left) <= 1 &&
+      Math.abs(buttonRect.top - expected.top) <= 1 &&
+      Math.abs(buttonRect.width - expected.width) <= 1 &&
+      Math.abs(buttonRect.height - expected.height) <= 1,
+    `signature box moved: ${JSON.stringify({ buttonRect: buttonRect.toJSON(), expected })}`
+  );
+  const markElement = button.querySelector('svg');
+  const captionElement = button.querySelector('span');
+  assert(markElement && captionElement, 'verified mark or caption missing');
+  const markRect = markElement.getBoundingClientRect();
+  assert(
+    markRect.width > 0 &&
+      markRect.height > 0 &&
+      markRect.left >= buttonRect.left - 1 &&
+      markRect.right <= buttonRect.right + 1 &&
+      markRect.top >= buttonRect.top - 1 &&
+      markRect.bottom <= buttonRect.bottom + 1,
+    'signature mark is empty or outside its box'
+  );
+  const captionStyle = getComputedStyle(captionElement);
+  assert(
+    captionElement.textContent === signed.caption &&
+      captionStyle.direction === 'ltr' &&
+      captionStyle.textTransform === 'none',
+    'signature caption was restyled'
+  );
+  assert(
+    root.querySelectorAll('[data-relic-signing-box]').length === 0 &&
+      pages.reduce(
+        (count, item) =>
+          count +
+          shadowFor(item).querySelectorAll('[data-relic-signing-box]').length,
+        0
+      ) === 1,
+    'signature boxes are not isolated in shadow roots'
   );
   assert(
     JSON.stringify(collectBlocks(root, 'docx')?.blocks) ===
@@ -245,9 +405,7 @@ export async function docxSigningCases(): Promise<void> {
     ]),
     'approximate fallback rejected'
   );
-  button = root.querySelector<HTMLButtonElement>(
-    '[data-relic-signing-box="0"]'
-  );
+  button = boxOn(pages[1]!);
   assert(button, 'approximate signature button missing');
   assert(
     button?.dataset['anchor'] === 'approximate' && !button.querySelector('svg'),
@@ -265,6 +423,24 @@ export async function docxSigningCases(): Promise<void> {
       approximate.results[0]?.page === 2 &&
       !approximate.results[0]?.anchored,
     'approximate placement not reported'
+  );
+
+  assert(
+    setLayer(false, [{ ...signed, anchor: { ...entry.anchor, offset: 1 } }]),
+    'out-of-bounds matching anchor rejected'
+  );
+  button = boxOn(pages[1]!);
+  assert(
+    button?.dataset['anchor'] === 'approximate' && !button.querySelector('svg'),
+    'out-of-bounds matching anchor displayed a verified mark'
+  );
+  const outOfBounds = posts
+    .filter((message) => message.type === 'relic:signing-placed')
+    .at(-1);
+  assert(
+    outOfBounds?.type === 'relic:signing-placed' &&
+      !outOfBounds.results[0]?.anchored,
+    'out-of-bounds matching anchor was reported confirmed'
   );
 
   assert(
@@ -287,7 +463,7 @@ export async function docxSigningCases(): Promise<void> {
     'missing recorded page not reported unresolved'
   );
   assert(
-    !root.querySelector('[data-relic-signing-box="0"]'),
+    pages.every((item) => !boxOn(item)),
     'unresolved box painted on an unrelated page'
   );
   layer.destroy();
@@ -295,5 +471,182 @@ export async function docxSigningCases(): Promise<void> {
     !root.querySelector('.relic-docx-signing-layer'),
     'destroy left overlay in document'
   );
+  for (const [element, previous] of previousStyles)
+    assert(
+      element.getAttribute('style') === previous,
+      `destroy changed ${element.tagName} inline styles`
+    );
+  const resizedPage = pages[0]!;
+  const originalPosition = getComputedStyle(resizedPage).position;
+  const originalPageStyle = resizedPage.getAttribute('style');
+  const resized = createDocxSigningLayer({ root, snapshot, post: () => {} });
+  resizedPage.style.setProperty('--relic-page-zoom', '0.9');
+  resized.destroy();
+  assert(
+    resizedPage.style.getPropertyValue('--relic-page-zoom') === '0.9',
+    'destroy lost a concurrent page update'
+  );
+  assert(
+    getComputedStyle(resizedPage).position === originalPosition,
+    'destroy changed the original inline cascade during a concurrent update'
+  );
+  if (originalPageStyle === null) resizedPage.removeAttribute('style');
+  else resizedPage.setAttribute('style', originalPageStyle);
+
+  const missingBlocks: SigningFrameMessage[] = [];
+  const withoutSnapshot = createDocxSigningLayer({
+    root,
+    snapshot: null,
+    post: (message) => missingBlocks.push(message),
+  });
+  assert(
+    withoutSnapshot.handle({
+      type: 'relic:signing-layer',
+      generation: 0,
+      signer: 0,
+      editable: false,
+      boxes: [signed],
+    }),
+    'missing block snapshot rejected the layer'
+  );
+  const fallback = boxOn(pages[1]!);
+  assert(
+    fallback?.dataset['anchor'] === 'approximate' &&
+      !fallback.querySelector('svg'),
+    'missing block snapshot displayed a verified mark'
+  );
+  assert(
+    missingBlocks.some(
+      (message) =>
+        message.type === 'relic:signing-placed' &&
+        message.results[0]?.anchored === false
+    ),
+    'missing block snapshot did not report an unconfirmed placement'
+  );
+  withoutSnapshot.destroy();
+
+  // A replacement frame can install before the preceding frame is destroyed.
+  const otherRoot = document.createElement('div');
+  const otherWrapper = document.createElement('div');
+  otherWrapper.className = 'docx-wrapper';
+  otherWrapper.appendChild(page('independent'));
+  otherRoot.appendChild(otherWrapper);
+  document.body.appendChild(otherRoot);
+  const otherSnapshot = collectBlocks(otherRoot, 'docx');
+  assert(otherSnapshot, 'replacement snapshot missing');
+  const first = createDocxSigningLayer({ root, snapshot, post: () => {} });
+  const second = createDocxSigningLayer({
+    root: otherRoot,
+    snapshot: otherSnapshot,
+    post: () => {},
+  });
+  first.destroy();
+  for (const ancestor of [document.body, document.documentElement]) {
+    const style = getComputedStyle(ancestor);
+    assert(
+      style.opacity === '1' &&
+        style.visibility === 'visible' &&
+        style.transform === 'none',
+      'destroying the previous frame unlocked the replacement'
+    );
+  }
+  second.destroy();
+  for (const ancestor of [document.body, document.documentElement])
+    assert(
+      ancestor.getAttribute('style') === previousStyles.get(ancestor),
+      'replacement did not restore ancestor styles'
+    );
+  otherRoot.remove();
+  hostile.remove();
+  hostileAfter.parentNode?.removeChild(hostileAfter);
+  await staleHostCase();
   root.remove();
+}
+
+async function staleHostCase(): Promise<void> {
+  const stage = document.createElement('div');
+  const documentRoot = document.createElement('div');
+  documentRoot.className = 'doc-document';
+  documentRoot.dataset['renderState'] = 'ready';
+  const frame = document.createElement('iframe');
+  documentRoot.appendChild(frame);
+  stage.appendChild(documentRoot);
+  document.body.appendChild(stage);
+  const frameWindow = frame.contentWindow;
+  assert(frameWindow, 'host test frame missing');
+  let updates = 0;
+  const sources: Window[] = [];
+  let nextUpdate = Promise.withResolvers<void>();
+  const receive = (event: MessageEvent<unknown>) => {
+    if (
+      typeof event.data === 'object' &&
+      event.data !== null &&
+      'type' in event.data &&
+      event.data.type === 'relic:signing-layer'
+    ) {
+      updates++;
+      nextUpdate.resolve();
+    }
+  };
+  frameWindow.addEventListener('message', receive);
+  const host = mountDocxSigningHost({
+    stage,
+    editable: true,
+    generation: () => 9,
+    signer: () => 0,
+    boxes: () => [],
+    onMessage: (_message, source) => sources.push(source),
+  });
+  await nextUpdate.promise;
+  nextUpdate = Promise.withResolvers<void>();
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: frameWindow,
+      data: { type: 'relic:document-pages', count: 1, current: 1 },
+    })
+  );
+  assert(
+    sources.length === 1 && sources[0] === frameWindow,
+    'validated source was not forwarded'
+  );
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: window,
+      data: { type: 'relic:document-pages', count: 1, current: 1 },
+    })
+  );
+  assert(sources.length === 1, 'an unrelated source reached the host callback');
+  const before = updates;
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: frameWindow,
+      data: {
+        type: 'relic:signing-box-changed',
+        generation: 8,
+        index: 0,
+        removed: true,
+      },
+    })
+  );
+  await nextUpdate.promise;
+  assert(updates > before, 'out-of-range stale reply did not resync the host');
+  const after = updates;
+  nextUpdate = Promise.withResolvers<void>();
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: window,
+      data: {
+        type: 'relic:signing-box-changed',
+        generation: 8,
+        index: 0,
+        removed: true,
+      },
+    })
+  );
+  host.update();
+  await nextUpdate.promise;
+  assert(updates === after + 1, 'another frame triggered a signing resync');
+  host.dispose();
+  frameWindow.removeEventListener('message', receive);
+  stage.remove();
 }

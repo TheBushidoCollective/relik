@@ -1,7 +1,135 @@
 diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 --- a/dist/docx-preview.mjs
 +++ b/dist/docx-preview.mjs
-@@ -1113,9 +1113,20 @@
+@@ -38,12 +38,122 @@
+     }));
+ }
+ 
++function cssIdent(value) {
++    const original = String(value);
++    // Plain identifiers have no underscores, so the suffix namespace cannot
++    // collide with them. Keep the legacy spelling as a readable prefix.
++    if (/^[a-z0-9-]+$/.test(original))
++        return original;
++    let prefix = "";
++    let codepoints = "";
++    for (const char of original) {
++        const hex = char.codePointAt(0).toString(16);
++        codepoints += (codepoints ? "_" : "") + hex;
++        if (/[A-Za-z0-9-]/.test(char) && char.length === 1)
++            prefix += char.toLowerCase();
++        else if (char === " " || char === ".")
++            prefix += "-";
++        else if (char === "&")
++            prefix += "and";
++        else
++            prefix += `_x${hex}_`;
++    }
++    return `${prefix}_x0_${codepoints}`;
++}
+ function escapeClassName(className) {
+-    return className?.replace(/[ .]+/g, '-').replace(/[&]+/g, 'and').toLowerCase();
++    return className == null ? className : cssIdent(className);
+ }
++function cssString(value) {
++    let result = '"';
++    for (const char of String(value)) {
++        const code = char.codePointAt(0);
++        if (char === '"' || char === "\\")
++            result += `\\${char}`;
++        else if (code < 0x20 || code === 0x7f || /[<;{}!@]/.test(char))
++            result += `\\${code.toString(16)} `;
++        else
++            result += char;
++    }
++    return result + '"';
++}
+ function encloseFontFamily(fontFamily) {
+-    return /^[^"'].*\s.*[^"']$/.test(fontFamily) ? `'${fontFamily}'` : fontFamily;
++    return cssString(fontFamily);
+ }
++function isSafeCssUrl(value) {
++    return /^data:[a-z0-9.+_-]+\/[a-z0-9.+_-]+;base64,[a-z0-9+/]*={0,2}$/i.test(value)
++        || /^blob:[a-z0-9%:/.?&=#_~+@-]+$/i.test(value);
++}
++function cssUrl(value) {
++    // Both URL grammars exclude quotes, backslashes, and controls. Preserve
++    // the required data-URL semicolon rather than applying CSS string escapes.
++    return typeof value === "string" && isSafeCssUrl(value) ? `url("${value}")` : null;
++}
++function isSafeCssValue(value) {
++    let quote = null;
++    let depth = 0;
++    for (let i = 0; i < value.length; i++) {
++        const c = value[i];
++        if (quote) {
++            if (c === "\n" || c === "\r" || c === "\f")
++                return false;
++            if (c === "\\") {
++                if (++i >= value.length || /[\n\r\f]/.test(value[i]))
++                    return false;
++            }
++            else if (c === quote)
++                quote = null;
++            continue;
++        }
++        if (c === '"' || c === "'") {
++            quote = c;
++        }
++        else if (/[;{}!@\\<]/.test(c) || (c === "/" && value[i + 1] === "*") || (c === "*" && value[i + 1] === "/")) {
++            return false;
++        }
++        else if (c === "(") {
++            let start = i;
++            while (start > 0 && /[-a-zA-Z]/.test(value[start - 1]))
++                start--;
++            const name = value.slice(start, i).toLowerCase();
++            if (name === "src" || name === "image-set" || name === "-webkit-image-set")
++                return false;
++            if (name === "url") {
++                const end = value.indexOf('"', i + 2);
++                if (value[i + 1] !== '"' || end < 0 || value[end + 1] !== ")" || !isSafeCssUrl(value.slice(i + 2, end)))
++                    return false;
++                i = end + 1;
++            }
++            else {
++                depth++;
++            }
++        }
++        else if (c === ")" && --depth < 0) {
++            return false;
++        }
++        else if (c.charCodeAt(0) < 0x20 && !/[\t\n\r\f]/.test(c) || c === "\x7f") {
++            return false;
++        }
++    }
++    return quote === null && depth === 0;
++}
++function sanitizeVmlStyle(style, dimensionsOnly = false) {
++    if (typeof style !== "string")
++        return {};
++    const result = {};
++    for (const declaration of style.split(";")) {
++        const match = declaration.match(/^\s*([a-z-]+)\s*:\s*(.*?)\s*$/i);
++        if (!match)
++            continue;
++        const property = match[1].toLowerCase();
++        const value = match[2];
++        if (!dimensionsOnly && property === "position" && /^(?:absolute|relative|static)$/i.test(value))
++            result[property] = value;
++        else if ((dimensionsOnly ? /^(?:width|height)$/ : /^(?:left|top|margin-left|margin-top|width|height)$/).test(property)
++            && /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|pt|pc|in|cm|mm|em|rem|%)?$/i.test(value))
++            result[property] = value;
++    }
++    return result;
++}
+ function splitPath(path) {
+     let si = path.lastIndexOf('/') + 1;
+     let folder = si == 0 ? "" : path.substring(0, si);
+@@ -1110,11 +1220,22 @@
+     { type: RelationshipTypes.CoreProperties, target: "docProps/core.xml" },
+     { type: RelationshipTypes.CustomProperties, target: "docProps/custom.xml" },
+ ];
 +const MAX_DOCX_FONT_REFERENCES = 128;
 +const MAX_DOCX_FONT_BYTES = 4 * 1024 * 1024;
 +const MAX_DOCX_FONT_DATA_BYTES = 16 * 1024 * 1024;
@@ -21,9 +149,7 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
      }
      static async load(blob, parser, options) {
          var d = new WordDocument();
-         d._options = options;
-@@ -1195,12 +1206,23 @@
-             await Promise.all(part.rels.map(rel => this.loadRelationshipPart(resolvePath(rel.target, folder), rel.type)));
+@@ -1196,33 +1317,77 @@
          }
          return part;
      }
@@ -50,7 +176,6 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 -        return path ? this.blobToURL(await this._package.load(path, "blob"), path) : null;
 +        return this.loadImage(this.getPathById(this.numberingPart, id));
      }
-@@ -1207,8 +1229,34 @@
      async loadFont(id, key) {
          const path = this.getPathById(this.fontTablePart, id);
          if (!path)
@@ -87,13 +212,15 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 +        return font.url;
      }
      async loadAltChunk(id, part) {
-@@ -1218,9 +1266,16 @@
+         const path = this.getPathById(part ?? this.documentPart, id);
+         return path ? this._package.load(path, "string") : Promise.resolve(null);
+     }
+-    blobToURL(blob, path) {
 +    contentTypeForPath(path) {
 +        const normalized = path.replace(/^\/+/, '');
 +        return this.contentTypes.find(x => x.partName && x.partName.replace(/^\/+/, '') === normalized)
 +            ?? this.contentTypes.find(x => x.extension && normalized.toLowerCase().endsWith(`.${x.extension.toLowerCase()}`));
 +    }
--    blobToURL(blob, path) {
 +    blobToURL(blob, path, image = false) {
          if (!blob)
              return null;
@@ -108,7 +235,38 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 -        if (this._options.useBase64URL) {
 +        if (this._options.useBase64URL && !image) {
              return blobToBase64(blob);
-@@ -2927,6 +2982,8 @@
+         }
+         return URL.createObjectURL(blob);
+@@ -2540,7 +2705,7 @@
+         var ascii = globalXmlParser.attr(node, "ascii");
+         var asciiTheme = values.themeValue(node, "asciiTheme");
+         var eastAsia = globalXmlParser.attr(node, "eastAsia");
+-        var fonts = [ascii, asciiTheme, eastAsia].filter(x => x).map(x => encloseFontFamily(x));
++        var fonts = [ascii && encloseFontFamily(ascii), asciiTheme, eastAsia && encloseFontFamily(eastAsia)].filter(x => x);
+         if (fonts.length > 0)
+             style["font-family"] = [...new Set(fonts)].join(', ');
+     }
+@@ -2644,16 +2809,16 @@
+             else if (knownColors.includes(v)) {
+                 return v;
+             }
+-            return `#${v}`;
++            return /^[0-9a-f]{6}$/i.test(v) ? `#${v}` : defValue;
+         }
+         var themeColor = globalXmlParser.attr(node, "themeColor");
+-        return themeColor ? `var(--docx-${themeColor}-color)` : defValue;
++        return themeColor ? `var(--docx-${cssIdent(themeColor)}-color)` : defValue;
+     }
+ }
+ class values {
+     static themeValue(c, attr) {
+         var val = globalXmlParser.attr(c, attr);
+-        return val ? `var(--docx-${val}-font)` : null;
++        return val ? `var(--docx-${cssIdent(val)}-font)` : null;
+     }
+     static valueOfSize(c, attr) {
+         var type = LengthUsage.Dxa;
+@@ -2927,6 +3092,8 @@
      async render(document, options) {
          this.document = document;
          this.options = options;
@@ -117,7 +275,32 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
          this.className = options.className;
          this.rootSelector = options.inWrapper ? `.${this.className}-wrapper` : ':root';
          this.h = options.h ?? h;
-@@ -2999,27 +3056,34 @@
+@@ -2977,17 +3144,18 @@
+         const variables = {};
+         const fontScheme = themePart.theme?.fontScheme;
+         if (fontScheme) {
+-            if (fontScheme.majorFont) {
+-                variables['--docx-majorHAnsi-font'] = fontScheme.majorFont.latinTypeface;
++            if (fontScheme.majorFont?.latinTypeface) {
++                variables[`--docx-${cssIdent("majorHAnsi")}-font`] = cssString(fontScheme.majorFont.latinTypeface);
+             }
+-            if (fontScheme.minorFont) {
+-                variables['--docx-minorHAnsi-font'] = fontScheme.minorFont.latinTypeface;
++            if (fontScheme.minorFont?.latinTypeface) {
++                variables[`--docx-${cssIdent("minorHAnsi")}-font`] = cssString(fontScheme.minorFont.latinTypeface);
+             }
+         }
+         const colorScheme = themePart.theme?.colorScheme;
+         if (colorScheme) {
+             for (let [k, v] of Object.entries(colorScheme.colors)) {
+-                variables[`--docx-${k}-color`] = `#${v}`;
++                if (typeof v === "string" && /^[0-9a-f]{6}$/i.test(v))
++                    variables[`--docx-${cssIdent(k)}-color`] = `#${v}`;
+             }
+         }
+         const cssText = this.styleToString(`.${this.className}`, variables);
+@@ -2998,48 +3166,87 @@
+     }
      async renderFontTable(fontsPart) {
          const result = [];
 +        let references = 0;
@@ -149,9 +332,12 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
                          console.warn(`Can't load font with id ${ref.id} and key ${ref.key}`);
 +                    continue;
                  }
++                const fontSource = cssUrl(fontData);
++                if (!fontSource)
++                    continue;
 +                const cssValues = {
 +                    'font-family': encloseFontFamily(f.name),
-+                    'src': `url(${fontData})`
++                    'src': fontSource
 +                };
 +                if (ref.type == "bold" || ref.type == "boldItalic") {
 +                    cssValues['font-weight'] = 'bold';
@@ -165,9 +351,9 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
          }
          return result;
      }
-@@ -3026,5 +3090,33 @@
      processStyleName(className) {
-         return className ? `${this.className}_${escapeClassName(className)}` : this.className;
+-        return className ? `${this.className}_${escapeClassName(className)}` : this.className;
++        return className != null ? `${this.className}_${escapeClassName(className)}` : this.className;
      }
 +    chargeCss(amount) {
 +        if (amount > this.cssLimit - this.cssCharacters) {
@@ -199,7 +385,8 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 +    }
      processStyles(styles) {
          const stylesMap = keyBy(styles.filter(x => x.id != null), x => x.id);
-@@ -3033,13 +3125,14 @@
+         for (const style of styles.filter(x => x.basedOn)) {
+             var baseStyle = stylesMap[style.basedOn];
              if (baseStyle) {
 -                style.paragraphProps = mergeDeep(style.paragraphProps, baseStyle.paragraphProps);
 -                style.runProps = mergeDeep(style.runProps, baseStyle.runProps);
@@ -218,23 +405,29 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
                      }
                  }
              }
-@@ -3086,2 +3179,2 @@
+@@ -3083,7 +3290,7 @@
+             }
+         }
+     }
 -    copyStyleProperties(input, output, attrs = null) {
 +    copyStyleProperties(input, output, attrs = null, account = false) {
          if (!input)
-@@ -3093,5 +3186,8 @@
+             return output;
+         if (output == null)
+@@ -3091,8 +3298,11 @@
+         if (attrs == null)
+             attrs = Object.getOwnPropertyNames(input);
          for (var key of attrs) {
 -            if (input.hasOwnProperty(key) && !output.hasOwnProperty(key))
--                output[key] = input[key];
 +            if (input.hasOwnProperty(key) && !output.hasOwnProperty(key)) {
 +                if (account)
 +                    this.chargeCss(key.length + (typeof input[key] === "string" ? input[key].length : 0) + 16);
-+                output[key] = input[key];
+                 output[key] = input[key];
 +            }
          }
          return output;
-@@ -3143,13 +3239,13 @@
-                 pageElement.appendChild(contentElement);
+     }
+@@ -3144,11 +3354,11 @@
                  props = sect.sectProps;
              }
              if (this.options.renderFootnotes) {
@@ -248,13 +441,68 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
                  notes && pageElement.appendChild(notes);
              }
              this.options.renderFooters && this.renderHeaderFooter(props.footerRefs, props, result.length, prevProps != props, pageElement);
-             result.push(pageElement);
-@@ -3306,3 +3402,4 @@
+@@ -3279,32 +3489,33 @@
+     }
+     renderDefaultStyle() {
+         var c = this.className;
+-        var wrapperStyle = `
+-.${c}-wrapper { background: gray; padding: 30px; padding-bottom: 0px; display: flex; flex-flow: column; align-items: center; } 
++        var wrapperStyle = `
++.${c}-wrapper { background: gray; padding: 30px; padding-bottom: 0px; display: flex; flex-flow: column; align-items: center; } 
+ .${c}-wrapper>section.${c} { background: white; box-shadow: 0 0 10px rgba(0, 0, 0, 0.5); margin-bottom: 30px; }`;
+         if (this.options.hideWrapperOnPrint) {
+             wrapperStyle = `@media not print { ${wrapperStyle} }`;
+         }
+-        var styleText = `${wrapperStyle}
+-.${c} { color: black; hyphens: auto; text-underline-position: from-font; }
+-section.${c} { box-sizing: border-box; display: flex; flex-flow: column nowrap; position: relative; overflow: hidden; }
+-section.${c}>article { margin-bottom: auto; z-index: 1; }
+-section.${c}>footer { z-index: 1; }
+-.${c} table { border-collapse: collapse; }
+-.${c} table td, .${c} table th { vertical-align: top; }
+-.${c} p { margin: 0pt; min-height: 1em; }
+-.${c} span { white-space: pre-wrap; overflow-wrap: break-word; }
+-.${c} a { color: inherit; text-decoration: inherit; }
+-.${c} svg { fill: transparent; }
++        var styleText = `${wrapperStyle}
++.${c} { color: black; hyphens: auto; text-underline-position: from-font; }
++section.${c} { box-sizing: border-box; display: flex; flex-flow: column nowrap; position: relative; overflow: hidden; }
++section.${c}>article { margin-bottom: auto; z-index: 1; }
++section.${c}>footer { z-index: 1; }
++.${c} table { border-collapse: collapse; }
++.${c} table td, .${c} table th { vertical-align: top; }
++.${c} p { margin: 0pt; min-height: 1em; }
++.${c} span { white-space: pre-wrap; overflow-wrap: break-word; }
++.${c} a { color: inherit; text-decoration: inherit; }
++.${c} svg { fill: transparent; }
+ `;
+         if (this.options.renderComments) {
+-            styleText += `
+-.${c}-comment-ref { cursor: default; }
+-.${c}-comment-popover { display: none; z-index: 1000; padding: 0.5rem; background: white; position: absolute; box-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.25); width: 30ch; }
+-.${c}-comment-ref:hover~.${c}-comment-popover { display: block; }
+-.${c}-comment-author,.${c}-comment-date { font-size: 0.875rem; color: #888; }
++            styleText += `
++.${c}-comment-ref { cursor: default; }
++.${c}-comment-popover { display: none; z-index: 1000; padding: 0.5rem; background: white; position: absolute; box-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.25); width: 30ch; }
++.${c}-comment-ref:hover~.${c}-comment-popover { display: block; }
++.${c}-comment-author,.${c}-comment-date { font-size: 0.875rem; color: #888; }
  `;
          }
 +        this.chargeCss(styleText.length);
          return [
-@@ -3325,8 +3422,16 @@
+             this.h({ tagName: "#comment", children: ["docxjs library predefined styles"] }),
+             this.h({ tagName: "style", children: [styleText] })
+@@ -3317,7 +3528,7 @@
+             var selector = `p.${this.numberingClass(num.id, num.level)}`;
+             var listStyleType = "none";
+             if (num.bullet) {
+-                let valiable = `--${this.className}-${num.bullet.src}`.toLowerCase();
++                let valiable = `--${this.className}-${cssIdent(num.bullet.src)}`;
+                 styleText += this.styleToString(`${selector}:before`, {
+                     "content": "' '",
+                     "display": "inline-block",
+@@ -3325,9 +3536,19 @@
                  }, num.bullet.style);
                  try {
                      const imgData = await this.document.loadNumberingImage(num.bullet.src);
@@ -262,9 +510,11 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 +                    if (typeof imgData === "string" && /^data:image\/x-(?:emf|wmf);base64,$/i.test(imgData))
 +                        this.document.relicOmittedMetafile = true;
 +                    else {
-+                        const imageSource = `${imgData}`;
-+                        this.chargeCss(this.rootSelector.length + valiable.length + imageSource.length + 12);
-+                        styleText += `${this.rootSelector} { ${valiable}: url(${imageSource}) }`;
++                        const imageSource = cssUrl(imgData);
++                        if (imageSource)
++                            styleText += this.styleToString(this.rootSelector, {
++                                [valiable]: imageSource
++                            });
 +                    }
                  }
                  catch (e) {
@@ -272,13 +522,18 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 +                        throw e;
                      if (this.options.debug)
                          console.warn(`Can't load numbering image with src ${num.bullet.src}`);
-@@ -3341,4 +3446,5 @@
+                 }
+@@ -3340,6 +3561,7 @@
+                         "counter-set": counterReset
                      });
                  }
 +                this.chargeCss(counterReset.length + 1);
                  resetCounters.push(counterReset);
                  styleText += this.styleToString(`${selector}:before`, {
-@@ -3374,18 +3480,20 @@
+                     "content": this.levelTextToContent(num.levelText, num.suff, num.id, this.numFormatToCssValue(num.format)),
+@@ -3372,21 +3594,23 @@
+         const stylesMap = this.styleMap;
+         const defautStyles = keyBy(styles.filter(s => s.isDefault), s => s.target);
          for (const style of styles) {
 -            var subStyles = style.styles;
 +            const styleGroups = [style.styles];
@@ -302,8 +557,8 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
 +              }
              }
          }
-@@ -3393,13 +3501,20 @@
-             this.h({ tagName: "#comment", children: ["docxjs document styles"] }),
+         return [
+@@ -3394,11 +3618,18 @@
              this.h({ tagName: "style", children: [styleText] })
          ];
      }
@@ -326,9 +581,7 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
      }
      renderElement(elem) {
          switch (elem.type) {
-             case DomType.Paragraph:
-@@ -3541,9 +3656,9 @@
-     renderHyperlink(elem) {
+@@ -3542,7 +3773,7 @@
          const res = this.toH(elem, ns.html, "a");
          res.href = '';
          if (elem.id) {
@@ -337,56 +590,102 @@ diff --git a/dist/docx-preview.mjs b/dist/docx-preview.mjs
              res.href = rel?.target ?? res.href;
          }
          if (elem.anchor) {
-             res.href += `#${elem.anchor}`;
-@@ -3622,3 +3737,5 @@
+@@ -3621,6 +3852,8 @@
+         if (this.document) {
              this.tasks.push(this.document.loadDocumentImage(elem.src, this.currentPart).then(x => {
                  result.src = x;
--            }));
 +            }, () => {
 +                result.setAttribute("data-relic-image-unavailable", "");
-+            }));
-@@ -3745,3 +3862,4 @@
+             }));
+         }
+         return result;
+@@ -3740,11 +3973,13 @@
+         return this.renderContainer(elem, "div");
+     }
+     renderVmlElement(elem) {
+-        var container = this.h({ ns: ns.svg, tagName: "svg", style: elem.cssStyleText });
++        const safeStyle = Object.entries(sanitizeVmlStyle(elem.cssStyleText)).map(([key, value]) => `${key}: ${value};`).join(" ");
++        var container = this.h({ ns: ns.svg, tagName: "svg", style: safeStyle });
+         const result = this.renderVmlChildElement(elem);
          if (elem.imageHref?.id) {
              this.tasks.push(this.document?.loadDocumentImage(elem.imageHref.id, this.currentPart)
 -                .then(x => result.setAttribute("href", x)));
 +                .then(x => result.setAttribute("href", x),
 +                    () => result.setAttribute("data-relic-image-unavailable", "")));
-@@ -3866,11 +3984,18 @@
+         }
+         container.appendChild(result);
+         requestAnimationFrame(() => {
+@@ -3858,35 +4093,49 @@
+         return styleName && this.styleMap?.[styleName];
+     }
+     numberingClass(id, lvl) {
+-        return `${this.className}-num-${id}-${lvl}`;
++        return `${this.className}-num-${cssIdent(id)}-${cssIdent(lvl)}`;
+     }
+     tabStopClass() {
+         return `${this.className}-tab-stop`;
+     }
      styleToString(selectors, values, cssText = null) {
++        if (selectors !== "@font-face" && /[{};\\<!@'"]|\/\*|\*\//.test(selectors))
++            return "";
 +        this.chargeCss(selectors.length + 4);
          let result = `${selectors} {\r\n`;
-         for (const key in values) {
-             if (key.startsWith('$'))
+-        for (const key in values) {
+-            if (key.startsWith('$'))
++        const declarations = { ...values, ...sanitizeVmlStyle(cssText, true) };
++        for (const key in declarations) {
++            if (!/^(?:--[a-z0-9_-]+|[a-z][a-z0-9-]*)$/i.test(key))
                  continue;
 -            result += `  ${key}: ${values[key]};\r\n`;
-+            const value = `${values[key]}`;
++            const value = `${declarations[key]}`;
++            if (!isSafeCssValue(value))
++                continue;
 +            this.chargeCss(key.length + value.length + 7);
 +            result += `  ${key}: ${value};\r\n`;
          }
 -        if (cssText)
-+        if (cssText) {
-+            const suffix = "" + cssText;
-+            this.chargeCss(suffix.length);
 -            result += cssText;
-+            result += suffix;
-+        }
 +        this.chargeCss(3);
          return result + "}\r\n";
      }
-@@ -3880,11 +4005,15 @@
-     levelTextToContent(text, suff, id, numformat) {
-         const suffMap = {
-             "tab": "\\9",
-             "space": "\\a0",
-         };
-+        this.chargeCss(text.length + 2 + (suffMap[suff]?.length ?? 0));
-         var result = text.replace(/%\d*/g, s => {
-             let lvl = parseInt(s.substring(1), 10) - 1;
--            return `"counter(${this.numberingCounter(id, lvl)}, ${numformat})"`;
-+            const counter = this.numberingCounter(id, lvl);
-+            const format = `${numformat}`;
-+            this.chargeCss(counter.length + format.length + 14);
-+            return `"counter(${counter}, ${format})"`;
-         });
-         return `"${result}${suffMap[suff] ?? ""}"`;
+     numberingCounter(id, lvl) {
+-        return `${this.className}-num-${id}-${lvl}`;
++        return `${this.className}-num-${cssIdent(id)}-${cssIdent(lvl)}`;
      }
+     levelTextToContent(text, suff, id, numformat) {
+-        const suffMap = {
+-            "tab": "\\9",
+-            "space": "\\a0",
++        const suffMap = { "tab": "\t", "space": "\u00a0" };
++        this.chargeCss(text.length);
++        const parts = [];
++        const append = part => {
++            this.chargeCss(part.length + (parts.length ? 1 : 0));
++            parts.push(part);
+         };
+-        var result = text.replace(/%\d*/g, s => {
+-            let lvl = parseInt(s.substring(1), 10) - 1;
+-            return `"counter(${this.numberingCounter(id, lvl)}, ${numformat})"`;
+-        });
+-        return `"${result}${suffMap[suff] ?? ""}"`;
++        let start = 0;
++        for (const match of text.matchAll(/%(\d+)/g)) {
++            append(cssString(text.slice(start, match.index)));
++            const counter = this.numberingCounter(id, Number(match[1]) - 1);
++            append(`counter(${counter}, ${numformat})`);
++            start = match.index + match[0].length;
++        }
++        append(cssString(text.slice(start) + (suffMap[suff] ?? "")));
++        return parts.join(" ");
+     }
+     numFormatToCssValue(format) {
+         var mapping = {
+@@ -3925,7 +4174,7 @@
+             taiwaneseCountingThousand: "cjk-ideographic",
+             taiwaneseDigital: "cjk-decimal",
+         };
+-        return mapping[format] ?? format;
++        return Object.hasOwn(mapping, format) ? mapping[format] : "decimal";
+     }
+     refreshTabStops() {
+         if (!this.options.experimental)

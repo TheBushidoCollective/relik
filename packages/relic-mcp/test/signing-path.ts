@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   decodeKey,
@@ -38,7 +38,10 @@ import { MemoryStore } from '@relic/server/src/store.ts';
 import { callMcp } from './decision-proof-steps.ts';
 import { clickPrivateControl } from './confirmation-private-proof.ts';
 import { harnessEnv } from './harness-env.ts';
-import { pageSigningAssertion } from './signing-proof-steps.ts';
+import {
+  pageSigningAssertion,
+  runSigningPlacementProof,
+} from './signing-proof-steps.ts';
 import {
   approveDeviceFromProcess,
   bootstrapOwner,
@@ -66,7 +69,9 @@ if (!chromePath || chromePath === 'none')
   throw new Error('RELIC_CHROME_PATH must name an owned headless shell');
 const scratch = await mkdtemp(join(tmpdir(), 'relik-signing-path-'));
 const statePath = join(scratch, 'state.json');
-const bundle = fileURLToPath(new URL('../dist/relic-mcp.js', import.meta.url));
+const bundle = process.env['RELIC_SIGNING_PATH_BUNDLE']
+  ? resolve(process.env['RELIC_SIGNING_PATH_BUNDLE'])
+  : fileURLToPath(new URL('../dist/relic-mcp.js', import.meta.url));
 const viewer = fileURLToPath(
   new URL('../../relic-viewer/dist/', import.meta.url)
 );
@@ -83,7 +88,10 @@ const server = Bun.serve({
 const origin = `http://localhost:${server.port}`;
 const storage = new MemoryStorage(`${origin}/__storage`);
 const options = {
-  config: { serviceOrigin: origin },
+  config: {
+    serviceOrigin: origin,
+    usercontentOrigin: `http://127.0.0.1:${server.port}`,
+  },
   store,
   storage,
   assets: diskAssets(viewer),
@@ -468,9 +476,12 @@ try {
     signingKey: await deriveSigningKey(decodeKey(localState.relics[id].key)),
     access: 'public',
     origin,
-    pdf: false,
+    paged: null,
+    member: null,
+    members: null,
   });
-  assert.deepEqual(verifiedLayout, { v: 1, boxes: [] });
+  assert.deepEqual(verifiedLayout.layout, { v: 1, boxes: [] });
+  assert.equal(verifiedLayout.placement, 'none');
   const storedRequest = await store.getSigningRequest(
     id,
     text(request.request_id)
@@ -487,7 +498,9 @@ try {
       signingKey: await deriveSigningKey(decodeKey(localState.relics[id].key)),
       access: 'public',
       origin,
-      pdf: false,
+      paged: null,
+      member: null,
+      members: null,
     }),
     /signing_content_mismatch/
   );
@@ -1183,6 +1196,16 @@ try {
     'SIGNING_STEP_14_MCP_NEVER_SIGNS record_tools=0 read_signing=ok verify_tool=valid'
   );
   console.log('SIGNING_STEP_15_CONTENT_MISMATCH sign_button=absent record=409');
+  await runSigningPlacementProof({
+    origin,
+    scratch,
+    statePath,
+    storage,
+    owner,
+    reader,
+    ownerIdentityId: ownerKeys.identityId,
+    mcp,
+  });
   console.log('SIGNING_PATH_OK');
 } catch (error) {
   console.error(

@@ -14,6 +14,7 @@
 
 import type { AnchorRect } from './comments.ts';
 import { RelicFormatError } from './errors.ts';
+import { entryPathRule } from './multi.ts';
 import {
   attestationChallenge,
   decodeBase64url,
@@ -157,27 +158,28 @@ export interface AnchoredSigningBox extends SigningBox {
   readonly anchor: SigningAnchor;
 }
 
-export interface PdfSigningLayout {
+export interface SigningLayoutV1 {
   readonly v: 1;
   readonly boxes: readonly SigningBox[];
 }
 
-export interface DocxSigningLayout {
+export interface SigningLayoutV2 {
   readonly v: 2;
-  readonly boxes: readonly AnchoredSigningBox[];
+  readonly member: string | null;
+  readonly boxes: readonly (SigningBox | AnchoredSigningBox)[];
 }
 
 /** A signer with no box signs in the block after the document. */
-export type SigningLayout = PdfSigningLayout | DocxSigningLayout;
+export type SigningLayout = SigningLayoutV1 | SigningLayoutV2;
 
 export type SigningPaged = 'pdf' | 'docx' | null;
 
-/** The legacy `pdf` form remains supported while callers migrate to `paged`. */
+/** The legacy `pdf` form describes a single file. */
 export type SigningLayoutContext = {
   readonly signerCount: number;
 } & (
-  | { readonly paged: SigningPaged; readonly pdf?: never }
-  | { readonly pdf: boolean; readonly paged?: never }
+  | { readonly paged: SigningPaged; readonly member: string | null }
+  | { readonly pdf: boolean }
 );
 
 /** A signer's typed or drawn mark. `strokes` holds flat `[x0,y0,x1,y1,...]` arrays in unit coordinates. */
@@ -188,32 +190,52 @@ export interface SignatureMark {
 }
 
 /**
- * Strictly parse a layout for its document class. PDF boxes use v1 and DOCX
- * boxes use v2 anchors. An empty v1 layout is valid for every class.
+ * Strictly parse a layout for its document and folder member. An empty v1
+ * layout is valid everywhere; non-empty v1 layouts belong to a single PDF.
  */
 export function parseSigningLayout(
   value: unknown,
   context: SigningLayoutContext
 ): SigningLayout {
-  const paged =
-    context.paged !== undefined ? context.paged : context.pdf ? 'pdf' : null;
-  return parseSigningLayoutForClass(value, context.signerCount, paged);
+  const layout = parseSigningLayoutStructure(value, context.signerCount);
+  const paged = 'paged' in context ? context.paged : context.pdf ? 'pdf' : null;
+  const member = 'paged' in context ? context.member : null;
+  if (layout.v === 1) {
+    if (layout.boxes.length > 0 && (paged !== 'pdf' || member !== null)) {
+      refuse('layout', 'boxes need a single PDF');
+    }
+  } else {
+    if (layout.member !== member)
+      refuse('layout', 'member does not match document');
+    if (paged !== 'pdf' && paged !== 'docx') {
+      refuse('layout', 'boxes need a PDF or DOCX');
+    }
+    const anchored = 'anchor' in layout.boxes[0]!;
+    if (anchored !== (paged === 'docx')) {
+      refuse(
+        'layout',
+        paged === 'docx'
+          ? 'DOCX boxes need anchors'
+          : 'PDF boxes cannot have anchors'
+      );
+    }
+  }
+  return layout;
 }
 
-function parseSigningLayoutForClass(
+/** Parse the sealed wire structure without assuming which member is being viewed. */
+function parseSigningLayoutStructure(
   value: unknown,
-  signerCount: number,
-  paged: SigningPaged | 'any'
+  signerCount: number
 ): SigningLayout {
-  const object = exactObject(value, 'layout', ['boxes', 'v']);
-  if (object.v !== 1 && object.v !== 2) refuse('layout', 'version');
+  if (!isPlainObject(value)) refuse('layout', 'not an object');
+  if (value.v !== 1 && value.v !== 2) refuse('layout', 'version');
+  const object = exactObject(
+    value,
+    'layout',
+    value.v === 1 ? ['boxes', 'v'] : ['boxes', 'member', 'v']
+  );
   if (!Array.isArray(object.boxes)) refuse('layout', 'boxes');
-  if (paged !== 'any') {
-    if (object.v === 2 && paged !== 'docx')
-      refuse('layout', 'version needs a DOCX');
-    if (object.v === 1 && object.boxes.length > 0 && paged !== 'pdf')
-      refuse('layout', 'boxes need a PDF');
-  }
   const perSigner = new Map<number, number>();
   const checkCount = <T extends SigningBox>(box: T): T => {
     const count = (perSigner.get(box.signer) ?? 0) + 1;
@@ -222,7 +244,7 @@ function parseSigningLayoutForClass(
     perSigner.set(box.signer, count);
     return box;
   };
-  if (object.v === 1) {
+  if (value.v === 1) {
     return {
       v: 1,
       boxes: object.boxes.map((box) =>
@@ -230,10 +252,27 @@ function parseSigningLayoutForClass(
       ),
     };
   }
-  return {
-    v: 2,
-    boxes: object.boxes.map((box) => checkCount(parseBox(box, signerCount, 2))),
-  };
+  const member = object.member;
+  if (
+    member !== null &&
+    (typeof member !== 'string' || entryPathRule(member) !== undefined)
+  ) {
+    refuse('layout', 'member');
+  }
+  if (object.boxes.length === 0) refuse('layout', 'empty v2 boxes');
+  let anchored: boolean | undefined;
+  const boxes = object.boxes.map((box) => {
+    if (!isPlainObject(box)) refuse('layout', 'not an object');
+    const hasAnchor = Object.hasOwn(box, 'anchor');
+    if (anchored !== undefined && anchored !== hasAnchor) {
+      refuse('layout', 'mixed box shapes');
+    }
+    anchored = hasAnchor;
+    return checkCount(
+      hasAnchor ? parseBox(box, signerCount, 2) : parseBox(box, signerCount, 1)
+    );
+  });
+  return { v: 2, member, boxes };
 }
 
 /**
@@ -315,7 +354,7 @@ export async function openSigningLayout(input: {
     input.ciphertext,
     SIGNING_LAYOUT_MAX_BYTES
   );
-  return parseSigningLayoutForClass(parsed, input.signerCount, 'any');
+  return parseSigningLayoutStructure(parsed, input.signerCount);
 }
 
 /** Seal a mark under the signing key. */
@@ -1308,7 +1347,10 @@ async function openAppearance(
   } catch {
     refuse('appearance', 'did not open under this key, relik and version');
   }
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
+  const text = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(plaintext);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

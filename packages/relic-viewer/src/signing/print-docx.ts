@@ -8,13 +8,14 @@ import {
   type DocxPrintRenderMessage,
 } from './docx-print-protocol.ts';
 import type { SigningFrameBox } from './frame-protocol.ts';
+import type { SigningPrintSummary } from './print-summary.ts';
 
 export interface PrintDocxOptions {
   readonly usercontentOrigin: string;
   readonly content: RelicContent;
   /** Marks must have been verified by the signing controller. */
   readonly boxes: readonly SigningFrameBox[];
-  readonly summary: string;
+  readonly summary: SigningPrintSummary;
   readonly signal?: AbortSignal;
 }
 
@@ -38,6 +39,7 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
     entries: selection.entries,
     layer: {
       type: 'relic:signing-layer',
+      generation: 0,
       editable: false,
       signer: 0,
       boxes: options.boxes,

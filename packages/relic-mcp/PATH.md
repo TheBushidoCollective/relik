@@ -953,5 +953,15 @@ RELIC_CHROME_PATH=/absolute/path/to/chrome-headless-shell bun packages/relic-mcp
 The loopback path exercises the built viewer and real MCP client with isolated
 virtual passkeys, two server instances, shared storage and captured mail. It
 checks public and private signatures, receipts, certificate verification,
-cancellation, signing pause and version locks. It does not prove real
+cancellation, signing pause and version locks. It also places a DOCX box with
+Chrome, signs it, reads its anchored v2 layout and verifies its certificate.
+It signs a PDF in folder member `A`, checks no in-page mark appears on member `B`,
+and verifies the folder certificate against the decrypted whole-folder content.
+Success includes `SIGNING_PATH_DOCX_V2_OK`, `SIGNING_PATH_FOLDER_MEMBER_OK`,
+and `SIGNING_PATH_OK`.
+
+To exercise an installed reader, set `RELIC_SIGNING_PATH_BUNDLE` to the absolute
+path of its `node_modules/relic-mcp/dist/relic-mcp.js` before running the same
+command. The default is this checkout's built MCP bundle. The service, documents,
+mail and publish state are local scratch data. The path does not prove real
 authenticators, production storage lifecycle behavior or mail delivery.

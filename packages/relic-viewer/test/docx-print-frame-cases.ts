@@ -30,6 +30,18 @@ async function run(): Promise<void> {
     mark: { name: 'Alice Example', strokes: null },
     caption: 'Alice Example',
   };
+  const summary = {
+    version: 7,
+    ciphertextSha256: 'a'.repeat(64),
+    member: 'agreements/<b>example.docx',
+    signers: [
+      {
+        email: 'alice+<b>@example.test',
+        state: 'signed' as const,
+        signedAt: 1767225600000,
+      },
+    ],
+  };
   const prints: Record<string, unknown>[] = [];
   const exploits: unknown[] = [];
   window.addEventListener('message', (event: MessageEvent<unknown>) => {
@@ -50,7 +62,7 @@ async function run(): Promise<void> {
     usercontentOrigin: origin,
     content,
     boxes: [box],
-    summary: 'Signature summary',
+    summary,
   });
   assert(prints.length === 1, 'Accepted placement did not invoke print once');
   const first = prints[0]!;
@@ -61,7 +73,17 @@ async function run(): Promise<void> {
     'Verified mark was not rendered'
   );
   assert(first['withinBox'] === true, 'Signature was outside its box');
-  assert(first['summary'] === 'Signature summary', 'Summary was not appended');
+  assert(
+    typeof first['summary'] === 'string' &&
+      first['summary'].includes('Version 7') &&
+      first['summary'].includes('a'.repeat(64)) &&
+      first['summary'].includes('File: agreements/<b>example.docx') &&
+      first['summary'].includes('alice+<b>@example.test') &&
+      first['summary'].includes('Signed') &&
+      first['summary'].includes('2026-01-01 00:00 UTC'),
+    'Structured summary was not appended'
+  );
+  assert(first['summaryHasMarkup'] === false, 'Summary text became markup');
   assert(
     first['hasPrintStyles'] === true,
     'Print page rules were not installed'
@@ -73,7 +95,7 @@ async function run(): Promise<void> {
       usercontentOrigin: origin,
       content,
       boxes: [{ ...box, anchor: { ...box.anchor!, sha256: 'b'.repeat(64) } }],
-      summary: 'Tampered',
+      summary,
     });
   } catch (error) {
     refused = error instanceof Error ? error.message : String(error);
@@ -125,6 +147,7 @@ async function run(): Promise<void> {
     await Promise.race([ready.promise, deadline.promise]);
     const layer = {
       type: 'relic:signing-layer',
+      generation: 0,
       editable: false,
       signer: 0,
       boxes: [box],
@@ -133,7 +156,7 @@ async function run(): Promise<void> {
       type: 'relic:docx-print-render',
       entries: selection.entries,
       layer,
-      summary: 'Safe',
+      summary,
     };
     const executable = `parent.postMessage({type:'test:exploit'},'*')`;
     iframe.contentWindow!.postMessage(
@@ -156,7 +179,7 @@ async function run(): Promise<void> {
     iframe.contentWindow!.postMessage(
       {
         ...legitimate,
-        summary: 'MODULE PAYLOAD WAS ACCEPTED',
+        summary: { ...summary, version: 8 },
         module: executable,
       },
       '*'
@@ -179,12 +202,14 @@ async function run(): Promise<void> {
     iframe.contentWindow!.postMessage({ type: 'relic:docx-print-go' }, '*');
     const rendered = await Promise.race([printed.promise, deadline.promise]);
     assert(
-      rendered['summary'] === 'Safe',
+      typeof rendered['summary'] === 'string' &&
+        rendered['summary'].includes('Version 7') &&
+        !rendered['summary'].includes('Version 8'),
       'A module-bearing payload was accepted'
     );
     assert(exploits.length === 0, 'An HTML, JSX or module payload executed');
     assert(
-      prints.length === 2,
+      Number(prints.length) === 2,
       'Print occurred outside the two approved handshakes'
     );
   } finally {

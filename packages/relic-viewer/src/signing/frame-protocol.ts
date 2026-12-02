@@ -40,6 +40,7 @@ export interface SigningFrameBox {
 
 export interface SigningLayerMessage {
   readonly type: 'relic:signing-layer';
+  readonly generation: number;
   readonly editable: boolean;
   readonly signer: number;
   readonly boxes: readonly SigningFrameBox[];
@@ -53,8 +54,7 @@ export type SigningParentMessage =
       readonly signer: number;
       readonly page: number;
     }
-  | { readonly type: 'relic:reveal-page'; readonly page: number }
-  | { readonly type: 'relic:print'; readonly summary: string };
+  | { readonly type: 'relic:reveal-page'; readonly page: number };
 
 /** A null page means neither the anchor nor the recorded page exists. */
 export interface SigningPlacementResult {
@@ -75,12 +75,15 @@ export type SigningFrameMessage =
     }
   | {
       readonly type: 'relic:signing-box-drawn';
+      readonly generation: number;
+      readonly signer: number;
       readonly page: number;
       readonly rect: SigningFrameRect;
       readonly anchor: SigningFrameAnchor;
     }
   | {
       readonly type: 'relic:signing-box-changed';
+      readonly generation: number;
       readonly index: number;
       readonly page: number;
       readonly rect: SigningFrameRect;
@@ -88,6 +91,7 @@ export type SigningFrameMessage =
     }
   | {
       readonly type: 'relic:signing-box-changed';
+      readonly generation: number;
       readonly index: number;
       readonly removed: true;
     }
@@ -101,7 +105,6 @@ const MAX_PAGE = 10_000;
 const MAX_BLOCK = 50_000;
 const MAX_STROKES = 64;
 const MAX_POINTS = 2_048;
-const MAX_SUMMARY_BYTES = 64 * 1024;
 const CONTROL_OR_BIDI = /[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const encoder = new TextEncoder();
 
@@ -124,6 +127,10 @@ function page(value: unknown): value is number {
 
 function signer(value: unknown): value is number {
   return integer(value, 0, MAX_SIGNERS - 1);
+}
+
+function generation(value: unknown): value is number {
+  return integer(value, 0, Number.MAX_SAFE_INTEGER);
 }
 
 /** Matches isValidAnchorRect: finite positive area, within the page. */
@@ -242,6 +249,7 @@ export function isSigningParentMessage(
       const boxes = value['boxes'];
       if (
         typeof value['editable'] !== 'boolean' ||
+        !generation(value['generation']) ||
         !signer(value['signer']) ||
         !Array.isArray(boxes) ||
         boxes.length > MAX_BOXES
@@ -264,12 +272,6 @@ export function isSigningParentMessage(
       return signer(value['signer']) && page(value['page']);
     case 'relic:reveal-page':
       return page(value['page']);
-    case 'relic:print':
-      return (
-        typeof value['summary'] === 'string' &&
-        value['summary'].length <= MAX_SUMMARY_BYTES &&
-        encoder.encode(value['summary']).length <= MAX_SUMMARY_BYTES
-      );
     default:
       return false;
   }
@@ -330,12 +332,15 @@ export function isSigningFrameMessage(
     }
     case 'relic:signing-box-drawn':
       return (
+        generation(value['generation']) &&
+        signer(value['signer']) &&
         validPage(value['page']) &&
         isSigningFrameRect(value['rect']) &&
         isSigningFrameAnchor(value['anchor'])
       );
     case 'relic:signing-box-changed':
-      if (!validIndex(value['index'])) return false;
+      if (!generation(value['generation']) || !validIndex(value['index']))
+        return false;
       if (value['removed'] === true)
         return (
           value['page'] === undefined &&

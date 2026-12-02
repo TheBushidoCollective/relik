@@ -46,7 +46,7 @@ export function createMarkPad(
     if (context) {
       context.lineWidth = 3;
       context.lineCap = 'round';
-      context.strokeStyle = 'currentColor';
+      context.strokeStyle = getComputedStyle(canvas).color;
       if (active.length === 0) {
         context.beginPath();
         context.moveTo(px, py);

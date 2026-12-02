@@ -69,6 +69,7 @@ const KAT_CONTENT = new TextEncoder().encode(
 );
 const DOCX_LAYOUT = {
   v: 2 as const,
+  member: null,
   boxes: [
     {
       signer: 0,
@@ -376,97 +377,237 @@ describe('layout parsing', () => {
   });
 });
 
-describe('anchored DOCX layouts', () => {
-  const docx = { signerCount: 1, paged: 'docx' as const };
+describe('v2 layouts', () => {
+  const docx = { signerCount: 1, paged: 'docx' as const, member: null };
+  const pdf = {
+    signerCount: 1,
+    paged: 'pdf' as const,
+    member: 'contracts/a.pdf',
+  };
+  const anchored = DOCX_LAYOUT.boxes[0]!;
+  const { anchor: _, ...unanchored } = anchored;
+  const folderPdf = { v: 2 as const, member: pdf.member, boxes: [unanchored] };
 
-  test('accepts anchored boxes on DOCX and preserves their anchors', () => {
-    expect(parseSigningLayout(DOCX_LAYOUT, docx)).toEqual(DOCX_LAYOUT);
+  // Encrypt wire data directly so malformed appearances can reach the reader.
+  async function sealRawLayout(
+    value: unknown,
+    signingKey: Uint8Array,
+    kind: 'layout' | 'mark' = 'layout',
+    leadingBom = false
+  ): Promise<string> {
+    const encoder = new TextEncoder();
+    const material = await crypto.subtle.importKey(
+      'raw',
+      signingKey.slice().buffer as ArrayBuffer,
+      'HKDF',
+      false,
+      ['deriveKey']
+    );
+    const key = await crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new Uint8Array(0),
+        info: encoder.encode('relic/signing/appearance/v1'),
+      },
+      material,
+      { name: 'AES-GCM', length: 128 },
+      false,
+      ['encrypt']
+    );
+    const prefix = encoder.encode(`${kind}\0${RELIC_ID}`);
+    const aad = new Uint8Array(prefix.length + 4);
+    aad.set(prefix);
+    new DataView(aad.buffer).setUint32(prefix.length, VERSION);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const json = JSON.stringify(value, (_key, item: unknown) =>
+      item !== null && typeof item === 'object' && !Array.isArray(item)
+        ? Object.fromEntries(
+            Object.entries(item).sort(([a], [b]) =>
+              a < b ? -1 : a > b ? 1 : 0
+            )
+          )
+        : item
+    );
+    const sealed = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: aad },
+      key,
+      encoder.encode(`${leadingBom ? '\ufeff' : ''}${json}`)
+    );
+    const bytes = new Uint8Array(nonce.length + sealed.byteLength);
+    bytes.set(nonce);
+    bytes.set(new Uint8Array(sealed), nonce.length);
+    return encodeBase64url(bytes);
+  }
+
+  for (const [kind, value] of [
+    ['layout', { v: 1, boxes: [] }],
+    ['mark', { v: 1, name: 'Ana \ufeffRuiz', strokes: null }],
+  ] as const) {
+    test(`${kind} refuses a leading UTF-8 BOM but accepts canonical bytes`, async () => {
+      const signingKey = await signingKeyOf();
+      const input = { signingKey, relicId: RELIC_ID, version: VERSION };
+      const open = (ciphertext: string) =>
+        kind === 'layout'
+          ? openSigningLayout({ ...input, ciphertext, signerCount: 1 })
+          : openSignatureMark({ ...input, ciphertext });
+      const canonical = await sealRawLayout(value, signingKey, kind);
+      expect(await open(canonical)).toEqual(value);
+      const withBom = await sealRawLayout(value, signingKey, kind, true);
+      await expect(open(withBom)).rejects.toThrow('not canonical JSON');
+    });
+  }
+
+  test('seals and opens DOCX, folder PDF, and legacy PDF layouts', async () => {
+    const input = {
+      signingKey: await signingKeyOf(),
+      relicId: RELIC_ID,
+      version: VERSION,
+      signerCount: 1,
+    };
+    const legacy = { v: 1 as const, boxes: [unanchored] };
+    for (const [layout, context] of [
+      [DOCX_LAYOUT, docx],
+      [folderPdf, pdf],
+      [legacy, { signerCount: 1, pdf: true }],
+    ] as const) {
+      expect(parseSigningLayout(layout, context)).toEqual(layout);
+      const ciphertext = await sealSigningLayout({
+        ...input,
+        ...context,
+        layout,
+      });
+      expect(await openSigningLayout({ ...input, ciphertext })).toEqual(layout);
+    }
+    expect(
+      parseSigningLayout(
+        { ...DOCX_LAYOUT, member: 'contracts/a.docx' },
+        { signerCount: 1, paged: 'docx', member: 'contracts/a.docx' }
+      )
+    ).toEqual({ ...DOCX_LAYOUT, member: 'contracts/a.docx' });
+    expect(
+      parseSigningLayout(
+        { ...folderPdf, member: null },
+        { signerCount: 1, paged: 'pdf', member: null }
+      )
+    ).toEqual({ ...folderPdf, member: null });
+  });
+
+  test('accepts an NFC manifest path at the 1024-byte limit without changing it', () => {
+    const member = Array(5).fill('é'.repeat(102)).join('/');
+    expect(new TextEncoder().encode(member)).toHaveLength(1024);
+    const layout = { ...folderPdf, member };
+    expect(parseSigningLayout(layout, { ...pdf, member })).toEqual(layout);
+  });
+
+  test('refuses malformed v2 wire values even when they decrypt and are canonical', async () => {
+    const signingKey = await signingKeyOf();
+    const bad = [
+      { ...DOCX_LAYOUT, boxes: [] },
+      { ...DOCX_LAYOUT, boxes: [anchored, unanchored] },
+      { ...DOCX_LAYOUT, member: '../x' },
+      { ...DOCX_LAYOUT, member: 'cafe\u0301.docx' },
+      { ...DOCX_LAYOUT, member: Array(5).fill('a'.repeat(205)).join('/') },
+      { ...DOCX_LAYOUT, member: '/a.docx' },
+      { ...DOCX_LAYOUT, member: 'C:/a.docx' },
+      { ...DOCX_LAYOUT, member: 'a\\b.docx' },
+      { ...DOCX_LAYOUT, member: 'a\u0000.docx' },
+      { ...DOCX_LAYOUT, member: 'a//b.docx' },
+      { ...DOCX_LAYOUT, member: 0 },
+      { ...DOCX_LAYOUT, extra: true },
+      { ...DOCX_LAYOUT, boxes: [{ ...anchored, extra: true }] },
+      {
+        ...DOCX_LAYOUT,
+        boxes: [{ ...anchored, anchor: { ...anchored.anchor, extra: true } }],
+      },
+      { ...DOCX_LAYOUT, v: 3 },
+      { v: 2, boxes: DOCX_LAYOUT.boxes },
+    ];
+    for (const layout of bad) {
+      expect(() => parseSigningLayout(layout, docx)).toThrow(SigningInputError);
+      await expect(
+        openSigningLayout({
+          signingKey,
+          relicId: RELIC_ID,
+          version: VERSION,
+          signerCount: 1,
+          ciphertext: await sealRawLayout(layout, signingKey),
+        })
+      ).rejects.toThrow(SigningInputError);
+    }
+  });
+
+  test('strict parsing binds the document class and exact folder member', async () => {
+    const legacy = { v: 1 as const, boxes: [unanchored] };
+    const empty = { v: 1 as const, boxes: [] };
+    const none = { signerCount: 1, paged: null, member: null };
+    const folderDocx = {
+      signerCount: 1,
+      paged: 'docx' as const,
+      member: 'contracts/a.docx',
+    };
+    for (const context of [
+      docx,
+      none,
+      folderDocx,
+      pdf,
+      { signerCount: 1, pdf: false },
+    ]) {
+      expect(parseSigningLayout(empty, context)).toEqual(empty);
+      expect(() => parseSigningLayout(legacy, context)).toThrow('PDF');
+    }
+    const mismatches = [
+      [DOCX_LAYOUT, none],
+      [DOCX_LAYOUT, { signerCount: 1, pdf: false }],
+      [DOCX_LAYOUT, { signerCount: 1, pdf: true }],
+      [DOCX_LAYOUT, folderDocx],
+      [DOCX_LAYOUT, { signerCount: 1, paged: 'pdf' as const, member: null }],
+      [folderPdf, { signerCount: 1, paged: 'pdf' as const, member: null }],
+      [
+        folderPdf,
+        { signerCount: 1, paged: 'pdf' as const, member: 'contracts/b.pdf' },
+      ],
+      [folderPdf, { signerCount: 1, paged: null, member: pdf.member }],
+      [
+        folderPdf,
+        { signerCount: 1, paged: 'docx' as const, member: pdf.member },
+      ],
+      [{ ...folderPdf, member: null }, docx],
+    ] as const;
+    for (const [layout, context] of mismatches) {
+      expect(() => parseSigningLayout(layout, context)).toThrow(
+        SigningInputError
+      );
+      await expect(
+        sealSigningLayout({
+          ...context,
+          signingKey: await signingKeyOf(),
+          relicId: RELIC_ID,
+          version: VERSION,
+          layout,
+        })
+      ).rejects.toThrow(SigningInputError);
+    }
+  });
+
+  test('validates anchor bounds and requires complete anchors', () => {
     for (const block of [0, 49_999]) {
       for (const offset of [-1, 0, 1]) {
-        const box = DOCX_LAYOUT.boxes[0]!;
         const layout = {
-          v: 2 as const,
-          boxes: [{ ...box, anchor: { ...box.anchor, block, offset } }],
+          ...DOCX_LAYOUT,
+          boxes: [
+            { ...anchored, anchor: { ...anchored.anchor, block, offset } },
+          ],
         };
         expect(parseSigningLayout(layout, docx)).toEqual(layout);
       }
     }
-  });
-
-  test('enforces document class while preserving the old PDF argument', () => {
-    const pdf = {
-      v: 1 as const,
-      boxes: DOCX_LAYOUT.boxes.map(({ anchor: _, ...box }) => box),
-    };
-    for (const context of [
-      { signerCount: 1, paged: 'pdf' as const },
-      { signerCount: 1, pdf: true },
-    ]) {
-      expect(parseSigningLayout(pdf, context)).toEqual(pdf);
-      expect(() => parseSigningLayout(DOCX_LAYOUT, context)).toThrow('DOCX');
-      expect(() => parseSigningLayout({ v: 2, boxes: [] }, context)).toThrow(
-        'DOCX'
-      );
-    }
-    expect(() => parseSigningLayout(pdf, docx)).toThrow('PDF');
-    const none = { signerCount: 1, paged: null };
-    expect(() => parseSigningLayout(pdf, none)).toThrow('PDF');
-    expect(() => parseSigningLayout(DOCX_LAYOUT, none)).toThrow('DOCX');
-    expect(() =>
-      parseSigningLayout(DOCX_LAYOUT, { signerCount: 1, pdf: false })
-    ).toThrow('DOCX');
-    for (const context of [docx, none, { signerCount: 1, pdf: false }]) {
-      expect(parseSigningLayout({ v: 1, boxes: [] }, context)).toEqual({
-        v: 1,
-        boxes: [],
-      });
-    }
-    expect(parseSigningLayout({ v: 2, boxes: [] }, docx)).toEqual({
-      v: 2,
-      boxes: [],
-    });
-  });
-
-  test('requires anchors on every v2 box and forbids them on v1 boxes', () => {
-    const box = DOCX_LAYOUT.boxes[0]!;
-    const { anchor: _, ...unanchored } = box;
-    expect(() =>
-      parseSigningLayout({ v: 2, boxes: [unanchored] }, docx)
-    ).toThrow('missing anchor');
-    expect(() =>
-      parseSigningLayout(
-        { v: 1, boxes: [box] },
-        { signerCount: 1, paged: 'pdf' }
-      )
-    ).toThrow('unknown field anchor');
-    expect(() =>
-      parseSigningLayout({ v: 2, boxes: [{ ...box, anchor: null }] }, docx)
-    ).toThrow('not an object');
-    expect(() =>
-      parseSigningLayout(
-        {
-          v: 2,
-          boxes: [{ ...box, anchor: { ...box.anchor, extra: 1 } }],
-        },
-        docx
-      )
-    ).toThrow('unknown field extra');
-    for (const field of ['block', 'offset', 'sha256'] as const) {
-      const { [field]: _, ...anchor } = box.anchor;
-      expect(() =>
-        parseSigningLayout({ v: 2, boxes: [{ ...box, anchor }] }, docx)
-      ).toThrow(`missing ${field}`);
-    }
-  });
-
-  test('refuses invalid block indices, offsets, and block hashes', () => {
-    const box = DOCX_LAYOUT.boxes[0]!;
     for (const block of [-1, 50_000, 0.5, NaN, Infinity, '1', null]) {
       expect(() =>
         parseSigningLayout(
           {
-            v: 2,
-            boxes: [{ ...box, anchor: { ...box.anchor, block } }],
+            ...DOCX_LAYOUT,
+            boxes: [{ ...anchored, anchor: { ...anchored.anchor, block } }],
           },
           docx
         )
@@ -485,8 +626,8 @@ describe('anchored DOCX layouts', () => {
       expect(() =>
         parseSigningLayout(
           {
-            v: 2,
-            boxes: [{ ...box, anchor: { ...box.anchor, offset } }],
+            ...DOCX_LAYOUT,
+            boxes: [{ ...anchored, anchor: { ...anchored.anchor, offset } }],
           },
           docx
         )
@@ -503,57 +644,94 @@ describe('anchored DOCX layouts', () => {
       expect(() =>
         parseSigningLayout(
           {
-            v: 2,
-            boxes: [{ ...box, anchor: { ...box.anchor, sha256 } }],
+            ...DOCX_LAYOUT,
+            boxes: [{ ...anchored, anchor: { ...anchored.anchor, sha256 } }],
           },
           docx
         )
       ).toThrow('anchor sha256');
     }
-  });
-
-  test('applies signer, page, rectangle, and per-signer limits to v2', () => {
-    const box = DOCX_LAYOUT.boxes[0]!;
-    for (const [change, error] of [
-      [{ signer: 1 }, 'signer'],
-      [{ page: 0 }, 'page'],
-      [{ rect: { x: 0, y: 0, w: 0, h: 1 } }, 'rect'],
-    ] as const) {
+    expect(() =>
+      parseSigningLayout(
+        {
+          ...DOCX_LAYOUT,
+          boxes: [{ ...anchored, anchor: null }],
+        },
+        docx
+      )
+    ).toThrow('not an object');
+    for (const field of ['block', 'offset', 'sha256'] as const) {
+      const { [field]: _, ...anchor } = anchored.anchor;
       expect(() =>
-        parseSigningLayout({ v: 2, boxes: [{ ...box, ...change }] }, docx)
-      ).toThrow(error);
+        parseSigningLayout(
+          {
+            ...DOCX_LAYOUT,
+            boxes: [{ ...anchored, anchor }],
+          },
+          docx
+        )
+      ).toThrow(`missing ${field}`);
     }
     expect(() =>
       parseSigningLayout(
-        { v: 2, boxes: Array.from({ length: 21 }, () => box) },
-        docx
+        { v: 1, boxes: [anchored] },
+        { signerCount: 1, pdf: true }
       )
-    ).toThrow('too many boxes');
+    ).toThrow('unknown field anchor');
   });
 
-  test('seals and opens v2 without weakening the class or byte limits', async () => {
-    const signingKey = await signingKeyOf();
+  test('applies signer, page, rectangle, and per-signer limits to both box shapes', () => {
+    for (const [layout, context, box] of [
+      [DOCX_LAYOUT, docx, anchored],
+      [folderPdf, pdf, unanchored],
+    ] as const) {
+      for (const [change, error] of [
+        [{ signer: 1 }, 'signer'],
+        [{ page: 0 }, 'page'],
+        [{ rect: { x: 0, y: 0, w: 0, h: 1 } }, 'rect'],
+      ] as const) {
+        expect(() =>
+          parseSigningLayout(
+            {
+              ...layout,
+              boxes: [{ ...box, ...change }],
+            },
+            context
+          )
+        ).toThrow(error);
+      }
+      expect(() =>
+        parseSigningLayout(
+          {
+            ...layout,
+            boxes: Array.from({ length: 21 }, () => box),
+          },
+          context
+        )
+      ).toThrow('too many boxes');
+      expect(
+        parseSigningLayout(
+          {
+            ...layout,
+            boxes: Array.from({ length: 20 }, () => box),
+          },
+          context
+        ).boxes
+      ).toHaveLength(20);
+    }
+  });
+
+  test('preserves ciphertext binding and the layout byte limit', async () => {
     const input = {
-      signingKey,
+      signingKey: await signingKeyOf(),
       relicId: RELIC_ID,
       version: VERSION,
-      signerCount: 1,
+      ...docx,
     };
     const ciphertext = await sealSigningLayout({
       ...input,
       layout: DOCX_LAYOUT,
-      paged: 'docx',
     });
-    expect(await openSigningLayout({ ...input, ciphertext })).toEqual(
-      DOCX_LAYOUT
-    );
-    await expect(
-      sealSigningLayout({
-        ...input,
-        layout: DOCX_LAYOUT,
-        pdf: true,
-      })
-    ).rejects.toThrow('DOCX');
     await expect(
       openSigningLayout({
         ...input,
@@ -562,9 +740,9 @@ describe('anchored DOCX layouts', () => {
       })
     ).rejects.toThrow('did not open');
     const large = {
-      v: 2,
+      ...DOCX_LAYOUT,
       boxes: Array.from({ length: 200 }, (_, i) => ({
-        ...DOCX_LAYOUT.boxes[0]!,
+        ...anchored,
         signer: Math.floor(i / 20),
       })),
     };
@@ -573,7 +751,6 @@ describe('anchored DOCX layouts', () => {
         ...input,
         signerCount: 10,
         layout: large,
-        paged: 'docx',
       })
     ).rejects.toThrow('too large');
   });
@@ -957,6 +1134,7 @@ describe('one mutation flips exactly its named check', () => {
       relicId: RELIC_ID,
       version: VERSION,
       signerCount: 1,
+      member: null,
       paged: 'docx' as const,
     };
     const ciphertext = await sealSigningLayout({
@@ -1027,11 +1205,25 @@ describe('one mutation flips exactly its named check', () => {
       true
     );
 
+    const differentMember = 'contracts/other.docx';
+    const memberCiphertext = await sealSigningLayout({
+      ...sealInput,
+      member: differentMember,
+      layout: { ...DOCX_LAYOUT, member: differentMember },
+    });
+    req(cert).layout_ciphertext = memberCiphertext;
+    const moved = await verifySigningCertificate(cert, options);
+    expect(failing(moved)).toEqual(['request_statement']);
+    expect(moved.checks.find((check) => check.id === 'appearance')?.ok).toBe(
+      true
+    );
+
     const box = DOCX_LAYOUT.boxes[0]!;
     const replacement = await sealSigningLayout({
       ...sealInput,
       layout: {
         v: 2,
+        member: null,
         boxes: [{ ...box, anchor: { ...box.anchor, block: 43 } }],
       },
     });

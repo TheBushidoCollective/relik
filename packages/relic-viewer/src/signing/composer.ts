@@ -124,8 +124,8 @@ export function openSigningComposer(input: {
   readonly grants: readonly { email: string; identityId: string }[];
   /** The owner's own identity, so the owner can be added as a private signer. */
   readonly owner?: { readonly identityId: string; readonly email: string };
-  readonly pdf: boolean;
-  readonly docx?: boolean;
+  readonly paged: 'pdf' | 'docx' | null;
+  readonly member: string | null;
   readonly stage: HTMLElement;
   readonly shareUrl: string;
   readonly onSent: () => void;
@@ -204,7 +204,7 @@ export function openSigningComposer(input: {
   openedLabel.hidden = !input.private;
   const placement = document.createElement('section');
   placement.className = 'panel-section';
-  placement.hidden = !input.pdf && !input.docx;
+  placement.hidden = input.paged === null;
   const placementTitle = document.createElement('h3');
   placementTitle.textContent = 'Place with the keyboard';
   const pageSelect = document.createElement('select');
@@ -227,7 +227,7 @@ export function openSigningComposer(input: {
   };
   syncPageSelect();
   pageSelect.addEventListener('change', () => {
-    if (input.docx) {
+    if (input.paged === 'docx') {
       docxHost?.send({
         type: 'relic:reveal-page',
         page: Number(pageSelect.value),
@@ -267,6 +267,9 @@ export function openSigningComposer(input: {
   panel.append(head, body);
   let boxes: readonly (SigningBox | AnchoredSigningBox)[] = [];
   let current = 0;
+  let layerGeneration = 0;
+  let sending = false;
+  let closed = false;
   let docxHost: DocxSigningHost | undefined;
   const emails: HTMLInputElement[] = [];
   let resolved: Resolved | undefined;
@@ -296,24 +299,28 @@ export function openSigningComposer(input: {
     });
     docxHost?.update();
   };
-  const dispose = input.pdf
-    ? mountSigningBoxes({
-        stage: input.stage,
-        boxes: () => boxes,
-        signer: () => current,
-        editable: true,
-        onChange: (next) => {
-          invalidateReview();
-          boxes = next;
-          updateRows();
-        },
-      })
-    : () => {};
-  if (input.docx) {
+  const dispose =
+    input.paged === 'pdf'
+      ? mountSigningBoxes({
+          stage: input.stage,
+          boxes: () => boxes,
+          signer: () => current,
+          editable: true,
+          onChange: (next) => {
+            if (sending || emails.length === 0) return;
+            layerGeneration++;
+            invalidateReview();
+            boxes = next;
+            updateRows();
+          },
+        })
+      : () => {};
+  if (input.paged === 'docx') {
     docxHost = mountDocxSigningHost({
       stage: input.stage,
       editable: true,
       signer: () => current,
+      generation: () => layerGeneration,
       boxes: () =>
         boxes.map((box, index) => ({
           ...box,
@@ -321,6 +328,21 @@ export function openSigningComposer(input: {
           state: 'other' as const,
         })),
       onMessage: (message) => {
+        if (
+          message.type === 'relic:signing-box-drawn' ||
+          message.type === 'relic:signing-box-changed'
+        ) {
+          if (
+            sending ||
+            emails.length === 0 ||
+            message.generation !== layerGeneration ||
+            (message.type === 'relic:signing-box-drawn' &&
+              message.signer !== current)
+          ) {
+            docxHost?.update();
+            return;
+          }
+        }
         if (message.type === 'relic:document-pages') {
           const selected = Number(pageSelect.value) || message.current;
           if (pageSelect.options.length !== message.count) {
@@ -334,8 +356,10 @@ export function openSigningComposer(input: {
           }
           pageSelect.value = String(Math.min(selected, message.count));
         } else if (message.type === 'relic:signing-box-drawn') {
-          if (boxes.filter((box) => box.signer === current).length >= 20)
+          if (boxes.filter((box) => box.signer === current).length >= 20) {
+            docxHost?.update();
             return;
+          }
           boxes = [
             ...boxes,
             {
@@ -345,10 +369,15 @@ export function openSigningComposer(input: {
               anchor: message.anchor,
             },
           ];
+          layerGeneration++;
           invalidateReview();
           updateRows();
         } else if (message.type === 'relic:signing-box-changed') {
           const next = [...boxes];
+          if (!next[message.index]) {
+            docxHost?.update();
+            return;
+          }
           if ('removed' in message) next.splice(message.index, 1);
           else {
             const box = next[message.index];
@@ -361,6 +390,7 @@ export function openSigningComposer(input: {
             };
           }
           boxes = next;
+          layerGeneration++;
           invalidateReview();
           updateRows();
         }
@@ -368,8 +398,9 @@ export function openSigningComposer(input: {
     });
   }
   function appendSigner(): void {
-    invalidateReview();
     if (emails.length >= 20) return;
+    layerGeneration++;
+    invalidateReview();
     const row = document.createElement('div');
     row.className = 'signer-row';
     const tag = document.createElement('span');
@@ -377,10 +408,18 @@ export function openSigningComposer(input: {
     const email = document.createElement('input');
     email.type = 'email';
     email.className = 'input';
-    email.addEventListener('input', invalidateReview);
-    email.addEventListener('focus', () => {
-      current = emails.indexOf(email);
+    email.addEventListener('input', () => {
+      layerGeneration++;
+      invalidateReview();
       updateRows();
+    });
+    email.addEventListener('focus', () => {
+      const next = emails.indexOf(email);
+      if (next !== current) {
+        current = next;
+        layerGeneration++;
+        updateRows();
+      }
     });
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -389,6 +428,7 @@ export function openSigningComposer(input: {
     remove.textContent = '×';
     remove.addEventListener('click', () => {
       invalidateReview();
+      layerGeneration++;
       const removed = emails.indexOf(email);
       emails.splice(removed, 1);
       boxes = boxes
@@ -396,7 +436,10 @@ export function openSigningComposer(input: {
         .map((box) =>
           box.signer > removed ? { ...box, signer: box.signer - 1 } : box
         );
-      current = Math.max(0, Math.min(current, emails.length - 1));
+      current = Math.max(
+        0,
+        Math.min(current - (removed < current ? 1 : 0), emails.length - 1)
+      );
       row.remove();
       updateRows();
       input.stage.dispatchEvent(new Event('relic:page-changed'));
@@ -410,7 +453,8 @@ export function openSigningComposer(input: {
   }
   add.addEventListener('click', appendSigner);
   keyboard.addEventListener('click', () => {
-    if (input.docx) {
+    if (sending || input.paged === null || emails.length === 0) return;
+    if (input.paged === 'docx') {
       const page = Number(pageSelect.value);
       if (page > 0)
         docxHost?.send({ type: 'relic:signing-add', signer: current, page });
@@ -437,10 +481,13 @@ export function openSigningComposer(input: {
         },
       },
     ];
+    layerGeneration++;
+    invalidateReview();
     updateRows();
     input.stage.dispatchEvent(new Event('relic:page-changed'));
   });
   close.addEventListener('click', () => {
+    closed = true;
     dispose();
     docxHost?.dispose();
     input.stage.dispatchEvent(new Event('relic:signing-refresh'));
@@ -535,9 +582,11 @@ export function openSigningComposer(input: {
     const { signers, grants } = resolved;
     notice.textContent =
       "Each signer confirms with a passkey on their own device. Relik records which passkey approved which version, and when. It doesn't verify anyone's identity.";
+    sending = true;
     send.disabled = true;
     for (const email of emails) email.disabled = true;
     add.disabled = true;
+    keyboard.disabled = true;
     const removeButtons = [
       ...rows.querySelectorAll<HTMLButtonElement>('button'),
     ];
@@ -550,14 +599,19 @@ export function openSigningComposer(input: {
         signingKey: input.signingKey,
         relicId: input.relicId,
         version: input.version,
-        layout: input.docx ? { v: 2, boxes } : { v: 1, boxes },
+        layout:
+          boxes.length === 0 || (input.paged === 'pdf' && input.member === null)
+            ? { v: 1, boxes }
+            : { v: 2, member: input.member, boxes },
         signerCount: signers.length,
-        paged: input.pdf ? 'pdf' : input.docx ? 'docx' : null,
+        paged: input.paged,
+        member: input.member,
       });
       const mac = await contentMac(
         input.signingKey,
         signingContent(input.content)
       );
+      if (closed) return;
       const tapped = await privateKeysOf(input.deps).attest(input.deps, {
         purpose: 'signing_request',
         relicId: input.relicId,
@@ -582,6 +636,7 @@ export function openSigningComposer(input: {
           },
         ],
       });
+      if (closed) return;
       const at = nowMs(input.deps);
       const grantDrafts: StatementDraft[] = grants.map((grant) => ({
         kind: 'grant',
@@ -624,6 +679,7 @@ export function openSigningComposer(input: {
           });
         }
       }
+      if (closed) return;
       await signingApi(input.deps, input.relicId).request(
         tapped.bundle,
         layout,
@@ -637,6 +693,7 @@ export function openSigningComposer(input: {
               wraps,
             }
       );
+      if (closed) return;
       dispose();
       docxHost?.dispose();
       pageEvents.abort();
@@ -667,11 +724,14 @@ export function openSigningComposer(input: {
         }
       input.onSent();
     })().catch((error: unknown) => {
+      if (closed) return;
       notice.textContent =
         error instanceof Error ? error.message : 'Could not send the request.';
+      sending = false;
       send.disabled = false;
       for (const email of emails) email.disabled = false;
       add.disabled = false;
+      keyboard.disabled = false;
       for (const button of removeButtons) button.disabled = false;
     });
   });

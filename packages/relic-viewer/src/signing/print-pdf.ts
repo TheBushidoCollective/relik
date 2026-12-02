@@ -4,17 +4,10 @@ import type { RelicContent } from '../content.ts';
 import { RelicPdfRangeTransport } from '../pdf.ts';
 import type { SigningBoxAppearance } from './boxes.ts';
 import { createSignatureMarkSvg } from './mark-svg.ts';
-
-export interface PdfPrintSummary {
-  readonly version: number;
-  readonly ciphertextSha256: string;
-  readonly signers: readonly {
-    readonly email: string;
-    readonly state: 'signed' | 'unsigned' | 'unverified' | 'withheld';
-    /** A verified signature's timestamp, as a Unix millisecond value or date string. */
-    readonly at?: number | string;
-  }[];
-}
+import {
+  renderSigningPrintSummary,
+  type SigningPrintSummary,
+} from './print-summary.ts';
 
 export interface PdfPrintJob {
   readonly root: HTMLElement;
@@ -27,9 +20,12 @@ export interface PdfPrintJob {
 const PRINT_SCALE = 2;
 let nextPrintId = 0;
 
-async function openPrintPdf(content: RelicContent) {
+async function openPrintPdf(
+  content: RelicContent,
+  wait: <T>(pending: Promise<T>) => Promise<T>
+) {
   const initialSize = Math.min(content.size, 1024 * 1024);
-  const initialData = await content.read(0, initialSize);
+  const initialData = await wait(content.read(0, initialSize));
   if (initialData.byteLength !== initialSize)
     throw new Error('Short PDF initial read');
   const { promise: failure, reject } = Promise.withResolvers<never>();
@@ -107,7 +103,7 @@ function toPng(canvas: HTMLCanvasElement): Promise<Blob> {
   return promise;
 }
 
-function label(state: PdfPrintSummary['signers'][number]['state']): string {
+function label(state: SigningPrintSummary['signers'][number]['state']): string {
   switch (state) {
     case 'signed':
       return 'Signed';
@@ -118,39 +114,6 @@ function label(state: PdfPrintSummary['signers'][number]['state']): string {
     case 'withheld':
       return 'Signed (receipt withheld)';
   }
-}
-
-function utc(value: number | string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  const date = new Date(value);
-  return Number.isFinite(date.valueOf())
-    ? `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`
-    : undefined;
-}
-
-function summaryPage(summary: PdfPrintSummary): HTMLElement {
-  const page = document.createElement('section');
-  page.className = 'print-pdf-summary';
-  const title = document.createElement('h1');
-  title.textContent = 'Signatures';
-  const detail = document.createElement('p');
-  detail.textContent = `Version ${summary.version} · ${summary.ciphertextSha256.slice(0, 16)}`;
-  const list = document.createElement('ul');
-  for (const signer of summary.signers) {
-    const row = document.createElement('li');
-    const email = document.createElement('strong');
-    email.textContent = signer.email;
-    const status = document.createElement('span');
-    const at =
-      signer.state === 'signed' || signer.state === 'withheld'
-        ? utc(signer.at)
-        : undefined;
-    status.textContent = `${label(signer.state)}${at ? ` · ${at}` : ''}`;
-    row.append(email, status);
-    list.appendChild(row);
-  }
-  page.append(title, detail, list);
-  return page;
 }
 
 function appendBox(
@@ -200,7 +163,8 @@ export async function renderPdfPrint(input: {
   readonly content: RelicContent;
   readonly boxes: readonly SigningBox[];
   readonly appearance?: (signer: number) => SigningBoxAppearance | undefined;
-  readonly summary?: PdfPrintSummary;
+  readonly summary?: SigningPrintSummary;
+  readonly signal?: AbortSignal;
 }): Promise<PdfPrintJob> {
   const root = document.createElement('div');
   root.className = 'print-root print-pdf-root';
@@ -210,22 +174,41 @@ export async function renderPdfPrint(input: {
   const urls: string[] = [];
   const sizes: { width: number; height: number }[] = [];
   let attached = false;
-  let wasPrinting = false;
+  const { promise: cancelled, reject: rejectCancelled } =
+    Promise.withResolvers<never>();
+  void cancelled.catch(() => undefined);
+  const abortError = (): DOMException =>
+    new DOMException('The operation was aborted.', 'AbortError');
+  const checkAbort = (): void => {
+    if (input.signal?.aborted) throw abortError();
+  };
+  const wait = async <T>(pending: Promise<T>): Promise<T> => {
+    checkAbort();
+    const value = await Promise.race([pending, cancelled]);
+    checkAbort();
+    return value;
+  };
+  const onAbort = (): void => {
+    dispose();
+    rejectCancelled(abortError());
+  };
   const dispose = (): void => {
+    input.signal?.removeEventListener('abort', onAbort);
     if (attached) {
       root.remove();
-      if (!wasPrinting && !document.querySelector('.print-root'))
-        document.documentElement.classList.remove('printing');
       attached = false;
+      if (!document.querySelector('.print-root'))
+        document.documentElement.classList.remove('printing');
     }
     for (const url of urls.splice(0)) URL.revokeObjectURL(url);
   };
-
+  input.signal?.addEventListener('abort', onAbort, { once: true });
   try {
+    checkAbort();
     GlobalWorkerOptions.workerSrc = '/assets/pdf.worker.js';
-    const { task, failure } = await openPrintPdf(input.content);
+    const { task, failure } = await openPrintPdf(input.content, wait);
     try {
-      const pdf = await Promise.race([task.promise, failure]);
+      const pdf = await wait(Promise.race([task.promise, failure]));
       if (!Number.isInteger(pdf.numPages) || pdf.numPages < 1)
         throw new Error('The PDF has no pages to print.');
       if (!input.boxes.every((box) => validBox(box, pdf.numPages)))
@@ -244,9 +227,8 @@ export async function renderPdfPrint(input: {
       }
 
       for (let number = 1; number <= pdf.numPages; number++) {
-        const page = await Promise.race([pdf.getPage(number), failure]);
-        // PDF.js applies the page's own rotation to both viewports. Box
-        // coordinates use the same displayed orientation as the PDF viewer.
+        const page = await wait(Promise.race([pdf.getPage(number), failure]));
+        // PDF.js applies the page's rotation to both displayed viewports.
         const points = page.getViewport({ scale: 1 });
         const viewport = page.getViewport({ scale: PRINT_SCALE });
         if (
@@ -266,20 +248,19 @@ export async function renderPdfPrint(input: {
           canvas,
           canvasContext: context,
           viewport,
-          intent: 'print',
         });
         let rendered = false;
         try {
-          await Promise.race([rendering.promise, failure]);
+          await wait(Promise.race([rendering.promise, failure]));
           rendered = true;
-          const blob = await toPng(canvas);
+          const blob = await wait(toPng(canvas));
           const url = URL.createObjectURL(blob);
           urls.push(url);
           const image = document.createElement('img');
           image.className = 'print-pdf-image';
           image.alt = '';
           image.src = url;
-          await image.decode();
+          await wait(image.decode());
           const sheet = document.createElement('section');
           sheet.className = 'print-pdf-page';
           sheet.dataset['page'] = String(number);
@@ -297,13 +278,16 @@ export async function renderPdfPrint(input: {
         }
       }
     } finally {
-      await task.destroy();
+      const destroyed = task.destroy();
+      void destroyed.catch(() => undefined);
+      if (!input.signal?.aborted) await wait(destroyed);
     }
 
     const first = sizes[0];
     if (!first) throw new Error('The PDF has no pages to print.');
     if (input.summary) {
-      const summary = summaryPage(input.summary);
+      const summary = renderSigningPrintSummary(document, input.summary);
+      summary.classList.add('print-pdf-summary');
       summary.style.width = `${first.width}pt`;
       summary.style.minHeight = `${first.height}pt`;
       root.appendChild(summary);
@@ -315,7 +299,7 @@ export async function renderPdfPrint(input: {
     }
 
     // CSSOM keeps the rule's values numeric and avoids treating document data as CSS.
-    wasPrinting = document.documentElement.classList.contains('printing');
+    checkAbort();
     document.body.appendChild(root);
     attached = true;
     const sheet = style.sheet;
@@ -339,6 +323,7 @@ export async function renderPdfPrint(input: {
         root
           .querySelector<HTMLElement>('.print-pdf-summary')
           ?.style.setProperty('page', name);
+      checkAbort();
     }
     document.documentElement.classList.add('printing');
     return { root, pageSize: first, dispose };

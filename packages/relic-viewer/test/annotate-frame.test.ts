@@ -938,6 +938,62 @@ describe('frame DOM quote wrapping and security', () => {
 
     unwrapFrameQuotes(root as unknown as HTMLElement);
   });
+
+  test('prefers a contextual cross-node quote over a single-node duplicate', () => {
+    const first = makeElement('p', {}, 'first apple pie is ordinary. ');
+    const left = makeElement('p', {}, 'second apple');
+    const right = makeElement('p', {}, ' pie is special.');
+    const root = makeElement('div', {}, first, left, right);
+    mockDoc.body.appendChild(root);
+
+    expect(
+      wrapFrameQuote(
+        root as unknown as HTMLElement,
+        'apple pie',
+        'second ',
+        ' is special.',
+        'cross-page'
+      )
+    ).toBe(true);
+    expect(first.querySelector('mark.relic-text-mark')).toBeNull();
+    expect(left.querySelector('mark.relic-text-mark')?.textContent).toBe(
+      'apple'
+    );
+    expect(right.querySelector('mark.relic-text-mark')?.textContent).toBe(
+      ' pie'
+    );
+  });
+
+  test('keeps an overlapping highlight in the quote matching stream', () => {
+    const first = makeElement('p', {}, 'first apple pie is ordinary. ');
+    const left = makeElement('p', {}, 'second apple');
+    const right = makeElement('p', {}, ' pie is special.');
+    const root = makeElement('div', {}, first, left, right);
+    mockDoc.body.appendChild(root);
+    expect(
+      wrapFrameQuote(
+        root as unknown as HTMLElement,
+        'apple',
+        'second ',
+        ' pie',
+        'first-mark'
+      )
+    ).toBe(true);
+    expect(
+      wrapFrameQuote(
+        root as unknown as HTMLElement,
+        'apple pie',
+        'second ',
+        ' is special.',
+        'overlap'
+      )
+    ).toBe(true);
+    expect(first.querySelector('mark.relic-text-mark')).toBeNull();
+    expect(left.querySelectorAll('mark.relic-text-mark')).toHaveLength(2);
+    expect(right.querySelector('mark.relic-text-mark')?.textContent).toBe(
+      ' pie'
+    );
+  });
 });
 
 describe('frame DOM region painting', () => {

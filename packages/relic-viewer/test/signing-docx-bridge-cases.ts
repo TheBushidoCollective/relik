@@ -1,15 +1,42 @@
-import { openSigningLayout } from '@relic/format/signing';
+import {
+  layoutCiphertextSha256,
+  openSigningLayout,
+  sealSigningLayout,
+  SIGN_CONSENT_TEXT,
+  signingRequestSha256,
+  type SigningCertificate,
+  type SigningRequestJSON,
+} from '@relic/format/signing';
+import {
+  attestationChallenge,
+  encodeBase64url,
+  parseStatement,
+  signStatement,
+  SIGN_CONSENT_ID,
+  statementBytes,
+} from '@relic/format/private';
+import {
+  buildCertificate,
+  RELIC_ID,
+  VERSION,
+} from '../../relic-format/test/support/signing-builder.ts';
+import {
+  toBuffer,
+  virtualPasskey,
+} from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { collectBlocks } from '../src/document-blocks.ts';
 import { openSigningComposer } from '../src/signing/composer.ts';
+import { mountSigning } from '../src/signing/controller.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
 import { mountDocxSigningHost } from '../src/signing/docx-host.ts';
 import {
   isSigningParentEvent,
   type SigningFrameBox,
+  type SigningFrameMessage,
   type SigningParentMessage,
 } from '../src/signing/frame-protocol.ts';
-import type { ViewerDeps } from '../src/viewer.ts';
+import type { ReadyView, ViewerDeps } from '../src/viewer.ts';
 
 function assert(value: unknown, detail: string): asserts value {
   if (!value) throw new Error(detail);
@@ -45,32 +72,60 @@ export function runDocxBridgeFrame(): void {
     snapshot?.blocks.length === 2,
     'frame fixture did not collect both blocks'
   );
+  let hold: 'relic:signing-box-drawn' | 'relic:signing-box-changed' | undefined;
+  let held: SigningFrameMessage | undefined;
+  let lastDrawn:
+    | Extract<SigningFrameMessage, { type: 'relic:signing-box-drawn' }>
+    | undefined;
   const layer = createDocxSigningLayer({
     root,
     snapshot,
-    post: (message) => window.parent.postMessage(message, '*'),
+    post: (message) => {
+      if (message.type === 'relic:signing-box-drawn') lastDrawn = message;
+      if (message.type === hold) {
+        held = message;
+        hold = undefined;
+      } else {
+        window.parent.postMessage(message, '*');
+      }
+    },
   });
   let lastLayer:
     | Extract<SigningParentMessage, { type: 'relic:signing-layer' }>
     | undefined;
+  let layerUpdates = 0;
+  const findBox = (index = 0): HTMLButtonElement | null => {
+    for (const host of root.querySelectorAll<HTMLElement>(
+      '.relic-docx-signing-layer'
+    )) {
+      const button = host.shadowRoot?.querySelector<HTMLButtonElement>(
+        `[data-relic-signing-box="${index}"]`
+      );
+      if (button) return button;
+    }
+    return null;
+  };
   window.addEventListener('message', (event: MessageEvent<unknown>) => {
     if (event.source !== window.parent) return;
     if (isSigningParentEvent(event, window.parent, true)) {
-      if (event.data.type === 'relic:signing-layer') lastLayer = event.data;
+      if (event.data.type === 'relic:signing-layer') {
+        lastLayer = event.data;
+        layerUpdates++;
+      }
       layer.handle(event.data);
       return;
     }
     if (!record(event.data) || typeof event.data['id'] !== 'number') return;
     const id = event.data['id'];
     if (event.data['type'] === 'test:state') {
-      const box = root.querySelector<HTMLButtonElement>(
-        '[data-relic-signing-box="0"]'
-      );
+      const box = findBox();
       window.parent.postMessage(
         {
           type: 'test:reply',
           id,
           lastLayer,
+          layerUpdates,
+          held: held?.type ?? null,
           armed: layer.isArmed(),
           rendered: box
             ? { text: box.textContent, anchor: box.dataset['anchor'] }
@@ -79,10 +134,87 @@ export function runDocxBridgeFrame(): void {
         '*'
       );
     } else if (event.data['type'] === 'test:activate') {
-      const box = root.querySelector<HTMLButtonElement>(
-        '[data-relic-signing-box="0"]'
-      );
+      const box = findBox();
       box?.click();
+      window.parent.postMessage(
+        { type: 'test:reply', id, found: box !== null },
+        '*'
+      );
+    } else if (event.data['type'] === 'test:placement') {
+      window.parent.postMessage(
+        {
+          type: 'relic:signing-placed',
+          results: event.data['results'],
+        },
+        '*'
+      );
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:hold-drawn') {
+      hold = 'relic:signing-box-drawn';
+      held = undefined;
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:hold-changed') {
+      hold = 'relic:signing-box-changed';
+      held = undefined;
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:release') {
+      assert(held, 'no held authoring event to release');
+      window.parent.postMessage(held, '*');
+      held = undefined;
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:repeat-drawn') {
+      assert(lastDrawn && lastLayer, 'no drawing available to replay');
+      window.parent.postMessage(
+        {
+          ...lastDrawn,
+          generation: lastLayer.generation,
+          signer: lastLayer.signer,
+        },
+        '*'
+      );
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:wrong-signer') {
+      assert(lastDrawn && lastLayer, 'no drawing available to replay');
+      window.parent.postMessage(
+        {
+          ...lastDrawn,
+          generation: lastLayer.generation,
+          signer: lastLayer.signer === 0 ? 1 : 0,
+        },
+        '*'
+      );
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:draw-pointer') {
+      const page = root.querySelectorAll<HTMLElement>('section.docx')[1];
+      const host = page?.querySelector<HTMLElement>(
+        '.relic-docx-signing-layer'
+      );
+      assert(page && host, 'second page signing layer missing');
+      const bounds = page.getBoundingClientRect();
+      host.setPointerCapture = () => {};
+      const pointer = (type: string, x: number, y: number) =>
+        new PointerEvent(type, {
+          bubbles: true,
+          button: 0,
+          pointerId: 7,
+          clientX: bounds.left + bounds.width * x,
+          clientY: bounds.top + bounds.height * y,
+        });
+      host.dispatchEvent(pointer('pointerdown', 0.2, 0.5));
+      host.dispatchEvent(pointer('pointermove', 0.5, 0.56));
+      host.dispatchEvent(pointer('pointerup', 0.5, 0.56));
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:key') {
+      const index = event.data['index'];
+      assert(
+        index === undefined || typeof index === 'number',
+        'invalid box index'
+      );
+      const box = findBox(index);
+      assert(typeof event.data['key'] === 'string', 'key is missing');
+      box?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: event.data['key'], bubbles: true })
+      );
       window.parent.postMessage(
         { type: 'test:reply', id, found: box !== null },
         '*'
@@ -156,6 +288,7 @@ export async function runDocxBridgeCase(): Promise<void> {
     stage,
     editable: false,
     signer: () => 0,
+    generation: () => 0,
     boxes: () => [existing],
     onMessage: (message) => {
       if (message.type === 'relic:signing-box-activate' && message.index === 0)
@@ -163,7 +296,10 @@ export async function runDocxBridgeCase(): Promise<void> {
     },
   });
   let requestId = 0;
-  const askFrame = (type: string): Promise<Record<string, unknown>> => {
+  const askFrame = (
+    type: string,
+    data: Record<string, unknown> = {}
+  ): Promise<Record<string, unknown>> => {
     const result = Promise.withResolvers<Record<string, unknown>>();
     const id = ++requestId;
     const timer = window.setTimeout(() => {
@@ -183,7 +319,7 @@ export async function runDocxBridgeCase(): Promise<void> {
       result.resolve(event.data);
     };
     window.addEventListener('message', receive);
-    frame.contentWindow?.postMessage({ type, id }, '*');
+    frame.contentWindow?.postMessage({ ...data, type, id }, '*');
     return result.promise;
   };
   const expectLayer = async (
@@ -207,6 +343,19 @@ export async function runDocxBridgeCase(): Promise<void> {
     throw new Error(
       `frame never received ${editable ? 'editable' : 'read-only'} layer with ${count} boxes`
     );
+  };
+  const waitFrame = async (
+    predicate: (state: Record<string, unknown>) => boolean,
+    detail: string
+  ): Promise<Record<string, unknown>> => {
+    for (let attempts = 0; attempts < 100; attempts++) {
+      const state = await askFrame('test:state');
+      if (predicate(state)) return state;
+      const next = Promise.withResolvers<void>();
+      requestAnimationFrame(() => next.resolve());
+      await next.promise;
+    }
+    throw new Error(detail);
   };
   try {
     await waitFor(() => frameReady, 'opaque frame did not report DOM ready');
@@ -233,6 +382,8 @@ export async function runDocxBridgeCase(): Promise<void> {
     const relicId = 'aaaaaaaaaaaaaaaaaaaaaaaaaa';
     let captured: Record<string, unknown> | undefined;
     let attested: unknown;
+    let attestationGate: Promise<void> | undefined;
+    let attestStarted = 0;
     let sent = 0;
     const deps = {
       serviceOrigin: location.origin,
@@ -250,6 +401,8 @@ export async function runDocxBridgeCase(): Promise<void> {
           _deps: unknown,
           request: { build: (identity: string) => unknown }
         ) => {
+          attestStarted++;
+          if (attestationGate) await attestationGate;
           attested = request.build('a'.repeat(64));
           return {
             identity: {
@@ -262,7 +415,10 @@ export async function runDocxBridgeCase(): Promise<void> {
       },
       keyVault: {},
     } as unknown as ViewerDeps;
-    const createComposer = () =>
+    const createComposer = (
+      paged: 'pdf' | 'docx' | null = 'docx',
+      member: string | null = null
+    ) =>
       openSigningComposer({
         deps,
         relicId,
@@ -274,8 +430,8 @@ export async function runDocxBridgeCase(): Promise<void> {
         signingKey,
         private: false,
         grants: [],
-        pdf: false,
-        docx: true,
+        paged,
+        member,
         stage,
         shareUrl: `${location.origin}/${relicId}`,
         onSent: () => {
@@ -352,6 +508,233 @@ export async function runDocxBridgeCase(): Promise<void> {
       'restored readonly box no longer activates'
     );
 
+    const racePanel = createComposer();
+    await addBox(racePanel);
+    const firstEmail = racePanel.querySelector<HTMLInputElement>(
+      'input[type="email"]'
+    );
+    assert(firstEmail, 'first signer is missing');
+    findButton(racePanel, 'Add signer').click();
+    const secondEmail = racePanel.querySelector<HTMLInputElement>(
+      'input[aria-label="Signer 2 email"]'
+    );
+    assert(secondEmail, 'second signer is missing');
+    const layerOf = (
+      state: Record<string, unknown>
+    ): Record<string, unknown> => {
+      const layer = state['lastLayer'];
+      assert(record(layer), 'frame layer missing');
+      return layer;
+    };
+    const afterMutation = async (action: () => void, detail: string) => {
+      const before = await askFrame('test:state');
+      const generation = layerOf(before)['generation'];
+      assert(typeof generation === 'number', 'frame generation missing');
+      action();
+      return waitFrame(
+        (state) =>
+          record(state['lastLayer']) &&
+          typeof state['lastLayer']['generation'] === 'number' &&
+          state['lastLayer']['generation'] > generation,
+        detail
+      );
+    };
+    const expectHeld = async (type: string) =>
+      waitFrame((state) => state['held'] === type, `${type} was not held`);
+    const expectResync = async (
+      action: () => Promise<unknown>,
+      detail: string
+    ) => {
+      const before = await askFrame('test:state');
+      const count = before['layerUpdates'];
+      const boxes = JSON.stringify(layerOf(before)['boxes']);
+      assert(typeof count === 'number', 'frame update count missing');
+      await action();
+      const after = await waitFrame(
+        (state) =>
+          typeof state['layerUpdates'] === 'number' &&
+          state['layerUpdates'] > count,
+        `${detail}: frame did not receive a fresh layer`
+      );
+      assert(
+        JSON.stringify(layerOf(after)['boxes']) === boxes,
+        `${detail}: stale event changed the composer boxes`
+      );
+    };
+
+    await afterMutation(
+      () => secondEmail.focus(),
+      'signer selection did not advance generation'
+    );
+    await askFrame('test:hold-changed');
+    assert(
+      (await askFrame('test:key', { key: 'ArrowRight' }))['found'],
+      'box to move missing'
+    );
+    await expectHeld('relic:signing-box-changed');
+    await afterMutation(() => {
+      secondEmail.value = 'second@example.test';
+      secondEmail.dispatchEvent(new Event('input', { bubbles: true }));
+    }, 'editing email did not advance generation');
+    await expectResync(() => askFrame('test:release'), 'stale moved box');
+
+    await askFrame('test:hold-changed');
+    assert(
+      (await askFrame('test:key', { key: 'Delete' }))['found'],
+      'box to remove missing'
+    );
+    await expectHeld('relic:signing-box-changed');
+    await afterMutation(
+      () => firstEmail.focus(),
+      'signer selection did not advance generation'
+    );
+    await expectResync(() => askFrame('test:release'), 'stale removed box');
+
+    await afterMutation(
+      () => secondEmail.focus(),
+      'second signer was not selected'
+    );
+    await askFrame('test:hold-drawn');
+    findButton(racePanel, 'Add box on this page').click();
+    await expectHeld('relic:signing-box-drawn');
+    await afterMutation(
+      () => firstEmail.focus(),
+      'first signer was not selected'
+    );
+    await expectResync(
+      () => askFrame('test:release'),
+      'drawn box after signer change'
+    );
+
+    await afterMutation(
+      () => secondEmail.focus(),
+      'second signer was not selected'
+    );
+    await askFrame('test:hold-drawn');
+    findButton(racePanel, 'Add box on this page').click();
+    await expectHeld('relic:signing-box-drawn');
+    const removeSecond =
+      secondEmail.parentElement?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Remove signer"]'
+      );
+    assert(removeSecond, 'second signer remove button missing');
+    await afterMutation(
+      () => removeSecond.click(),
+      'removing signer did not advance generation'
+    );
+    await expectResync(
+      () => askFrame('test:release'),
+      'drawn box after signer removal'
+    );
+    await expectResync(
+      () => askFrame('test:wrong-signer'),
+      'wrong-signer drawn box'
+    );
+
+    const beforeMove = await askFrame('test:state');
+    const previousBoxes = JSON.stringify(layerOf(beforeMove)['boxes']);
+    assert(
+      (await askFrame('test:key', { key: 'ArrowRight' }))['found'],
+      'normal move box missing'
+    );
+    await waitFrame(
+      (state) =>
+        record(state['lastLayer']) &&
+        JSON.stringify(state['lastLayer']['boxes']) !== previousBoxes,
+      'normal keyboard move did not reach composer'
+    );
+    assert(
+      (await askFrame('test:key', { key: 'Delete' }))['found'],
+      'normal remove box missing'
+    );
+    await expectLayer(true, 0);
+    await askFrame('test:draw-pointer');
+    await expectLayer(true, 1);
+    assert(
+      (await askFrame('test:key', { key: 'Delete' }))['found'],
+      'pointer-drawn box missing'
+    );
+    await expectLayer(true, 0);
+    await addBox(racePanel);
+    racePanel
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')
+      ?.click();
+    await expectLayer(false, 1);
+
+    const remapPanel = createComposer();
+    await addBox(remapPanel);
+    const removedFirst = remapPanel.querySelector<HTMLInputElement>(
+      'input[aria-label="Signer 1 email"]'
+    );
+    findButton(remapPanel, 'Add signer').click();
+    const remainingSecond = remapPanel.querySelector<HTMLInputElement>(
+      'input[aria-label="Signer 2 email"]'
+    );
+    assert(removedFirst && remainingSecond, 'remap signer fields missing');
+    await afterMutation(
+      () => remainingSecond.focus(),
+      'remap signer was not selected'
+    );
+    findButton(remapPanel, 'Add box on this page').click();
+    const twoBoxes = await expectLayer(true, 2);
+    const authoredBoxes = layerOf(twoBoxes)['boxes'];
+    assert(
+      Array.isArray(authoredBoxes) && record(authoredBoxes[1]),
+      'second signer box missing'
+    );
+    const secondBox = authoredBoxes[1];
+    assert(secondBox['signer'] === 1, 'second box belongs to the wrong signer');
+    await askFrame('test:hold-changed');
+    assert(
+      (await askFrame('test:key', { key: 'ArrowRight', index: 1 }))['found'],
+      'second signer box to move missing'
+    );
+    await expectHeld('relic:signing-box-changed');
+    const removeFirst =
+      removedFirst.parentElement?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Remove signer"]'
+      );
+    assert(removeFirst, 'first signer remove button missing');
+    const remapped = await afterMutation(
+      () => removeFirst.click(),
+      'removing the first signer did not advance generation'
+    );
+    const remappedLayer = layerOf(remapped);
+    const remappedBoxes = remappedLayer['boxes'];
+    assert(
+      remappedLayer['signer'] === 0 &&
+        Array.isArray(remappedBoxes) &&
+        remappedBoxes.length === 1 &&
+        record(remappedBoxes[0]) &&
+        remappedBoxes[0]['signer'] === 0 &&
+        JSON.stringify(remappedBoxes[0]['anchor']) ===
+          JSON.stringify(secondBox['anchor']),
+      'removing an earlier signer did not preserve the selected signer and their box'
+    );
+    await expectResync(
+      () => askFrame('test:release'),
+      'changed box after signer renumbering'
+    );
+    const removeLast =
+      remainingSecond.parentElement?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Remove signer"]'
+      );
+    assert(removeLast, 'last signer remove button missing');
+    await afterMutation(
+      () => removeLast.click(),
+      'removing the last signer did not advance generation'
+    );
+    await expectResync(
+      () => askFrame('test:wrong-signer'),
+      'drawn box without a signer'
+    );
+    findButton(remapPanel, 'Add signer').click();
+    await expectLayer(true, 0);
+    remapPanel
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')
+      ?.click();
+    await expectLayer(false, 1);
+
     const sendPanel = createComposer();
     const expected = await addBox(sendPanel);
     const email = sendPanel.querySelector<HTMLInputElement>(
@@ -366,7 +749,20 @@ export async function runDocxBridgeCase(): Promise<void> {
       () => send.textContent === 'Send with passkey',
       'composer review did not complete'
     );
+    const gate = Promise.withResolvers<void>();
+    attestationGate = gate.promise;
     send.click();
+    await waitFor(() => attestStarted === 1, 'attestation did not start');
+    assert(
+      findButton(sendPanel, 'Add box on this page').disabled,
+      'keyboard placement stayed enabled while sealing'
+    );
+    await expectResync(
+      () => askFrame('test:repeat-drawn'),
+      'drawing while sending'
+    );
+    gate.resolve();
+    attestationGate = undefined;
     await waitFor(
       () =>
         captured !== undefined ||
@@ -387,13 +783,15 @@ export async function runDocxBridgeCase(): Promise<void> {
       signerCount: 1,
     });
     assert(
-      layout.v === 2 && layout.boxes.length === 1,
+      layout.v === 2 && layout.member === null && layout.boxes.length === 1,
       'sealed layout is not v2 with one box'
     );
+    const sealedBox = layout.boxes[0];
     assert(
-      layout.boxes[0]?.page === 2 &&
-        JSON.stringify(layout.boxes[0]?.anchor) ===
-          JSON.stringify(expected['anchor']),
+      sealedBox &&
+        'anchor' in sealedBox &&
+        sealedBox.page === 2 &&
+        JSON.stringify(sealedBox.anchor) === JSON.stringify(expected['anchor']),
       'sealed v2 layout lost the frame anchor'
     );
     await waitFor(
@@ -403,9 +801,674 @@ export async function runDocxBridgeCase(): Promise<void> {
     sendPanel
       .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')
       ?.click();
+
+    const cases = [
+      { paged: 'docx', member: 'contracts/agreement.docx', boxes: true },
+      { paged: 'pdf', member: null, boxes: true },
+      { paged: 'pdf', member: 'contracts/agreement.pdf', boxes: true },
+      { paged: 'docx', member: 'contracts/agreement.docx', boxes: false },
+      { paged: 'pdf', member: null, boxes: false },
+      { paged: null, member: null, boxes: false },
+    ] as const;
+    for (const testCase of cases) {
+      let pdfRoot: HTMLElement | undefined;
+      if (testCase.paged === 'pdf') {
+        pdfRoot = document.createElement('div');
+        pdfRoot.className = 'doc-pdf';
+        const canvas = document.createElement('canvas');
+        canvas.className = 'relic-page';
+        canvas.dataset['pageNumber'] = '2';
+        canvas.dataset['pageCount'] = '2';
+        canvas.style.cssText = 'width:600px;height:800px';
+        pdfRoot.appendChild(canvas);
+        stage.appendChild(pdfRoot);
+      }
+      const casePanel = createComposer(testCase.paged, testCase.member);
+      let expectedBox: Record<string, unknown> | undefined;
+      if (testCase.boxes) {
+        if (testCase.paged === 'docx') expectedBox = await addBox(casePanel);
+        else {
+          findButton(casePanel, 'Add box on this page').click();
+          await waitFor(
+            () => casePanel.textContent?.includes('1 box') === true,
+            'PDF keyboard box was not placed'
+          );
+        }
+      }
+      const field = casePanel.querySelector<HTMLInputElement>(
+        'input[type="email"]'
+      );
+      assert(field, 'matrix signer field missing');
+      field.value = 'signer@example.test';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      const button = findButton(casePanel, 'Review and send');
+      button.click();
+      await waitFor(
+        () => button.textContent === 'Send with passkey',
+        'matrix composer review did not complete'
+      );
+      captured = undefined;
+      const previousSent = sent;
+      button.click();
+      await waitFor(
+        () => captured !== undefined || !button.disabled,
+        'matrix composer did not reach its local request sink'
+      );
+      const response = captured as Record<string, unknown> | undefined;
+      assert(
+        typeof response?.['layout_ciphertext'] === 'string',
+        `matrix composer failed before sealing: ${casePanel.textContent ?? ''}`
+      );
+      const openedLayout = await openSigningLayout({
+        signingKey,
+        relicId,
+        version: 1,
+        ciphertext: response['layout_ciphertext'],
+        signerCount: 1,
+      });
+      const v2 =
+        testCase.boxes &&
+        (testCase.paged !== 'pdf' || testCase.member !== null);
+      assert(
+        openedLayout.v === (v2 ? 2 : 1) &&
+          openedLayout.boxes.length === (testCase.boxes ? 1 : 0),
+        `wrong layout version or box count for ${JSON.stringify(testCase)}`
+      );
+      if (openedLayout.v === 2)
+        assert(
+          openedLayout.member === testCase.member,
+          'sealed member was not bound'
+        );
+      const box = openedLayout.boxes[0];
+      if (testCase.boxes) {
+        assert(
+          box && box.signer === 0 && box.page === 2,
+          'sealed box lost its signer or page'
+        );
+        assert(
+          'anchor' in box === (testCase.paged === 'docx'),
+          'sealed box has the wrong anchor shape'
+        );
+        if (expectedBox && 'anchor' in box)
+          assert(
+            JSON.stringify(box.anchor) ===
+              JSON.stringify(expectedBox['anchor']),
+            'folder DOCX layout lost its anchor'
+          );
+      }
+      await waitFor(
+        () => sent === previousSent + 1,
+        'matrix composer did not finish'
+      );
+      casePanel
+        .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')
+        ?.click();
+      pdfRoot?.remove();
+    }
+    readonly.dispose();
+    await controllerPlacementCase(stage, documentRoot, frame, askFrame);
+    await controllerComposerCases(stage, documentRoot);
   } finally {
     readonly.dispose();
     window.removeEventListener('message', onReady);
     stage.remove();
+  }
+}
+
+async function controllerPlacementCase(
+  stage: HTMLElement,
+  documentRoot: HTMLElement,
+  frame: HTMLIFrameElement,
+  askFrame: (
+    type: string,
+    data?: Record<string, unknown>
+  ) => Promise<Record<string, unknown>>
+): Promise<void> {
+  const bytes = new TextEncoder().encode('folder with two signed members');
+  const built = await buildCertificate({
+    access: 'public',
+    signers: 1,
+    content: bytes,
+  });
+  const cert = built.cert as unknown as SigningCertificate;
+  const layout = {
+    v: 2,
+    member: 'contracts/lease.docx',
+    boxes: [
+      {
+        signer: 0,
+        page: 1,
+        rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.1 },
+        anchor: { block: 1, offset: 0.1, sha256: 'a'.repeat(64) },
+      },
+    ],
+  };
+  const ciphertext = await sealSigningLayout({
+    signingKey: built.signingKey,
+    relicId: RELIC_ID,
+    version: VERSION,
+    signerCount: 1,
+    layout,
+    paged: 'docx',
+    member: layout.member,
+  });
+  const statement = {
+    ...parseStatement('signing_request', cert.request.statement),
+    layout_sha256: layoutCiphertextSha256(ciphertext),
+  };
+  const bytesToSign = statementBytes('signing_request', statement);
+  const signature = await signStatement(
+    async (data) =>
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          built.owner.sig.privateKey,
+          toBuffer(data)
+        )
+      ),
+    bytesToSign
+  );
+  const passkey = await virtualPasskey();
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const credential = await passkey.assert({
+    challenge: encodeBase64url(
+      await attestationChallenge(nonce, [bytesToSign])
+    ),
+    origin: built.origin,
+    rpId: built.rpId,
+  });
+  const request = {
+    request_id: statement.request_id,
+    version: VERSION,
+    status: 'open',
+    owner: cert.owner,
+    request: {
+      ...cert.request,
+      statement,
+      signature,
+      layout_ciphertext: ciphertext,
+      attestation: {
+        nonce: encodeBase64url(nonce),
+        credential,
+        credential_id: passkey.credentialId,
+        public_key_jwk: passkey.publicKeyJwk,
+        alg: -7,
+        passkey_registered_at: null,
+      },
+    },
+    signers: [
+      {
+        index: 0,
+        email: statement.signers[0]!.email,
+        identity: null,
+        status: 'ready',
+        signature: null,
+      },
+    ],
+  } as unknown as SigningRequestJSON;
+  const pendingPasskey = Promise.withResolvers<Credential | null>();
+  let signatureSubmissions = 0;
+  let passkeyRequests = 0;
+  const deps = {
+    serviceOrigin: built.origin,
+    credentials: {
+      get: () => {
+        passkeyRequests++;
+        return pendingPasskey.promise;
+      },
+    },
+    fetch: async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/signatures')) signatureSubmissions++;
+      if (String(url).endsWith('/signing/options'))
+        return Response.json({
+          nonce: encodeBase64url(new Uint8Array(32)),
+          expires_at: new Date(Date.now() + 300_000).toISOString(),
+          public_key: {
+            rpId: built.rpId,
+            timeout: 300_000,
+            userVerification: 'required',
+            allowCredentials: [],
+          },
+          request_id: statement.request_id,
+          version: VERSION,
+          version_digest: statement.ciphertext_sha256,
+          content_mac: statement.content_mac,
+          request_sha256: signingRequestSha256(statement),
+          signer_index: 0,
+          signer_identity_id: null,
+          opened_receipt_sha256: null,
+          consent: { id: SIGN_CONSENT_ID, text: SIGN_CONSENT_TEXT },
+        });
+      return Response.json(
+        String(url).includes('/signing/read')
+          ? {
+              requests: [request],
+              me: { signer_index: 0 },
+              locked_versions: [],
+            }
+          : { email: statement.signers[0]!.email }
+      );
+    },
+  } as unknown as ViewerDeps;
+  const view = {
+    content: contentFromBytes(bytes),
+    folder: {
+      whole: contentFromBytes(bytes),
+      header: { name: 'Lease packet' },
+      manifest: { entries: [{ path: layout.member }, { path: 'terms.pdf' }] },
+      index: 0,
+    },
+    route: 'sandboxed-document',
+    documentKind: 'docx',
+    version: VERSION,
+    versionDigest: cert.ciphertext_sha256,
+    keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
+  } as unknown as ReadyView;
+  const available = Promise.withResolvers<() => void>();
+  const dispose = mountSigning({
+    view,
+    deps,
+    relicId: RELIC_ID,
+    usercontentOrigin: location.origin,
+    stage,
+    onAvailable: (open) => {
+      if (open) available.resolve(open);
+    },
+    onOpenVersion: () => {},
+    onSignIn: () => {},
+  });
+  try {
+    const open = await available.promise;
+    const signButton = findButton(stage, 'Sign here');
+    assert(signButton.disabled, 'unconfirmed DOCX placement allowed signing');
+    open();
+    const blocked = document.querySelector<HTMLElement>(
+      'aside[aria-label="Signing"]'
+    );
+    assert(blocked !== null, 'signing status missing');
+    assert(
+      blocked?.textContent?.includes('could not be confirmed'),
+      'status did not explain the blocked position'
+    );
+    const statusSign = findButton(blocked, 'Sign');
+    statusSign.click();
+    assert(
+      blocked.isConnected &&
+        blocked
+          .querySelector('[role="status"]')
+          ?.textContent?.includes('could not be confirmed') &&
+        !document.querySelector('aside[aria-label="Sign"]'),
+      'status opened approval before placement'
+    );
+    await askFrame('test:activate');
+    assert(
+      !document.querySelector('aside[aria-label="Sign"]'),
+      'unconfirmed frame box opened approval'
+    );
+
+    await askFrame('test:placement', {
+      results: [{ index: 0, page: 2, anchored: true }],
+    });
+    await waitFor(
+      () => !signButton.disabled,
+      'confirmed reflowed box did not enable signing'
+    );
+    statusSign.click();
+    const panel = document.querySelector<HTMLElement>(
+      'aside[aria-label="Sign"]'
+    );
+    assert(panel !== null, 'signer panel missing');
+    assert(
+      panel
+        ?.querySelector('.signing-summary')
+        ?.textContent?.includes('pages 2'),
+      'approval omitted the resolved page'
+    );
+    assert(
+      panel.textContent?.includes('complete folder "Lease packet"') &&
+        panel.textContent.includes('including all 2 files'),
+      'folder consent omitted scope'
+    );
+    await askFrame('test:placement', {
+      results: [{ index: 0, page: 1, anchored: false }],
+    });
+    await waitFor(
+      () => signButton.disabled,
+      'unconfirmed updated placement did not block signing'
+    );
+    await askFrame('test:placement', {
+      results: [{ index: 0, page: 2, anchored: true }],
+    });
+    await waitFor(() => !signButton.disabled, 'placement did not recover');
+    const name = panel.querySelector<HTMLInputElement>(
+      'input[autocomplete="name"]'
+    )!;
+    const consent = panel.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]'
+    )!;
+    name.value = 'Signer';
+    name.dispatchEvent(new Event('input'));
+    consent.checked = true;
+    consent.dispatchEvent(new Event('change'));
+    assert(
+      panel.textContent?.includes(
+        'positions changed or could not be confirmed'
+      ),
+      'open panel did not reject changed placement'
+    );
+    panel.remove();
+
+    await askFrame('test:placement', {
+      results: [{ index: 0, page: 2, anchored: true }],
+    });
+    await waitFor(() => !signButton.disabled, 'placement did not recover');
+    signButton.click();
+    const navigating = document.querySelector<HTMLElement>(
+      'aside[aria-label="Sign"]'
+    );
+    assert(navigating, 'confirmed placement did not open navigation test');
+    const navigationName = navigating.querySelector<HTMLInputElement>(
+      'input[autocomplete="name"]'
+    )!;
+    const navigationConsent = navigating.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]'
+    )!;
+    const navigationSign =
+      navigating.querySelector<HTMLButtonElement>('button.btn.primary')!;
+    navigationName.value = 'Signer';
+    navigationName.dispatchEvent(new Event('input'));
+    navigationConsent.checked = true;
+    navigationConsent.dispatchEvent(new Event('change'));
+    await waitFor(
+      () => !navigationSign.disabled,
+      'navigation test approval did not prepare'
+    );
+    navigationSign.click();
+    assert(passkeyRequests === 1, 'navigation test did not begin passkey');
+    const oldWindow = frame.contentWindow;
+    const loaded = Promise.withResolvers<void>();
+    frame.addEventListener('load', () => loaded.resolve(), { once: true });
+    frame.src = `/frame?reload=${crypto.randomUUID()}`;
+    await loaded.promise;
+    assert(
+      frame.contentWindow === oldWindow,
+      'iframe WindowProxy changed during reload'
+    );
+    assert(
+      documentRoot.dataset['renderState'] === 'ready',
+      'test changed the shell readiness marker'
+    );
+    assert(signButton.disabled, 'reload preserved stale signing permission');
+    pendingPasskey.resolve({} as Credential);
+    await waitFor(
+      () =>
+        navigating.textContent?.includes(
+          'positions changed or could not be confirmed'
+        ) === true,
+      'pending passkey did not reject the navigated frame'
+    );
+    assert(signatureSubmissions === 0, 'navigated frame submitted a signature');
+    navigating.remove();
+    signButton.click();
+    assert(
+      !document.querySelector('aside[aria-label="Sign"]'),
+      'navigated frame reopened approval'
+    );
+    frame.contentWindow?.postMessage(
+      {
+        type: 'test:placement',
+        id: 999,
+        results: [{ index: 0, page: 2, anchored: true }],
+      },
+      '*'
+    );
+    const tick = Promise.withResolvers<void>();
+    setTimeout(tick.resolve, 0);
+    await tick.promise;
+    assert(signButton.disabled, 'navigated document restored stale placement');
+  } finally {
+    dispose();
+    document.querySelectorAll('aside.signing-panel').forEach((panel) => {
+      panel.remove();
+    });
+  }
+}
+
+async function controllerComposerCases(
+  stage: HTMLElement,
+  documentRoot: HTMLElement
+): Promise<void> {
+  const content = contentFromBytes(new TextEncoder().encode('fixture'));
+  const available = Promise.withResolvers<() => void>();
+  const view = {
+    content,
+    route: 'sandboxed-document',
+    documentKind: 'docx',
+    version: 1,
+    versionDigest: '0'.repeat(64),
+    keyFor: async () => new Uint8Array(16),
+    manage: true,
+    shareUrl: `${location.origin}/fixture`,
+  } as unknown as ReadyView;
+  let sentRequest = Promise.withResolvers<Response>();
+  let sentStarted = Promise.withResolvers<void>();
+  let sends = 0;
+  let reads = 0;
+  const deps = {
+    serviceOrigin: location.origin,
+    privateKeys: {
+      attest: async (
+        _deps: unknown,
+        request: { build: (identity: string) => unknown }
+      ) => {
+        request.build('a'.repeat(64));
+        return {
+          identity: {
+            identityId: 'a'.repeat(64),
+            sign: async () => new Uint8Array(64),
+          },
+          bundle: {},
+        };
+      },
+    },
+    fetch: async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/signing/requests')) {
+        sends++;
+        sentStarted.resolve();
+        return sentRequest.promise;
+      }
+      if (String(url).includes('/signing/read')) {
+        reads++;
+        return Response.json({ requests: [], me: null, locked_versions: [] });
+      }
+      return Response.json({ email: null });
+    },
+  } as unknown as ViewerDeps;
+  const mount = (
+    value: ReadyView,
+    options: ViewerDeps,
+    ready: typeof available
+  ) =>
+    mountSigning({
+      view: value,
+      deps: options,
+      relicId: RELIC_ID,
+      usercontentOrigin: location.origin,
+      stage,
+      onAvailable: (open) => {
+        if (open) ready.resolve(open);
+      },
+      onOpenVersion: () => {},
+      onSignIn: () => {},
+    });
+  const startSend = async (open: () => void): Promise<HTMLElement> => {
+    open();
+    const panel = document.querySelector<HTMLElement>(
+      'aside[aria-label="Request signatures"]'
+    );
+    assert(panel, 'signing request editor did not open');
+    const email = panel.querySelector<HTMLInputElement>('input[type="email"]');
+    assert(email, 'composer signer field missing');
+    email.value = 'old@example.test';
+    email.dispatchEvent(new Event('input', { bubbles: true }));
+    const send = findButton(panel, 'Review and send');
+    send.click();
+    await waitFor(
+      () => send.textContent === 'Send with passkey',
+      'composer review did not complete'
+    );
+    send.click();
+    await sentStarted.promise;
+    return panel;
+  };
+  const dispose = mount(view, deps, available);
+  try {
+    const open = await available.promise;
+    open();
+    open();
+    assert(
+      document.querySelectorAll('aside[aria-label="Request signatures"]')
+        .length === 1,
+      'multiple composers opened'
+    );
+    document
+      .querySelector<HTMLButtonElement>(
+        'aside[aria-label="Request signatures"] button[aria-label="Close signing"]'
+      )!
+      .click();
+    open();
+    assert(
+      document.querySelectorAll('aside[aria-label="Request signatures"]')
+        .length === 1,
+      'closed composer could not be reopened'
+    );
+    const oldPanel = document.querySelector<HTMLElement>(
+      'aside[aria-label="Request signatures"]'
+    )!;
+    const email = oldPanel.querySelector<HTMLInputElement>(
+      'input[type="email"]'
+    )!;
+    email.value = 'old@example.test';
+    email.dispatchEvent(new Event('input', { bubbles: true }));
+    const send = findButton(oldPanel, 'Review and send');
+    send.click();
+    await waitFor(
+      () => send.textContent === 'Send with passkey',
+      'old editor review did not complete'
+    );
+    send.click();
+    await sentStarted.promise;
+    oldPanel
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
+      .click();
+    open();
+    const replacement = document.querySelector<HTMLElement>(
+      'aside[aria-label="Request signatures"]'
+    );
+    assert(
+      replacement && replacement !== oldPanel,
+      'new editor did not open after closing old editor'
+    );
+    const replacementEmail = replacement.querySelector<HTMLInputElement>(
+      'input[type="email"]'
+    )!;
+    replacementEmail.value = 'new@example.test';
+    replacementEmail.dispatchEvent(new Event('input', { bubbles: true }));
+    const readsBefore = reads;
+    sentRequest.resolve(Response.json({}));
+    const settled = Promise.withResolvers<void>();
+    setTimeout(settled.resolve, 0);
+    await settled.promise;
+    assert(
+      replacement.isConnected &&
+        replacementEmail.value === 'new@example.test' &&
+        document.querySelectorAll('aside[aria-label="Request signatures"]')
+          .length === 1 &&
+        reads === readsBefore,
+      'old send completion refreshed or closed the new editor'
+    );
+    replacement
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
+      .click();
+  } finally {
+    dispose();
+  }
+  assert(
+    !document.querySelector('aside[aria-label="Request signatures"]'),
+    'disposed composer remained open'
+  );
+  assert(documentRoot.isConnected, 'test document was removed');
+
+  sentRequest = Promise.withResolvers<Response>();
+  sentStarted = Promise.withResolvers<void>();
+  const nextReady = Promise.withResolvers<() => void>();
+  const disposeSending = mount(view, deps, nextReady);
+  try {
+    const open = await nextReady.promise;
+    const panel = await startSend(open);
+    assert(sends === 2, 'second send was not started');
+    const readsBefore = reads;
+    disposeSending();
+    sentRequest.resolve(Response.json({}));
+    const settled = Promise.withResolvers<void>();
+    setTimeout(settled.resolve, 0);
+    await settled.promise;
+    assert(
+      !panel.isConnected &&
+        !document.querySelector('aside[aria-label="Request signatures"]') &&
+        reads === readsBefore,
+      'send completion remounted a disposed signing view'
+    );
+  } finally {
+    sentRequest.resolve(Response.json({}));
+    disposeSending();
+  }
+
+  const privateReady = Promise.withResolvers<() => void>();
+  const recipients = Promise.withResolvers<Response>();
+  let recipientCalls = 0;
+  const privateView = {
+    ...view,
+    access: 'private',
+    signingIdentity: {
+      identityId: 'a'.repeat(64),
+      sigPublicKey: new Uint8Array(65),
+    },
+  } as unknown as ReadyView;
+  const privateDeps = {
+    ...deps,
+    fetch: async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/recipients')) {
+        recipientCalls++;
+        return recipients.promise;
+      }
+      return Response.json(
+        String(url).includes('/signing/read')
+          ? { requests: [], me: null, locked_versions: [] }
+          : { email: null }
+      );
+    },
+  } as unknown as ViewerDeps;
+  const disposePrivate = mount(privateView, privateDeps, privateReady);
+  try {
+    const open = await privateReady.promise;
+    open();
+    open();
+    assert(
+      recipientCalls === 1,
+      'pending composer made duplicate recipient requests'
+    );
+    disposePrivate();
+    recipients.resolve(Response.json({ grants: [] }));
+    const tick = Promise.withResolvers<void>();
+    setTimeout(tick.resolve, 0);
+    await tick.promise;
+    assert(
+      !document.querySelector('aside[aria-label="Request signatures"]'),
+      'disposed pending composer opened'
+    );
+  } finally {
+    recipients.resolve(Response.json({ grants: [] }));
+    disposePrivate();
   }
 }

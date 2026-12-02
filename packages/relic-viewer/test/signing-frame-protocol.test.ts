@@ -24,6 +24,7 @@ const box = {
 } as const;
 const layer = {
   type: 'relic:signing-layer',
+  generation: 7,
   editable: true,
   signer: 0,
   boxes: [box],
@@ -31,6 +32,15 @@ const layer = {
 
 describe('DOCX signing protocol', () => {
   test('accepts signed marks only in a signed box, and bounds all mark data', () => {
+    for (const generation of [
+      undefined,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.MAX_SAFE_INTEGER + 1,
+    ])
+      expect(isSigningParentMessage({ ...layer, generation })).toBe(false);
+    expect(isSigningParentMessage({ ...layer, generation: 0 })).toBe(true);
     expect(isSigningParentMessage(layer)).toBe(true);
     const mark = { name: 'Alice', strokes: [[0, 0.5, 1, 1]] };
     const signed = {
@@ -138,32 +148,97 @@ describe('DOCX signing protocol', () => {
     ).toBe(false);
     expect(
       isSigningFrameMessage(
-        { type: 'relic:signing-box-drawn', page: 4, rect, anchor },
+        {
+          type: 'relic:signing-box-drawn',
+          generation: 7,
+          signer: 0,
+          page: 4,
+          rect,
+          anchor,
+        },
         3,
         1
       )
     ).toBe(false);
     expect(
       isSigningFrameMessage(
-        { type: 'relic:signing-box-drawn', page: 1, rect, anchor },
+        {
+          type: 'relic:signing-box-drawn',
+          generation: 7,
+          signer: 0,
+          page: 1,
+          rect,
+          anchor,
+        },
         3,
         1
       )
     ).toBe(true);
     expect(
       isSigningFrameMessage(
-        { type: 'relic:signing-box-changed', index: 0, removed: true },
+        {
+          type: 'relic:signing-box-changed',
+          generation: 7,
+          index: 0,
+          removed: true,
+        },
         3,
         1
       )
     ).toBe(true);
     expect(
       isSigningFrameMessage(
-        { type: 'relic:signing-box-changed', index: 0, removed: true, page: 1 },
+        {
+          type: 'relic:signing-box-changed',
+          generation: 7,
+          index: 0,
+          removed: true,
+          page: 1,
+        },
         3,
         1
       )
     ).toBe(false);
+  });
+
+  test('requires a valid revision and drawn signer on authoring replies', () => {
+    const drawn = {
+      type: 'relic:signing-box-drawn',
+      generation: 0,
+      signer: 0,
+      page: 1,
+      rect,
+      anchor,
+    };
+    const changed = {
+      type: 'relic:signing-box-changed',
+      generation: 0,
+      index: 0,
+      page: 1,
+      rect,
+      anchor,
+    };
+    const removed = {
+      type: 'relic:signing-box-changed',
+      generation: 0,
+      index: 0,
+      removed: true,
+    };
+    for (const message of [drawn, changed, removed]) {
+      expect(isSigningFrameMessage(message, 2, 1)).toBe(true);
+      for (const generation of [
+        undefined,
+        -1,
+        0.5,
+        Number.NaN,
+        Number.MAX_SAFE_INTEGER + 1,
+      ])
+        expect(isSigningFrameMessage({ ...message, generation }, 2, 1)).toBe(
+          false
+        );
+    }
+    for (const signer of [undefined, -1, 20, 0.5])
+      expect(isSigningFrameMessage({ ...drawn, signer }, 2, 1)).toBe(false);
   });
 
   test('reports unconfirmed and unresolvable placements without losing a box', () => {
@@ -222,19 +297,10 @@ describe('DOCX signing protocol', () => {
     ).toBe(false);
   });
 
-  test('accepts bounded text for the separate print handler, not markup execution', () => {
+  test('rejects the legacy print message', () => {
     expect(
       isSigningParentMessage({ type: 'relic:print', summary: 'Signed\nAlice' })
-    ).toBe(true);
-    expect(
-      isSigningParentMessage({
-        type: 'relic:print',
-        summary: 'x'.repeat(65_537),
-      })
     ).toBe(false);
-    expect(isSigningParentMessage({ type: 'relic:print', summary: {} })).toBe(
-      false
-    );
   });
 });
 
@@ -254,7 +320,7 @@ describe('DOCX anchor positioning', () => {
     expect(selectDocxAnchorBlock(rect, [])).toBeUndefined();
   });
 
-  test('a matching block moves the box to its page and clamps its top', () => {
+  test('confirms only matching anchors within the page tolerance', () => {
     const resolved = resolveDocxSigningBox(
       box,
       { page: 2, top: 0.8, sha256: hash },
@@ -263,20 +329,27 @@ describe('DOCX anchor positioning', () => {
     expect(resolved.page).toBe(2);
     expect(resolved.anchored).toBe(true);
     expect(resolved.rect.y).toBeCloseTo(0.675, 5);
-    expect(
-      resolveDocxSigningBox(
-        { ...box, anchor: { ...anchor, offset: 1 } },
-        { page: 2, top: 0.9, sha256: hash },
+
+    for (const top of [-0.0009, 0.9009]) {
+      const result = resolveDocxSigningBox(
+        { ...box, anchor: { ...anchor, offset: 0 } },
+        { page: 2, top, sha256: hash },
         2
-      ).rect.y
-    ).toBeCloseTo(0.9, 5);
-    expect(
-      resolveDocxSigningBox(
-        { ...box, anchor: { ...anchor, offset: -1 } },
-        { page: 2, top: 0.2, sha256: hash },
+      );
+      expect(result.page).toBe(2);
+      expect(result.anchored).toBe(true);
+      expect(result.rect.y).toBeCloseTo(Math.max(0, Math.min(0.9, top)), 5);
+    }
+    for (const top of [-0.0011, 0.9011, 1.9]) {
+      const result = resolveDocxSigningBox(
+        { ...box, anchor: { ...anchor, offset: 0 } },
+        { page: 2, top, sha256: hash },
         2
-      ).rect.y
-    ).toBe(0);
+      );
+      expect(result.page).toBe(2);
+      expect(result.anchored).toBe(false);
+      expect(result.rect.y).toBeCloseTo(Math.max(0, Math.min(0.9, top)), 5);
+    }
   });
 
   test('hash mismatch uses only an explicitly approximate fallback', () => {

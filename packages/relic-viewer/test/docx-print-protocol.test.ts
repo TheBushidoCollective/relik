@@ -4,6 +4,7 @@ import {
   isDocxPrintRenderMessage,
 } from '../src/signing/docx-print-protocol.ts';
 import type { SigningFrameBox } from '../src/signing/frame-protocol.ts';
+import { formatSignedAt } from '../src/signing/print-summary.ts';
 
 const boxes: SigningFrameBox[] = [
   {
@@ -25,11 +26,26 @@ const boxes: SigningFrameBox[] = [
   },
 ];
 
+const summary = {
+  version: 7,
+  ciphertextSha256: 'a'.repeat(64),
+  member: 'contracts/agreement.docx',
+  signers: [
+    { email: 'signer@example.test', state: 'signed', signedAt: 1767225600000 },
+  ],
+};
+
 const render = {
   type: 'relic:docx-print-render',
   entries: [['word/document.xml', new Uint8Array([1, 2])]],
-  layer: { type: 'relic:signing-layer', editable: false, signer: 0, boxes },
-  summary: 'Signatures',
+  layer: {
+    type: 'relic:signing-layer',
+    generation: 0,
+    editable: false,
+    signer: 0,
+    boxes,
+  },
+  summary,
 };
 
 describe('DOCX print frame input', () => {
@@ -55,7 +71,7 @@ describe('DOCX print frame input', () => {
     ).toBe(false);
   });
 
-  test('rejects duplicate entries, non-bytes and oversized summaries', () => {
+  test('rejects duplicate entries, non-bytes and invalid summaries', () => {
     expect(
       isDocxPrintRenderMessage({
         ...render,
@@ -69,8 +85,102 @@ describe('DOCX print frame input', () => {
       isDocxPrintRenderMessage({ ...render, entries: [['a', '<script>']] })
     ).toBe(false);
     expect(
-      isDocxPrintRenderMessage({ ...render, summary: 'x'.repeat(65_537) })
+      isDocxPrintRenderMessage({
+        ...render,
+        summary: { ...summary, member: 'x'.repeat(1_025) },
+      })
     ).toBe(false);
+    expect(isDocxPrintRenderMessage({ ...render, summary: 'Signatures' })).toBe(
+      false
+    );
+    expect(
+      isDocxPrintRenderMessage({
+        ...render,
+        layer: { ...render.layer, generation: 1 },
+      })
+    ).toBe(false);
+  });
+
+  test('requires a bounded structured summary with no ambiguous fields', () => {
+    const accepts = (value: unknown) =>
+      isDocxPrintRenderMessage({ ...render, summary: value });
+    expect(accepts({ ...summary, member: null })).toBe(true);
+    expect(
+      accepts({
+        ...summary,
+        signers: [
+          { email: 'signed@example.test', state: 'signed' },
+          { email: 'withheld@example.test', state: 'withheld', signedAt: 1 },
+          { email: 'unverified@example.test', state: 'unverified' },
+          { email: 'unsigned@example.test', state: 'unsigned' },
+        ],
+      })
+    ).toBe(true);
+    expect(
+      accepts({
+        ...summary,
+        signers: [{ email: 'signer@example.test', state: 'unknown' }],
+      })
+    ).toBe(false);
+    expect(accepts({ ...summary, extra: true })).toBe(false);
+    expect(accepts({ ...summary, version: 0 })).toBe(false);
+    expect(accepts({ ...summary, version: 1.5 })).toBe(false);
+    expect(accepts({ ...summary, ciphertextSha256: 'A'.repeat(64) })).toBe(
+      false
+    );
+    expect(accepts({ ...summary, ciphertextSha256: 'a'.repeat(63) })).toBe(
+      false
+    );
+    expect(accepts({ ...summary, signers: [] })).toBe(false);
+    expect(accepts({ ...summary, signers: new Array(1) })).toBe(false);
+    expect(
+      accepts({ ...summary, signers: Array(21).fill(summary.signers[0]) })
+    ).toBe(false);
+    for (const email of [
+      '',
+      'a'.repeat(321),
+      'é'.repeat(161),
+      'a\nb',
+      'a\u202eb',
+    ]) {
+      expect(
+        accepts({ ...summary, signers: [{ email, state: 'signed' }] })
+      ).toBe(false);
+    }
+    expect(
+      accepts({
+        ...summary,
+        signers: [{ ...summary.signers[0], extra: true }],
+      })
+    ).toBe(false);
+    for (const state of ['unverified', 'unsigned']) {
+      expect(
+        accepts({
+          ...summary,
+          signers: [{ email: 'signer@example.test', state, signedAt: 1 }],
+        })
+      ).toBe(false);
+    }
+    for (const signedAt of [
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      1.5,
+      9_000_000_000_000_000,
+    ]) {
+      expect(
+        accepts({
+          ...summary,
+          signers: [
+            { email: 'signer@example.test', state: 'signed', signedAt },
+          ],
+        })
+      ).toBe(false);
+    }
+  });
+
+  test('formats the verified signature timestamp in UTC', () => {
+    expect(formatSignedAt(1767225600000)).toBe('2026-01-01 00:00 UTC');
   });
 
   test('does not accept a mark on an unverified signature', () => {

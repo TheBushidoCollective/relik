@@ -18,7 +18,9 @@ const PRINT_STUB = `
 if (location.pathname === '/sandbox.html/document') {
   window.print = () => {
     const pages = document.querySelectorAll('.docx-wrapper > section.docx');
-    const box = document.querySelector('[data-relic-signing-box="0"]');
+    const box = [...pages]
+      .map(page => page.querySelector('.relic-docx-signing-layer')?.shadowRoot?.querySelector('[data-relic-signing-box="0"]'))
+      .find(Boolean);
     const svg = box?.querySelector('svg');
     const boxRect = box?.getBoundingClientRect();
     const markRect = svg?.getBoundingClientRect();
@@ -34,7 +36,8 @@ if (location.pathname === '/sandbox.html/document') {
       withinBox: !!(boxRect && markRect && markRect.width > 0 && markRect.height > 0 &&
         markRect.left >= boxRect.left - 1 && markRect.top >= boxRect.top - 1 &&
         markRect.right <= boxRect.right + 1 && markRect.bottom <= boxRect.bottom + 1),
-      summary: document.querySelector('#relic-print-summary')?.textContent,
+      summary: document.querySelector('#relic-print-summary')?.shadowRoot?.querySelector('section')?.textContent,
+      summaryHasMarkup: !!document.querySelector('#relic-print-summary')?.shadowRoot?.querySelector('b, img, script'),
       hasPrintStyles: rules.some(rule => rule.startsWith('@page')) &&
         rules.some(rule => rule.startsWith('@media print')),
     }, '*');
@@ -65,12 +68,19 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
   if (!builtFrame.success)
     throw new Error(builtFrame.logs.map(String).join('\n'));
   const script = await builtFrame.outputs[0]!.text();
+  // Scoped source proof can run before the full viewer build. CI tests the dist asset.
+  const sourceOnly = process.env['RELIC_DOCX_PRINT_SOURCE_ONLY'] === '1';
   const shellFile = Bun.file(
     new URL('../dist/sandbox-document.html', import.meta.url)
   );
-  if (!(await shellFile.exists()))
+  if (!sourceOnly && !(await shellFile.exists()))
     throw new Error('Build the viewer before the DOCX print browser test');
-  const printHtml = await shellFile.text();
+  const printHtml = sourceOnly
+    ? '<!doctype html><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<title>Relik document print</title>' +
+      `<script type="module">${script.replace(/<\/script/gi, '<\\/script')}</script>`
+    : await shellFile.text();
   // Fail if the checked-in source changed after the served bundle was built.
   expect(printHtml).toContain(
     `<script type="module">${script.replace(/<\/script/gi, '<\\/script')}</script>`

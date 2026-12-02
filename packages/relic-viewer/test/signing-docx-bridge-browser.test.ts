@@ -9,7 +9,7 @@ import { chromeRequired, findHeadlessShell } from './headless-shell.ts';
 const shell = findHeadlessShell();
 
 test.skipIf(!shell && !chromeRequired)(
-  'DOCX signing bridge, concurrent readonly host and composer preserve anchored v2 boxes',
+  'signing composer binds members and rejects stale DOCX authoring replies',
   async () => {
     if (!shell) throw new Error('Headless Chrome is required');
     const build = await Bun.build({

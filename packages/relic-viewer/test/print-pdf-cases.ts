@@ -1,7 +1,33 @@
 import type { SigningBox } from '@relic/format/signing';
+import { getDocument } from 'pdfjs-dist';
+import {
+  layoutCiphertextSha256,
+  sealSigningLayout,
+  type SigningCertificate,
+  type SigningRequestJSON,
+} from '@relic/format/signing';
+import {
+  attestationChallenge,
+  encodeBase64url,
+  parseStatement,
+  signStatement,
+  statementBytes,
+} from '@relic/format/private';
+import {
+  buildCertificate,
+  RELIC_ID,
+  VERSION,
+  type Built,
+} from '../../relic-format/test/support/signing-builder.ts';
+import {
+  toBuffer,
+  virtualPasskey,
+} from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import type { SigningBoxAppearance } from '../src/signing/boxes.ts';
 import { renderPdfPrint } from '../src/signing/print-pdf.ts';
+import { mountSigning } from '../src/signing/controller.ts';
+import type { ReadyView, ViewerDeps } from '../src/viewer.ts';
 
 function fixture(): Uint8Array {
   const streams = [
@@ -20,6 +46,10 @@ function fixture(): Uint8Array {
     `<< /Length ${streams[2]!.length} >>\nstream\n${streams[2]}endstream`,
     '<< /S /JavaScript /JS <6170702e616c657274282273686f756c646e742072756e2229> >>',
   ];
+  return makePdf(objects);
+}
+
+function makePdf(objects: readonly string[]): Uint8Array {
   let pdf = '%PDF-1.4\n';
   const offsets: number[] = [];
   for (const [index, object] of objects.entries()) {
@@ -32,6 +62,34 @@ function fixture(): Uint8Array {
     pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return new TextEncoder().encode(pdf);
+}
+
+function annotationFixture(): Uint8Array {
+  const hidden = '1 0 0 rg 0 0 60 60 re f\n';
+  const visible = '0 1 0 rg 0 0 60 60 re f\n';
+  return makePdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R] >>',
+    '<< /Type /Annot /Subtype /Square /Rect [20 20 80 80] /F 36 /AP << /N 6 0 R >> >>',
+    '<< /Type /Annot /Subtype /Square /Rect [100 20 160 80] /F 4 /AP << /N 7 0 R >> >>',
+    `<< /Type /XObject /Subtype /Form /BBox [0 0 60 60] /Resources << >> /Length ${hidden.length} >>\nstream\n${hidden}endstream`,
+    `<< /Type /XObject /Subtype /Form /BBox [0 0 60 60] /Resources << >> /Length ${visible.length} >>\nstream\n${visible}endstream`,
+  ]);
+}
+
+function pixelAt(
+  image: CanvasImageSource,
+  x: number,
+  y: number
+): Uint8ClampedArray {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1;
+  canvas.height = 1;
+  const context = canvas.getContext('2d');
+  check(context, 'canvas context missing');
+  context.drawImage(image, x, y, 1, 1, 0, 0, 1, 1);
+  return context.getImageData(0, 0, 1, 1).data;
 }
 
 function check(condition: unknown, message: string): asserts condition {
@@ -105,16 +163,16 @@ export async function printPdfCases(): Promise<void> {
     summary: {
       version: 7,
       ciphertextSha256: '0123456789abcdef'.repeat(4),
+      member: null,
       signers: [
         {
           email: 'signer@example.test',
           state: 'signed',
-          at: '2026-01-01T00:00:00Z',
+          signedAt: Date.UTC(2026, 0, 1),
         },
         {
           email: 'unverified@example.test',
           state: 'unverified',
-          at: '2026-01-01T00:00:00Z',
         },
         { email: 'withheld@example.test', state: 'withheld' },
         { email: 'waiting@example.test', state: 'unsigned' },
@@ -215,6 +273,10 @@ export async function printPdfCases(): Promise<void> {
       'summary fingerprint missing'
     );
     check(
+      summary?.textContent?.includes('0123456789abcdef'.repeat(4)),
+      'full summary digest missing'
+    );
+    check(
       summary.textContent?.includes('Signed · 2026-01-01 00:00 UTC'),
       'verified time missing'
     );
@@ -285,5 +347,639 @@ export async function printPdfCases(): Promise<void> {
     );
   } finally {
     unsigned.dispose();
+  }
+  const annotations = annotationFixture();
+  const task = getDocument({ data: annotations.slice() });
+  const pdf = await task.promise;
+  const page = await pdf.getPage(1);
+  const viewport = page.getViewport({ scale: 1 });
+  const screen = document.createElement('canvas');
+  screen.width = viewport.width;
+  screen.height = viewport.height;
+  const context = screen.getContext('2d');
+  check(context, 'screen canvas unavailable');
+  await page.render({ canvas: screen, canvasContext: context, viewport })
+    .promise;
+  const annotationPrint = await renderPdfPrint({
+    content: contentFromBytes(annotations),
+    boxes: [],
+  });
+  try {
+    const image =
+      annotationPrint.root.querySelector<HTMLImageElement>('.print-pdf-image');
+    check(image, 'annotation print image missing');
+    const screenHidden = pixelAt(screen, 50, 150);
+    const printHidden = pixelAt(image, 100, 300);
+    const screenVisible = pixelAt(screen, 130, 150);
+    const printVisible = pixelAt(image, 260, 300);
+    check(
+      screenHidden[0]! > 240 &&
+        screenHidden[1]! > 240 &&
+        printHidden[0]! > 240 &&
+        printHidden[1]! > 240,
+      'print-only annotation appeared on screen or in print'
+    );
+    check(
+      screenVisible[1]! > 240 &&
+        screenVisible[0]! < 15 &&
+        printVisible[1]! > 240 &&
+        printVisible[0]! < 15,
+      'visible annotation missing from screen or print'
+    );
+  } finally {
+    annotationPrint.dispose();
+    await task.destroy();
+  }
+
+  const blocked = Promise.withResolvers<Uint8Array>();
+  const abort = new AbortController();
+  const pending = renderPdfPrint({
+    content: { ...contentFromBytes(bytes), read: () => blocked.promise },
+    boxes: [],
+    signal: abort.signal,
+  });
+  abort.abort();
+  let error: unknown;
+  try {
+    await pending;
+  } catch (caught) {
+    error = caught;
+  }
+  blocked.resolve(bytes);
+  check(
+    error instanceof DOMException && error.name === 'AbortError',
+    'blocked read was not aborted'
+  );
+  check(
+    !document.querySelector('.print-root') &&
+      !document.documentElement.classList.contains('printing'),
+    'aborted print leaked its root or printing state'
+  );
+  await abortAfterImageAllocation(bytes);
+  await abortMountedController(bytes);
+  await folderPrintCases(bytes);
+}
+
+async function abortAfterImageAllocation(bytes: Uint8Array): Promise<void> {
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  const originalDecode = HTMLImageElement.prototype.decode;
+  const created: string[] = [];
+  const revoked: string[] = [];
+  const decoding = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  URL.createObjectURL = (blob) => {
+    const url = originalCreate.call(URL, blob);
+    created.push(url);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => {
+    revoked.push(url);
+    originalRevoke.call(URL, url);
+  };
+  HTMLImageElement.prototype.decode = () => {
+    decoding.resolve();
+    return release.promise;
+  };
+  const abort = new AbortController();
+  try {
+    const pending = renderPdfPrint({
+      content: contentFromBytes(bytes),
+      boxes: [],
+      signal: abort.signal,
+    });
+    await decoding.promise;
+    abort.abort();
+    let error: unknown;
+    try {
+      await pending;
+    } catch (caught) {
+      error = caught;
+    }
+    check(
+      error instanceof DOMException && error.name === 'AbortError',
+      'allocated print was not aborted'
+    );
+    check(
+      created.length > 0 && created.every((url) => revoked.includes(url)),
+      'aborted print leaked an object URL'
+    );
+    check(
+      !document.querySelector('.print-root') &&
+        !document.documentElement.classList.contains('printing'),
+      'aborted print leaked its root'
+    );
+  } finally {
+    abort.abort();
+    release.resolve();
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+    HTMLImageElement.prototype.decode = originalDecode;
+  }
+}
+
+async function abortMountedController(bytes: Uint8Array): Promise<void> {
+  const built = await buildCertificate({
+    access: 'public',
+    signers: 2,
+    content: bytes,
+  });
+  const cert = built.cert as unknown as SigningCertificate;
+  const statement = parseStatement('signing_request', cert.request.statement);
+  const signature = cert.signatures[0]!;
+  const request = {
+    request_id: statement.request_id,
+    version: VERSION,
+    status: 'complete',
+    completed_at: '1999-01-01T00:00:00Z',
+    request: cert.request,
+    owner: cert.owner,
+    signers: statement.signers.map((signer, index) => ({
+      index,
+      email: signer.email,
+      identity: null,
+      status: 'signed',
+      signature: {
+        statement: signature.statement,
+        identity_signature: signature.identity_signature,
+        mark_ciphertext: signature.mark_ciphertext,
+        webauthn: signature.webauthn,
+        recorded_at: '1999-01-01T00:00:00Z',
+        opened_receipt: null,
+      },
+    })),
+  } as unknown as SigningRequestJSON;
+  const source = contentFromBytes(bytes);
+  const blocked = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let block = false;
+  const content = {
+    ...source,
+    async read(start: number, end: number) {
+      if (block) {
+        started.resolve();
+        await blocked.promise;
+      }
+      return source.read(start, end);
+    },
+  };
+  const view = {
+    content,
+    route: 'pdf',
+    version: VERSION,
+    versionDigest: cert.ciphertext_sha256,
+    keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
+  } as unknown as ReadyView;
+  const deps = {
+    serviceOrigin: built.origin,
+    fetch: async (url: string | URL | Request) =>
+      Response.json(
+        String(url).includes('/signing/read')
+          ? { requests: [request], me: null, locked_versions: [VERSION] }
+          : { email: null }
+      ),
+  } as unknown as ViewerDeps;
+  const stage = document.createElement('main');
+  const page = document.createElement('canvas');
+  page.className = 'relic-page';
+  page.dataset['pageCount'] = '3';
+  stage.appendChild(page);
+  document.body.appendChild(stage);
+  let prints = 0;
+  const printed = Promise.withResolvers<string[]>();
+  const originalPrint = window.print;
+  window.print = () => {
+    prints++;
+    printed.resolve(
+      [...document.querySelectorAll('.print-pdf-summary li')].map(
+        (row) => row.textContent ?? ''
+      )
+    );
+  };
+  const dispose = mountSigning({
+    view,
+    deps,
+    relicId: RELIC_ID,
+    usercontentOrigin: 'https://usercontent.invalid',
+    stage,
+    onAvailable: () => {},
+    onOpenVersion: () => {},
+    onSignIn: () => {},
+  });
+  try {
+    const ready = Promise.withResolvers<HTMLButtonElement>();
+    const observer = new MutationObserver(() => {
+      const print = [...stage.querySelectorAll('button')].find(
+        (button) => button.textContent === 'Print with signatures'
+      );
+      if (print) {
+        observer.disconnect();
+        ready.resolve(print);
+      }
+    });
+    observer.observe(stage, { childList: true, subtree: true });
+    const print = await ready.promise;
+    check(
+      stage
+        .querySelector('.signing-lock')
+        ?.textContent?.includes('could not all be verified'),
+      'unverified signer was presented as a completed signature'
+    );
+    check(
+      stage
+        .querySelector('.signing-lock')
+        ?.textContent?.includes('service reports'),
+      'unverified lock was not attributed to the service'
+    );
+    print.click();
+    const rows = await printed.promise;
+    check(
+      rows[0]?.includes('signer0@harbor.test') &&
+        rows[0]?.includes('Signed · 2026-01-01 00:01 UTC') &&
+        !rows[0]?.includes('1999'),
+      'verified signer did not print its signed timestamp'
+    );
+    check(
+      rows[1]?.includes('signer1@harbor.test') &&
+        rows[1]?.includes('Signature unverified') &&
+        !rows[1]?.includes('UTC'),
+      'misattributed record appeared in the print summary'
+    );
+    window.dispatchEvent(new Event('afterprint'));
+    const done = Promise.withResolvers<void>();
+    setTimeout(done.resolve, 0);
+    await done.promise;
+    const failed = Promise.withResolvers<void>();
+    const failureObserver = new MutationObserver(() => {
+      if (print.textContent === 'Unable to prepare print') {
+        failureObserver.disconnect();
+        failed.resolve();
+      }
+    });
+    failureObserver.observe(print, { childList: true });
+    window.print = () => {
+      throw new Error('print refused');
+    };
+    print.click();
+    await failed.promise;
+    check(
+      !document.querySelector('.print-root') &&
+        !document.documentElement.classList.contains('printing'),
+      'failed print dialog leaked a print root'
+    );
+    const reset = Promise.withResolvers<void>();
+    setTimeout(reset.resolve, 0);
+    await reset.promise;
+    print.textContent = 'Print with signatures';
+    window.print = () => {
+      prints++;
+    };
+    prints = 0;
+    block = true;
+    print.click();
+    await started.promise;
+    dispose();
+    blocked.resolve();
+    const tick = Promise.withResolvers<void>();
+    setTimeout(tick.resolve, 0);
+    await tick.promise;
+    check(prints === 0, 'disposed controller opened the print dialog');
+    check(
+      !document.querySelector('.print-root') &&
+        !document.documentElement.classList.contains('printing'),
+      'disposed controller leaked a print root'
+    );
+  } finally {
+    blocked.resolve();
+    dispose();
+    stage.remove();
+    window.print = originalPrint;
+  }
+  await completionCases(bytes, built);
+}
+
+async function completionCases(bytes: Uint8Array, built: Built): Promise<void> {
+  const cert = built.cert as unknown as SigningCertificate;
+  const statement = parseStatement('signing_request', cert.request.statement);
+  const request = {
+    request_id: statement.request_id,
+    version: VERSION,
+    status: 'complete',
+    completed_at: '1999-01-01T00:00:00Z',
+    owner: cert.owner,
+    request: cert.request,
+    signers: statement.signers.map((signer, index) => {
+      const record = cert.signatures[index]!;
+      return {
+        index,
+        email: signer.email,
+        identity: record.signer_identity,
+        status: 'signed',
+        signature: {
+          statement: record.statement,
+          identity_signature: record.identity_signature,
+          mark_ciphertext: record.mark_ciphertext,
+          webauthn: record.webauthn,
+          recorded_at: record.recorded_at,
+          opened_receipt: null,
+        },
+      };
+    }),
+  } as unknown as SigningRequestJSON;
+  const variants = [
+    { request, accepted: true },
+    {
+      request: {
+        ...request,
+        request: { ...request.request, layout_ciphertext: 'invalid' },
+      },
+      accepted: false,
+    },
+    {
+      request: {
+        ...request,
+        signers: [request.signers[0]!, { ...request.signers[1]!, index: 0 }],
+      },
+      accepted: false,
+    },
+    ...([undefined, null] as const).map((statement) => ({
+      request: {
+        ...request,
+        signers: [
+          request.signers[0]!,
+          {
+            ...request.signers[1]!,
+            signature: {
+              ...request.signers[1]!.signature!,
+              statement,
+            },
+          },
+        ],
+      } as unknown as SigningRequestJSON,
+      accepted: false,
+      malformed: true,
+    })),
+  ];
+  for (const variant of variants) {
+    const stage = document.createElement('main');
+    const page = document.createElement('canvas');
+    page.className = 'relic-page';
+    page.dataset['pageCount'] = '3';
+    stage.appendChild(page);
+    document.body.appendChild(stage);
+    const available = Promise.withResolvers<() => void>();
+    const view = {
+      content: contentFromBytes(bytes),
+      route: 'pdf',
+      version: VERSION,
+      versionDigest: cert.ciphertext_sha256,
+      keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
+    } as unknown as ReadyView;
+    const deps = {
+      serviceOrigin: built.origin,
+      fetch: async (url: RequestInfo | URL) =>
+        Response.json(
+          String(url).includes('/signing/read')
+            ? {
+                requests: [variant.request],
+                me: null,
+                locked_versions: [VERSION],
+              }
+            : { email: null }
+        ),
+    } as unknown as ViewerDeps;
+    const dispose = mountSigning({
+      view,
+      deps,
+      relicId: RELIC_ID,
+      usercontentOrigin: 'https://usercontent.invalid',
+      stage,
+      onAvailable: (open) => {
+        if (open) available.resolve(open);
+      },
+      onOpenVersion: () => {},
+      onSignIn: () => {},
+    });
+    try {
+      const open = await available.promise;
+      const banner = stage.querySelector('.signing-lock')?.textContent ?? '';
+      check(
+        banner.includes('service reports') && !banner.includes('1999'),
+        'lock banner trusted the unsigned completion date'
+      );
+      check(
+        variant.accepted
+          ? banner.includes('Everyone signed')
+          : !banner.includes('Everyone signed'),
+        'lock banner misrepresented signer verification'
+      );
+      if ('malformed' in variant && variant.malformed) {
+        open();
+        const status = document.querySelector<HTMLElement>(
+          'aside.signing-panel[aria-label="Signing"]'
+        );
+        check(status, 'signing status panel missing');
+        check(
+          status?.textContent?.includes('Signature unverified'),
+          'malformed signature hid the signing action or appeared verified'
+        );
+        status.remove();
+      }
+    } finally {
+      dispose();
+      stage.remove();
+    }
+  }
+}
+
+async function folderPrintCases(bytes: Uint8Array): Promise<void> {
+  const whole = new Uint8Array(bytes.length + 16);
+  whole.set(bytes, 16);
+  const built = await buildCertificate({
+    access: 'public',
+    signers: 1,
+    content: whole,
+  });
+  const cert = built.cert as unknown as SigningCertificate;
+  const layout = {
+    v: 2,
+    member: 'lease.pdf',
+    boxes: [{ signer: 0, page: 1, rect: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } }],
+  };
+  const ciphertext = await sealSigningLayout({
+    signingKey: built.signingKey,
+    relicId: RELIC_ID,
+    version: VERSION,
+    signerCount: 1,
+    paged: 'pdf',
+    member: 'lease.pdf',
+    layout,
+  });
+  const statement = {
+    ...parseStatement('signing_request', cert.request.statement),
+    layout_sha256: layoutCiphertextSha256(ciphertext),
+  };
+  const statementData = statementBytes('signing_request', statement);
+  const signature = await signStatement(
+    async (data) =>
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          built.owner.sig.privateKey,
+          toBuffer(data)
+        )
+      ),
+    statementData
+  );
+  const passkey = await virtualPasskey();
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const credential = await passkey.assert({
+    challenge: encodeBase64url(
+      await attestationChallenge(nonce, [statementData])
+    ),
+    origin: built.origin,
+    rpId: built.rpId,
+  });
+  const bound = {
+    ...cert.request,
+    statement,
+    signature,
+    layout_ciphertext: ciphertext,
+    attestation: {
+      nonce: encodeBase64url(nonce),
+      credential,
+      credential_id: passkey.credentialId,
+      public_key_jwk: passkey.publicKeyJwk,
+      alg: -7,
+      passkey_registered_at: null,
+    },
+  };
+  const originalPrint = window.print;
+  const printed = Promise.withResolvers<{ summary: string; color: number[] }>();
+  window.print = () => {
+    const image = document.querySelector<HTMLImageElement>('.print-pdf-image');
+    check(image, 'folder member did not render');
+    printed.resolve({
+      summary: document.querySelector('.print-pdf-summary')?.textContent ?? '',
+      color: [...pixel(image)],
+    });
+  };
+  try {
+    for (const [payload, index, expected] of [
+      [bound, 0, 'here'],
+      [bound, 1, 'elsewhere'],
+      [cert.request, 0, 'unbound'],
+    ] as const) {
+      const request = {
+        request_id: statement.request_id,
+        version: VERSION,
+        status: 'complete',
+        request: payload,
+        owner: cert.owner,
+        signers: [
+          {
+            index: 0,
+            email: statement.signers[0]!.email,
+            identity: null,
+            status: 'ready',
+            signature: null,
+          },
+        ],
+      } as unknown as SigningRequestJSON;
+      const stage = document.createElement('main');
+      const page = document.createElement('canvas');
+      page.className = 'relic-page';
+      page.dataset['pageCount'] = '3';
+      stage.appendChild(page);
+      document.body.appendChild(stage);
+      const available = Promise.withResolvers<void>();
+      let openStatus: (() => void) | undefined;
+      const view = {
+        content: contentFromBytes(bytes),
+        folder: {
+          whole: contentFromBytes(whole),
+          manifest: { entries: [{ path: 'lease.pdf' }, { path: 'other.pdf' }] },
+          index,
+        },
+        route: 'pdf',
+        version: VERSION,
+        versionDigest: cert.ciphertext_sha256,
+        keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
+      } as unknown as ReadyView;
+      const deps = {
+        serviceOrigin: built.origin,
+        fetch: async (url: string | URL | Request) =>
+          Response.json(
+            String(url).includes('/signing/read')
+              ? { requests: [request], me: null, locked_versions: [] }
+              : { email: null }
+          ),
+      } as unknown as ViewerDeps;
+      const dispose = mountSigning({
+        view,
+        deps,
+        relicId: RELIC_ID,
+        usercontentOrigin: 'https://usercontent.invalid',
+        stage,
+        onAvailable: (open) => {
+          if (open) {
+            openStatus = open;
+            available.resolve();
+          }
+        },
+        onOpenVersion: () => {},
+        onSignIn: () => {},
+      });
+      try {
+        await available.promise;
+        check(openStatus, 'signing status was unavailable');
+        openStatus();
+        const statusPanel = document.querySelector<HTMLElement>(
+          'aside.signing-panel[aria-label="Signing"]'
+        );
+        check(statusPanel, 'signing status did not open');
+        if (expected === 'elsewhere')
+          check(
+            statusPanel.textContent?.includes('Boxes in lease.pdf'),
+            'completed request did not identify its bound member'
+          );
+        if (expected === 'unbound')
+          check(
+            statusPanel.textContent?.includes(
+              'Signature block after the document'
+            ),
+            'legacy unbound request did not identify its signature block'
+          );
+        statusPanel.remove();
+        const print = [...stage.querySelectorAll('button')].find(
+          (button) => button.textContent === 'Print with signatures'
+        );
+        if (expected === 'here') {
+          check(print, 'bound folder member did not offer print');
+          print.click();
+          const output = await printed.promise;
+          check(
+            output.summary.includes('File: lease.pdf'),
+            'folder summary did not identify the member'
+          );
+          check(
+            output.color[0]! > 240 && output.color[1]! < 15,
+            'print rendered the folder stream instead of the PDF member'
+          );
+          window.dispatchEvent(new Event('afterprint'));
+        } else {
+          check(!print, `${expected} folder request offered print`);
+          check(
+            stage.querySelector('.sig-block'),
+            `${expected} folder request omitted its signature block`
+          );
+        }
+      } finally {
+        dispose();
+        stage.remove();
+      }
+    }
+  } finally {
+    window.print = originalPrint;
   }
 }

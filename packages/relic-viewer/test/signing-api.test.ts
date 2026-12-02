@@ -1,10 +1,28 @@
 import { expect, test } from 'bun:test';
-import type { SigningRequestJSON } from '@relic/format/signing';
+import {
+  attestationChallenge,
+  encodeBase64url,
+  parseStatement,
+  signStatement,
+  statementBytes,
+} from '@relic/format/private';
+import {
+  layoutCiphertextSha256,
+  sealSigningLayout,
+  type SigningCertificate,
+  type SigningLayout,
+  type SigningRequestJSON,
+} from '@relic/format/signing';
 import {
   buildCertificate,
   RELIC_ID,
   VERSION,
+  type Built,
 } from '../../relic-format/test/support/signing-builder.ts';
+import {
+  toBuffer,
+  virtualPasskey,
+} from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import {
   signingApi,
@@ -15,8 +33,120 @@ import { signingPagesFit } from '../src/signing/boxes.ts';
 import {
   showPausedSigning,
   signingRefusalMessage,
+  verifyViewerSignatures,
 } from '../src/signing/controller.ts';
 import type { ViewerDeps } from '../src/viewer.ts';
+
+function requestFromCertificate(built: Built): SigningRequestJSON {
+  const cert = built.cert as unknown as SigningCertificate;
+  const statement = parseStatement('signing_request', cert.request.statement);
+  return {
+    request_id: statement.request_id,
+    version: cert.version,
+    status: 'complete',
+    created_at: '',
+    completed_at: cert.completed_at,
+    cancelled_at: null,
+    request: cert.request,
+    owner: cert.owner,
+    signers: statement.signers.map((signer, index) => {
+      const record = cert.signatures[index]!;
+      return {
+        index,
+        email: signer.email,
+        identity: record.signer_identity,
+        status: 'signed',
+        served_at: null,
+        opened_at: null,
+        signature: {
+          statement: record.statement,
+          identity_signature: record.identity_signature,
+          mark_ciphertext: record.mark_ciphertext,
+          webauthn: record.webauthn,
+          recorded_at: record.recorded_at,
+          opened_receipt: record.receipts?.opened ?? null,
+        },
+      };
+    }),
+    cancellation: null,
+  };
+}
+
+function requestInput(built: Built, request = requestFromCertificate(built)) {
+  const cert = built.cert as unknown as SigningCertificate;
+  return {
+    request,
+    relicId: RELIC_ID,
+    version: VERSION,
+    digest: cert.ciphertext_sha256,
+    content: contentFromBytes(built.content),
+    signingKey: built.signingKey,
+    access: cert.access,
+    origin: built.origin,
+    pinnedOwnerIdentityId: built.owner.identityId,
+    paged: 'pdf' as 'pdf' | 'docx' | null,
+    member: null as string | null,
+    members: null as readonly string[] | null,
+  };
+}
+
+async function withLayout(
+  built: Built,
+  layout: SigningLayout,
+  paged: 'pdf' | 'docx' | null,
+  member: string | null
+): Promise<SigningRequestJSON> {
+  const request = requestFromCertificate(built);
+  const ciphertext = await sealSigningLayout({
+    signingKey: built.signingKey,
+    relicId: RELIC_ID,
+    version: VERSION,
+    signerCount: request.signers.length,
+    layout,
+    paged,
+    member,
+  });
+  const statement = {
+    ...parseStatement('signing_request', request.request.statement),
+    layout_sha256: layoutCiphertextSha256(ciphertext),
+  };
+  const bytes = statementBytes('signing_request', statement);
+  const signature = await signStatement(
+    async (data) =>
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          built.owner.sig.privateKey,
+          toBuffer(data)
+        )
+      ),
+    bytes
+  );
+  const passkey = await virtualPasskey();
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const credential = await passkey.assert({
+    challenge: encodeBase64url(await attestationChallenge(nonce, [bytes])),
+    origin: built.origin,
+    rpId: built.rpId,
+  });
+  return {
+    ...request,
+    request: {
+      ...request.request,
+      statement,
+      signature,
+      layout_ciphertext: ciphertext,
+      attestation: {
+        nonce: encodeBase64url(nonce),
+        credential,
+        credential_id: passkey.credentialId,
+        public_key_jwk: passkey.publicKeyJwk,
+        alg: -7,
+        passkey_registered_at: null,
+      },
+    },
+  };
+}
 
 test('signing transport sends the exact public and private wire bodies', async () => {
   const calls: { url: string; body: unknown }[] = [];
@@ -110,7 +240,9 @@ test('a private request cannot substitute another owner', async () => {
       access: 'private',
       origin: 'https://relik.test',
       pinnedOwnerIdentityId: 'owner',
-      pdf: false,
+      paged: null,
+      member: null,
+      members: null,
     })
   ).rejects.toThrow('signing_owner_mismatch');
 });
@@ -124,26 +256,10 @@ test('signing content uses the complete stored content', async () => {
 
 test('a valid signed request opens its layout and rejects changed content', async () => {
   const built = await buildCertificate({ access: 'public', signers: 1 });
-  const payload = built.cert.request as SigningRequestJSON['request'];
-  const statement = payload.statement;
-  const request = {
-    request_id: statement['request_id'],
-    version: VERSION,
-    request: payload,
-    owner: built.cert.owner,
-  } as SigningRequestJSON;
-  const input = {
-    request,
-    relicId: RELIC_ID,
-    version: VERSION,
-    digest: built.cert.ciphertext_sha256 as string,
-    content: contentFromBytes(built.content),
-    signingKey: built.signingKey,
-    access: 'public' as const,
-    origin: built.origin,
-    pdf: true,
-  };
-  expect((await verifyViewerSigningRequest(input)).boxes).toHaveLength(1);
+  const input = requestInput(built);
+  expect((await verifyViewerSigningRequest(input)).layout.boxes).toHaveLength(
+    1
+  );
   await expect(
     verifyViewerSigningRequest({ ...input, digest: '0'.repeat(64) })
   ).rejects.toThrow('signing_digest_mismatch');
@@ -160,4 +276,215 @@ test('PDF signing refuses a box beyond the last page or unknown page count', () 
   expect(signingPagesFit([box], 7)).toBe(true);
   expect(signingPagesFit([box], 6)).toBe(false);
   expect(signingPagesFit([box], 0)).toBe(false);
+});
+
+test('request signer rows must match the owner-signed roster', async () => {
+  for (const access of ['public', 'private'] as const) {
+    const built = await buildCertificate({ access, signers: 2 });
+    const request = requestFromCertificate(built);
+    await expect(
+      verifyViewerSigningRequest(requestInput(built, request))
+    ).resolves.toBeDefined();
+    const badIdentity =
+      access === 'private'
+        ? request.signers[1]!.identity!
+        : (built.cert as unknown as SigningCertificate).owner.identity;
+    const badRows: SigningRequestJSON['signers'][] = [
+      [
+        { ...request.signers[0]!, email: request.signers[1]!.email },
+        { ...request.signers[1]!, email: request.signers[0]!.email },
+      ],
+      [request.signers[0]!, { ...request.signers[1]!, index: 0 }],
+      [request.signers[0]!],
+      [...request.signers, request.signers[1]!],
+      [{ ...request.signers[0]!, identity: badIdentity }, request.signers[1]!],
+    ];
+    for (const signers of badRows) {
+      await expect(
+        verifyViewerSigningRequest(requestInput(built, { ...request, signers }))
+      ).rejects.toThrow('signing_request_invalid');
+    }
+  }
+});
+
+test('layout placement is bound to the displayed member and document class', async () => {
+  const built = await buildCertificate({ access: 'public', signers: 1 });
+  const base = requestInput(built);
+  const box = { signer: 0, page: 1, rect: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } };
+  const anchor = { block: 0, offset: 0, sha256: 'a'.repeat(64) };
+  const empty = await withLayout(built, { v: 1, boxes: [] }, null, null);
+  expect(
+    (await verifyViewerSigningRequest({ ...base, request: empty, paged: null }))
+      .placement
+  ).toBe('none');
+  expect(
+    (
+      await verifyViewerSigningRequest({
+        ...base,
+        request: empty,
+        member: 'a.pdf',
+        members: ['a.pdf'],
+      })
+    ).placement
+  ).toBe('none');
+
+  const legacy = await withLayout(built, { v: 1, boxes: [box] }, 'pdf', null);
+  expect(
+    (await verifyViewerSigningRequest({ ...base, request: legacy })).placement
+  ).toBe('here');
+  for (const paged of ['docx', null] as const)
+    await expect(
+      verifyViewerSigningRequest({ ...base, request: legacy, paged })
+    ).rejects.toThrow('signing_layout_invalid');
+  expect(
+    (
+      await verifyViewerSigningRequest({
+        ...base,
+        request: legacy,
+        paged: null,
+        member: 'a.pdf',
+        members: ['a.pdf'],
+      })
+    ).placement
+  ).toBe('unbound');
+
+  const docx = await withLayout(
+    built,
+    { v: 2, member: null, boxes: [{ ...box, anchor }] },
+    'docx',
+    null
+  );
+  expect(
+    (
+      await verifyViewerSigningRequest({
+        ...base,
+        request: docx,
+        paged: 'docx',
+      })
+    ).placement
+  ).toBe('here');
+  await expect(
+    verifyViewerSigningRequest({ ...base, request: docx, paged: 'pdf' })
+  ).rejects.toThrow('signing_layout_invalid');
+  await expect(
+    verifyViewerSigningRequest({
+      ...base,
+      request: docx,
+      member: 'a.docx',
+      members: ['a.docx'],
+    })
+  ).rejects.toThrow('signing_layout_invalid');
+
+  const folder = await withLayout(
+    built,
+    { v: 2, member: 'a.pdf', boxes: [box] },
+    'pdf',
+    'a.pdf'
+  );
+  const folderView = {
+    ...base,
+    request: folder,
+    member: 'a.pdf',
+    members: ['a.pdf', 'b.docx'],
+  };
+  expect((await verifyViewerSigningRequest(folderView)).placement).toBe('here');
+  expect(
+    (
+      await verifyViewerSigningRequest({
+        ...folderView,
+        member: 'b.docx',
+        paged: 'docx',
+      })
+    ).placement
+  ).toBe('elsewhere');
+  await expect(
+    verifyViewerSigningRequest({ ...folderView, paged: 'docx' })
+  ).rejects.toThrow('signing_layout_invalid');
+  await expect(
+    verifyViewerSigningRequest({ ...folderView, member: null, members: null })
+  ).rejects.toThrow('signing_layout_invalid');
+  await expect(
+    verifyViewerSigningRequest({ ...folderView, members: ['b.docx'] })
+  ).rejects.toThrow('signing_layout_invalid');
+
+  const folderDocx = await withLayout(
+    built,
+    { v: 2, member: 'b.docx', boxes: [{ ...box, anchor }] },
+    'docx',
+    'b.docx'
+  );
+  const docxView = {
+    ...folderView,
+    request: folderDocx,
+    member: 'b.docx',
+    paged: 'docx' as const,
+  };
+  expect((await verifyViewerSigningRequest(docxView)).placement).toBe('here');
+  expect(
+    (
+      await verifyViewerSigningRequest({
+        ...docxView,
+        member: 'a.pdf',
+        paged: 'pdf',
+      })
+    ).placement
+  ).toBe('elsewhere');
+  await expect(
+    verifyViewerSigningRequest({ ...docxView, paged: 'pdf' })
+  ).rejects.toThrow('signing_layout_invalid');
+});
+
+test('signature attribution uses its verified statement, not its response row or server clock', async () => {
+  for (const access of ['public', 'private'] as const) {
+    const built = await buildCertificate({ access, signers: 2 });
+    const request = requestFromCertificate(built);
+    await verifyViewerSigningRequest(requestInput(built, request));
+    const valid = await verifyViewerSignatures({
+      request,
+      signingKey: built.signingKey,
+      relicId: RELIC_ID,
+      origin: built.origin,
+    });
+    expect([...valid.verified]).toEqual([0, 1]);
+    for (const row of request.signers) {
+      const statement = parseStatement('signature', row.signature!.statement);
+      const mark = valid.appearances.get(row.index);
+      expect(mark?.state).toBe('signed');
+      if (mark?.state === 'signed')
+        expect(mark.caption).toBe(
+          `${statement.signer_email} · ${new Date(statement.at).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+        );
+    }
+
+    const swapped = {
+      ...request,
+      signers: [
+        request.signers[0]!,
+        { ...request.signers[1]!, signature: request.signers[0]!.signature },
+      ],
+    };
+    const result = await verifyViewerSignatures({
+      request: swapped,
+      signingKey: built.signingKey,
+      relicId: RELIC_ID,
+      origin: built.origin,
+    });
+    expect([...result.verified]).toEqual([0]);
+    expect(result.appearances.get(1)).toEqual({ state: 'unverified' });
+    expect(result.signedAt.has(1)).toBe(false);
+    const missing = await verifyViewerSignatures({
+      request: {
+        ...request,
+        signers: [
+          request.signers[0]!,
+          { ...request.signers[1]!, signature: null },
+        ],
+      },
+      signingKey: built.signingKey,
+      relicId: RELIC_ID,
+      origin: built.origin,
+    });
+    expect(missing.appearances.get(1)).toEqual({ state: 'unverified' });
+    expect(missing.signedAt.has(1)).toBe(false);
+  }
 });

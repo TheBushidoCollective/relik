@@ -121,7 +121,7 @@ export interface DocumentModule {
   createSigningLayer?(
     root: HTMLElement,
     post: (message: unknown) => void
-  ): { handle(message: unknown): boolean | void; destroy(): void } | undefined;
+  ): { handle(message: unknown): boolean; destroy(): void } | undefined;
   annotate(
     snapshot: DocumentBlockSnapshot,
     marks: readonly Mark[],

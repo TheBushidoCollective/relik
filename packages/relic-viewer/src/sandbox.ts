@@ -412,7 +412,7 @@ export function wrapFrameQuote(
       const parent = (node as Text).parentElement;
       if (
         parent?.closest(
-          'mark.relic-text-mark, script, style, #relic-frame-overlay, [data-relic-page-chrome]'
+          'script, style, #relic-frame-overlay, [data-relic-page-chrome]'
         )
       ) {
         return NodeFilter.FILTER_REJECT;
@@ -428,113 +428,57 @@ export function wrapFrameQuote(
   }
   if (textNodes.length === 0) return false;
 
-  type Candidate = {
-    node: Text;
-    index: number;
-    score: number;
-  };
-  const candidates: Candidate[] = [];
-
+  let fullText = '';
+  const spans: { node: Text; start: number; end: number }[] = [];
   for (const node of textNodes) {
-    let startPos = 0;
-    while (startPos < node.data.length) {
-      const index = node.data.indexOf(exact, startPos);
-      if (index === -1) break;
-      let score = 0;
-      if (prefix && prefix.length > 0) {
-        const preceding = node.data.slice(0, index);
-        if (preceding.endsWith(prefix) || prefix.endsWith(preceding)) {
-          score += Math.min(preceding.length, prefix.length);
-        }
-      }
-      if (suffix && suffix.length > 0) {
-        const following = node.data.slice(index + exact.length);
-        if (following.startsWith(suffix) || suffix.startsWith(following)) {
-          score += Math.min(following.length, suffix.length);
-        }
-      }
-      candidates.push({ node, index, score });
-      startPos = index + 1;
-    }
+    const start = fullText.length;
+    fullText += node.data;
+    spans.push({ node, start, end: fullText.length });
   }
 
-  if (candidates.length === 0) {
-    let fullText = '';
-    const spans: { node: Text; start: number; end: number }[] = [];
-    for (const node of textNodes) {
-      const start = fullText.length;
-      fullText += node.data;
-      spans.push({ node, start, end: fullText.length });
+  let chosen = -1;
+  let bestScore = -1;
+  for (let start = 0; start < fullText.length; ) {
+    const index = fullText.indexOf(exact, start);
+    if (index < 0) break;
+    let score = 0;
+    if (prefix) {
+      for (let i = 1; i <= prefix.length && i <= index; i++) {
+        if (prefix[prefix.length - i] !== fullText[index - i]) break;
+        score++;
+      }
     }
-
-    const multiCandidates: { start: number; end: number; score: number }[] = [];
-    let startPos = 0;
-    while (startPos < fullText.length) {
-      const idx = fullText.indexOf(exact, startPos);
-      if (idx === -1) break;
-      let score = 0;
-      if (prefix && prefix.length > 0) {
-        const preceding = fullText.slice(Math.max(0, idx - prefix.length), idx);
-        if (preceding === prefix) score += prefix.length;
+    if (suffix) {
+      const end = index + exact.length;
+      for (let i = 0; i < suffix.length && end + i < fullText.length; i++) {
+        if (suffix[i] !== fullText[end + i]) break;
+        score++;
       }
-      if (suffix && suffix.length > 0) {
-        const following = fullText.slice(
-          idx + exact.length,
-          idx + exact.length + suffix.length
-        );
-        if (following === suffix) score += suffix.length;
-      }
-      multiCandidates.push({ start: idx, end: idx + exact.length, score });
-      startPos = idx + 1;
     }
-
-    if (multiCandidates.length === 0) return false;
-
-    multiCandidates.sort((a, b) => b.score - a.score);
-    const chosen = multiCandidates[0];
-    if (!chosen) return false;
-    for (const span of spans) {
-      if (span.end <= chosen.start || span.start >= chosen.end) continue;
-      const nodeStart = Math.max(0, chosen.start - span.start);
-      const nodeEnd = Math.min(span.node.data.length, chosen.end - span.start);
-      const matchLen = nodeEnd - nodeStart;
-      if (matchLen <= 0) continue;
-
-      let target = span.node;
-      if (nodeStart > 0) {
-        target = target.splitText(nodeStart);
-      }
-      if (target.data.length > matchLen) {
-        target.splitText(matchLen);
-      }
-
-      const mark = doc.createElement('mark');
-      mark.className = `relic-text-mark${id === 'pending:target' ? ' is-pending' : ''}`;
-      mark.dataset.commentId = id;
-      target.parentNode?.insertBefore(mark, target);
-      mark.appendChild(target);
-      wireFrameMark(mark, id, doc);
+    if (score > bestScore) {
+      bestScore = score;
+      chosen = index;
     }
-    return true;
+    start = index + 1;
   }
-
-  candidates.sort((a, b) => b.score - a.score);
-  const best = candidates[0];
-  if (!best) return false;
-  let target = best.node;
-  if (best.index > 0) {
-    target = target.splitText(best.index);
+  if (chosen < 0) return false;
+  const end = chosen + exact.length;
+  for (const span of spans) {
+    if (span.end <= chosen || span.start >= end) continue;
+    const nodeStart = Math.max(0, chosen - span.start);
+    const nodeEnd = Math.min(span.node.data.length, end - span.start);
+    const matchLen = nodeEnd - nodeStart;
+    if (matchLen <= 0) continue;
+    let target = span.node;
+    if (nodeStart > 0) target = target.splitText(nodeStart);
+    if (target.data.length > matchLen) target.splitText(matchLen);
+    const mark = doc.createElement('mark');
+    mark.className = `relic-text-mark${id === 'pending:target' ? ' is-pending' : ''}`;
+    mark.dataset.commentId = id;
+    target.parentNode?.insertBefore(mark, target);
+    mark.appendChild(target);
+    wireFrameMark(mark, id, doc);
   }
-  if (target.data.length > exact.length) {
-    target.splitText(exact.length);
-  }
-
-  const mark = doc.createElement('mark');
-  mark.className = `relic-text-mark${id === 'pending:target' ? ' is-pending' : ''}`;
-  mark.dataset.commentId = id;
-  target.parentNode?.insertBefore(mark, target);
-  mark.appendChild(target);
-  wireFrameMark(mark, id, doc);
   return true;
 }
 
@@ -2184,9 +2128,9 @@ export function setupFrameInteraction(
     const rangeText = (part: Range): string => {
       if (!hasPageChrome) return part.toString();
       const fragment = part.cloneContents();
-      fragment
-        .querySelectorAll('[data-relic-page-chrome]')
-        .forEach((node) => node.remove());
+      fragment.querySelectorAll('[data-relic-page-chrome]').forEach((node) => {
+        node.remove();
+      });
       return fragment.textContent ?? '';
     };
     const raw = (hasPageChrome ? rangeText(range) : sel.toString()).trim();
@@ -2774,9 +2718,7 @@ export async function mountDocument(
   ) => FrameInteraction,
   adopt?: (compared: ComparedDocument) => void,
   adoptSigning?: (
-    layer:
-      | { handle(message: unknown): boolean | void; destroy(): void }
-      | undefined
+    layer: { handle(message: unknown): boolean; destroy(): void } | undefined
   ) => void
 ): Promise<void> {
   const comparing = message.compare === true;
@@ -3451,7 +3393,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   installSandboxContainment(window, document);
   let interaction: FrameInteraction | undefined;
   let signingLayer:
-    | { handle(message: unknown): boolean | void; destroy(): void }
+    | { handle(message: unknown): boolean; destroy(): void }
     | undefined;
 
   function initInteraction(

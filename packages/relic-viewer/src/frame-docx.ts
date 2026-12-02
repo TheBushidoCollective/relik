@@ -462,7 +462,5 @@ export function createSigningLayer(
   post: (message: unknown) => void
 ) {
   const snapshot = blocks(root);
-  return snapshot
-    ? createDocxSigningLayer({ root, snapshot, post })
-    : undefined;
+  return createDocxSigningLayer({ root, snapshot, post });
 }

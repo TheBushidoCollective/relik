@@ -140,7 +140,10 @@ jobs:
               packages/relic-viewer/test/signing-docx-layer-browser.test.ts \
               packages/relic-viewer/test/signing-docx-bridge-browser.test.ts \
               packages/relic-viewer/test/docx-pagination-browser.test.ts \
-              packages/relic-viewer/test/print-pdf-browser.test.ts
+              packages/relic-viewer/test/print-pdf-browser.test.ts \
+              packages/relic-viewer/test/docx-print-frame-browser.test.ts \
+              packages/relic-viewer/test/docx-print-pdf-output-browser.test.ts \
+              packages/relic-viewer/test/docx-css-hostile-browser.test.ts
 
       - name: Deploy smoke read-only path
         run: bun scripts/deploy-smoke-path.ts

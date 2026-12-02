@@ -61,6 +61,8 @@ export interface DocxResolvedBox {
   readonly anchored: boolean;
 }
 
+export const DOCX_ANCHOR_TOLERANCE = 0.001;
+
 /** Resolve by content first, never treating a recorded-page fallback as verified. */
 export function resolveDocxSigningBox(
   box: Pick<SigningFrameBox, 'page' | 'rect' | 'anchor'>,
@@ -78,13 +80,16 @@ export function resolveDocxSigningBox(
     Number.isFinite(block.top) &&
     block.sha256 === box.anchor.sha256
   ) {
+    const top = block.top + box.anchor.offset;
     return {
       page: block.page,
       rect: {
         ...box.rect,
-        y: Math.max(0, Math.min(1 - box.rect.h, block.top + box.anchor.offset)),
+        y: Math.max(0, Math.min(1 - box.rect.h, top)),
       },
-      anchored: true,
+      anchored:
+        top >= -DOCX_ANCHOR_TOLERANCE &&
+        top + box.rect.h <= 1 + DOCX_ANCHOR_TOLERANCE,
     };
   }
   return {
@@ -99,6 +104,149 @@ export interface DocxSigningLayer {
   handle(data: unknown): boolean;
   isArmed(): boolean;
   destroy(): void;
+}
+
+const CONTAINER_STYLES = {
+  opacity: '1',
+  filter: 'none',
+  'backdrop-filter': 'none',
+  'clip-path': 'none',
+  mask: 'none',
+  'mix-blend-mode': 'normal',
+  'content-visibility': 'visible',
+  visibility: 'visible',
+  transform: 'none',
+  translate: 'none',
+  rotate: 'none',
+  scale: 'none',
+} as const;
+
+type InlineDeclaration = { value: string; priority: string };
+
+function declarations(
+  style: CSSStyleDeclaration
+): Map<string, InlineDeclaration> {
+  const result = new Map<string, InlineDeclaration>();
+  for (let index = 0; index < style.length; index++) {
+    const name = style.item(index);
+    result.set(name, {
+      value: style.getPropertyValue(name),
+      priority: style.getPropertyPriority(name),
+    });
+  }
+  return result;
+}
+
+type ContainerLock = {
+  count: number;
+  attribute: string | null;
+  before: Map<string, InlineDeclaration>;
+  changed: Set<string>;
+  properties: Set<string>;
+  cssText: string | null;
+};
+
+const containerLocks = new WeakMap<HTMLElement, ContainerLock>();
+
+/** Lock the page and its ancestors without losing their existing inline styles. */
+function lockContainers(pages: readonly HTMLElement[]): () => void {
+  const elements = new Map<HTMLElement, Map<string, string>>();
+  for (const page of pages) {
+    for (
+      let element: HTMLElement | null = page;
+      element;
+      element = element.parentElement
+    ) {
+      let properties = elements.get(element);
+      if (!properties) {
+        properties = new Map(Object.entries(CONTAINER_STYLES));
+        elements.set(element, properties);
+      }
+      if (element === page) {
+        properties.set('position', 'relative');
+        properties.set('display', 'block');
+      }
+    }
+  }
+  const locked = [...elements].map(([element, properties]) => {
+    let state = containerLocks.get(element);
+    if (!state) {
+      state = {
+        count: 0,
+        attribute: element.getAttribute('style'),
+        before: declarations(element.style),
+        changed: new Set(),
+        properties: new Set(),
+        cssText: element.style.cssText,
+      };
+      containerLocks.set(element, state);
+    }
+    const additions = [...properties].filter(
+      ([name]) => !state!.properties.has(name)
+    );
+    if (additions.length > 0) {
+      const unchanged =
+        state.cssText !== null && element.style.cssText === state.cssText;
+      const before = declarations(element.style);
+      for (const [name, value] of additions) {
+        // An existing inline `all: ... !important` must precede these locks.
+        element.style.removeProperty(name);
+        element.style.setProperty(name, value, 'important');
+        state.properties.add(name);
+        state.changed.add(name);
+      }
+      const after = declarations(element.style);
+      for (const name of new Set([...before.keys(), ...after.keys()])) {
+        const previous = before.get(name);
+        const current = after.get(name);
+        if (
+          previous?.value !== current?.value ||
+          previous?.priority !== current?.priority
+        )
+          state.changed.add(name);
+      }
+      state.cssText = unchanged ? element.style.cssText : null;
+    }
+    state.count++;
+    return { element, state };
+  });
+  return () => {
+    const restored: { element: HTMLElement; state: ContainerLock }[] = [];
+    for (const { element, state } of locked) {
+      if (--state.count > 0) continue;
+      containerLocks.delete(element);
+      restored.push({ element, state });
+      const { attribute, before, changed, cssText } = state;
+      if (cssText !== null && element.style.cssText === cssText) {
+        if (attribute === null) element.removeAttribute('style');
+        else element.setAttribute('style', attribute);
+        continue;
+      }
+      // Preserve unrelated changes, such as page zoom updated during resize.
+      const current = declarations(element.style);
+      const restoredDeclarations = new Map<string, InlineDeclaration>();
+      for (const [name, declaration] of before) {
+        if (changed.has(name)) restoredDeclarations.set(name, declaration);
+        else if (current.has(name))
+          restoredDeclarations.set(name, current.get(name)!);
+      }
+      for (const [name, declaration] of current)
+        if (!before.has(name) && !changed.has(name))
+          restoredDeclarations.set(name, declaration);
+      element.style.cssText = '';
+      for (const [name, declaration] of restoredDeclarations)
+        element.style.setProperty(
+          name,
+          declaration.value,
+          declaration.priority
+        );
+      if (attribute === null && element.style.length === 0)
+        element.removeAttribute('style');
+    }
+    for (const { element, state } of restored)
+      if (state.attribute === null && element.getAttribute('style') === '')
+        element.removeAttribute('style');
+  };
 }
 
 /**
@@ -130,8 +278,10 @@ export function createDocxSigningLayer(input: {
     });
   }
 
+  const unlockContainers = lockContainers(pages);
   let editable = false;
   let currentSigner = 0;
+  let generation = 0;
   let boxes: readonly SigningFrameBox[] = [];
   let armed = false;
   let selected: number | undefined;
@@ -144,6 +294,8 @@ export function createDocxSigningLayer(input: {
         readonly pointer: number;
         readonly page: number;
         readonly start: { readonly x: number; readonly y: number };
+        readonly generation: number;
+        readonly signer: number;
         readonly button?: HTMLButtonElement;
         readonly box?: SigningFrameBox;
         readonly original?: SigningFrameRect;
@@ -218,31 +370,48 @@ export function createDocxSigningLayer(input: {
   }
 
   const layers = pages.map((page) => {
-    const previousPosition = page.style.position;
-    if (doc.defaultView?.getComputedStyle(page).position === 'static')
-      page.style.position = 'relative';
     const layer = doc.createElement('div');
     layer.className = 'relic-docx-signing-layer';
     layer.setAttribute('data-relic-page-chrome', '');
-    const style = layer.style;
     const computed = doc.defaultView?.getComputedStyle(page);
-    style.position = 'absolute';
-    // The containing block starts inside the border; signatures use the page's
-    // border box, the same rectangle used for all pointer and block geometry.
-    style.left = `-${computed?.borderLeftWidth || '0px'}`;
-    style.top = `-${computed?.borderTopWidth || '0px'}`;
-    style.right = `-${computed?.borderRightWidth || '0px'}`;
-    style.bottom = `-${computed?.borderBottomWidth || '0px'}`;
-    style.zIndex = '2147483647';
-    style.pointerEvents = 'none';
+    const border = (value: string | undefined): string => {
+      const width = Number.parseFloat(value ?? '');
+      return `${Number.isFinite(width) ? -width : 0}px`;
+    };
+    for (const [name, value] of Object.entries({
+      all: 'initial',
+      display: 'block',
+      position: 'absolute',
+      left: border(computed?.borderLeftWidth),
+      top: border(computed?.borderTopWidth),
+      right: border(computed?.borderRightWidth),
+      bottom: border(computed?.borderBottomWidth),
+      'z-index': '2147483647',
+      'pointer-events': 'none',
+      cursor: 'auto',
+      'touch-action': 'auto',
+      direction: 'ltr',
+      'unicode-bidi': 'isolate',
+      'text-transform': 'none',
+      'print-color-adjust': 'exact',
+      '-webkit-print-color-adjust': 'exact',
+    }))
+      layer.style.setProperty(name, value, 'important');
+    const shadow = layer.attachShadow({ mode: 'open' });
+    const style = doc.createElement('style');
+    style.textContent =
+      '*,*::before,*::after{direction:ltr;unicode-bidi:isolate;text-transform:none}';
+    const content = doc.createElement('div');
+    content.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
+    shadow.append(style, content);
     page.appendChild(layer);
-    return { page, layer, previousPosition };
+    return { page, layer, shadow, content };
   });
 
   function report(message: string, pageNumber: number): void {
-    const layer = layers[pageNumber - 1]?.layer;
-    if (!layer) return;
-    let status = layer.querySelector<HTMLElement>(
+    const content = layers[pageNumber - 1]?.content;
+    if (!content) return;
+    let status = content.querySelector<HTMLElement>(
       '[data-relic-signing-status]'
     );
     if (!status) {
@@ -251,7 +420,7 @@ export function createDocxSigningLayer(input: {
       status.setAttribute('role', 'status');
       status.style.cssText =
         'position:absolute;left:4%;right:4%;top:2%;z-index:2;padding:.45em .6em;background:#fff;color:#742b16;border:1px solid #742b16;font:14px sans-serif;';
-      layer.appendChild(status);
+      content.appendChild(status);
     }
     status.textContent = message;
   }
@@ -266,8 +435,10 @@ export function createDocxSigningLayer(input: {
   function changed(
     box: SigningFrameBox,
     pageNumber: number,
-    rect: SigningFrameRect
+    rect: SigningFrameRect,
+    originGeneration = generation
   ): boolean {
+    if (originGeneration !== generation) return false;
     const anchor = anchorFor(pageNumber, rect);
     if (!anchor) {
       report(
@@ -283,6 +454,7 @@ export function createDocxSigningLayer(input: {
     );
     post({
       type: 'relic:signing-box-changed',
+      generation: originGeneration,
       index: box.index,
       page: pageNumber,
       rect,
@@ -293,8 +465,10 @@ export function createDocxSigningLayer(input: {
 
   function appendBox(box: SigningFrameBox, resolved: DocxResolvedBox): void {
     if (resolved.page === null) return;
-    const layer = layers[resolved.page - 1]?.layer;
-    if (!layer) return;
+    const target = layers[resolved.page - 1];
+    if (!target) return;
+    const { layer, content } = target;
+    const renderGeneration = generation;
     const button = doc.createElement('button');
     button.type = 'button';
     button.className = 'relic-docx-signing-box';
@@ -352,11 +526,13 @@ export function createDocxSigningLayer(input: {
     });
     button.addEventListener('keydown', (event) => {
       if (!editable) return;
+      if (renderGeneration !== generation) return;
       selected = box.index;
       if (event.key === 'Delete' || event.key === 'Backspace') {
         event.preventDefault();
         post({
           type: 'relic:signing-box-changed',
+          generation: renderGeneration,
           index: box.index,
           removed: true,
         });
@@ -387,10 +563,12 @@ export function createDocxSigningLayer(input: {
         rect.x = Math.max(0, Math.min(1 - rect.w, rect.x + dx));
         rect.y = Math.max(0, Math.min(1 - rect.h, rect.y + dy));
       }
-      if (changed(box, resolved.page!, rect)) paint(box.index);
+      if (changed(box, resolved.page!, rect, renderGeneration))
+        paint(box.index);
     });
     button.addEventListener('pointerdown', (event) => {
       event.stopPropagation();
+      if (renderGeneration !== generation) return;
       if (!editable || event.button !== 0) return;
       const page = pages[resolved.page! - 1];
       if (!page) return;
@@ -406,6 +584,8 @@ export function createDocxSigningLayer(input: {
         kind: 'move',
         pointer: event.pointerId,
         page: resolved.page!,
+        generation: renderGeneration,
+        signer: currentSigner,
         start,
         button,
         box,
@@ -422,17 +602,29 @@ export function createDocxSigningLayer(input: {
     button.addEventListener('pointerup', finish);
     button.addEventListener('pointercancel', cancel);
     button.addEventListener('lostpointercapture', cancel);
-    layer.appendChild(button);
+    content.appendChild(button);
   }
 
   function paint(focusIndex?: number): void {
     if (destroyed) return;
-    for (const { page, layer } of layers) {
+    for (const { page, layer, content } of layers) {
       if (page.lastElementChild !== layer) page.appendChild(layer);
-      layer.replaceChildren();
-      layer.style.pointerEvents = editable && armed ? 'auto' : 'none';
-      layer.style.cursor = editable && armed ? 'crosshair' : '';
-      layer.style.touchAction = editable && armed ? 'none' : '';
+      content.replaceChildren();
+      layer.style.setProperty(
+        'pointer-events',
+        editable && armed ? 'auto' : 'none',
+        'important'
+      );
+      layer.style.setProperty(
+        'cursor',
+        editable && armed ? 'crosshair' : 'auto',
+        'important'
+      );
+      layer.style.setProperty(
+        'touch-action',
+        editable && armed ? 'none' : 'auto',
+        'important'
+      );
     }
     const results = boxes.map((box) => {
       const result = resolve(box);
@@ -445,8 +637,8 @@ export function createDocxSigningLayer(input: {
       post({ type: 'relic:signing-placed', results });
     }
     if (focusIndex !== undefined) {
-      for (const { layer } of layers) {
-        const button = layer.querySelector<HTMLElement>(
+      for (const { shadow } of layers) {
+        const button = shadow.querySelector<HTMLElement>(
           `[data-relic-signing-box="${focusIndex}"]`
         );
         if (button) {
@@ -488,10 +680,10 @@ export function createDocxSigningLayer(input: {
         y: Math.max(0, Math.min(1 - drag.original.h, drag.original.y + dy)),
       });
     } else {
-      const layer = layers[drag.page - 1]?.layer;
+      const content = layers[drag.page - 1]?.content;
       const rect = rectFromCorners(drag.start, end);
-      if (!layer || !rect) return;
-      let preview = layer.querySelector<HTMLElement>(
+      if (!content || !rect) return;
+      let preview = content.querySelector<HTMLElement>(
         '[data-relic-signing-preview]'
       );
       if (!preview) {
@@ -499,7 +691,7 @@ export function createDocxSigningLayer(input: {
         preview.dataset['relicSigningPreview'] = '';
         preview.style.cssText =
           'position:absolute;box-sizing:border-box;pointer-events:none;border:2px dashed #1958a7;background:rgba(25,88,167,.12);';
-        layer.appendChild(preview);
+        content.appendChild(preview);
       }
       setPosition(preview, rect);
     }
@@ -521,17 +713,22 @@ export function createDocxSigningLayer(input: {
       const dy = end.y - active.start.y;
       let moved = true;
       if (active.moved || Math.abs(dx) + Math.abs(dy) > 0.001) {
-        moved = changed(active.box, active.page, {
-          ...active.original,
-          x: Math.max(
-            0,
-            Math.min(1 - active.original.w, active.original.x + dx)
-          ),
-          y: Math.max(
-            0,
-            Math.min(1 - active.original.h, active.original.y + dy)
-          ),
-        });
+        moved = changed(
+          active.box,
+          active.page,
+          {
+            ...active.original,
+            x: Math.max(
+              0,
+              Math.min(1 - active.original.w, active.original.x + dx)
+            ),
+            y: Math.max(
+              0,
+              Math.min(1 - active.original.h, active.original.y + dy)
+            ),
+          },
+          active.generation
+        );
       }
       paint(active.box.index);
       if (!moved)
@@ -561,7 +758,14 @@ export function createDocxSigningLayer(input: {
       return;
     }
     focusNewBox = boxes.length;
-    post({ type: 'relic:signing-box-drawn', page: active.page, rect, anchor });
+    post({
+      type: 'relic:signing-box-drawn',
+      generation: active.generation,
+      signer: active.signer,
+      page: active.page,
+      rect,
+      anchor,
+    });
   }
 
   function cancel(event: PointerEvent): void {
@@ -581,6 +785,8 @@ export function createDocxSigningLayer(input: {
         kind: 'draw',
         pointer: event.pointerId,
         page: index + 1,
+        generation,
+        signer: currentSigner,
         start,
         moved: false,
       };
@@ -616,6 +822,9 @@ export function createDocxSigningLayer(input: {
       if (destroyed || !isSigningParentMessage(data)) return false;
       switch (data.type) {
         case 'relic:signing-layer': {
+          if (generation !== data.generation || currentSigner !== data.signer)
+            drag = undefined;
+          generation = data.generation;
           editable = data.editable;
           currentSigner = data.signer;
           boxes = data.boxes;
@@ -681,6 +890,8 @@ export function createDocxSigningLayer(input: {
           focusNewBox = boxes.length;
           post({
             type: 'relic:signing-box-drawn',
+            generation,
+            signer: currentSigner,
             page: data.page,
             rect,
             anchor,
@@ -693,8 +904,6 @@ export function createDocxSigningLayer(input: {
           page.scrollIntoView({ block: 'start' });
           return true;
         }
-        case 'relic:print':
-          return false;
       }
     },
     isArmed: () => editable && armed,
@@ -705,10 +914,8 @@ export function createDocxSigningLayer(input: {
       doc.documentElement.classList.remove('relic-signing-active');
       for (const name of ['mousedown', 'mousemove', 'mouseup'] as const)
         doc.removeEventListener(name, stopCommentPointer, true);
-      for (const { page, layer, previousPosition } of layers) {
-        layer.remove();
-        page.style.position = previousPosition;
-      }
+      for (const { layer } of layers) layer.remove();
+      unlockContainers();
     },
   };
 }

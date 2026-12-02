@@ -2,6 +2,7 @@ import type { RequestOptionsJSON } from '@relic/format';
 import {
   parseStatement,
   type SigningGrantJSON,
+  type SigningRequestStatement,
   type WrapJSON,
 } from '@relic/format/private';
 import {
@@ -99,6 +100,8 @@ export async function* signingContent(
   }
 }
 
+export type SigningPlacement = 'here' | 'elsewhere' | 'unbound' | 'none';
+
 /** Refuse a request before showing its layout unless its complete chain and content match. */
 export async function verifyViewerSigningRequest(input: {
   readonly request: SigningRequestJSON;
@@ -110,9 +113,14 @@ export async function verifyViewerSigningRequest(input: {
   readonly access: 'public' | 'private';
   readonly origin: string;
   readonly pinnedOwnerIdentityId?: string;
-  readonly pdf: boolean;
-  readonly docx?: boolean;
-}): Promise<SigningLayout> {
+  readonly paged: 'pdf' | 'docx' | null;
+  readonly member: string | null;
+  readonly members: readonly string[] | null;
+}): Promise<{
+  layout: SigningLayout;
+  statement: SigningRequestStatement;
+  placement: SigningPlacement;
+}> {
   const { request } = input;
   if (
     input.access === 'private' &&
@@ -150,15 +158,59 @@ export async function verifyViewerSigningRequest(input: {
   ) {
     throw new Error('signing_request_invalid');
   }
-  const layout = await openSigningLayout({
-    signingKey: input.signingKey,
-    relicId: input.relicId,
-    version: input.version,
-    ciphertext: request.request.layout_ciphertext,
-    signerCount: statement.signers.length,
-  });
-  return parseSigningLayout(layout, {
-    signerCount: statement.signers.length,
-    paged: input.pdf ? 'pdf' : input.docx ? 'docx' : null,
-  });
+  if (
+    !Array.isArray(request.signers) ||
+    request.signers.length !== statement.signers.length ||
+    request.signers.some((row, index) => {
+      const signer = statement.signers[index];
+      return (
+        !row ||
+        !signer ||
+        row.index !== index ||
+        row.email !== signer.email ||
+        (row.identity !== null &&
+          row.identity?.identity_id !== signer.identity_id)
+      );
+    })
+  ) {
+    throw new Error('signing_request_invalid');
+  }
+  let layout: SigningLayout;
+  try {
+    layout = await openSigningLayout({
+      signingKey: input.signingKey,
+      relicId: input.relicId,
+      version: input.version,
+      ciphertext: request.request.layout_ciphertext,
+      signerCount: statement.signers.length,
+    });
+  } catch {
+    throw new Error('signing_layout_invalid');
+  }
+  if (layout.boxes.length === 0)
+    return { layout, statement, placement: 'none' };
+  if (layout.v === 1 && input.member !== null)
+    return { layout, statement, placement: 'unbound' };
+  if (layout.v === 2) {
+    if (
+      (layout.member === null) !== (input.member === null) ||
+      (layout.member !== null && !input.members?.includes(layout.member))
+    )
+      throw new Error('signing_layout_invalid');
+    if (layout.member !== input.member)
+      return { layout, statement, placement: 'elsewhere' };
+  }
+  try {
+    return {
+      layout: parseSigningLayout(layout, {
+        signerCount: statement.signers.length,
+        paged: input.paged,
+        member: input.member,
+      }),
+      statement,
+      placement: 'here',
+    };
+  } catch {
+    throw new Error('signing_layout_invalid');
+  }
 }
