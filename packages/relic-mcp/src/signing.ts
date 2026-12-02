@@ -21,6 +21,7 @@ import {
   layoutCiphertextSha256,
   sealSigningLayout,
   signingRequestSha256,
+  verifySigningCertificate,
   verifySigningRequest,
   verifySignatureRecord,
   type SigningStateJSON,
@@ -488,23 +489,21 @@ export async function readSigning(
           'app_response_unusable',
           'The certificate does not match the requested version.'
         );
-      const certificateChecks = await verifySigningRequest({
-        request: certificate.request,
-        owner: certificate.owner,
-        expect: {
-          access: local.access,
-          relicId: input.relicId,
-          version: statement.version,
-          ciphertextSha256: statement.ciphertext_sha256,
-          contentMac: statement.content_mac,
-          origin: deps.serviceOrigin,
-          rpId: new URL(deps.serviceOrigin).hostname,
-        },
+      const certificateReport = await verifySigningCertificate(certificate, {
+        signingKey: key,
+        expectedOrigin: deps.serviceOrigin,
+        ...(local.access === 'private'
+          ? { trustedOwnerIdentityId: local.state.owner_identity_id }
+          : {}),
       });
-      if (certificateChecks.some((check) => !check.ok)) {
+      if (
+        !certificateReport.internal_consistency ||
+        (local.access === 'private' &&
+          certificateReport.trust.owner !== 'matches')
+      ) {
         throw new PublishError(
           'app_response_unusable',
-          'The certificate contains an invalid signing request.'
+          'The certificate failed offline verification.'
         );
       }
       await writeFile(

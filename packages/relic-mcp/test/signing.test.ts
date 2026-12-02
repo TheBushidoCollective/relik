@@ -16,7 +16,10 @@ import {
   contentMac,
   deriveSigningKey,
   layoutCiphertextSha256,
+  markCiphertextSha256,
+  openSignatureMark,
   parseSigningCertificate,
+  sealSignatureMark,
   sealSigningLayout,
   signingRequestSha256,
   verifySigningCertificate,
@@ -962,4 +965,214 @@ test('a certificate must contain the same authenticated request as the read', as
     )
   ).rejects.toMatchObject({ code: 'app_response_unusable' });
   await expect(stat(destination)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('exports only internally consistent certificates from the independent response', async () => {
+  const box = {
+    signer: 0,
+    page: 1,
+    rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.05 },
+  };
+  const [fixture, other] = await Promise.all([
+    signedLayoutCertificate(
+      { v: 2, member: 'contracts/lease.pdf', boxes: [box] },
+      'pdf',
+      'contracts/lease.pdf',
+      13
+    ),
+    signedLayoutCertificate({ v: 1, boxes: [box] }, 'pdf', null, 14),
+  ]);
+  await saveSigningFixtureState();
+  let returnedCertificate: unknown = fixture!.certificate;
+  deps = {
+    ...deps,
+    serviceOrigin: fixture!.origin,
+    fetch: (async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/signing/read')) {
+        return Response.json({
+          relic_id: RELIC_ID,
+          current_version: VERSION,
+          locked_versions: [VERSION],
+          requests: [signingReadRequest(fixture!.certificate)],
+        });
+      }
+      if (String(url).endsWith('/signing/certificate'))
+        return Response.json(returnedCertificate);
+      throw new Error(`unexpected route ${String(url)}`);
+    }) as typeof fetch,
+  };
+  const requestId = fixture!.certificate.request.statement[
+    'request_id'
+  ] as string;
+  const destination = join(dir, 'valid-public-certificate.json');
+  const state = await readSigning(
+    { relicId: RELIC_ID, requestId, saveCertificateTo: destination },
+    deps
+  );
+  expect(state.requests[0]?.owner_trust).toBe('unverified');
+  const saved = JSON.parse(await readFile(destination, 'utf8'));
+  const report = await verifySigningCertificate(saved, {
+    signingKey: decodeBase64url(saved.signing_key),
+    expectedOrigin: fixture!.origin,
+  });
+  expect(report.internal_consistency).toBe(true);
+  expect(report.trust.owner).toBe('unchecked');
+  expect(report.valid).toBe(false);
+
+  const signature = fixture!.certificate.signatures[0]!;
+  const wrongSigningKey = await deriveSigningKey(new Uint8Array(16));
+  const wrongKeyMark = await sealSignatureMark({
+    signingKey: wrongSigningKey,
+    relicId: RELIC_ID,
+    version: VERSION,
+    mark: { v: 1, name: 'Signer 0', strokes: null },
+  });
+  const differentKeyCertificate = {
+    ...fixture!.certificate,
+    signatures: [{ ...signature, mark_ciphertext: wrongKeyMark }],
+  };
+  await expect(
+    openSignatureMark({
+      signingKey: fixture!.signingKey,
+      relicId: RELIC_ID,
+      version: VERSION,
+      ciphertext: wrongKeyMark,
+    })
+  ).rejects.toThrow();
+  const signedWithWrongMark = {
+    ...parseStatement('signature', signature.statement),
+    mark_sha256: markCiphertextSha256(wrongKeyMark),
+  };
+  const signedWithWrongMarkBytes = statementBytes(
+    'signature',
+    signedWithWrongMark
+  );
+  const differentMarkPasskey = await virtualPasskey();
+  const differentMarkNonce = crypto.getRandomValues(new Uint8Array(32));
+  differentKeyCertificate.signatures[0] = {
+    ...signature,
+    statement: { ...signedWithWrongMark },
+    mark_ciphertext: wrongKeyMark,
+    webauthn: {
+      nonce: encodeBase64url(differentMarkNonce),
+      credential: await differentMarkPasskey.assert({
+        challenge: encodeBase64url(
+          await attestationChallenge(differentMarkNonce, [
+            signedWithWrongMarkBytes,
+          ])
+        ),
+        origin: fixture!.origin,
+        rpId: new URL(fixture!.origin).hostname,
+      }),
+      credential_id: differentMarkPasskey.credentialId,
+      public_key_jwk: differentMarkPasskey.publicKeyJwk,
+      alg: -7,
+      passkey_registered_at: null,
+    },
+  };
+  const wrongMarkReport = await verifySigningCertificate(
+    differentKeyCertificate,
+    { signingKey: fixture!.signingKey, expectedOrigin: fixture!.origin }
+  );
+  expect(
+    wrongMarkReport.checks.filter((check) => !check.ok).map((check) => check.id)
+  ).toEqual(['appearance']);
+  const invalidCertificates = [
+    { ...fixture!.certificate, signatures: [] },
+    {
+      ...fixture!.certificate,
+      ciphertext_sha256: '0'.repeat(64),
+    },
+    {
+      ...fixture!.certificate,
+      service: { origin: 'https://attacker.test', rp_id: 'attacker.test' },
+    },
+    {
+      ...fixture!.certificate,
+      signatures: [
+        {
+          ...signature,
+          mark_ciphertext: other!.certificate.signatures[0]!.mark_ciphertext,
+        },
+      ],
+    },
+    differentKeyCertificate,
+  ];
+  for (const [index, certificate] of invalidCertificates.entries()) {
+    returnedCertificate = certificate;
+    const invalidDestination = join(dir, `invalid-certificate-${index}.json`);
+    await expect(
+      readSigning(
+        { relicId: RELIC_ID, requestId, saveCertificateTo: invalidDestination },
+        deps
+      )
+    ).rejects.toMatchObject({ code: 'app_response_unusable' });
+    await expect(stat(invalidDestination)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  }
+});
+
+test('exports a complete private certificate against the local owner pin', async () => {
+  const box = {
+    signer: 0,
+    page: 1,
+    rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.05 },
+  };
+  const fixture = await signedLayoutCertificate(
+    { v: 1, boxes: [box] },
+    'pdf',
+    null,
+    15,
+    'private'
+  );
+  await savePrivatePublishState(RELIC_ID, {
+    access: 'private',
+    service_origin: fixture.origin,
+    publish_token: 'private-token',
+    version: VERSION,
+    version_keys: {
+      [String(VERSION)]: encodeKey(
+        Uint8Array.from({ length: 16 }, (_, i) => i + 1)
+      ),
+    },
+    owner_identity_id: fixture.ownerIdentityId,
+    device_id: 'fixture-device',
+  });
+  deps = {
+    ...deps,
+    serviceOrigin: fixture.origin,
+    fetch: (async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/signing/read')) {
+        return Response.json({
+          relic_id: RELIC_ID,
+          current_version: VERSION,
+          locked_versions: [VERSION],
+          requests: [signingReadRequest(fixture.certificate)],
+        });
+      }
+      if (String(url).endsWith('/signing/certificate'))
+        return Response.json(fixture.certificate);
+      throw new Error(`unexpected route ${String(url)}`);
+    }) as typeof fetch,
+  };
+  const destination = join(dir, 'valid-private-certificate.json');
+  const state = await readSigning(
+    {
+      relicId: RELIC_ID,
+      requestId: fixture.certificate.request.statement['request_id'] as string,
+      saveCertificateTo: destination,
+    },
+    deps
+  );
+  expect(state.requests[0]?.owner_trust).toBe('pinned');
+  const saved = JSON.parse(await readFile(destination, 'utf8'));
+  const report = await verifySigningCertificate(saved, {
+    signingKey: decodeBase64url(saved.signing_key),
+    expectedOrigin: fixture.origin,
+    trustedOwnerIdentityId: fixture.ownerIdentityId,
+  });
+  expect(report.internal_consistency).toBe(true);
+  expect(report.trust.owner).toBe('matches');
+  expect(report.valid).toBe(true);
 });
