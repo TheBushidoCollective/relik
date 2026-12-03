@@ -29,13 +29,14 @@ grep -qi "^content-security-policy:.*frame-ancestors $ORIGIN\(;\|[[:space:]]*\$\
   exit 1
 }
 
-echo "and the service allows exactly the usercontent shim document as a frame source"
+echo "and the service allows exactly the reading and print shim documents"
 curl -fsS -D "$scratch/vh" -o/dev/null "$SERVICE/aaaaaaaaaaaaaaaaaaaaaaaaaa"
-grep -qi "^content-security-policy:.*frame-src $USERCONTENT/sandbox.html\(;\|[[:space:]]*\$\)" "$scratch/vh" || {
-  echo "service frame-src does not name $USERCONTENT/sandbox.html:"
+frame_sources="$(awk 'tolower($0) ~ /^content-security-policy:/ { sub(/\r$/, ""); n=split($0, parts, ";"); for (i=1;i<=n;i++) if (tolower(parts[i]) ~ /^[[:space:]]*frame-src[[:space:]]/) { sub(/^[[:space:]]*[Ff][Rr][Aa][Mm][Ee]-[Ss][Rr][Cc][[:space:]]+/, "", parts[i]); print parts[i] } }' "$scratch/vh")"
+if [[ "$frame_sources" != "$USERCONTENT/sandbox.html $USERCONTENT/sandbox.html/document" ]]; then
+  echo "service frame-src does not name exactly the two usercontent shims:"
   grep -i '^content-security-policy:' "$scratch/vh"
   exit 1
-}
+fi
 
 echo "and the two are different registrable domains, or there is no boundary"
 test "$(echo "$ORIGIN" | sed 's#https\?://##')" != "$(echo "$USERCONTENT" | sed 's#https\?://##')"
