@@ -25,7 +25,9 @@
  *
  * Three controls show that each detector can fire, in the same browser:
  *   A  the frame sandbox is loosened in a throwaway viewer copy; the origin,
- *      cookie, storage and top-navigation checks must flip;
+ *      cookie, storage and top-navigation checks must flip. The production host
+ *      binds only to an opaque frame, so the copy's host also accepts the
+ *      usercontent origin, or the loosened frame would never get the drawing;
  *   B  the shim's connection policy is loosened; the service and network checks
  *      must fire;
  *   C  a user-gesture window.open must create a popup target that is counted.
@@ -306,6 +308,40 @@ function withoutShimSandboxDirective(inner: AppLike): AppLike {
       return new Response(response.body, { status: response.status, headers });
     },
   };
+}
+
+// The host binds a frame's channel only to a ready message from an opaque
+// origin (frame-channel.ts). Control A's loosened frame has the usercontent
+// origin, so the production host never delivers the drawing to it and the
+// detectors never run. The viewer's frame-channel browser test proves that
+// refusal with a native non-opaque sender. Control A's copy also accepts the
+// usercontent origin, and no other, in the code the viewer page loads. The
+// rewrite must land exactly once, or the control fails before it runs.
+const BIND_GUARD =
+  /([A-Za-z_$][\w$]*)\.origin!=="null"\|\|\1\.ports\.length!==1/g;
+const MODULE_IMPORT = /\b(?:from|import)\s*\(?\s*"\.\/([\w.-]+\.js)"/g;
+async function widenBindGuard(dir: string, entry: string): Promise<number> {
+  const queue = [entry];
+  const visited = new Set<string>();
+  let widened = 0;
+  while (queue.length > 0) {
+    const name = queue.pop();
+    if (name === undefined || visited.has(name)) continue;
+    visited.add(name);
+    const path = join(dir, name);
+    const text = await readFile(path, 'utf8');
+    for (const match of text.matchAll(MODULE_IMPORT)) {
+      if (match[1] !== undefined) queue.push(match[1]);
+    }
+    let count = 0;
+    const next = text.replace(BIND_GUARD, (_guard: string, event: string) => {
+      count++;
+      return `${event}.origin!=="null"&&${event}.origin!==${JSON.stringify(usercontentOrigin)}||${event}.ports.length!==1`;
+    });
+    if (count > 0) await writeFile(path, next);
+    widened += count;
+  }
+  return widened;
 }
 
 function check(label: string, ok: boolean, evidence: string): void {
@@ -1421,6 +1457,17 @@ async function main(): Promise<void> {
       rewritten >= 1,
       `files rewritten=${rewritten}`
     );
+    const widened = await widenBindGuard(loosenedDist, 'viewer.js');
+    check(
+      'control A: the host bind guard was found once and widened to the usercontent origin in the copy',
+      widened === 1,
+      `bind guards widened=${widened}`
+    );
+    if (widened !== 1) {
+      throw new Error(
+        'control A: the host bind guard was not found exactly once in the code the viewer loads'
+      );
+    }
     // Control B: the production policy plus a connection allowance for the
     // service and the external host, so the frame's own fetches can leave.
     const connectPolicy = `${shimPolicy}; connect-src ${origin} ${EXTERNAL}`;
