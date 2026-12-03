@@ -21,6 +21,7 @@ const test = bunTest.skipIf(!shell && !chromeRequired);
 const PRINT_STUB = `
 if (location.pathname === '/sandbox.html/document' && !window.__relicPrintStubInstalled) {
   window.__relicPrintStubInstalled = true;
+  console.debug('DOCX print stub installed');
   if (location.search.includes('replacement=1')) {
     window.addEventListener('message', event => {
       if (event.source === parent && typeof event.data?.type === 'string' &&
@@ -40,6 +41,13 @@ if (location.pathname === '/sandbox.html/document' && !window.__relicPrintStubIn
       try { return [...sheet.cssRules].map(rule => rule.cssText); }
       catch { return []; }
     });
+    const acknowledge = event => {
+      if (event.source !== parent || event.data?.type !== 'test:print-ack') return;
+      window.removeEventListener('message', acknowledge);
+      console.debug('DOCX print stub acknowledged');
+      window.dispatchEvent(new Event('afterprint'));
+    };
+    window.addEventListener('message', acknowledge);
     parent.postMessage({
       type: 'test:print-called',
       pageCount: pages.length,
@@ -53,7 +61,6 @@ if (location.pathname === '/sandbox.html/document' && !window.__relicPrintStubIn
       hasPrintStyles: rules.some(rule => rule.startsWith('@page')) &&
         rules.some(rule => rule.startsWith('@media print')),
     }, '*');
-    window.dispatchEvent(new Event('afterprint'));
   };
 }`;
 

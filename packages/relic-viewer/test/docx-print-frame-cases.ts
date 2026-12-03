@@ -60,7 +60,9 @@ async function run(): Promise<void> {
       return;
     if (event.data.type === 'test:print-called') {
       assert(event.origin === 'null', 'Print frame was not opaque');
+      assert(event.source, 'Print report has no source');
       prints.push(event.data as Record<string, unknown>);
+      (event.source as Window).postMessage({ type: 'test:print-ack' }, '*');
       firstPrint.resolve();
     }
     if (event.data.type === 'test:exploit') exploits.push(event.data);
