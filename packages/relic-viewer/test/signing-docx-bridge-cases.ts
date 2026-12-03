@@ -1436,7 +1436,7 @@ async function controllerComposerCases(
       'accepted request was not reconciled'
     );
     await waitFor(
-      () => openCurrent !== open,
+      () => openCurrent !== undefined && openCurrent !== open,
       'accepted request did not update the signing action'
     );
     openCurrent!();
@@ -1579,7 +1579,7 @@ async function controllerComposerCases(
       'replacement view did not reconcile accepted request'
     );
     await waitFor(
-      () => openCurrent !== replacementOpen,
+      () => openCurrent !== undefined && openCurrent !== replacementOpen,
       'replacement action was not updated'
     );
     openCurrent!();
