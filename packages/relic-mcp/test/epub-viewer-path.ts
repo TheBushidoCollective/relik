@@ -38,7 +38,10 @@ app = createApp({
   config: { serviceOrigin: origin, usercontentOrigin },
   store: new MemoryStore(),
   storage,
-  assets: diskAssets(join(repo, 'packages/relic-viewer/dist')),
+  assets: diskAssets(
+    process.env['RELIC_EPUB_VIEWER_DIST'] ??
+      join(repo, 'packages/relic-viewer/dist')
+  ),
 });
 handler = async (request) => {
   const url = new URL(request.url);
@@ -554,6 +557,40 @@ async function prove(
         throw new Error(`Could not click ${label}`, { cause: error });
       }
     };
+    const clickParent = async (selector: string) => {
+      const result = (await send('Runtime.evaluate', {
+        expression: `(() => {
+          const node = document.querySelector(${JSON.stringify(selector)});
+          if (!(node instanceof HTMLElement)) return null;
+          const rect = node.getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height };
+        })()`,
+        returnByValue: true,
+      })) as {
+        result: {
+          value?: {
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+          } | null;
+        };
+      };
+      const box = result.result.value;
+      assert.ok(
+        box && box.width > 0 && box.height > 0,
+        `missing visible ${selector}`
+      );
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await send('Input.dispatchMouseEvent', {
+          type,
+          x: box.x,
+          y: box.y,
+          button: 'left',
+          clickCount: 1,
+        });
+      }
+    };
     const hasChapter = (current: DomNode[], chapter: number) =>
       current.some(
         (node) =>
@@ -810,45 +847,53 @@ async function prove(
     await clickId('ep-0-noteref');
     await send('Runtime.evaluate', {
       expression:
-        "window.__epubLinks=[];window.__epubPoints=0;window.addEventListener('message',e=>{if(e.data?.type==='relic:open-link')window.__epubLinks.push(e.data.href);if(e.data?.type==='relic:frame-point')window.__epubPoints++})",
+        "window.__epubPoints=0;document.querySelector('iframe.usercontent-frame').addEventListener('relic:frame-point',()=>window.__epubPoints++)",
     });
-    const setPointing = async (armed: boolean) => {
-      await send('Runtime.evaluate', {
-        expression: `document.querySelector('iframe.usercontent-frame').contentWindow.postMessage({type:'relic:arm-pointing',armed:${armed}},'*')`,
-      });
-      for (let i = 0; i < 100; i++) {
-        const current = await nodes();
-        const active = current.some(
-          (node) =>
-            node.nodeName === 'HTML' &&
-            (attr(node, 'class') ?? '')
-              .split(/\s+/)
-              .includes('relic-pointing-active')
-        );
-        if (active === armed) return;
+    await clickParent('.thread-tab');
+    await waitForParent(
+      "document.querySelector('.thread.is-open button.mark-mode')?.getAttribute('aria-pressed') === 'false'",
+      'the pointing control'
+    );
+    await clickParent('.thread.is-open button.mark-mode');
+    const waitForPointing = async (armed: boolean) => {
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const result = (await sendFrame('Runtime.callFunctionOn', {
+          objectId: rootObject.object.objectId,
+          functionDeclaration:
+            'function(){return this.ownerDocument.documentElement.classList.contains("relic-pointing-active")}',
+          returnByValue: true,
+        })) as { result: { value?: boolean } };
+        if (result.result.value === armed) return;
         await Bun.sleep(10);
       }
       throw new Error(`pointing mode did not become ${armed}`);
     };
-    await setPointing(true);
+    await waitForPointing(true);
+    await clickParent('.thread.is-open .thread-toggle');
     await clickNoteLink('Read more');
     await waitForParent('window.__epubPoints > 0', 'the pointing event');
+    await waitForPointing(false);
     const whilePointing = (await send('Runtime.evaluate', {
-      expression: 'window.__epubLinks',
+      expression: "document.querySelector('.link-confirm')?.hidden",
       returnByValue: true,
-    })) as { result: { value?: string[] } };
-    assert.deepEqual(whilePointing.result.value, []);
-    await setPointing(false);
+    })) as { result: { value?: boolean } };
+    assert.equal(
+      whilePointing.result.value,
+      true,
+      'pointing opened a link confirmation'
+    );
+    const sidebarOpen = (await send('Runtime.evaluate', {
+      expression:
+        "document.querySelector('.thread')?.classList.contains('is-open')",
+      returnByValue: true,
+    })) as { result: { value?: boolean } };
+    if (sidebarOpen.result.value)
+      await clickParent('.thread.is-open .thread-toggle');
     await clickNoteLink('Read more');
     await waitForParent(
-      'window.__epubLinks.length === 1',
-      'the external link request'
+      "(() => { const bar = document.querySelector('.link-confirm'); return bar && !bar.hidden && bar.querySelector('.scheme')?.textContent === 'https:' && bar.querySelector('.host')?.textContent === 'example.com' && bar.querySelector('.rest')?.textContent === '/'; })()",
+      'the external link confirmation'
     );
-    const observed = (await send('Runtime.evaluate', {
-      expression: 'window.__epubLinks',
-      returnByValue: true,
-    })) as { result: { value?: string[] } };
-    assert.deepEqual(observed.result.value, ['https://example.com/']);
     assert.deepEqual(
       requests.filter(
         (request) =>
