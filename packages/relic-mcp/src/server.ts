@@ -107,6 +107,12 @@ import {
   pathResolutionLine,
 } from './resolution-text.ts';
 import { jsonLine } from './untrusted-text.ts';
+import {
+  handleResourceRequest,
+  parseResourceUri,
+  ResourceHub,
+  type ResourceReaders,
+} from './resources.ts';
 
 export type { JsonRpcRequest, JsonRpcResponse };
 export {
@@ -2362,7 +2368,17 @@ export const SERVER_INFO = {
   version: SERVER_VERSION,
 } as const;
 
-export const CAPABILITIES = { tools: {} } as const;
+/**
+ * What this server declares. `subscribe` and `listChanged` only where
+ * something can hold a stream open: stdio can, the request/response HTTP
+ * transport cannot, and declaring a subscription it cannot serve would make
+ * a client wait for notifications that never come.
+ */
+export function capabilitiesFor(streaming: boolean) {
+  return streaming
+    ? { tools: {}, resources: { subscribe: true, listChanged: true } }
+    : { tools: {}, resources: {} };
+}
 
 /**
  * Server-level guidance, returned on the handshake so a client can put it in
@@ -2432,7 +2448,8 @@ then relic_confirm_device.`;
  */
 export async function handleMessage(
   message: JsonRpcRequest,
-  deps: PublishDeps
+  deps: PublishDeps,
+  hub?: ResourceHub
 ): Promise<JsonRpcResponse | undefined> {
   if (message.id === undefined) return undefined; // notification
   const id = message.id ?? null;
@@ -2457,7 +2474,7 @@ export async function handleMessage(
         id,
         result: {
           protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
-          capabilities: CAPABILITIES,
+          capabilities: capabilitiesFor(hub !== undefined),
           serverInfo: SERVER_INFO,
           instructions: INSTRUCTIONS,
         },
@@ -2473,7 +2490,7 @@ export async function handleMessage(
         id,
         result: {
           protocolVersion: isSupportedVersion(asked) ? asked : PROTOCOL_VERSION,
-          capabilities: CAPABILITIES,
+          capabilities: capabilitiesFor(hub !== undefined),
           serverInfo: SERVER_INFO,
           instructions: INSTRUCTIONS,
         },
@@ -2514,6 +2531,11 @@ export async function handleMessage(
         },
       };
 
+    case 'resources/list':
+    case 'resources/templates/list':
+    case 'resources/read':
+      return handleResourceRequest(message, id, resourceReaders(deps), hub);
+
     case 'tools/call': {
       try {
         return await callTool(id, message.params ?? {}, deps);
@@ -2540,6 +2562,60 @@ export async function handleMessage(
         `unknown method: ${message.method}`
       );
   }
+}
+
+/**
+ * The readers behind `resources/read` and the comment poller. Each shares its
+ * code path with the matching tool, so a resource can never show what the tool
+ * would refuse to.
+ *
+ * Comments are read across every version (`'*'`). The default scope asks the
+ * service for the current version, which spends one of the relik's finite
+ * opens, and a poller must never spend an open.
+ */
+export function resourceReaders(deps: PublishDeps): ResourceReaders {
+  return {
+    async thread(relicId) {
+      const result = await readComments(relicId, deps, { version: '*' });
+      return result.comments.map((comment) => ({
+        comment_id: comment.comment_id,
+        author: comment.author,
+        edited_at: comment.edited_at,
+        readable: comment.readable,
+      }));
+    },
+    async commentsText(relicId) {
+      return commentTranscript(
+        await readComments(relicId, deps, { version: '*' })
+      );
+    },
+    async contentText(relicId) {
+      if (await isPrivateRelic(relicId)) {
+        return privateShowText(await showPrivateRelic(deps, relicId));
+      }
+      return resourceContentText(
+        await showRelic({ relic_id: relicId, include_content: true }, deps)
+      );
+    },
+  };
+}
+
+/** A relik's content as a resource: what it is, then the text, or why there is none. */
+function resourceContentText(shown: ShowResult): string {
+  const name = shown.filename === null ? '' : ` ${jsonLine(shown.filename)}`;
+  const format =
+    shown.renderer_class === null ? '' : `, ${shown.renderer_class}`;
+  const head = `Relik ${shown.relic_id}${name}, version ${shown.versions ?? shown.version}${format}.`;
+  if (shown.content !== null) return `${head}\n\n${shown.content}`;
+  const files =
+    shown.files === undefined
+      ? ''
+      : `\n\nFiles:\n${shown.files
+          .map(
+            (file) => `  ${file.path} (${file.mimetype}, ${file.bytes} bytes)`
+          )
+          .join('\n')}`;
+  return `${head}\n\n[content not returned: ${shown.content_omitted_reason ?? 'no reason recorded'}]${files}`;
 }
 
 /**
@@ -4920,42 +4996,117 @@ refuses .otiod packaging rather than using a pathname fallback. Nothing is
 fetched from the network and executed.`;
 }
 
-/** Read newline-delimited JSON-RPC from a stream and write responses back. */
+export interface ServeStdioOptions {
+  /** Gap between polls of the reliks a client is watching for comments. */
+  readonly pollMs?: number | undefined;
+}
+
+/**
+ * Read newline-delimited JSON-RPC from a stream and write responses back.
+ *
+ * Requests run one at a time, as they always did. The stream a client opens
+ * with `subscriptions/listen` is the exception: it is handed to the hub and
+ * never awaited, because it stays open for the life of the connection and
+ * awaiting it would hold every later request behind it.
+ */
 export async function serveStdio(
   deps: PublishDeps,
   input: ReadableStream<Uint8Array>,
-  write: (line: string) => void
+  write: (line: string) => void,
+  options: ServeStdioOptions = {}
 ): Promise<void> {
   const decoder = new TextDecoder();
   const reader = input.getReader();
   let buffer = '';
+  const send = (message: object) => write(JSON.stringify(message));
+  const hub = new ResourceHub({
+    readers: resourceReaders(deps),
+    write: send,
+    ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+  });
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    let newline = buffer.indexOf('\n');
-    while (newline >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      newline = buffer.indexOf('\n');
-      if (line.length === 0) continue;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf('\n');
+        if (line.length === 0) continue;
 
-      let message: JsonRpcRequest;
-      try {
-        message = JSON.parse(line) as JsonRpcRequest;
-      } catch {
-        write(
-          JSON.stringify(
-            errorResponse(null, ERROR_CODES.parseError, 'parse error')
-          )
-        );
-        continue;
+        let message: JsonRpcRequest;
+        try {
+          message = JSON.parse(line) as JsonRpcRequest;
+        } catch {
+          send(errorResponse(null, ERROR_CODES.parseError, 'parse error'));
+          continue;
+        }
+
+        if (
+          message.method === 'subscriptions/listen' &&
+          message.id !== undefined
+        ) {
+          const refusal = hub.listen(message);
+          if (refusal !== undefined) send(refusal);
+          continue;
+        }
+        if (message.method === 'notifications/cancelled') {
+          hub.cancel(message.params?.['requestId']);
+          continue;
+        }
+        if (
+          (message.method === 'resources/subscribe' ||
+            message.method === 'resources/unsubscribe') &&
+          message.id !== undefined
+        ) {
+          const uri = message.params?.['uri'];
+          if (typeof uri !== 'string' || parseResourceUri(uri) === undefined) {
+            send(
+              errorResponse(
+                message.id,
+                ERROR_CODES.invalidParams,
+                `${String(uri)} is not a relic:// resource`
+              )
+            );
+          } else {
+            hub.legacySubscribe(uri, message.method === 'resources/subscribe');
+            send({ jsonrpc: '2.0', id: message.id, result: {} });
+          }
+          continue;
+        }
+
+        const response = await handleMessage(message, deps, hub);
+        if (response !== undefined) send(response);
+        noteTouchedRelic(message, response, hub);
       }
-
-      const response = await handleMessage(message, deps);
-      if (response !== undefined) write(JSON.stringify(response));
     }
+  } finally {
+    hub.close();
   }
+}
+
+/**
+ * After a publish or republish succeeds here, tell the hub which relik it was.
+ * The hub lists it from then on, and a republish makes its content resource
+ * stale. Sent after the tool result, so the client sees the result first.
+ */
+function noteTouchedRelic(
+  message: JsonRpcRequest,
+  response: JsonRpcResponse | undefined,
+  hub: ResourceHub
+): void {
+  if (message.method !== 'tools/call') return;
+  const name = message.params?.['name'];
+  if (name !== TOOL_NAME && name !== REPUBLISH_TOOL_NAME) return;
+  const result = response?.result as
+    | { isError?: boolean; structuredContent?: { relic_id?: unknown } }
+    | undefined;
+  if (result === undefined || result.isError === true) return;
+  const relicId = result.structuredContent?.relic_id;
+  if (typeof relicId !== 'string') return;
+  hub.noteTouched(relicId, name === REPUBLISH_TOOL_NAME);
 }
