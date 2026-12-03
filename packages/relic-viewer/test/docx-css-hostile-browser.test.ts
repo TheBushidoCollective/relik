@@ -1,4 +1,4 @@
-import { expect, test as bunTest } from 'bun:test';
+import { afterAll, beforeAll, expect, test as bunTest } from 'bun:test';
 import { resolve } from 'node:path';
 import { Document, Packer, Paragraph, TextRun } from 'docx';
 import JSZip from 'jszip';
@@ -22,6 +22,22 @@ import {
 
 const shell = findHeadlessShell();
 const test = bunTest.skipIf(!shell && !chromeRequired);
+
+let originalPdfWorker: PropertyDescriptor | undefined;
+beforeAll(() => {
+  originalPdfWorker = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'pdfjsWorker'
+  );
+});
+afterAll(() => {
+  // The legacy fake worker installs a global that other PDF.js builds reuse.
+  if (originalPdfWorker) {
+    Object.defineProperty(globalThis, 'pdfjsWorker', originalPdfWorker);
+  } else {
+    Reflect.deleteProperty(globalThis, 'pdfjsWorker');
+  }
+});
 const payload = 'normal"} body { opacity:0 !important; }/*';
 const escaped = payload
   .replaceAll('&', '&amp;')

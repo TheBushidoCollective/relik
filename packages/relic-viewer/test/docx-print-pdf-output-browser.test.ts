@@ -1,4 +1,4 @@
-import { expect, test as bunTest } from 'bun:test';
+import { afterAll, beforeAll, expect, test as bunTest } from 'bun:test';
 import {
   Document,
   Packer,
@@ -18,6 +18,22 @@ import {
 } from './headless-shell.ts';
 
 const test = bunTest.skipIf(!findHeadlessShell() && !chromeRequired);
+
+let originalPdfWorker: PropertyDescriptor | undefined;
+beforeAll(() => {
+  originalPdfWorker = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'pdfjsWorker'
+  );
+});
+afterAll(() => {
+  // The legacy fake worker installs a global that other PDF.js builds reuse.
+  if (originalPdfWorker) {
+    Object.defineProperty(globalThis, 'pdfjsWorker', originalPdfWorker);
+  } else {
+    Reflect.deleteProperty(globalThis, 'pdfjsWorker');
+  }
+});
 
 bunTest('headless verification uses the actual Chrome switches', async () => {
   const browser = (args: unknown) => ({
