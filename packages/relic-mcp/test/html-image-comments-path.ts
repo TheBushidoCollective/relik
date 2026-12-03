@@ -200,11 +200,24 @@ try {
   await send('Runtime.enable');
   await send('Network.enable');
   await send('Page.addScriptToEvaluateOnNewDocument', {
-    source: `window.__proofMessages=[]; window.__proofOpened=[];
-      window.addEventListener('message', event => {
-        const frame=document.querySelector('iframe.usercontent-frame');
-        if (frame && event.source===frame.contentWindow) window.__proofMessages.push(event.data);
+    source: `window.__proofMessages=[]; window.__proofSent=[]; window.__proofOpened=[];
+      const onmessage = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
+      const postMessage = MessagePort.prototype.postMessage;
+      Object.defineProperty(MessagePort.prototype, 'onmessage', {
+        ...onmessage,
+        set(handler) {
+          onmessage.set.call(this, typeof handler === 'function' ? function(event) {
+            window.__proofMessages.push(event.data);
+            return handler.call(this, event);
+          } : handler);
+        },
       });
+      MessagePort.prototype.postMessage = function(message, ...rest) {
+        if (message?.type === 'relic:render' || message?.type === 'relic:render-jsx' || message?.type === 'relic:render-document')
+          window.__proofFramePort = this;
+        if (this === window.__proofFramePort) window.__proofSent.push(message);
+        return postMessage.call(this, message, ...rest);
+      };
       window.open=(url)=>{window.__proofOpened.push(String(url)); return null;};`,
   });
   await send('Fetch.enable', {
@@ -1074,7 +1087,17 @@ try {
   );
   await Bun.sleep(150);
   await frameClick('#linked', frame);
-  await wait("window.__proofOpened.includes('https://example.invalid/image')");
+  await wait(`(() => {
+    const bar = document.querySelector('.link-confirm');
+    return bar && !bar.hidden &&
+      bar.querySelector('.scheme')?.textContent === 'https:' &&
+      bar.querySelector('.host')?.textContent === 'example.invalid' &&
+      bar.querySelector('.rest')?.textContent === '/image';
+  })()`);
+  assert.deepEqual(await evaluate<string[]>('window.__proofOpened'), []);
+  await evaluate(
+    "document.querySelector('.link-confirm .popover-action.is-quiet').click()"
+  );
   assert.equal(
     (await store.listComments(relicId)).length,
     3,
@@ -1090,7 +1113,7 @@ try {
     'wrong-source frame message opened a composer'
   );
   const messages = await evaluate<string>(
-    'JSON.stringify(window.__proofMessages)'
+    'JSON.stringify([window.__proofMessages, window.__proofSent])'
   );
   assert.ok(
     !messages.includes(new URL(url).hash.slice(1)),
@@ -1229,13 +1252,15 @@ try {
         'window.__proofMessages.length'
       );
       await evaluate(`(() => {
-        const frame = document.querySelector('iframe.usercontent-frame');
-        for (let i = 0; i < 12; i++) frame.contentWindow.postMessage({
+        // The proof intercepts the host endpoint before render; direct port
+        // posts exercise the real shim without restoring window messaging.
+        if (!window.__proofFramePort) throw new Error('bound frame port missing');
+        for (let i = 0; i < 12; i++) window.__proofFramePort.postMessage({
           type: 'relic:paint-mark',
           mark: { ...${JSON.stringify(anchors[0])}, id: 'image-stress-' + i, requestId: 9000 + i }
-        }, '*');
-        frame.contentWindow.postMessage({ type: 'relic:paint-mark',
-          mark: { ...${JSON.stringify(anchors[0])}, id: 'pending:target', requestId: 9100 } }, '*');
+        });
+        window.__proofFramePort.postMessage({ type: 'relic:paint-mark',
+          mark: { ...${JSON.stringify(anchors[0])}, id: 'pending:target', requestId: 9100 } });
       })()`);
       try {
         await wait(
@@ -1313,9 +1338,9 @@ try {
         frame
       );
       await evaluate(`(() => {
-        const frame = document.querySelector('iframe.usercontent-frame');
-        frame.contentWindow.postMessage({type:'relic:active-mark', id:'image-stress-0'}, '*');
-        frame.contentWindow.postMessage({type:'relic:quiet-marks', ids:['image-stress-1']}, '*');
+        const port = window.__proofFramePort;
+        port.postMessage({type:'relic:active-mark', id:'image-stress-0'});
+        port.postMessage({type:'relic:quiet-marks', ids:['image-stress-1']});
       })()`);
       await wait(
         "document.querySelector('.relic-image-mark[data-comment-id=\"image-stress-0\"]').classList.contains('is-active') && document.querySelector('.relic-image-mark[data-comment-id=\"image-stress-1\"]').classList.contains('is-resolved')",
@@ -1333,11 +1358,11 @@ try {
         Buffer.from(String(shot['data']), 'base64')
       );
       await evaluate(`(() => {
-        const frame = document.querySelector('iframe.usercontent-frame');
+        const port = window.__proofFramePort;
         for (const id of [...Array.from({length:12}, (_, i) => 'image-stress-' + i), 'pending:target'])
-          frame.contentWindow.postMessage({type:'relic:clear-mark', id}, '*');
-        frame.contentWindow.postMessage({type:'relic:active-mark', id:null}, '*');
-        frame.contentWindow.postMessage({type:'relic:quiet-marks', ids:[]}, '*');
+          port.postMessage({type:'relic:clear-mark', id});
+        port.postMessage({type:'relic:active-mark', id:null});
+        port.postMessage({type:'relic:quiet-marks', ids:[]});
       })()`);
       await wait(
         "!document.querySelector('.relic-image-mark[data-comment-id^=\"image-stress-\"]') && !document.querySelector('.relic-image-mark.is-pending')",

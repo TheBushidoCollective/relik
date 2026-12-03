@@ -25,9 +25,9 @@ import { MemoryStore } from '@relic/server/src/store.ts';
 import { discoverChrome } from '../src/cover/chrome.ts';
 import { launchProofBrowser } from './decision-proof-steps.ts';
 
-const viewerDist = fileURLToPath(
-  new URL('../../relic-viewer/dist/', import.meta.url)
-);
+const viewerDist =
+  process.env['RELIC_PUBLISH_VIEWER_DIST'] ??
+  fileURLToPath(new URL('../../relic-viewer/dist/', import.meta.url));
 
 const scratch = await mkdtemp(join(tmpdir(), 'relic-publish-path-'));
 async function resolveChrome(): Promise<string> {
@@ -485,6 +485,9 @@ try {
       )
     );
     await browser.waitForSelector('iframe');
+    await browser.waitForSelector(
+      'iframe.usercontent-frame[data-file-drag-ready]'
+    );
   };
   const frameCentre = (): Promise<{ x: number; y: number }> =>
     browser.evaluate<{ x: number; y: number }>(`(() => {
@@ -545,9 +548,10 @@ try {
     if (fromFrame)
       await browser.evaluate<void>(`(() => {
       window.__proofFrameDrag = false;
-      window.addEventListener('message', e => {
-        if (e.source === document.querySelector('iframe')?.contentWindow && e.data?.type === 'relic:file-drag') window.__proofFrameDrag = true;
-      }, { once: false });
+      const frame = document.querySelector('iframe.usercontent-frame');
+      frame.addEventListener('relic:frame-file-drag', e => {
+        if (e.target === frame && e.detail?.type === 'relic:file-drag') window.__proofFrameDrag = true;
+      });
     })()`);
     await sendDrag('dragEnter', x, y, path);
     await sendDrag('dragOver', x, y, path);
