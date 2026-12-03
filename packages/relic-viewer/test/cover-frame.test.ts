@@ -155,6 +155,10 @@ function coverHarness() {
   }
 
   function restore(): void {
+    for (const frame of frames) {
+      frameChannel(frame as unknown as HTMLIFrameElement)?.dispose();
+    }
+    timers.clear();
     for (const [name, descriptor] of [
       ['window', previousWindow],
       ['document', previousDocument],
@@ -234,7 +238,16 @@ test('HTML cover sends its payload only over the bound cover port', async () => 
 
   const accepted = new FakePort();
   h.dispatch({ type: 'relic:sandbox-ready' }, { ports: [accepted] });
+  expect(accepted.posted).toEqual([{ type: 'relic:frame-ping', nonce: 1 }]);
+  accepted.send({ type: 'relic:tree' });
+  accepted.send({ type: 'relic:frame-pong', nonce: 2 });
+  expect(frameChannel(h.frame as unknown as HTMLIFrameElement)?.state).toBe(
+    'waiting'
+  );
+  expect(accepted.posted).toEqual([{ type: 'relic:frame-ping', nonce: 1 }]);
+  accepted.send({ type: 'relic:frame-pong', nonce: 1 });
   expect(accepted.posted).toEqual([
+    { type: 'relic:frame-ping', nonce: 1 },
     { type: 'relic:render', html, cover: true },
   ]);
   expect(h.frame.windowPosts).toEqual([]);
@@ -257,7 +270,9 @@ test('TSX cover sends transformed component code and retains cover mode', async 
   );
   const channel = new FakePort();
   h.dispatch({ type: 'relic:sandbox-ready' }, { ports: [channel] });
-  const message = channel.posted[0] as {
+  expect(channel.posted).toEqual([{ type: 'relic:frame-ping', nonce: 1 }]);
+  channel.send({ type: 'relic:frame-pong', nonce: 1 });
+  const message = channel.posted[1] as {
     type: string;
     code: string;
     cover: boolean;
@@ -291,10 +306,13 @@ test('a render tree arriving during the frame load suspension still completes th
   const h = await startCover('html', '<p>cover</p>');
   const port = new FakePort();
   h.dispatch({ type: 'relic:sandbox-ready' }, { ports: [port] });
+  expect(port.posted).toEqual([{ type: 'relic:frame-ping', nonce: 1 }]);
+  port.send({ type: 'relic:frame-pong', nonce: 1 });
   h.frame.load();
   expect(port.posted).toEqual([
-    { type: 'relic:render', html: '<p>cover</p>', cover: true },
     { type: 'relic:frame-ping', nonce: 1 },
+    { type: 'relic:render', html: '<p>cover</p>', cover: true },
+    { type: 'relic:frame-ping', nonce: 2 },
   ]);
   expect(frameChannel(h.frame as unknown as HTMLIFrameElement)?.state).toBe(
     'suspended'
@@ -307,7 +325,10 @@ test('a replacement ready revokes the channel without receiving the cover', asyn
   const h = await startCover('html', '<p>private</p>');
   const first = new FakePort();
   h.dispatch({ type: 'relic:sandbox-ready' }, { ports: [first] });
+  expect(first.posted).toEqual([{ type: 'relic:frame-ping', nonce: 1 }]);
+  first.send({ type: 'relic:frame-pong', nonce: 1 });
   expect(first.posted).toEqual([
+    { type: 'relic:frame-ping', nonce: 1 },
     {
       type: 'relic:render',
       html: '<p>private</p>',

@@ -21,6 +21,7 @@ import {
 } from '../src/main.ts';
 import { COPY_FAILED_NOTE } from '../src/popover.ts';
 import type { DeadView, ReadyView, ViewerDeps } from '../src/viewer.ts';
+import { preserveGlobalDescriptors } from './global-descriptors.ts';
 
 class ElementStub {
   readonly tagName: string;
@@ -284,6 +285,7 @@ const dom: {
 };
 
 let clipboardWrites: string[] = [];
+let restoreGlobals: () => void;
 let clipboardShouldReject = false;
 
 function installDom(): void {
@@ -386,11 +388,24 @@ describe('Copy link panel (Spec C)', () => {
   };
 
   beforeEach(() => {
+    restoreGlobals = preserveGlobalDescriptors(
+      'document',
+      'window',
+      'navigator'
+    );
     installDom();
   });
 
   afterEach(() => {
-    // clean up
+    try {
+      // Close every panel, including one removed by a second opener click,
+      // before restoring globals its pending phrase rendering may otherwise use.
+      for (const listener of [...(dom.docListeners.get('pointerdown') ?? [])]) {
+        listener({ target: dom.body });
+      }
+    } finally {
+      restoreGlobals();
+    }
   });
 
   test('1. keylessLink removes fragment and never contains #', () => {
@@ -660,7 +675,11 @@ describe('Copy link panel (Spec C)', () => {
     let storageCalled = false;
     let fetchCalled = false;
 
-    const origSetItem = (globalThis as Record<string, unknown>).localStorage;
+    const restore = preserveGlobalDescriptors(
+      'localStorage',
+      'sessionStorage',
+      'fetch'
+    );
     (globalThis as Record<string, unknown>).localStorage = {
       setItem: () => {
         storageCalled = true;
@@ -671,7 +690,6 @@ describe('Copy link panel (Spec C)', () => {
         storageCalled = true;
       },
     };
-    const origFetch = globalThis.fetch;
     globalThis.fetch = (async () => {
       fetchCalled = true;
       return new Response();
@@ -691,13 +709,16 @@ describe('Copy link panel (Spec C)', () => {
       panel.querySelector('[data-copy="link"]')!.fire('click');
       panel.querySelector('[data-copy="keyless"]')!.fire('click');
       panel.querySelector('[data-copy="phrase"]')!.fire('click');
+      // Let clipboard completion callbacks finish while this test's DOM is live.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(clipboardWrites).toHaveLength(3);
       handle.close(false);
 
       expect(storageCalled).toBe(false);
       expect(fetchCalled).toBe(false);
     } finally {
-      (globalThis as Record<string, unknown>).localStorage = origSetItem;
-      globalThis.fetch = origFetch;
+      restore();
     }
   });
 

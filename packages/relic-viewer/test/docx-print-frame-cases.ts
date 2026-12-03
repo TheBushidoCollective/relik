@@ -16,6 +16,7 @@ async function run(): Promise<void> {
   const bytes = new Uint8Array(
     await (await fetch('/fixture.docx')).arrayBuffer()
   );
+  console.debug('DOCX test: fixture loaded');
   const content = contentFromBytes(bytes);
   const box: SigningFrameBox = {
     index: 0,
@@ -67,6 +68,7 @@ async function run(): Promise<void> {
     boxes: [box],
     summary,
   });
+  console.debug('DOCX test: first print completed');
   await firstPrint.promise;
   assert(prints.length === 1, 'Accepted placement did not invoke print once');
   const first = prints[0]!;
@@ -106,8 +108,9 @@ async function run(): Promise<void> {
   }
   assert(
     refused.includes('could not be matched'),
-    'Tampered anchor was not rejected'
+    `Tampered anchor was not rejected: ${refused || '(no error)'}`
   );
+  console.debug('DOCX test: tampered placement rejected');
   assert(prints.length === 1, 'A tampered placement reached print');
 
   const selection = await readDocumentParts(content, 'docx', selectDocxParts);
@@ -222,6 +225,7 @@ async function run(): Promise<void> {
       Number(prints.length) === 2,
       'Print occurred outside the two approved handshakes'
     );
+    console.debug('DOCX test: hostile payloads rejected');
   } finally {
     clearTimeout(timer);
     window.removeEventListener('message', receive);
@@ -284,9 +288,13 @@ async function run(): Promise<void> {
       navigation.frame && !navigation.frame.isConnected,
       'navigated print frame was not removed'
     );
+    console.debug(
+      `DOCX test: navigation rejected, visibility=${document.visibilityState}`
+    );
     const tick = Promise.withResolvers<void>();
     requestAnimationFrame(() => requestAnimationFrame(() => tick.resolve()));
     await tick.promise;
+    console.debug('DOCX test: animation frames completed');
     assert(
       replacementMessages.length === 0,
       'replacement received a print render over the window'

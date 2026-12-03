@@ -86,9 +86,33 @@ function printStyles(
   document.head.appendChild(style);
   if (!style.sheet) throw new Error('No print stylesheet');
 }
+/** An out-of-process frame may receive its render command before its viewport. */
+async function waitForViewport(): Promise<void> {
+  if (window.innerWidth > 0 && window.innerHeight > 0) return;
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const check = (): void => {
+    if (window.innerWidth > 0 && window.innerHeight > 0) resolve();
+  };
+  const observer = new ResizeObserver(check);
+  window.addEventListener('resize', check);
+  const timer = window.setTimeout(
+    () => reject(new Error('Print viewport unavailable')),
+    10_000
+  );
+  observer.observe(document.documentElement);
+  try {
+    if (window.innerWidth > 0 && window.innerHeight > 0) return;
+    await promise;
+  } finally {
+    observer.disconnect();
+    window.removeEventListener('resize', check);
+    window.clearTimeout(timer);
+  }
+}
 
 async function prepare(message: DocxPrintRenderMessage): Promise<void> {
   try {
+    await waitForViewport();
     const root = document.createElement('div');
     root.id = 'relic-document';
     document.body.replaceChildren(root);

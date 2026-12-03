@@ -19,7 +19,8 @@ const test = bunTest.skipIf(!shell && !chromeRequired);
 // CDP stubs only the native print dialog. It inspects the actual print frame's
 // rendered DOM and sends afterprint; this test does not claim printed output.
 const PRINT_STUB = `
-if (location.pathname === '/sandbox.html/document') {
+if (location.pathname === '/sandbox.html/document' && !window.__relicPrintStubInstalled) {
+  window.__relicPrintStubInstalled = true;
   if (location.search.includes('replacement=1')) {
     window.addEventListener('message', event => {
       if (event.source === parent && typeof event.data?.type === 'string' &&
@@ -56,7 +57,7 @@ if (location.pathname === '/sandbox.html/document') {
   };
 }`;
 
-test('DOCX print frame accepts anchored marks and rejects untrusted code and tampering', async () => {
+async function runDocxPrintFrame(siteIsolation: boolean): Promise<void> {
   if (!shell) throw new Error('A headless Chrome executable is required');
   const builtFrame = await Bun.build({
     entrypoints: [resolve(import.meta.dir, '../src/frame-print-docx.ts')],
@@ -111,12 +112,14 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
   );
   const result = Promise.withResolvers<string>();
   const requests: string[] = [];
+  const progress: string[] = [];
   const failures: string[] = [];
   let app: RelicApp | undefined;
   const usercontent = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     fetch(request) {
+      requests.push(`frame:${new URL(request.url).pathname}`);
       return app?.fetch(request) ?? new Response('not ready', { status: 503 });
     },
   });
@@ -165,7 +168,7 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
     () =>
       timeout.reject(
         new Error(
-          `DOCX print browser timed out; requests: ${requests.join(', ')}; failures: ${failures.join('; ')}`
+          `DOCX print browser timed out; requests: ${requests.join(', ')}; progress: ${progress.join(', ')}; failures: ${failures.join('; ')}`
         )
       ),
     30000
@@ -177,6 +180,9 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
         '--enable-automation',
         '--no-sandbox',
         '--proxy-bypass-list=127.0.0.1',
+        ...(siteIsolation
+          ? ['--site-per-process', '--isolate-sandboxed-iframes']
+          : []),
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
       ],
     });
@@ -194,9 +200,52 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
     const sessionId = attached['sessionId'];
     if (typeof sessionId !== 'string')
       throw new Error('Chrome did not attach to its page');
+    const cdp = browser.cdp;
+    const frameSessions = new Set<string>();
     browser.cdp.onEvent((event) => {
       if (
         event.sessionId === sessionId &&
+        event.method === 'Target.attachedToTarget' &&
+        typeof event.params['sessionId'] === 'string'
+      ) {
+        const child = event.params['sessionId'];
+        const targetInfo = event.params['targetInfo'] as
+          | Record<string, unknown>
+          | undefined;
+        if (targetInfo?.['type'] === 'iframe') frameSessions.add(child);
+        void (async () => {
+          try {
+            if (targetInfo?.['type'] === 'iframe') {
+              await cdp.send('Page.enable', {}, child);
+              await cdp.send('Runtime.enable', {}, child);
+              await cdp.send(
+                'Page.addScriptToEvaluateOnNewDocument',
+                { source: PRINT_STUB, runImmediately: true },
+                child
+              );
+            }
+          } catch (error) {
+            failures.push(`iframe instrumentation: ${String(error)}`);
+          } finally {
+            try {
+              await cdp.send('Runtime.runIfWaitingForDebugger', {}, child);
+            } catch (error) {
+              failures.push(`iframe resume: ${String(error)}`);
+            }
+          }
+        })();
+      }
+      if (
+        (event.sessionId === sessionId ||
+          (typeof event.sessionId === 'string' &&
+            frameSessions.has(event.sessionId))) &&
+        event.method === 'Runtime.consoleAPICalled'
+      )
+        progress.push(JSON.stringify(event.params['args']));
+      if (
+        (event.sessionId === sessionId ||
+          (typeof event.sessionId === 'string' &&
+            frameSessions.has(event.sessionId))) &&
         (event.method === 'Runtime.exceptionThrown' ||
           event.method === 'Network.loadingFailed')
       )
@@ -210,6 +259,13 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
       { source: PRINT_STUB },
       sessionId
     );
+    // A sandboxed frame can be an out-of-process target. Pause it until the
+    // print stub is installed there as well as on the parent page.
+    await browser.cdp.send(
+      'Target.setAutoAttach',
+      { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+      sessionId
+    );
     const navigation = await browser.cdp.send(
       'Page.navigate',
       { url: `${serviceOrigin}/` },
@@ -217,11 +273,28 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
     );
     if (typeof navigation['errorText'] === 'string')
       throw new Error(navigation['errorText']);
-    expect(await Promise.race([result.promise, timeout.promise])).toBe('ok');
+    const outcome = await Promise.race([result.promise, timeout.promise]);
+    if (outcome !== 'ok')
+      throw new Error(
+        `${outcome}; progress: ${progress.join(', ')}; failures: ${failures.join('; ')}`
+      );
+    expect(outcome).toBe('ok');
+    if (siteIsolation) expect(frameSessions.size).toBeGreaterThan(0);
   } finally {
     clearTimeout(timer);
     await browser?.close();
     service.stop(true);
     usercontent.stop(true);
   }
-}, 60000);
+}
+
+test(
+  'DOCX print frame accepts anchored marks and rejects untrusted code and tampering',
+  () => runDocxPrintFrame(false),
+  60000
+);
+test(
+  'DOCX print frame handles out-of-process sandbox frames',
+  () => runDocxPrintFrame(true),
+  60000
+);
