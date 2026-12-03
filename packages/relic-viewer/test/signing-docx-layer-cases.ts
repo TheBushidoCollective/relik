@@ -1,4 +1,9 @@
 import { collectBlocks } from '../src/document-blocks.ts';
+import {
+  FrameHandshake,
+  registerFrameLifetime,
+  unregisterFrameLifetime,
+} from '../src/frame-handshake.ts';
 import { mountDocxSigningHost } from '../src/signing/docx-host.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
 import type { SigningFrameMessage } from '../src/signing/frame-protocol.ts';
@@ -569,6 +574,10 @@ async function staleHostCase(): Promise<void> {
   documentRoot.className = 'doc-document';
   documentRoot.dataset['renderState'] = 'ready';
   const frame = document.createElement('iframe');
+  const lifetime = new FrameHandshake();
+  lifetime.onLoad();
+  lifetime.onReady();
+  registerFrameLifetime(frame, lifetime);
   documentRoot.appendChild(frame);
   stage.appendChild(documentRoot);
   document.body.appendChild(stage);
@@ -648,5 +657,6 @@ async function staleHostCase(): Promise<void> {
   assert(updates === after + 1, 'another frame triggered a signing resync');
   host.dispose();
   frameWindow.removeEventListener('message', receive);
+  unregisterFrameLifetime(frame, lifetime);
   stage.remove();
 }

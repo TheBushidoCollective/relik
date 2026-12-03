@@ -8,6 +8,28 @@
  * further payload is posted, and once its document has changed (a load after
  * the first), nothing more is posted to it at all.
  */
+const frameLifetimes = new WeakMap<HTMLIFrameElement, FrameHandshake>();
+
+/** A signing frame is trusted only while its owning render handshake permits posts. */
+export function frameCanPost(frame: HTMLIFrameElement): boolean {
+  const handshake = frameLifetimes.get(frame);
+  return handshake?.rendered === true && handshake.canPost();
+}
+
+export function registerFrameLifetime(
+  frame: HTMLIFrameElement,
+  handshake: FrameHandshake
+): void {
+  frameLifetimes.set(frame, handshake);
+}
+
+export function unregisterFrameLifetime(
+  frame: HTMLIFrameElement,
+  handshake: FrameHandshake
+): void {
+  if (frameLifetimes.get(frame) === handshake) frameLifetimes.delete(frame);
+}
+
 export class FrameHandshake {
   #loads = 0;
   #rendered = false;

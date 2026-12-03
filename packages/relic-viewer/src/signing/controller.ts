@@ -31,7 +31,7 @@ import {
 } from './boxes.ts';
 import type { SigningPlacementResult } from './frame-protocol.ts';
 import { openSigningCertificate } from './certificate.ts';
-import { mountDocxSigningHost } from './docx-host.ts';
+import { mountDocxSigningHost, type DocxSigningHost } from './docx-host.ts';
 import { createSignatureMarkSvg } from './mark-svg.ts';
 import { openSigningComposer } from './composer.ts';
 import { openSignerPanel } from './panel.ts';
@@ -152,10 +152,24 @@ export async function verifyViewerSignatures(input: {
 
 interface ComposerLease {
   pending: boolean;
+  submitting: boolean;
+  stale?: boolean;
   panel?: HTMLElement;
 }
 
 const stageComposers = new WeakMap<HTMLElement, ComposerLease>();
+
+interface SigningResource {
+  pending?: ComposerLease;
+  readonly listeners: Set<
+    (
+      event: 'started' | 'settled',
+      lease: ComposerLease,
+      success: boolean
+    ) => void
+  >;
+}
+const signingResources = new Map<string, SigningResource>();
 
 /** All async results decorate the mounted page; they never redraw the document. */
 export function mountSigning(input: {
@@ -178,11 +192,10 @@ export function mountSigning(input: {
   const releaseComposer = (): void => {
     if (!composerLease || stageComposers.get(input.stage) !== composerLease)
       return;
+    const lease = composerLease;
     stageComposers.delete(input.stage);
-    composerLease.panel
-      ?.querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')
-      ?.click();
     composerLease = undefined;
+    lease.panel?.dispatchEvent(new Event('relic:signing-dispose'));
   };
   const view = input.view;
   const refresh = (): void => {
@@ -191,10 +204,57 @@ export function mountSigning(input: {
     placementObserver?.disconnect();
     printAbort.abort();
     disposeBoxes?.();
+    resource.listeners.delete(onResourceChange);
     for (const addition of additions) addition.remove();
     input.onAvailable(undefined);
     replacement = mountSigning(input);
   };
+  const resourceKey = JSON.stringify([
+    input.deps.serviceOrigin,
+    input.relicId,
+    view.version,
+  ]);
+  const resource: SigningResource = signingResources.get(resourceKey) ?? {
+    listeners: new Set(),
+  };
+  signingResources.set(resourceKey, resource);
+  let pendingNotice: HTMLElement | undefined;
+  const onResourceChange = (
+    event: 'started' | 'settled',
+    lease: ComposerLease,
+    success: boolean
+  ): void => {
+    if (disposed) return;
+    if (event === 'started') {
+      if (composerLease !== lease && !pendingNotice) {
+        pendingNotice = document.createElement('p');
+        pendingNotice.className = 'signing-strip';
+        pendingNotice.textContent =
+          'A signing request for this version is being sent.';
+        input.stage.prepend(pendingNotice);
+        additions.push(pendingNotice);
+      }
+      return;
+    }
+    pendingNotice?.remove();
+    pendingNotice = undefined;
+    if (!success && composerLease === lease) return;
+    const editor = composerLease;
+    if (editor && editor !== lease && editor.panel?.isConnected) {
+      editor.stale = true;
+      const notice = editor.panel.querySelector<HTMLElement>('[role="status"]');
+      if (notice)
+        notice.textContent =
+          'The signing state changed. Close this editor to reload it before sending.';
+      const send =
+        editor.panel.querySelector<HTMLButtonElement>('button.btn.primary');
+      if (send) send.disabled = true;
+      return;
+    }
+    refresh();
+  };
+  resource.listeners.add(onResourceChange);
+  if (resource.pending) onResourceChange('started', resource.pending, false);
   void (async () => {
     const key = await keyForView(view)(view.version);
     const signingKey = await deriveSigningKey(key);
@@ -295,7 +355,7 @@ export function mountSigning(input: {
     if (disposed) return;
     const signerIndex = state.me?.signer_index;
     const signer =
-      signerIndex === undefined
+      !trusted || signerIndex === undefined
         ? undefined
         : request?.signers.find((entry) => entry.index === signerIndex);
     const paused = view.settings?.signing === false;
@@ -313,6 +373,7 @@ export function mountSigning(input: {
       layout?.boxes.flatMap((box, index) =>
         box.signer === signerIndex && 'anchor' in box ? [index] : []
       ) ?? [];
+    let docxBridge: DocxSigningHost | undefined;
     let placementReport:
       | {
           readonly source: Window;
@@ -332,7 +393,9 @@ export function mountSigning(input: {
       const frame = root?.querySelector<HTMLIFrameElement>('iframe');
       if (
         root?.dataset['renderState'] !== 'ready' ||
-        frame?.contentWindow !== placementReport.source
+        !frame ||
+        !docxBridge?.canUse(frame) ||
+        frame.contentWindow !== placementReport.source
       )
         return undefined;
       const pages: number[] = [];
@@ -508,6 +571,7 @@ export function mountSigning(input: {
             if (layout!.boxes[message.index]?.signer === signerIndex) sign();
           },
         });
+        docxBridge = bridge;
         disposeBoxes = () => bridge.dispose();
       }
       if (
@@ -710,12 +774,16 @@ export function mountSigning(input: {
     async function compose(): Promise<void> {
       let grants: { email: string; identityId: string }[] = [];
       const existing = stageComposers.get(input.stage);
-      if (existing?.pending) return;
+      if (resource.pending) {
+        resource.pending.panel?.focus();
+        return;
+      }
+      if (existing?.pending || existing?.submitting) return;
       if (existing?.panel?.isConnected) {
         existing.panel.focus();
         return;
       }
-      const lease: ComposerLease = { pending: true };
+      const lease: ComposerLease = { pending: true, submitting: false };
       stageComposers.set(input.stage, lease);
       composerLease = lease;
       if (ownDocxIndexes.length > 0) placementEpoch++;
@@ -778,16 +846,41 @@ export function mountSigning(input: {
           member,
           stage: input.stage,
           shareUrl: view.shareUrl,
+          onSubmitting: () => {
+            if (lease.stale)
+              throw new Error(
+                'The signing state changed. Close this editor to reload it before sending.'
+              );
+            if (resource.pending)
+              throw new Error(
+                'A signing request for this version is already being sent.'
+              );
+            resource.pending = lease;
+            lease.submitting = true;
+            for (const listener of [...resource.listeners])
+              listener('started', lease, false);
+          },
+          onSettled: () => {
+            lease.submitting = false;
+          },
           onSent: () => {
-            if (
-              disposed ||
-              composerLease !== lease ||
-              stageComposers.get(input.stage) !== lease
-            )
-              return;
-            stageComposers.delete(input.stage);
-            composerLease = undefined;
-            refresh();
+            if (resource.pending !== lease) return;
+            delete resource.pending;
+            if (stageComposers.get(input.stage) === lease)
+              stageComposers.delete(input.stage);
+            if (composerLease === lease) composerLease = undefined;
+            for (const listener of [...resource.listeners])
+              listener('settled', lease, true);
+            if (resource.listeners.size === 0)
+              signingResources.delete(resourceKey);
+          },
+          onFailed: () => {
+            if (resource.pending !== lease) return;
+            delete resource.pending;
+            for (const listener of [...resource.listeners])
+              listener('settled', lease, false);
+            if (resource.listeners.size === 0)
+              signingResources.delete(resourceKey);
           },
         });
         lease.panel = panel;
@@ -797,12 +890,14 @@ export function mountSigning(input: {
             panel.querySelector('button[aria-label="Close signing"]')
           )
             return;
+          if (lease.submitting) return;
           if (stageComposers.get(input.stage) === lease) {
             stageComposers.delete(input.stage);
             if (composerLease === lease) composerLease = undefined;
             placementReport = undefined;
             placementEpoch++;
             updatePlacement();
+            if (lease.stale) refresh();
           }
         });
         lease.pending = false;
@@ -888,6 +983,9 @@ export function mountSigning(input: {
   });
   return () => {
     printAbort.abort();
+    resource.listeners.delete(onResourceChange);
+    if (resource.listeners.size === 0 && !resource.pending)
+      signingResources.delete(resourceKey);
     releaseComposer();
     placementObserver?.disconnect();
     disposed = true;

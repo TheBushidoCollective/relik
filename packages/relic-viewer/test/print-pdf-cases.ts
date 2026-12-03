@@ -656,6 +656,7 @@ async function abortMountedController(bytes: Uint8Array): Promise<void> {
     window.print = originalPrint;
   }
   await completionCases(bytes, built);
+  await malformedRosterCases(bytes, built);
 }
 
 async function completionCases(bytes: Uint8Array, built: Built): Promise<void> {
@@ -981,5 +982,89 @@ async function folderPrintCases(bytes: Uint8Array): Promise<void> {
     }
   } finally {
     window.print = originalPrint;
+  }
+}
+
+async function malformedRosterCases(
+  bytes: Uint8Array,
+  built: Built
+): Promise<void> {
+  const cert = built.cert as unknown as SigningCertificate;
+  const statement = parseStatement('signing_request', cert.request.statement);
+  const rows = statement.signers.map((signer, index) => ({
+    index,
+    email: signer.email,
+    identity: null,
+    status: 'ready',
+    signature: null,
+  }));
+  for (const roster of [null, {}, [null, rows[1]], [rows[0], null]]) {
+    const request = {
+      request_id: statement.request_id,
+      version: VERSION,
+      status: 'open',
+      owner: cert.owner,
+      request: cert.request,
+      signers: roster,
+    } as unknown as SigningRequestJSON;
+    const stage = document.createElement('main');
+    document.body.appendChild(stage);
+    const available = Promise.withResolvers<() => void>();
+    const view = {
+      content: contentFromBytes(bytes),
+      route: 'pdf',
+      version: VERSION,
+      versionDigest: cert.ciphertext_sha256,
+      keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
+    } as unknown as ReadyView;
+    const deps = {
+      serviceOrigin: built.origin,
+      fetch: async (url: RequestInfo | URL) =>
+        Response.json(
+          String(url).includes('/signing/read')
+            ? {
+                requests: [request],
+                me: { signer_index: 0 },
+                locked_versions: [],
+              }
+            : { email: statement.signers[0]!.email }
+        ),
+    } as unknown as ViewerDeps;
+    const dispose = mountSigning({
+      view,
+      deps,
+      relicId: RELIC_ID,
+      usercontentOrigin: 'https://usercontent.invalid',
+      stage,
+      onAvailable: (open) => {
+        if (open) available.resolve(open);
+      },
+      onOpenVersion: () => {},
+      onSignIn: () => {},
+    });
+    try {
+      const open = await available.promise;
+      open();
+      const refusal = document.querySelector<HTMLElement>(
+        'aside.signing-panel[aria-label="Signing request refused"]'
+      );
+      check(refusal, 'signing refusal panel missing');
+      check(
+        refusal?.textContent?.includes(
+          "This signing request could not be verified. Don't sign it."
+        ),
+        'a rejected roster suppressed the signing refusal'
+      );
+      check(
+        !stage.querySelector('.sig-block') &&
+          !stage.querySelector('.signing-strip') &&
+          !document.querySelector('aside.signing-panel[aria-label="Sign"]'),
+        'an untrusted roster exposed a signing action'
+      );
+      refusal.remove();
+    } finally {
+      dispose();
+      stage.remove();
+    }
   }
 }

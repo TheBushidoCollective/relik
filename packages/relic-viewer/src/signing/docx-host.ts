@@ -1,4 +1,5 @@
 import type { AnchoredSigningBox } from '@relic/format/signing';
+import { frameCanPost } from '../frame-handshake.ts';
 import {
   isSigningFrameEvent,
   type SigningFrameBox,
@@ -9,6 +10,7 @@ import {
 export interface DocxSigningHost {
   update(): void;
   send(message: SigningParentMessage): void;
+  canUse(frame: HTMLIFrameElement): boolean;
   dispose(): void;
 }
 const editingStages = new WeakMap<HTMLElement, number>();
@@ -43,7 +45,8 @@ export function mountDocxSigningHost(input: {
     input.onNavigation?.();
   };
   const send = (message: SigningParentMessage): void => {
-    if (ready) frame?.contentWindow?.postMessage(message, '*');
+    if (ready && frame && frameCanPost(frame))
+      frame.contentWindow?.postMessage(message, '*');
   };
   const update = (): void => {
     if (disposed) return;
@@ -63,6 +66,7 @@ export function mountDocxSigningHost(input: {
     }
     if (
       !frame ||
+      !frameCanPost(frame) ||
       rejectedFrame === frame ||
       documentRoot?.dataset['renderState'] !== 'ready'
     )
@@ -82,6 +86,8 @@ export function mountDocxSigningHost(input: {
     const source = frame?.contentWindow ?? null;
     if (
       source === null ||
+      frame === null ||
+      !frameCanPost(frame) ||
       !isSigningFrameEvent(
         event,
         source,
@@ -97,6 +103,8 @@ export function mountDocxSigningHost(input: {
         source !== null &&
         source === event.source &&
         input.editable &&
+        frame !== null &&
+        frameCanPost(frame) &&
         ready &&
         typeof data === 'object' &&
         data !== null &&
@@ -130,6 +138,9 @@ export function mountDocxSigningHost(input: {
   return {
     update,
     send,
+    canUse(current) {
+      return !disposed && ready && frame === current && frameCanPost(current);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

@@ -129,6 +129,9 @@ export function openSigningComposer(input: {
   readonly stage: HTMLElement;
   readonly shareUrl: string;
   readonly onSent: () => void;
+  readonly onSubmitting?: () => void;
+  readonly onSettled?: () => void;
+  readonly onFailed?: () => void;
 }): HTMLElement {
   const panel = document.createElement('aside');
   panel.className = 'access-panel signing-panel';
@@ -270,6 +273,7 @@ export function openSigningComposer(input: {
   let layerGeneration = 0;
   let sending = false;
   let closed = false;
+  let submitting = false;
   let docxHost: DocxSigningHost | undefined;
   const emails: HTMLInputElement[] = [];
   let resolved: Resolved | undefined;
@@ -486,13 +490,23 @@ export function openSigningComposer(input: {
     updateRows();
     input.stage.dispatchEvent(new Event('relic:page-changed'));
   });
-  close.addEventListener('click', () => {
+  const destroyEditor = (): void => {
+    if (closed) return;
     closed = true;
     dispose();
     docxHost?.dispose();
     input.stage.dispatchEvent(new Event('relic:signing-refresh'));
     pageEvents.abort();
     panel.remove();
+  };
+  panel.addEventListener('relic:signing-dispose', destroyEditor);
+  close.addEventListener('click', () => {
+    if (submitting) {
+      notice.textContent =
+        'The signing request is being sent. Wait for the result before closing.';
+      return;
+    }
+    destroyEditor();
   });
   send.addEventListener('click', () => {
     const names = emails.map((field) => normalizeEmail(field.value));
@@ -680,6 +694,9 @@ export function openSigningComposer(input: {
         }
       }
       if (closed) return;
+      input.onSubmitting?.();
+      submitting = true;
+      close.disabled = true;
       await signingApi(input.deps, input.relicId).request(
         tapped.bundle,
         layout,
@@ -693,7 +710,13 @@ export function openSigningComposer(input: {
               wraps,
             }
       );
-      if (closed) return;
+      submitting = false;
+      close.disabled = false;
+      input.onSettled?.();
+      if (closed) {
+        input.onSent();
+        return;
+      }
       dispose();
       docxHost?.dispose();
       pageEvents.abort();
@@ -724,6 +747,12 @@ export function openSigningComposer(input: {
         }
       input.onSent();
     })().catch((error: unknown) => {
+      if (submitting) {
+        submitting = false;
+        close.disabled = false;
+        input.onSettled?.();
+      }
+      input.onFailed?.();
       if (closed) return;
       notice.textContent =
         error instanceof Error ? error.message : 'Could not send the request.';

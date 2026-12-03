@@ -173,7 +173,11 @@ import {
   isFrameSelectionClearedMessage,
   isFrameSelectionMessage,
 } from './annotate-frame.ts';
-import { FrameHandshake } from './frame-handshake.ts';
+import {
+  FrameHandshake,
+  registerFrameLifetime,
+  unregisterFrameLifetime,
+} from './frame-handshake.ts';
 import { createLinkConfirmBar } from './link-confirm-bar.ts';
 import { type ConfirmPrefs, createConfirmPrefs } from './confirm-prefs.ts';
 import { deleteRememberedStrip, rememberControl } from './confirmation-ui.ts';
@@ -1621,6 +1625,7 @@ export function sandboxFrame(
   // payload goes once, to the document that announced itself, and nothing goes
   // to a frame whose document changed after its first load.
   const handshake = new FrameHandshake();
+  registerFrameLifetime(frame, handshake);
   let pendingPayload: RenderPayload | undefined = payload;
   let pendingTransfer = transfer;
   let disposed = false;
@@ -1848,6 +1853,7 @@ export function sandboxFrame(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      unregisterFrameLifetime(frame, handshake);
       frame.removeAttribute('data-file-drag-ready');
       pendingPayload = undefined;
       pendingTransfer = [];

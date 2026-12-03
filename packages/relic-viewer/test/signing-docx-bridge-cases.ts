@@ -26,6 +26,11 @@ import {
 } from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { collectBlocks } from '../src/document-blocks.ts';
+import {
+  FrameHandshake,
+  registerFrameLifetime,
+  unregisterFrameLifetime,
+} from '../src/frame-handshake.ts';
 import { openSigningComposer } from '../src/signing/composer.ts';
 import { mountSigning } from '../src/signing/controller.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
@@ -254,6 +259,9 @@ export async function runDocxBridgeCase(): Promise<void> {
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
   frame.src = '/frame';
+  const lifetime = new FrameHandshake();
+  registerFrameLifetime(frame, lifetime);
+  frame.addEventListener('load', () => lifetime.onLoad());
   frame.style.cssText = 'width:700px;height:600px;';
   documentRoot.appendChild(frame);
   stage.appendChild(documentRoot);
@@ -359,6 +367,7 @@ export async function runDocxBridgeCase(): Promise<void> {
   };
   try {
     await waitFor(() => frameReady, 'opaque frame did not report DOM ready');
+    assert(lifetime.onReady(), 'fixture frame handshake was not ready');
     documentRoot.dataset['renderState'] = 'ready';
     stage.dispatchEvent(
       new CustomEvent('relic:render-state', { detail: 'ready' })
@@ -910,6 +919,7 @@ export async function runDocxBridgeCase(): Promise<void> {
     await controllerComposerCases(stage, documentRoot);
   } finally {
     readonly.dispose();
+    unregisterFrameLifetime(frame, lifetime);
     window.removeEventListener('message', onReady);
     stage.remove();
   }
@@ -1226,6 +1236,38 @@ async function controllerPlacementCase(
     setTimeout(tick.resolve, 0);
     await tick.promise;
     assert(signButton.disabled, 'navigated document restored stale placement');
+    const remounted = Promise.withResolvers<() => void>();
+    const disposeRemounted = mountSigning({
+      view,
+      deps,
+      relicId: RELIC_ID,
+      usercontentOrigin: location.origin,
+      stage,
+      onAvailable: (open) => {
+        if (open) remounted.resolve(open);
+      },
+      onOpenVersion: () => {},
+      onSignIn: () => {},
+    });
+    try {
+      await remounted.promise;
+      const state = await askFrame('test:state');
+      assert(
+        state['lastLayer'] === undefined,
+        'remounted host posted a layer into a navigated document'
+      );
+      await askFrame('test:placement', {
+        results: [{ index: 0, page: 2, anchored: true }],
+      });
+      assert(
+        [...stage.querySelectorAll<HTMLButtonElement>('button')]
+          .filter((button) => button.textContent === 'Sign here')
+          .every((button) => button.disabled),
+        'navigated frame restored placement after signing remounted'
+      );
+    } finally {
+      disposeRemounted();
+    }
   } finally {
     dispose();
     document.querySelectorAll('aside.signing-panel').forEach((panel) => {
@@ -1240,6 +1282,7 @@ async function controllerComposerCases(
 ): Promise<void> {
   const content = contentFromBytes(new TextEncoder().encode('fixture'));
   const available = Promise.withResolvers<() => void>();
+  let openCurrent: (() => void) | undefined;
   const view = {
     content,
     route: 'sandboxed-document',
@@ -1254,6 +1297,14 @@ async function controllerComposerCases(
   let sentStarted = Promise.withResolvers<void>();
   let sends = 0;
   let reads = 0;
+  let accepted = false;
+  const acceptedRequest = {
+    status: 'open',
+    version: 1,
+    owner: { identity: { identity_id: 'owner', email: 'owner@example.test' } },
+    request: { statement: null },
+    signers: [],
+  };
   const deps = {
     serviceOrigin: location.origin,
     privateKeys: {
@@ -1279,7 +1330,11 @@ async function controllerComposerCases(
       }
       if (String(url).includes('/signing/read')) {
         reads++;
-        return Response.json({ requests: [], me: null, locked_versions: [] });
+        return Response.json({
+          requests: accepted ? [acceptedRequest] : [],
+          me: null,
+          locked_versions: [],
+        });
       }
       return Response.json({ email: null });
     },
@@ -1287,15 +1342,18 @@ async function controllerComposerCases(
   const mount = (
     value: ReadyView,
     options: ViewerDeps,
-    ready: typeof available
+    ready: typeof available,
+    target: HTMLElement = stage,
+    relicId: string = RELIC_ID
   ) =>
     mountSigning({
       view: value,
       deps: options,
-      relicId: RELIC_ID,
+      relicId,
       usercontentOrigin: location.origin,
-      stage,
+      stage: target,
       onAvailable: (open) => {
+        openCurrent = open;
         if (open) ready.resolve(open);
       },
       onOpenVersion: () => {},
@@ -1358,36 +1416,42 @@ async function controllerComposerCases(
     );
     send.click();
     await sentStarted.promise;
-    oldPanel
-      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
-      .click();
-    open();
-    const replacement = document.querySelector<HTMLElement>(
-      'aside[aria-label="Request signatures"]'
-    );
-    assert(
-      replacement && replacement !== oldPanel,
-      'new editor did not open after closing old editor'
-    );
-    const replacementEmail = replacement.querySelector<HTMLInputElement>(
-      'input[type="email"]'
+    const close = oldPanel.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close signing"]'
     )!;
-    replacementEmail.value = 'new@example.test';
-    replacementEmail.dispatchEvent(new Event('input', { bubbles: true }));
-    const readsBefore = reads;
-    sentRequest.resolve(Response.json({}));
-    const settled = Promise.withResolvers<void>();
-    setTimeout(settled.resolve, 0);
-    await settled.promise;
+    assert(close.disabled, 'submitted request did not visibly block close');
+    close.click();
+    open();
     assert(
-      replacement.isConnected &&
-        replacementEmail.value === 'new@example.test' &&
+      oldPanel.isConnected &&
         document.querySelectorAll('aside[aria-label="Request signatures"]')
-          .length === 1 &&
-        reads === readsBefore,
-      'old send completion refreshed or closed the new editor'
+          .length === 1,
+      'a pending request allowed another editor'
     );
-    replacement
+    const readsBefore = reads;
+    accepted = true;
+    sentRequest.resolve(Response.json(acceptedRequest));
+    await waitFor(
+      () => reads > readsBefore,
+      'accepted request was not reconciled'
+    );
+    await waitFor(
+      () => openCurrent !== open,
+      'accepted request did not update the signing action'
+    );
+    openCurrent!();
+    const status = document.querySelector<HTMLElement>(
+      'aside.signing-panel[aria-label="Signing request refused"]'
+    );
+    assert(status, 'accepted request refusal panel is missing');
+    assert(
+      status?.textContent?.includes(
+        'This signing request could not be verified'
+      ),
+      'accepted signing request was not exposed'
+    );
+    status.remove();
+    oldPanel
       .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
       .click();
   } finally {
@@ -1398,6 +1462,7 @@ async function controllerComposerCases(
     'disposed composer remained open'
   );
   assert(documentRoot.isConnected, 'test document was removed');
+  accepted = false;
 
   sentRequest = Promise.withResolvers<Response>();
   sentStarted = Promise.withResolvers<void>();
@@ -1423,6 +1488,226 @@ async function controllerComposerCases(
     sentRequest.resolve(Response.json({}));
     disposeSending();
   }
+
+  accepted = false;
+  sentRequest = Promise.withResolvers<Response>();
+  sentStarted = Promise.withResolvers<void>();
+  const siblingStage = document.createElement('main');
+  document.body.appendChild(siblingStage);
+  const folder = {
+    whole: content,
+    header: { name: 'Lease packet' },
+    manifest: { entries: [{ path: 'a.docx' }, { path: 'b.docx' }] },
+    index: 0,
+  };
+  const folderA = { ...view, folder } as unknown as ReadyView;
+  const folderB = {
+    ...view,
+    folder: { ...folder, index: 1 },
+  } as unknown as ReadyView;
+  const oldReady = Promise.withResolvers<() => void>();
+  const disposeOld = mount(folderA, deps, oldReady);
+  const oldOpen = await oldReady.promise;
+  const oldSubmitting = await startSend(oldOpen);
+  disposeOld();
+  const otherStage = document.createElement('main');
+  document.body.appendChild(otherStage);
+  const otherReady = Promise.withResolvers<() => void>();
+  const otherView = { ...view, version: 2 } as ReadyView;
+  const disposeOther = mount(otherView, deps, otherReady, otherStage);
+  (await otherReady.promise)();
+  const otherEditor = document.querySelector<HTMLElement>(
+    'aside[aria-label="Request signatures"]'
+  );
+  assert(otherEditor, 'another version was blocked by a pending request');
+  const otherEmail = otherEditor.querySelector<HTMLInputElement>(
+    'input[type="email"]'
+  )!;
+  otherEmail.value = 'other@example.test';
+  otherEmail.dispatchEvent(new Event('input', { bubbles: true }));
+  const unrelatedStage = document.createElement('main');
+  document.body.appendChild(unrelatedStage);
+  const unrelatedReady = Promise.withResolvers<() => void>();
+  const disposeUnrelated = mount(
+    view,
+    deps,
+    unrelatedReady,
+    unrelatedStage,
+    'aaaaaaaaaaaaaaaaaaaaaaaaaa'
+  );
+  (await unrelatedReady.promise)();
+  const unrelatedEditor = [
+    ...document.querySelectorAll<HTMLElement>(
+      'aside[aria-label="Request signatures"]'
+    ),
+  ].find((editor) => editor !== otherEditor);
+  assert(unrelatedEditor, 'another relik was blocked by a pending request');
+  const unrelatedEmail = unrelatedEditor.querySelector<HTMLInputElement>(
+    'input[type="email"]'
+  )!;
+  unrelatedEmail.value = 'unrelated@example.test';
+  unrelatedEmail.dispatchEvent(new Event('input', { bubbles: true }));
+  const replacementReady = Promise.withResolvers<() => void>();
+  const disposeReplacement = mount(
+    folderB,
+    deps,
+    replacementReady,
+    siblingStage
+  );
+  try {
+    const replacementOpen = await replacementReady.promise;
+    assert(
+      siblingStage.textContent?.includes(
+        'A signing request for this version is being sent.'
+      ),
+      'sibling view did not disclose the pending request'
+    );
+    replacementOpen();
+    assert(
+      !oldSubmitting.isConnected &&
+        document.querySelectorAll('aside[aria-label="Request signatures"]')
+          .length === 2 &&
+        otherEditor.isConnected &&
+        unrelatedEditor.isConnected,
+      'replaced view opened another editor while a request was pending'
+    );
+    const readsBefore = reads;
+    accepted = true;
+    sentRequest.resolve(Response.json(acceptedRequest));
+    await waitFor(
+      () => reads > readsBefore,
+      'replacement view did not reconcile accepted request'
+    );
+    await waitFor(
+      () => openCurrent !== replacementOpen,
+      'replacement action was not updated'
+    );
+    openCurrent!();
+    const status = document.querySelector<HTMLElement>(
+      'aside.signing-panel[aria-label="Signing request refused"]'
+    );
+    assert(status, 'replacement view hid the accepted request');
+    assert(
+      otherEditor.isConnected &&
+        otherEmail.value === 'other@example.test' &&
+        unrelatedEditor.isConnected &&
+        unrelatedEmail.value === 'unrelated@example.test',
+      'settlement changed an editor for another version'
+    );
+    status.remove();
+  } finally {
+    sentRequest.resolve(Response.json({}));
+    disposeReplacement();
+    disposeOld();
+    otherEditor
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
+      .click();
+    disposeOther();
+    unrelatedEditor
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
+      .click();
+    disposeUnrelated();
+    unrelatedStage.remove();
+    otherStage.remove();
+    siblingStage.remove();
+  }
+  accepted = false;
+
+  sentRequest = Promise.withResolvers<Response>();
+  sentStarted = Promise.withResolvers<void>();
+  const concurrentStage = document.createElement('main');
+  document.body.appendChild(concurrentStage);
+  const firstReady = Promise.withResolvers<() => void>();
+  const secondReady = Promise.withResolvers<() => void>();
+  const disposeFirst = mount(folderA, deps, firstReady);
+  const firstOpen = await firstReady.promise;
+  firstOpen();
+  const firstEditor = document.querySelector<HTMLElement>(
+    'aside[aria-label="Request signatures"]'
+  );
+  assert(firstEditor, 'first concurrent editor missing');
+  const disposeSecond = mount(folderB, deps, secondReady, concurrentStage);
+  try {
+    const secondOpen = await secondReady.promise;
+    secondOpen();
+    const editors = [
+      ...document.querySelectorAll<HTMLElement>(
+        'aside[aria-label="Request signatures"]'
+      ),
+    ];
+    const secondEditor = editors.find((editor) => editor !== firstEditor);
+    assert(secondEditor, 'second concurrent editor missing');
+    const secondEmail = secondEditor.querySelector<HTMLInputElement>(
+      'input[type="email"]'
+    )!;
+    secondEmail.value = 'saved-draft@example.test';
+    secondEmail.dispatchEvent(new Event('input', { bubbles: true }));
+    await startSend(firstOpen);
+    assert(
+      concurrentStage.textContent?.includes(
+        'A signing request for this version is being sent.'
+      ),
+      'preexisting sibling editor did not receive the pending notice'
+    );
+    const secondSend = findButton(secondEditor, 'Review and send');
+    secondSend.click();
+    await waitFor(
+      () => secondSend.textContent === 'Send with passkey',
+      'second editor review did not complete'
+    );
+    const sendsBefore = sends;
+    secondSend.click();
+    await waitFor(
+      () => secondEditor.textContent?.includes('already being sent') === true,
+      'second editor was not blocked at submission'
+    );
+    assert(
+      sends === sendsBefore,
+      'two sibling editors issued signing requests'
+    );
+    accepted = true;
+    const readsBefore = reads;
+    sentRequest.resolve(Response.json(acceptedRequest));
+    await waitFor(() => reads > readsBefore, 'first view did not reconcile');
+    assert(
+      secondEditor.isConnected &&
+        secondEmail.value === 'saved-draft@example.test' &&
+        secondEditor.textContent?.includes('The signing state changed') &&
+        secondEditor.querySelector<HTMLButtonElement>('button.btn.primary')
+          ?.disabled,
+      'accepted request discarded or left a stale sibling draft enabled'
+    );
+    const readsAfter = reads;
+    secondEditor
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
+      .click();
+    await waitFor(
+      () => reads > readsAfter,
+      'closing the preserved draft did not reconcile'
+    );
+    await waitFor(
+      () => openCurrent !== secondOpen && openCurrent !== undefined,
+      'sibling signing action did not update'
+    );
+    openCurrent!();
+    const status = document.querySelector<HTMLElement>(
+      'aside.signing-panel[aria-label="Signing request refused"]'
+    );
+    assert(
+      status,
+      'sibling did not expose the accepted request after draft closed'
+    );
+    status.remove();
+    firstEditor
+      .querySelector<HTMLButtonElement>('button[aria-label="Close signing"]')!
+      .click();
+  } finally {
+    sentRequest.resolve(Response.json({}));
+    disposeSecond();
+    disposeFirst();
+    concurrentStage.remove();
+  }
+  accepted = false;
 
   const privateReady = Promise.withResolvers<() => void>();
   const recipients = Promise.withResolvers<Response>();
@@ -1470,5 +1755,188 @@ async function controllerComposerCases(
   } finally {
     recipients.resolve(Response.json({ grants: [] }));
     disposePrivate();
+  }
+  await failedDetachedEditorCase();
+}
+
+async function failedDetachedEditorCase(): Promise<void> {
+  const stage = document.createElement('main');
+  const root = document.createElement('div');
+  root.className = 'doc-document';
+  root.dataset['renderState'] = 'loading';
+  const frame = document.createElement('iframe');
+  frame.sandbox.add('allow-scripts');
+  frame.src = '/frame';
+  const lifetime = new FrameHandshake();
+  registerFrameLifetime(frame, lifetime);
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => {
+    lifetime.onLoad();
+    loaded.resolve();
+  });
+  const frameReady = Promise.withResolvers<void>();
+  const onFrameReady = (event: MessageEvent<unknown>): void => {
+    if (
+      event.source === frame.contentWindow &&
+      record(event.data) &&
+      event.data['type'] === 'test:frame-ready'
+    ) {
+      lifetime.onReady();
+      frameReady.resolve();
+    }
+  };
+  window.addEventListener('message', onFrameReady);
+  root.appendChild(frame);
+  stage.appendChild(root);
+  document.body.appendChild(stage);
+  await Promise.all([loaded.promise, frameReady.promise]);
+  root.dataset['renderState'] = 'ready';
+  let id = 0;
+  const ask = (type: string): Promise<Record<string, unknown>> => {
+    const result = Promise.withResolvers<Record<string, unknown>>();
+    const requestId = ++id;
+    const receive = (event: MessageEvent<unknown>): void => {
+      if (
+        event.source !== frame.contentWindow ||
+        !record(event.data) ||
+        event.data['type'] !== 'test:reply' ||
+        event.data['id'] !== requestId
+      )
+        return;
+      window.removeEventListener('message', receive);
+      result.resolve(event.data);
+    };
+    window.addEventListener('message', receive);
+    frame.contentWindow?.postMessage({ type, id: requestId }, '*');
+    return result.promise;
+  };
+  const waitLayer = async (editable: boolean): Promise<void> => {
+    for (let attempts = 0; attempts < 100; attempts++) {
+      const state = await ask('test:state');
+      if (
+        record(state['lastLayer']) &&
+        state['lastLayer']['editable'] === editable
+      )
+        return;
+      const next = Promise.withResolvers<void>();
+      requestAnimationFrame(() => next.resolve());
+      await next.promise;
+    }
+    throw new Error(
+      `replacement ${editable ? 'editor' : 'reader'} layer was not mounted`
+    );
+  };
+  const readonly = mountDocxSigningHost({
+    stage,
+    editable: false,
+    generation: () => 0,
+    signer: () => 0,
+    boxes: () => [],
+    onMessage: () => {},
+  });
+  const pending = Promise.withResolvers<Response>();
+  const posted = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<() => void>();
+  let reads = 0;
+  const content = contentFromBytes(new TextEncoder().encode('fixture'));
+  const view = {
+    content,
+    route: 'sandboxed-document',
+    documentKind: 'docx',
+    version: 1,
+    versionDigest: '0'.repeat(64),
+    keyFor: async () => new Uint8Array(16),
+    manage: true,
+    shareUrl: `${location.origin}/fixture`,
+  } as unknown as ReadyView;
+  const deps = {
+    serviceOrigin: location.origin,
+    privateKeys: {
+      attest: async (
+        _deps: unknown,
+        request: { build: (identity: string) => unknown }
+      ) => {
+        request.build('a'.repeat(64));
+        return {
+          identity: {
+            identityId: 'a'.repeat(64),
+            sign: async () => new Uint8Array(64),
+          },
+          bundle: {},
+        };
+      },
+    },
+    fetch: async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/signing/requests')) {
+        posted.resolve();
+        return pending.promise;
+      }
+      if (String(url).includes('/signing/read')) reads++;
+      return Response.json(
+        String(url).includes('/signing/read')
+          ? { requests: [], me: null, locked_versions: [] }
+          : { email: null }
+      );
+    },
+  } as unknown as ViewerDeps;
+  const mount = (available: typeof ready) =>
+    mountSigning({
+      view,
+      deps,
+      relicId: RELIC_ID,
+      usercontentOrigin: location.origin,
+      stage,
+      onAvailable: (open) => {
+        if (open) available.resolve(open);
+      },
+      onOpenVersion: () => {},
+      onSignIn: () => {},
+    });
+  const disposeOld = mount(ready);
+  let disposeNext: (() => void) | undefined;
+  try {
+    await waitLayer(false);
+    (await ready.promise)();
+    const panel = document.querySelector<HTMLElement>(
+      'aside[aria-label="Request signatures"]'
+    );
+    assert(panel, 'editor did not open for failed-send case');
+    const email = panel.querySelector<HTMLInputElement>('input[type="email"]')!;
+    email.value = 'signer@example.test';
+    email.dispatchEvent(new Event('input', { bubbles: true }));
+    const send = findButton(panel, 'Review and send');
+    send.click();
+    await waitFor(
+      () => send.textContent === 'Send with passkey',
+      'failed-send review did not complete'
+    );
+    send.click();
+    await posted.promise;
+    await waitLayer(true);
+    disposeOld();
+    assert(!panel.isConnected, 'disposed submitting editor remained visible');
+    await waitLayer(false);
+    const nextReady = Promise.withResolvers<() => void>();
+    disposeNext = mount(nextReady);
+    (await nextReady.promise)();
+    assert(
+      !document.querySelector('aside[aria-label="Request signatures"]'),
+      'pending failed request permitted a second editor'
+    );
+    const readsBefore = reads;
+    pending.resolve(Response.json({ error: 'refused' }, { status: 500 }));
+    await waitFor(
+      () => reads > readsBefore,
+      'failed request did not reconcile the replacement view'
+    );
+    await waitLayer(false);
+  } finally {
+    pending.resolve(Response.json({ error: 'refused' }, { status: 500 }));
+    disposeNext?.();
+    disposeOld();
+    readonly.dispose();
+    unregisterFrameLifetime(frame, lifetime);
+    window.removeEventListener('message', onFrameReady);
+    stage.remove();
   }
 }
