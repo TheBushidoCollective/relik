@@ -1,3 +1,4 @@
+import { bindFrameChannel, type FrameChannel } from '../src/frame-channel.ts';
 import { createLinkConfirmBar } from '../src/link-confirm-bar.ts';
 import {
   describeLinkRequest,
@@ -7,13 +8,29 @@ import {
 const frame = document.querySelector('iframe')!;
 const bar = createLinkConfirmBar(new LinkConfirmGate(), () => {});
 document.body.prepend(bar.element);
-window.addEventListener('message', (event) => {
+const proof = window as unknown as Window & {
+  results: unknown[];
+  docxChannel?: FrameChannel;
+};
+const channel = bindFrameChannel({
+  frame,
+  role: 'docx',
+  readyType: 'relic:sandbox-ready',
+  onBound: () => proof.results.push({ type: 'relic:sandbox-ready' }),
+});
+proof.docxChannel = channel;
+channel.subscribe((data) => {
+  proof.results.push(data);
   if (
-    event.source !== frame.contentWindow ||
-    event.data?.type !== 'relic:open-link'
+    typeof data !== 'object' ||
+    data === null ||
+    !('type' in data) ||
+    data.type !== 'relic:open-link' ||
+    !('href' in data)
   )
     return;
-  const destination = describeLinkRequest(event.data.href);
+  const destination = describeLinkRequest(data.href);
   if (destination) bar.request(destination);
 });
+frame.src = frame.dataset.src!;
 document.documentElement.setAttribute('data-proof-host-ready', '');

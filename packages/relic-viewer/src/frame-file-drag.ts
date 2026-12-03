@@ -44,12 +44,12 @@ export interface DragSignalWindow {
     listener: (event: DragEvent) => void,
     capture: boolean
   ): void;
-  readonly parent: {
-    postMessage(message: unknown, targetOrigin: string): void;
-  };
 }
 
-export function announceUnclaimedFileDrags(win: DragSignalWindow): void {
+export function announceUnclaimedFileDrags(
+  win: DragSignalWindow,
+  post: (message: object) => void
+): void {
   let announced = false;
 
   win.addEventListener(
@@ -61,9 +61,7 @@ export function announceUnclaimedFileDrags(win: DragSignalWindow): void {
       // After the relic's own listeners have had their say.
       setTimeout(() => {
         if (event.defaultPrevented) return;
-        // The frame is opaque, so no origin can name the page, as with every
-        // other message the shim sends it.
-        win.parent.postMessage({ type: FRAME_FILE_DRAG_MESSAGE }, '*');
+        post({ type: FRAME_FILE_DRAG_MESSAGE });
       }, 0);
     },
     false

@@ -31,6 +31,7 @@ export interface EpubBook {
 export interface DocumentInput {
   readonly entries: ReadonlyMap<string, Uint8Array>;
   readonly book?: EpubBook;
+  readonly post?: (message: object) => void;
   readonly requestExternalLink?: (
     event: MouseEvent,
     href: string | null
@@ -120,7 +121,7 @@ export interface DocumentModule {
   blocks(root: HTMLElement): DocumentBlockSnapshot | null;
   createSigningLayer?(
     root: HTMLElement,
-    post: (message: unknown) => void
+    post: (message: object) => void
   ): { handle(message: unknown): boolean; destroy(): void } | undefined;
   annotate(
     snapshot: DocumentBlockSnapshot,

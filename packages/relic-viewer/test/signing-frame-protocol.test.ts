@@ -104,35 +104,45 @@ describe('DOCX signing protocol', () => {
     );
   });
 
-  test('checks event sender, readiness, current page and box bounds', () => {
-    const sender = {} as Window;
-    const other = {} as Window;
+  test('bounds placement epochs without changing the print protocol', () => {
+    const placed = {
+      type: 'relic:signing-placed',
+      results: [{ index: 0, page: 1, anchored: true }],
+    };
+    expect(isSigningParentMessage(layer)).toBe(true);
+    expect(isSigningFrameMessage(placed, 1, 1)).toBe(true);
+    for (const placementEpoch of [
+      -1,
+      0.5,
+      Number.NaN,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(isSigningParentMessage({ ...layer, placementEpoch })).toBe(false);
+      expect(isSigningFrameMessage({ ...placed, placementEpoch }, 1, 1)).toBe(
+        false
+      );
+    }
+    expect(isSigningParentMessage({ ...layer, placementEpoch: 7 })).toBe(true);
+    expect(isSigningFrameMessage({ ...placed, placementEpoch: 7 }, 1, 1)).toBe(
+      true
+    );
+  });
+
+  test('checks channel readiness, current page and box bounds', () => {
     const pageMessage = { type: 'relic:document-pages', count: 3, current: 2 };
-    const event = {
-      source: sender,
-      data: pageMessage,
-    } as MessageEvent<unknown>;
-    expect(isSigningFrameEvent(event, sender, true, 0, 0)).toBe(true);
-    expect(isSigningFrameEvent(event, other, true, 0, 0)).toBe(false);
-    expect(isSigningFrameEvent(event, sender, false, 0, 0)).toBe(false);
+    // MessagePort events have no Window source.
+    const event = { source: null, data: pageMessage } as MessageEvent<unknown>;
+    expect(isSigningFrameEvent(event, true, 0, 0)).toBe(true);
+    expect(isSigningFrameEvent(event, false, 0, 0)).toBe(false);
     expect(
       isSigningParentEvent(
-        { source: sender, data: layer } as MessageEvent<unknown>,
-        sender,
+        { source: null, data: layer } as MessageEvent<unknown>,
         true
       )
     ).toBe(true);
     expect(
       isSigningParentEvent(
-        { source: other, data: layer } as MessageEvent<unknown>,
-        sender,
-        true
-      )
-    ).toBe(false);
-    expect(
-      isSigningParentEvent(
-        { source: sender, data: layer } as MessageEvent<unknown>,
-        sender,
+        { source: null, data: layer } as MessageEvent<unknown>,
         false
       )
     ).toBe(false);

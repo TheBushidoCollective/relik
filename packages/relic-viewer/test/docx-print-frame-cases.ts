@@ -2,6 +2,7 @@ import { sha256Hex } from '../../relic-format/src/sha256.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { selectDocxParts } from '../src/document-payload-docx.ts';
 import { readDocumentParts } from '../src/document-route.ts';
+import { bindFrameChannel, frameChannel } from '../src/frame-channel.ts';
 import type { SigningFrameBox } from '../src/signing/frame-protocol.ts';
 import { printDocx } from '../src/signing/print-docx.ts';
 
@@ -43,6 +44,7 @@ async function run(): Promise<void> {
     ],
   };
   const prints: Record<string, unknown>[] = [];
+  const firstPrint = Promise.withResolvers<void>();
   const exploits: unknown[] = [];
   window.addEventListener('message', (event: MessageEvent<unknown>) => {
     if (
@@ -54,6 +56,7 @@ async function run(): Promise<void> {
     if (event.data.type === 'test:print-called') {
       assert(event.origin === 'null', 'Print frame was not opaque');
       prints.push(event.data as Record<string, unknown>);
+      firstPrint.resolve();
     }
     if (event.data.type === 'test:exploit') exploits.push(event.data);
   });
@@ -64,6 +67,7 @@ async function run(): Promise<void> {
     boxes: [box],
     summary,
   });
+  await firstPrint.promise;
   assert(prints.length === 1, 'Accepted placement did not invoke print once');
   const first = prints[0]!;
   assert(first['pageCount'] === 1, 'Expected one rendered DOCX page');
@@ -112,8 +116,13 @@ async function run(): Promise<void> {
   iframe.setAttribute('sandbox', 'allow-scripts allow-modals');
   iframe.setAttribute('referrerpolicy', 'no-referrer');
   iframe.style.cssText = 'position:fixed;left:-200vw;width:1200px;height:900px';
-  iframe.src = `${origin}/sandbox.html/document`;
   const ready = Promise.withResolvers<void>();
+  const channel = bindFrameChannel({
+    frame: iframe,
+    role: 'print',
+    readyType: 'relic:docx-print-ready',
+    onBound: () => ready.resolve(),
+  });
   const placed = Promise.withResolvers<Record<string, unknown>>();
   const printed = Promise.withResolvers<Record<string, unknown>>();
   const deadline = Promise.withResolvers<never>();
@@ -122,26 +131,28 @@ async function run(): Promise<void> {
     () => deadline.reject(new Error('DOCX print frame handshake timed out')),
     15000
   );
-  const receive = (event: MessageEvent<unknown>): void => {
-    if (event.source !== iframe.contentWindow || event.origin !== 'null')
-      return;
-    if (
-      typeof event.data !== 'object' ||
-      event.data === null ||
-      !('type' in event.data)
-    )
-      return;
-    if (event.data.type === 'relic:docx-print-ready') ready.resolve();
-    if (event.data.type === 'relic:docx-print-placements')
-      placed.resolve(event.data as Record<string, unknown>);
-    if (event.data.type === 'test:print-called')
-      printed.resolve(event.data as Record<string, unknown>);
-    if (event.data.type === 'relic:docx-print-failed')
+  const unsubscribe = channel.subscribe((data: unknown) => {
+    if (typeof data !== 'object' || data === null || !('type' in data)) return;
+    if (data.type === 'relic:docx-print-placements')
+      placed.resolve(data as Record<string, unknown>);
+    if (data.type === 'relic:docx-print-failed')
       placed.reject(
-        new Error(`Frame rejected valid DOCX: ${JSON.stringify(event.data)}`)
+        new Error(`Frame rejected valid DOCX: ${JSON.stringify(data)}`)
       );
+  });
+  const receive = (event: MessageEvent<unknown>): void => {
+    if (
+      event.source === iframe.contentWindow &&
+      event.origin === 'null' &&
+      typeof event.data === 'object' &&
+      event.data !== null &&
+      'type' in event.data &&
+      event.data.type === 'test:print-called'
+    )
+      printed.resolve(event.data as Record<string, unknown>);
   };
   window.addEventListener('message', receive);
+  iframe.src = `${origin}/sandbox.html/document`;
   document.body.appendChild(iframe);
   try {
     await Promise.race([ready.promise, deadline.promise]);
@@ -158,33 +169,32 @@ async function run(): Promise<void> {
       layer,
       summary,
     };
+    // A forged window render must not compete with the authenticated port.
+    iframe.contentWindow!.postMessage(
+      { ...legitimate, summary: { ...summary, version: 8 } },
+      '*'
+    );
+    const windowAttempt = Promise.withResolvers<void>();
+    setTimeout(windowAttempt.resolve, 0);
+    await windowAttempt.promise;
     const executable = `parent.postMessage({type:'test:exploit'},'*')`;
-    iframe.contentWindow!.postMessage(
-      { type: 'relic:render', html: `<script>${executable}</script>` },
-      '*'
-    );
-    iframe.contentWindow!.postMessage(
-      { type: 'relic:render-jsx', code: executable },
-      '*'
-    );
-    iframe.contentWindow!.postMessage(
-      {
-        type: 'relic:render-document',
-        format: 'docx',
-        module: executable,
-        entries: selection.entries,
-      },
-      '*'
-    );
-    iframe.contentWindow!.postMessage(
-      {
-        ...legitimate,
-        summary: { ...summary, version: 8 },
-        module: executable,
-      },
-      '*'
-    );
-    iframe.contentWindow!.postMessage(legitimate, '*');
+    channel.post({
+      type: 'relic:render',
+      html: `<script>${executable}</script>`,
+    });
+    channel.post({ type: 'relic:render-jsx', code: executable });
+    channel.post({
+      type: 'relic:render-document',
+      format: 'docx',
+      module: executable,
+      entries: selection.entries,
+    });
+    channel.post({
+      ...legitimate,
+      summary: { ...summary, version: 8 },
+      module: executable,
+    });
+    channel.post(legitimate);
     const message = await Promise.race([placed.promise, deadline.promise]);
     assert(
       message['pageCount'] === 1,
@@ -199,7 +209,7 @@ async function run(): Promise<void> {
       results[0]?.index === 0 && results[0]?.anchored === true,
       'Accepted placement did not match box 0'
     );
-    iframe.contentWindow!.postMessage({ type: 'relic:docx-print-go' }, '*');
+    channel.post({ type: 'relic:docx-print-go' });
     const rendered = await Promise.race([printed.promise, deadline.promise]);
     assert(
       typeof rendered['summary'] === 'string' &&
@@ -215,7 +225,80 @@ async function run(): Promise<void> {
   } finally {
     clearTimeout(timer);
     window.removeEventListener('message', receive);
+    unsubscribe();
+    channel.dispose();
     iframe.remove();
+  }
+
+  const replacementMessages: unknown[] = [];
+  const onReplacementMessage = (event: MessageEvent<unknown>): void => {
+    if (
+      event.origin === 'null' &&
+      typeof event.data === 'object' &&
+      event.data !== null &&
+      'type' in event.data &&
+      event.data.type === 'test:replacement-message'
+    )
+      replacementMessages.push(event.data);
+  };
+  window.addEventListener('message', onReplacementMessage);
+  const navigation: {
+    frame?: HTMLIFrameElement;
+    unsubscribe?: () => void;
+  } = {};
+  const observer = new MutationObserver(() => {
+    const candidate = document.querySelector<HTMLIFrameElement>(
+      'iframe[title="Document print"]'
+    );
+    if (!candidate || navigation.frame) return;
+    const candidateChannel = frameChannel(candidate);
+    assert(candidateChannel, 'print frame was inserted before its channel');
+    navigation.frame = candidate;
+    const navigate = (): void => {
+      candidate.src = `${origin}/sandbox.html/document?replacement=1`;
+    };
+    navigation.unsubscribe = candidateChannel.onState((state) => {
+      if (state === 'bound') navigate();
+    });
+    if (candidateChannel.state === 'bound') navigate();
+    observer.disconnect();
+  });
+  observer.observe(document.body, { childList: true });
+  try {
+    let error = '';
+    try {
+      await printDocx({
+        usercontentOrigin: origin,
+        content,
+        boxes: [box],
+        summary,
+      });
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
+    }
+    assert(
+      error.includes('navigated before printing'),
+      'print frame navigation was not rejected'
+    );
+    assert(
+      navigation.frame && !navigation.frame.isConnected,
+      'navigated print frame was not removed'
+    );
+    const tick = Promise.withResolvers<void>();
+    requestAnimationFrame(() => requestAnimationFrame(() => tick.resolve()));
+    await tick.promise;
+    assert(
+      replacementMessages.length === 0,
+      'replacement received a print render over the window'
+    );
+    assert(
+      Number(prints.length) === 2,
+      'navigated print frame opened a print dialog'
+    );
+  } finally {
+    observer.disconnect();
+    navigation.unsubscribe?.();
+    window.removeEventListener('message', onReplacementMessage);
   }
 }
 

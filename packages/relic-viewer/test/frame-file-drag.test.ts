@@ -16,18 +16,13 @@ function fakeWindow() {
     addEventListener(type, listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), listener]);
     },
-    parent: {
-      postMessage(message) {
-        posted.push(message);
-      },
-    },
   };
   const fire = (type: string, event: Partial<DragEvent>) => {
     for (const listener of listeners.get(type) ?? []) {
       listener(event as DragEvent);
     }
   };
-  return { win, posted, fire };
+  return { win, posted, post: (message: object) => posted.push(message), fire };
 }
 
 const files = { types: ['Files'] } as unknown as DataTransfer;
@@ -50,8 +45,8 @@ afterEach(() => {
 
 describe('a file dragged over a sandboxed frame', () => {
   test('is reported to the page when nothing in the frame claims it', () => {
-    const { win, posted, fire } = fakeWindow();
-    announceUnclaimedFileDrags(win);
+    const { win, posted, post, fire } = fakeWindow();
+    announceUnclaimedFileDrags(win, post);
 
     fire('dragover', {
       isTrusted: true,
@@ -64,8 +59,8 @@ describe('a file dragged over a sandboxed frame', () => {
   });
 
   test('is left to a relik that cancels the dragover, because that relik takes file drops itself', () => {
-    const { win, posted, fire } = fakeWindow();
-    announceUnclaimedFileDrags(win);
+    const { win, posted, post, fire } = fakeWindow();
+    announceUnclaimedFileDrags(win, post);
 
     const event = {
       isTrusted: true,
@@ -82,8 +77,8 @@ describe('a file dragged over a sandboxed frame', () => {
   });
 
   test('is not reported by an event the frame made up, since only the browser can make one trusted', () => {
-    const { win, posted, fire } = fakeWindow();
-    announceUnclaimedFileDrags(win);
+    const { win, posted, post, fire } = fakeWindow();
+    announceUnclaimedFileDrags(win, post);
 
     fire('dragover', {
       isTrusted: false,
@@ -96,8 +91,8 @@ describe('a file dragged over a sandboxed frame', () => {
   });
 
   test('is not confused with a text drag', () => {
-    const { win, posted, fire } = fakeWindow();
-    announceUnclaimedFileDrags(win);
+    const { win, posted, post, fire } = fakeWindow();
+    announceUnclaimedFileDrags(win, post);
 
     fire('dragover', {
       isTrusted: true,
@@ -110,8 +105,8 @@ describe('a file dragged over a sandboxed frame', () => {
   });
 
   test('is reported once per drag, and again for the next drag', () => {
-    const { win, posted, fire } = fakeWindow();
-    announceUnclaimedFileDrags(win);
+    const { win, posted, post, fire } = fakeWindow();
+    announceUnclaimedFileDrags(win, post);
     const over = {
       isTrusted: true,
       dataTransfer: files,

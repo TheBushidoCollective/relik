@@ -403,10 +403,11 @@ export async function render(
         });
         if (visible !== current) {
           current = visible;
-          window.parent.postMessage(
-            { type: 'relic:document-pages', count: pagination.count, current },
-            '*'
-          );
+          input.post?.({
+            type: 'relic:document-pages',
+            count: pagination.count,
+            current,
+          });
         }
       };
       const schedulePage = () => {
@@ -459,7 +460,7 @@ export function annotate(
 /** Create the signing layer only after the document's final pagination. */
 export function createSigningLayer(
   root: HTMLElement,
-  post: (message: unknown) => void
+  post: (message: object) => void
 ) {
   const snapshot = blocks(root);
   return createDocxSigningLayer({ root, snapshot, post });

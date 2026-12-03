@@ -2,6 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { AnchorRect } from '@relic/format';
 import type { AnchorSurface } from '../src/anchoring.ts';
 import {
+  bindFrameChannel,
+  type FrameChannel,
+  type FramePort,
+} from '../src/frame-channel.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
+import {
   type FrameMarkPayload,
   frameImageAdapter,
   framePinAdapter,
@@ -356,6 +362,12 @@ class MockNode {
     this.listeners.set(type, list);
   }
 
+  removeEventListener(type: string, handler: (e: unknown) => void): void {
+    const list = this.listeners.get(type);
+    const index = list?.indexOf(handler) ?? -1;
+    if (index >= 0) list?.splice(index, 1);
+  }
+
   dispatchEvent(event: { type: string; [k: string]: unknown }): boolean {
     let walk: MockNode | null = this;
     while (walk) {
@@ -466,8 +478,10 @@ let mockWin: {
   listeners: new Map(),
 };
 mockDoc.defaultView = mockWin;
+let testChannels: FrameChannel[] = [];
 
 beforeEach(() => {
+  testChannels = [];
   mockDoc = new MockDocument();
   const listeners = new Map<string, Array<(e: unknown) => void>>();
   mockWin = {
@@ -500,6 +514,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const channel of testChannels) channel.dispose();
   const g = globalThis as {
     document?: unknown;
     window?: unknown;
@@ -507,6 +522,41 @@ afterEach(() => {
   delete g.document;
   delete g.window;
 });
+
+function recordFramePosts(frame: MockNode): unknown[] {
+  const posted: unknown[] = [];
+  const source = {};
+  Object.assign(frame, { contentWindow: source });
+  const port: FramePort = {
+    onmessage: null,
+    postMessage: (message: unknown) => {
+      if (isFramePing(message)) {
+        port.onmessage?.({
+          data: { type: 'relic:frame-pong', nonce: message.nonce },
+        });
+      } else {
+        posted.push(message);
+      }
+    },
+    close: () => {},
+  };
+  const channel = bindFrameChannel({
+    frame: frame as unknown as HTMLIFrameElement,
+    role: 'author',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => {},
+  });
+  testChannels.push(channel);
+  for (const listener of [...(mockWin.listeners.get('message') ?? [])]) {
+    listener({
+      source,
+      origin: 'null',
+      data: { type: 'relic:sandbox-ready' },
+      ports: [port],
+    });
+  }
+  return posted;
+}
 
 function makeElement(
   tag: string,
@@ -1533,16 +1583,7 @@ describe('frame adapters', () => {
   });
 
   test('paint() posts message across frame boundary and returns true', () => {
-    const posted: unknown[] = [];
-    (
-      iframe as unknown as {
-        contentWindow: { postMessage: (msg: unknown) => void };
-      }
-    ).contentWindow = {
-      postMessage: (msg: unknown) => {
-        posted.push(msg);
-      },
-    };
+    const posted = recordFramePosts(iframe);
 
     const quotePlaced = frameQuoteAdapter.paint(
       frameSurface,
@@ -1564,25 +1605,11 @@ describe('frame adapters', () => {
     expect(posted).toHaveLength(2);
   });
 
-  // The mock iframe has no window of its own; the adapters only ever post
-  // to one, so a recorder is the whole of what they need.
-  const recordFramePosts = (): unknown[] => {
-    const posted: unknown[] = [];
-    Object.assign(iframe, {
-      contentWindow: {
-        postMessage: (msg: unknown) => {
-          posted.push(msg);
-        },
-      },
-    });
-    return posted;
-  };
-
   const paintedKinds = (posted: readonly unknown[]): string[] =>
     posted.filter(isPaintMarkMessage).map((msg) => msg.mark.kind);
 
   test('a point is drawn inside the frame, where the document scrolls', () => {
-    const posted = recordFramePosts();
+    const posted = recordFramePosts(iframe);
 
     expect(framePinAdapter.supports(frameSurface)).toBe(true);
     expect(framePinAdapter.supports(nonFrameSurface)).toBe(false);
@@ -1609,7 +1636,7 @@ describe('frame adapters', () => {
   });
 
   test('a point stored as the old three-hundredths box is drawn as a point', () => {
-    const posted = recordFramePosts();
+    const posted = recordFramePosts(iframe);
     const legacy = {
       kind: 'region' as const,
       rect: { x: 0.125, y: 0.03, w: 0.03, h: 0.03 },
@@ -1655,16 +1682,12 @@ describe('frame mark geometry and selection reporting', () => {
   }
 
   const posted: PostedMessage[] = [];
+  const post = (message: object): void => {
+    posted.push(message as PostedMessage);
+  };
 
   beforeEach(() => {
     posted.length = 0;
-    // The frame posts over window.parent.postMessage; the mock window's
-    // parent ships without one, so give it a listener that records.
-    (
-      mockWin as unknown as { parent: { postMessage: (msg: unknown) => void } }
-    ).parent.postMessage = (msg: unknown) => {
-      posted.push(msg as PostedMessage);
-    };
   });
 
   function wrapWithBox(
@@ -1675,7 +1698,7 @@ describe('frame mark geometry and selection reporting', () => {
     const root = makeElement('div', {}, `before ${exact} after`);
     mockDoc.body.appendChild(root);
     expect(
-      wrapFrameQuote(root as unknown as HTMLElement, exact, '', '', id)
+      wrapFrameQuote(root as unknown as HTMLElement, exact, '', '', id, post)
     ).toBe(true);
     const mark = root.querySelector('mark.relic-text-mark');
     expect(mark).not.toBeNull();
@@ -1733,7 +1756,8 @@ describe('frame mark geometry and selection reporting', () => {
     const div = paintFrameRegion(
       mockDoc.body as unknown as HTMLElement,
       { x: 0.1, y: 0.2, w: 0.3, h: 0.4 },
-      'reg-9'
+      'reg-9',
+      post
     );
     expect(div).not.toBeUndefined();
     const region = div as unknown as MockNode & {
@@ -2110,22 +2134,32 @@ describe('image frame protocol', () => {
   });
 
   test('repaint and invalidation reject old acknowledgments for the same iframe', () => {
-    const messages: Array<{ mark: { requestId: number } }> = [];
     const iframe = makeElement('iframe', { class: 'usercontent-frame' });
-    (iframe as unknown as { contentWindow: object }).contentWindow = {
-      postMessage: (message: { mark: { requestId: number } }) =>
-        messages.push(message),
-    };
+    const messages = recordFramePosts(iframe);
     const surface = {
       host: makeElement('div'),
       content: iframe,
     } as unknown as AnchorSurface;
     const overlay = makeElement('div') as unknown as HTMLElement;
     expect(frameImageAdapter.paint(surface, overlay, anchor, 'one')).toBe(true);
-    const first = messages[0]!.mark.requestId;
+    const firstMessage = messages[0];
+    if (
+      !isPaintMarkMessage(firstMessage) ||
+      firstMessage.mark.kind !== 'image' ||
+      firstMessage.mark.requestId === undefined
+    )
+      throw new Error('image placement request missing');
+    const first = firstMessage.mark.requestId;
     expect(isCurrentImageMarkRequest({ ...surface }, 'one', first)).toBe(true);
     expect(frameImageAdapter.paint(surface, overlay, anchor, 'one')).toBe(true);
-    const second = messages[1]!.mark.requestId;
+    const secondMessage = messages[1];
+    if (
+      !isPaintMarkMessage(secondMessage) ||
+      secondMessage.mark.kind !== 'image' ||
+      secondMessage.mark.requestId === undefined
+    )
+      throw new Error('second image placement request missing');
+    const second = secondMessage.mark.requestId;
     expect(second).toBeGreaterThan(first);
     expect(isCurrentImageMarkRequest(surface, 'one', first)).toBe(false);
     expect(isCurrentImageMarkRequest(surface, 'one', second)).toBe(true);

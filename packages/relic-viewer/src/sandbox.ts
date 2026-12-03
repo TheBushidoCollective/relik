@@ -73,6 +73,7 @@ import {
   type RenderDocumentMessage,
 } from './frame-document-protocol.ts';
 import { announceUnclaimedFileDrags } from './frame-file-drag.ts';
+import { openParentChannel } from './frame-port.ts';
 import { isSetScrollMessage } from './frame-scroll.ts';
 import { scrubFrameHtml } from './frame-html-scrub.ts';
 import { reemitAuthorScripts } from './frame-scripts.ts';
@@ -355,35 +356,30 @@ function markFrameRect(el: Element): FrameRect | undefined {
  * owns the popover precisely so plaintext stays out of an origin that runs
  * the relic's own code.
  */
-function wireFrameMark(mark: Element, id: string, doc: Document): void {
+function wireFrameMark(
+  mark: Element,
+  id: string,
+  post?: (message: object) => void
+): void {
   mark.addEventListener('click', (e) => {
     (e as MouseEvent).stopPropagation?.();
     const rect = markFrameRect(mark);
-    doc.defaultView?.parent?.postMessage(
-      {
-        type: 'relic:frame-mark-click',
-        id,
-        ...(rect === undefined ? {} : { rect }),
-      },
-      '*'
-    );
+    post?.({
+      type: 'relic:frame-mark-click',
+      id,
+      ...(rect === undefined ? {} : { rect }),
+    });
   });
   mark.addEventListener('mouseenter', () => {
     const rect = markFrameRect(mark);
-    doc.defaultView?.parent?.postMessage(
-      {
-        type: 'relic:frame-mark-hover',
-        id,
-        ...(rect === undefined ? {} : { rect }),
-      },
-      '*'
-    );
+    post?.({
+      type: 'relic:frame-mark-hover',
+      id,
+      ...(rect === undefined ? {} : { rect }),
+    });
   });
   mark.addEventListener('mouseleave', () => {
-    doc.defaultView?.parent?.postMessage(
-      { type: 'relic:frame-mark-hover', id: null },
-      '*'
-    );
+    post?.({ type: 'relic:frame-mark-hover', id: null });
   });
 }
 
@@ -399,7 +395,8 @@ export function wrapFrameQuote(
   exact: string,
   prefix?: string,
   suffix?: string,
-  id = ''
+  id = '',
+  post?: (message: object) => void
 ): boolean {
   if (exact.length === 0) return false;
   const doc = root.ownerDocument;
@@ -477,7 +474,7 @@ export function wrapFrameQuote(
     mark.dataset.commentId = id;
     target.parentNode?.insertBefore(mark, target);
     mark.appendChild(target);
-    wireFrameMark(mark, id, doc);
+    wireFrameMark(mark, id, post);
   }
   return true;
 }
@@ -598,7 +595,8 @@ function frameOverlay(doc: Document):
 export function paintFrameRegion(
   root: HTMLElement,
   rect: AnchorRect,
-  id: string
+  id: string,
+  post?: (message: object) => void
 ): HTMLElement | undefined {
   const doc = root.ownerDocument;
   const layer = doc ? frameOverlay(doc) : undefined;
@@ -614,7 +612,7 @@ export function paintFrameRegion(
   div.style.width = `${rect.w * docWidth}px`;
   div.style.height = `${rect.h * docHeight}px`;
 
-  wireFrameMark(div, id, doc);
+  wireFrameMark(div, id, post);
   const subject = subjectAt(
     doc,
     (rect.x + rect.w / 2) * docWidth,
@@ -637,7 +635,8 @@ export function paintFrameRegion(
 export function paintFramePin(
   root: HTMLElement,
   point: { readonly x: number; readonly y: number },
-  id: string
+  id: string,
+  post?: (message: object) => void
 ): HTMLElement | undefined {
   const doc = root.ownerDocument;
   const layer = doc ? frameOverlay(doc) : undefined;
@@ -657,7 +656,7 @@ export function paintFramePin(
   );
   if (subject) markSubjects.set(pin, subject);
   // A point nobody has commented on yet has no comment to open.
-  if (!pending) wireFrameMark(pin, id, doc);
+  if (!pending) wireFrameMark(pin, id, post);
 
   layer.overlay.appendChild(pin);
   return pin;
@@ -1562,7 +1561,7 @@ function setupImageMarks(
             entry.badge.classList.toggle('is-paired', pairedIds.has(mark.id));
             entry.badge.classList.toggle('is-resolved', quietIds.has(mark.id));
             rows.get(img)?.insertBefore(entry.badge, controls.get(img) ?? null);
-            wireFrameMark(entry.badge, mark.id, doc);
+            wireFrameMark(entry.badge, mark.id, post);
             entry.badge.addEventListener('focus', () => {
               revealBadge(entry);
               reportRows();
@@ -2322,12 +2321,14 @@ export function setupFrameInteraction(
           mark.exact,
           mark.prefix,
           mark.suffix,
-          mark.id
+          mark.id,
+          post
         );
       } else if (mark.kind === 'region') {
-        placed = paintFrameRegion(doc.body, mark.rect, mark.id) !== undefined;
+        placed =
+          paintFrameRegion(doc.body, mark.rect, mark.id, post) !== undefined;
       } else if (mark.kind === 'pin') {
-        placed = paintFramePin(doc.body, mark, mark.id) !== undefined;
+        placed = paintFramePin(doc.body, mark, mark.id, post) !== undefined;
       }
       scheduleTrackReport();
       return placed;
@@ -2687,7 +2688,8 @@ export function createAnnotator(
  */
 function postBlocks(
   frame: Partial<DocumentModule>,
-  root: HTMLElement
+  root: HTMLElement,
+  post: (message: object) => void
 ): DocumentBlockSnapshot | undefined {
   let snapshot: DocumentBlockSnapshot | null | undefined;
   try {
@@ -2700,13 +2702,10 @@ function postBlocks(
     blocks: snapshot?.blocks ?? null,
   };
   if (!isDocumentBlocksMessage(message)) {
-    window.parent.postMessage(
-      { type: 'relic:document-blocks', blocks: null },
-      '*'
-    );
+    post({ type: 'relic:document-blocks', blocks: null });
     return undefined;
   }
-  window.parent.postMessage(message, '*');
+  post(message);
   return snapshot ?? undefined;
 }
 
@@ -2716,6 +2715,7 @@ export async function mountDocument(
     imageControlsEnabled: boolean,
     imageIdentitySource?: ImageIdentitySource
   ) => FrameInteraction,
+  post: (message: object) => void,
   adopt?: (compared: ComparedDocument) => void,
   adoptSigning?: (
     layer: { handle(message: unknown): boolean; destroy(): void } | undefined
@@ -2755,6 +2755,7 @@ export async function mountDocument(
     frame = module;
     const input = {
       entries: new Map(message.entries),
+      post,
       requestExternalLink: interaction.requestExternalLink,
       ...(message.book === undefined ? {} : { book: message.book }),
     };
@@ -2765,22 +2766,15 @@ export async function mountDocument(
     if (!isDocumentStateMessage(state))
       throw new Error('Invalid renderer outcome');
     if (!comparing && message.format === 'docx' && outcome.state === 'ready') {
-      adoptSigning?.(
-        module.createSigningLayer?.(root, (data) =>
-          window.parent.postMessage(data, '*')
-        )
-      );
+      adoptSigning?.(module.createSigningLayer?.(root, post));
     }
     identity?.seal();
-    window.parent.postMessage(state, '*');
+    post(state);
     if (comparing && outcome.state === 'ready')
-      blocks = postBlocks(module, root);
+      blocks = postBlocks(module, root, post);
   } catch {
     identity?.seal();
-    window.parent.postMessage(
-      { type: 'relic:document-state', state: 'failed', reason: 'corrupt' },
-      '*'
-    );
+    post({ type: 'relic:document-state', state: 'failed', reason: 'corrupt' });
   } finally {
     if (url !== undefined) URL.revokeObjectURL(url);
   }
@@ -2789,19 +2783,16 @@ export async function mountDocument(
 /**
  * Tell the parent what this frame ended up rendering.
  */
-function reportTree(): void {
-  window.parent.postMessage(
-    { type: 'relic:tree', tree: captureTree(document.body) },
-    '*'
-  );
+function reportTree(post: (message: object) => void): void {
+  post({ type: 'relic:tree', tree: captureTree(document.body) });
 }
 
-function scheduleReport(): void {
+function scheduleReport(post: (message: object) => void): void {
   if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => requestAnimationFrame(reportTree));
+    requestAnimationFrame(() => requestAnimationFrame(() => reportTree(post)));
     return;
   }
-  window.setTimeout(reportTree, 0);
+  window.setTimeout(() => reportTree(post), 0);
 }
 
 /**
@@ -3392,6 +3383,7 @@ export function installSandboxContainment(win: Window, _doc?: Document): void {
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   installSandboxContainment(window, document);
   let interaction: FrameInteraction | undefined;
+  const channel = openParentChannel('relic:sandbox-ready');
   let signingLayer:
     | { handle(message: unknown): boolean; destroy(): void }
     | undefined;
@@ -3404,9 +3396,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     interaction = setupFrameInteraction(
       document,
       window,
-      (msg) => {
-        window.parent.postMessage(msg, '*');
-      },
+      channel.post,
       imageControlsEnabled,
       imageIdentitySource
     );
@@ -3432,26 +3422,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const markup = reemitAuthorScripts(sanitizeFrameHtml(html));
       document.open();
       installSandboxContainment(window, document);
-      // `document.open()` erased every listener on the window, this one
-      // included. It goes back before the author's markup is written, so it is
-      // still first on the window when the relic's own scripts run.
-      announceUnclaimedFileDrags(window);
+      // document.open removes window listeners; the MessagePort stays bound.
+      announceUnclaimedFileDrags(window, channel.post);
       // Install the capture listener before authored inline scripts execute
       // during document.write. A script-triggered anchor click must never win
       // the race and replace the rendered relic before interaction is wired.
       initInteraction(imageControlsEnabled);
       document.write(markup);
       document.close();
-      listen();
-      scheduleReport();
+      scheduleReport(channel.post);
       // A re-emitted script runs once its blob loads, which can be after the
       // report above. The load event follows every script the parser ran.
-      window.addEventListener('load', scheduleReport, { once: true });
+      window.addEventListener('load', () => scheduleReport(channel.post), {
+        once: true,
+      });
     },
     (code) => {
       // React render and effects may run before the mount promise settles.
       initInteraction(false);
-      void mountComponent(code).then(scheduleReport, scheduleReport);
+      void mountComponent(code).then(
+        () => scheduleReport(channel.post),
+        () => scheduleReport(channel.post)
+      );
     },
     annotator.annotate,
     {
@@ -3471,26 +3463,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       onSetScroll: (fraction) => interaction?.onSetScroll?.(fraction),
     },
     (message) => {
-      void mountDocument(message, initInteraction, annotator.adopt, (layer) => {
-        signingLayer?.destroy();
-        signingLayer = layer;
-      });
+      void mountDocument(
+        message,
+        initInteraction,
+        channel.post,
+        annotator.adopt,
+        (layer) => {
+          signingLayer?.destroy();
+          signingLayer = layer;
+        }
+      );
     }
   );
 
-  const onMessage = (event: MessageEvent): void => {
-    if (event.source !== window.parent) return;
-    if (signingLayer?.handle(event.data)) return;
-    handle(event.data);
-  };
-
-  function listen(): void {
-    window.addEventListener('message', onMessage);
-  }
-  listen();
-  // Registered before the relic's own script exists, so the shim is first on
-  // the window and the relic's listeners run after it.
-  announceUnclaimedFileDrags(window);
-
-  window.parent.postMessage({ type: 'relic:sandbox-ready' }, '*');
+  channel.onMessage((data) => {
+    if (signingLayer?.handle(data)) return;
+    handle(data);
+  });
+  // Register before the relic's own scripts.
+  announceUnclaimedFileDrags(window, channel.post);
+  channel.announce();
 }

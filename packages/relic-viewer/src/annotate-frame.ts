@@ -11,11 +11,11 @@
  * This module defines the bidirectional message protocol that connects them:
  *
  * 1. Outward (Frame to Parent):
- *    - `relic:frame-selection`: reader selected text inside the frame.
- *    - `relic:frame-point`: reader clicked a point while pointing was armed.
- *    - `relic:frame-region`: reader dragged a box while pointing was armed.
- *    - `relic:frame-mark-click`: reader clicked an existing mark inside the frame.
- *    - `relic:open-link`: reader activated a permitted external link.
+ *    - `relic:frame-selection`: reports text selected inside the frame.
+ *    - `relic:frame-point`: reports a point while pointing was armed.
+ *    - `relic:frame-region`: reports a dragged box while pointing was armed.
+ *    - `relic:frame-mark-click`: reports a mark activation.
+ *    - `relic:open-link`: requests an external link.
  *
  * 2. Inward (Parent to Frame):
  *    - `relic:arm-pointing`: arm or disarm click/drag capture inside the frame.
@@ -25,12 +25,13 @@
  *    - `relic:clear-marks`: remove all comment marks from the frame.
  *    - `relic:reveal-mark`: scroll the frame to bring a mark into view.
  *
- * Security guarantees:
- * Every message crossing the boundary is validated strictly. The parent validates
- * that `event.source` is the frame's `contentWindow` and verifies message shape.
- * The frame validates that `event.source` is `window.parent` and verifies message shape.
- * Marks are constructed using `document.createElement` and `textContent` (never `innerHTML`),
- * ensuring author content or quote text cannot inject markup.
+ * The host checks the frame window, opaque origin, ready shape and transferred
+ * port at bootstrap. Annotation messages then travel through the port and are
+ * checked by their consumers. A pong records the last observed response, not
+ * continuous liveness. HTML and JSX author code shares the shim's realm and
+ * can capture or impersonate its port; a message is not proof of a reader
+ * gesture. Marks use DOM construction and text nodes rather than parsing quote
+ * text as markup.
  */
 
 import {
@@ -42,6 +43,7 @@ import {
   parseImageCommentAnchor,
 } from '@relic/format';
 import type { AnchorAdapter, AnchorSurface } from './anchoring.ts';
+import { frameChannel } from './frame-channel.ts';
 import type { Concealment } from './mark-visibility.ts';
 
 /**
@@ -788,15 +790,8 @@ function isFrameSurface(surface: AnchorSurface): boolean {
   return false;
 }
 
-function frameWindow(surface: AnchorSurface): Window | undefined {
-  const content = surface.content;
-  if (content && typeof content === 'object' && 'contentWindow' in content) {
-    const win = content.contentWindow;
-    if (win && typeof win === 'object' && 'postMessage' in win) {
-      return win as Window;
-    }
-  }
-  return undefined;
+function channelForSurface(surface: AnchorSurface) {
+  return frameChannel(surface.content as HTMLIFrameElement);
 }
 
 interface ImageRequestState {
@@ -842,27 +837,25 @@ export const frameImageAdapter: AnchorAdapter<'image'> = {
   supports: isFrameSurface,
   paint(surface, _overlay, anchor, id): boolean {
     if (!isFrameSurface(surface)) return false;
-    const win = frameWindow(surface);
-    if (!win) return false;
+    const channel = channelForSurface(surface);
+    if (!channel) return false;
     const state = imageRequestState(surface);
     if (state.next >= Number.MAX_SAFE_INTEGER) return false;
     const requestId = ++state.next;
     state.current.set(id, requestId);
-    win.postMessage(
-      {
-        type: 'relic:paint-mark',
-        mark: { id, ...anchor, requestId },
-      } satisfies PaintMarkMessage,
-      '*'
-    );
-    return true;
+    const sent = channel.post({
+      type: 'relic:paint-mark',
+      mark: { id, ...anchor, requestId },
+    } satisfies PaintMarkMessage);
+    if (!sent) state.current.delete(id);
+    return sent;
   },
   reveal(surface, _anchor, id): void {
     if (!id || !isFrameSurface(surface)) return;
-    frameWindow(surface)?.postMessage(
-      { type: 'relic:reveal-mark', id } satisfies RevealMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:reveal-mark',
+      id,
+    } satisfies RevealMarkMessage);
   },
 };
 
@@ -896,20 +889,16 @@ export const frameQuoteAdapter: AnchorAdapter<'quote'> = {
     commentId: string
   ): boolean {
     if (!isFrameSurface(surface)) return false;
-    const win = frameWindow(surface);
-    win?.postMessage(
-      {
-        type: 'relic:paint-mark',
-        mark: {
-          id: commentId,
-          kind: 'quote',
-          exact: anchor.exact,
-          ...(anchor.prefix ? { prefix: anchor.prefix } : {}),
-          ...(anchor.suffix ? { suffix: anchor.suffix } : {}),
-        },
-      } satisfies PaintMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:paint-mark',
+      mark: {
+        id: commentId,
+        kind: 'quote',
+        exact: anchor.exact,
+        ...(anchor.prefix ? { prefix: anchor.prefix } : {}),
+        ...(anchor.suffix ? { suffix: anchor.suffix } : {}),
+      },
+    } satisfies PaintMarkMessage);
     return true;
   },
 
@@ -918,15 +907,11 @@ export const frameQuoteAdapter: AnchorAdapter<'quote'> = {
     anchor: Extract<CommentAnchor, { kind: 'quote' }>
   ): void {
     if (!isFrameSurface(surface)) return;
-    const win = frameWindow(surface);
-    win?.postMessage(
-      {
-        type: 'relic:reveal-mark',
-        kind: 'quote',
-        exact: anchor.exact,
-      } satisfies RevealMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:reveal-mark',
+      kind: 'quote',
+      exact: anchor.exact,
+    } satisfies RevealMarkMessage);
   },
 };
 
@@ -984,18 +969,14 @@ export const frameRegionAdapter: AnchorAdapter<'region'> = {
         commentId
       );
     }
-    const win = frameWindow(surface);
-    win?.postMessage(
-      {
-        type: 'relic:paint-mark',
-        mark: {
-          id: commentId,
-          kind: 'region',
-          rect: anchor.rect,
-        },
-      } satisfies PaintMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:paint-mark',
+      mark: {
+        id: commentId,
+        kind: 'region',
+        rect: anchor.rect,
+      },
+    } satisfies PaintMarkMessage);
     return true;
   },
   reveal(
@@ -1008,15 +989,11 @@ export const frameRegionAdapter: AnchorAdapter<'region'> = {
       framePinAdapter.reveal?.(surface, { kind: 'pin', ...point });
       return;
     }
-    const win = frameWindow(surface);
-    win?.postMessage(
-      {
-        type: 'relic:reveal-mark',
-        kind: 'region',
-        rect: anchor.rect,
-      } satisfies RevealMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:reveal-mark',
+      kind: 'region',
+      rect: anchor.rect,
+    } satisfies RevealMarkMessage);
   },
 };
 
@@ -1048,13 +1025,10 @@ export const framePinAdapter: AnchorAdapter<'pin'> = {
     commentId: string
   ): boolean {
     if (!isFrameSurface(surface)) return false;
-    frameWindow(surface)?.postMessage(
-      {
-        type: 'relic:paint-mark',
-        mark: { id: commentId, kind: 'pin', x: anchor.x, y: anchor.y },
-      } satisfies PaintMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:paint-mark',
+      mark: { id: commentId, kind: 'pin', x: anchor.x, y: anchor.y },
+    } satisfies PaintMarkMessage);
     return true;
   },
 
@@ -1063,13 +1037,10 @@ export const framePinAdapter: AnchorAdapter<'pin'> = {
     anchor: Extract<CommentAnchor, { kind: 'pin' }>
   ): void {
     if (!isFrameSurface(surface)) return;
-    frameWindow(surface)?.postMessage(
-      {
-        type: 'relic:reveal-mark',
-        kind: 'pin',
-        point: { x: anchor.x, y: anchor.y },
-      } satisfies RevealMarkMessage,
-      '*'
-    );
+    channelForSurface(surface)?.post({
+      type: 'relic:reveal-mark',
+      kind: 'pin',
+      point: { x: anchor.x, y: anchor.y },
+    } satisfies RevealMarkMessage);
   },
 };

@@ -1,7 +1,7 @@
 import type { RelicContent } from '../content.ts';
 import { selectDocxParts } from '../document-payload-docx.ts';
 import { readDocumentParts } from '../document-route.ts';
-import { FrameHandshake } from '../frame-handshake.ts';
+import { bindFrameChannel, type FrameChannel } from '../frame-channel.ts';
 import {
   confirmedDocxPrintPlacements,
   isDocxPrintRenderMessage,
@@ -57,12 +57,19 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
   // It must have a real viewport for pagination, but never receive input.
   frame.style.cssText =
     'position:fixed;top:0;left:-200vw;width:1200px;height:900px;border:0;pointer-events:none;';
-  frame.src = `${new URL(options.usercontentOrigin).origin}/sandbox.html/document`;
+  const frameUrl = `${new URL(options.usercontentOrigin).origin}/sandbox.html/document`;
 
   const { promise, resolve, reject } = Promise.withResolvers<void>();
-  const handshake = new FrameHandshake();
+  let channel: FrameChannel | undefined;
+  let unsubscribeMessage: (() => void) | undefined;
+  let unsubscribeState: (() => void) | undefined;
+  let pendingMessages: unknown[] = [];
+  const navigationObserver = new MutationObserver(() => {
+    finish(new Error('The DOCX print frame navigated before printing.'));
+  });
   let stage: 'ready' | 'rendering' | 'prepared' | 'printing' = 'ready';
   let settled = false;
+  let livenessTimer: number | undefined;
   const timer = window.setTimeout(
     () => finish(new Error('The DOCX print frame did not become ready.')),
     30_000
@@ -71,8 +78,11 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
     if (settled) return;
     settled = true;
     window.clearTimeout(timer);
-    window.removeEventListener('message', onMessage);
-    frame.removeEventListener('load', onLoad);
+    window.clearTimeout(livenessTimer);
+    navigationObserver.disconnect();
+    unsubscribeMessage?.();
+    unsubscribeState?.();
+    channel?.dispose();
     options.signal?.removeEventListener('abort', onAbort);
     frame.remove();
     if (error) reject(error);
@@ -81,28 +91,31 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
   function onAbort(): void {
     finish(new DOMException('Printing cancelled', 'AbortError'));
   }
-  function onLoad(): void {
-    handshake.onLoad();
-    if (handshake.navigated)
-      finish(new Error('The DOCX print frame navigated before printing.'));
-  }
-  function onMessage(event: MessageEvent<unknown>): void {
+  function onMessage(data: unknown): void {
     if (
-      event.source !== frame.contentWindow ||
-      event.origin !== 'null' ||
-      typeof event.data !== 'object' ||
-      event.data === null ||
-      !('type' in event.data)
+      settled ||
+      typeof data !== 'object' ||
+      data === null ||
+      !('type' in data) ||
+      !channel
     )
       return;
-    const data = event.data;
-    if (data.type === 'relic:docx-print-ready' && stage === 'ready') {
-      if (!handshake.onReady()) return;
-      stage = 'rendering';
-      frame.contentWindow?.postMessage(payload, '*', buffers);
+    if (channel.state === 'suspended') {
+      if (
+        typeof data.type === 'string' &&
+        data.type.startsWith('relic:docx-print-')
+      ) {
+        if (pendingMessages.length >= 4) {
+          finish(
+            new Error('The DOCX print frame sent too many pending messages.')
+          );
+          return;
+        }
+        pendingMessages.push(data);
+      }
       return;
     }
-    if (!handshake.rendered || !handshake.canPost()) return;
+    if (channel.state !== 'bound') return;
     if (data.type === 'relic:docx-print-failed') {
       const placement = 'reason' in data && data.reason === 'placement';
       finish(
@@ -134,7 +147,8 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
         return;
       }
       stage = 'prepared';
-      frame.contentWindow?.postMessage({ type: 'relic:docx-print-go' }, '*');
+      if (!channel.post({ type: 'relic:docx-print-go' }))
+        finish(new Error('The DOCX print frame navigated before printing.'));
     } else if (
       data.type === 'relic:docx-print-started' &&
       stage === 'prepared'
@@ -147,10 +161,47 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
       finish();
     }
   }
-  window.addEventListener('message', onMessage);
-  frame.addEventListener('load', onLoad);
+  channel = bindFrameChannel({
+    frame,
+    role: 'print',
+    readyType: 'relic:docx-print-ready',
+    onBound(bound) {
+      if (settled || stage !== 'ready' || bound.state !== 'bound') return;
+      stage = 'rendering';
+      if (!bound.post(payload, buffers))
+        finish(new Error('The DOCX print frame navigated before printing.'));
+    },
+  });
+  unsubscribeMessage = channel.subscribe(onMessage);
+  unsubscribeState = channel.onState((state) => {
+    if (state === 'revoked') {
+      finish(new Error('The DOCX print frame navigated before printing.'));
+    } else if (state === 'suspended') {
+      // A replaced document cannot answer the liveness probe, even if a
+      // print dialog had already cleared the ordinary readiness deadline.
+      window.clearTimeout(livenessTimer);
+      livenessTimer = window.setTimeout(
+        () =>
+          finish(new Error('The DOCX print frame navigated before printing.')),
+        30_000
+      );
+    } else if (state === 'bound') {
+      window.clearTimeout(livenessTimer);
+      const messages = pendingMessages;
+      pendingMessages = [];
+      for (const message of messages) onMessage(message);
+      if (stage === 'printing') window.clearTimeout(timer);
+    }
+  });
   options.signal?.addEventListener('abort', onAbort, { once: true });
-  document.body.appendChild(frame);
   if (options.signal?.aborted) onAbort();
+  if (!settled) {
+    frame.src = frameUrl;
+    navigationObserver.observe(frame, {
+      attributes: true,
+      attributeFilter: ['src', 'srcdoc', 'sandbox'],
+    });
+    document.body.appendChild(frame);
+  }
   return promise;
 }

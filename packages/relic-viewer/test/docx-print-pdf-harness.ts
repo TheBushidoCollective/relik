@@ -8,7 +8,7 @@ import { selectDocxParts } from '../src/document-payload-docx.ts';
 import { readDocumentParts } from '../src/document-route.ts';
 import type { SigningFrameBox } from '../src/signing/frame-protocol.ts';
 import type { SigningPrintSummary } from '../src/signing/print-summary.ts';
-import { findHeadlessShell } from './headless-shell.ts';
+import { assertHeadlessChrome, findHeadlessShell } from './headless-shell.ts';
 
 interface Rectangle {
   readonly x: number;
@@ -94,13 +94,13 @@ export async function printDocxShimToPdf(input: {
     browser = await launchChrome(shell, {
       startupTimeoutMs: 10_000,
       extraArgs: [
+        '--enable-automation',
         '--no-sandbox',
         '--proxy-bypass-list=127.0.0.1',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
       ],
     });
-    if (!browser.product.startsWith('HeadlessChrome/'))
-      throw new Error('Browser is not headless');
+    await assertHeadlessChrome(browser);
     const target = await browser.cdp.send('Target.createTarget', {
       url: 'about:blank',
     });
@@ -141,9 +141,13 @@ export async function printDocxShimToPdf(input: {
       'Page.addScriptToEvaluateOnNewDocument',
       {
         source: `window.addEventListener('message', event => {
-        if (event.source === window && typeof event.data === 'object' && event.data &&
-            ['relic:docx-print-ready', 'relic:docx-print-placements', 'relic:docx-print-failed'].includes(event.data.type))
-          console.log('DOCX_PRINT:' + JSON.stringify(event.data));
+        if (event.source !== window || event.data?.type !== 'relic:docx-print-ready' || event.ports.length !== 1) return;
+        window.__relicPrintPort = event.ports[0];
+        window.__relicPrintPort.onmessage = ({data}) => {
+          if (data && ['relic:docx-print-placements', 'relic:docx-print-failed'].includes(data.type))
+            console.log('DOCX_PRINT:' + JSON.stringify(data));
+        };
+        console.log('DOCX_PRINT:' + JSON.stringify(event.data));
       });`,
       },
       session
@@ -177,7 +181,7 @@ export async function printDocxShimToPdf(input: {
       {
         expression: `(() => { const payload = ${JSON.stringify(payload)};
         payload.entries = payload.entries.map(([name, data]) => [name, Uint8Array.from(atob(data), c => c.charCodeAt(0))]);
-        window.postMessage(payload, '*'); })()`,
+        window.__relicPrintPort.postMessage(payload); })()`,
       },
       session
     );

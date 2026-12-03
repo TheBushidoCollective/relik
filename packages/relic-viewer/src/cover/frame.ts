@@ -1,4 +1,5 @@
 import type { CoverRenderResult } from '@relic/format/cover';
+import { bindFrameChannel } from '../frame-channel.ts';
 import { transpileJsx } from '../jsx.ts';
 
 export const FRAME_SETTLE_MS = 1_000;
@@ -65,51 +66,58 @@ export async function renderFrameCover(
   iframe.setAttribute('referrerpolicy', 'no-referrer');
   iframe.setAttribute('title', kind === 'html' ? 'HTML content' : 'Component');
 
-  doc.appendChild(iframe);
-  main.appendChild(doc);
-  cv.appendChild(main);
-  root.replaceChildren(cv);
-
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   let timerId: number | undefined;
+  const channel = bindFrameChannel({
+    frame: iframe,
+    role: 'cover',
+    readyType: 'relic:sandbox-ready',
+    onBound(bound) {
+      bound.post(
+        kind === 'html'
+          ? { type: 'relic:render', html: codeToSend, cover: true }
+          : { type: 'relic:render-jsx', code: codeToSend, cover: true }
+      );
+    },
+  });
+  const unsubscribe = channel.subscribe((data) => {
+    if (
+      data &&
+      typeof data === 'object' &&
+      'type' in data &&
+      data.type === 'relic:tree'
+    ) {
+      cleanup();
+      resolve();
+    }
+  });
+  const unsubscribeState = channel.onState((state) => {
+    if (state === 'revoked') {
+      cleanup();
+      reject(new Error('Frame navigated before cover rendering finished'));
+    }
+  });
 
   function cleanup(): void {
     if (timerId !== undefined) {
       clearTimeout(timerId);
       timerId = undefined;
     }
-    window.removeEventListener('message', onMessage);
+    unsubscribe();
+    unsubscribeState();
+    channel.dispose();
   }
 
-  function onMessage(event: MessageEvent): void {
-    if (event.source !== iframe.contentWindow) return;
-    const data = event.data;
-    if (!data || typeof data !== 'object') return;
-
-    if (data.type === 'relic:sandbox-ready') {
-      if (kind === 'html') {
-        iframe.contentWindow?.postMessage(
-          { type: 'relic:render', html: codeToSend, cover: true },
-          '*'
-        );
-      } else {
-        iframe.contentWindow?.postMessage(
-          { type: 'relic:render-jsx', code: codeToSend, cover: true },
-          '*'
-        );
-      }
-    } else if (data.type === 'relic:tree') {
-      cleanup();
-      resolve();
-    }
-  }
+  doc.appendChild(iframe);
+  main.appendChild(doc);
+  cv.appendChild(main);
+  root.replaceChildren(cv);
 
   timerId = window.setTimeout(() => {
     cleanup();
     reject(new Error('Frame render timed out waiting for relic:tree'));
   }, FRAME_TIMEOUT_MS);
 
-  window.addEventListener('message', onMessage);
   iframe.srcdoc = frameHtml;
 
   try {

@@ -1,4 +1,5 @@
 import { createSigningLayer, render } from './frame-docx.ts';
+import { openParentChannel } from './frame-port.ts';
 import {
   confirmedDocxPrintPlacements,
   isDocxPrintRenderMessage,
@@ -17,7 +18,8 @@ import {
 // message. Its only executable code is this bundle and the DOCX renderer.
 type PrintState = 'waiting' | 'rendering' | 'prepared' | 'printing' | 'done';
 let state: PrintState = 'waiting';
-const post = (message: object): void => window.parent.postMessage(message, '*');
+const channel = openParentChannel('relic:docx-print-ready');
+const post = (message: object): void => channel.post(message);
 
 function fail(reason: 'render' | 'placement'): void {
   state = 'done';
@@ -90,7 +92,10 @@ async function prepare(message: DocxPrintRenderMessage): Promise<void> {
     const root = document.createElement('div');
     root.id = 'relic-document';
     document.body.replaceChildren(root);
-    const outcome = await render(root, { entries: new Map(message.entries) });
+    const outcome = await render(root, {
+      entries: new Map(message.entries),
+      post,
+    });
     if (outcome.state !== 'ready') {
       fail('render');
       return;
@@ -157,20 +162,19 @@ async function prepare(message: DocxPrintRenderMessage): Promise<void> {
   }
 }
 
-window.addEventListener('message', (event: MessageEvent<unknown>) => {
-  if (event.source !== window.parent) return;
-  if (state === 'waiting' && isDocxPrintRenderMessage(event.data)) {
+channel.onMessage((data: unknown) => {
+  if (state === 'waiting' && isDocxPrintRenderMessage(data)) {
     state = 'rendering';
-    void prepare(event.data);
+    void prepare(data);
     return;
   }
   if (
     state === 'prepared' &&
-    typeof event.data === 'object' &&
-    event.data !== null &&
-    Object.keys(event.data).length === 1 &&
-    'type' in event.data &&
-    event.data.type === 'relic:docx-print-go'
+    typeof data === 'object' &&
+    data !== null &&
+    Object.keys(data).length === 1 &&
+    'type' in data &&
+    data.type === 'relic:docx-print-go'
   ) {
     state = 'printing';
     window.addEventListener(
@@ -191,4 +195,4 @@ window.addEventListener('message', (event: MessageEvent<unknown>) => {
   }
 });
 
-post({ type: 'relic:docx-print-ready' });
+channel.announce();

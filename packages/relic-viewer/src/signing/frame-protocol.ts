@@ -41,6 +41,7 @@ export interface SigningFrameBox {
 export interface SigningLayerMessage {
   readonly type: 'relic:signing-layer';
   readonly generation: number;
+  readonly placementEpoch?: number;
   readonly editable: boolean;
   readonly signer: number;
   readonly boxes: readonly SigningFrameBox[];
@@ -71,6 +72,7 @@ export type SigningFrameMessage =
     }
   | {
       readonly type: 'relic:signing-placed';
+      readonly placementEpoch?: number;
       readonly results: readonly SigningPlacementResult[];
     }
   | {
@@ -250,6 +252,8 @@ export function isSigningParentMessage(
       if (
         typeof value['editable'] !== 'boolean' ||
         !generation(value['generation']) ||
+        (value['placementEpoch'] !== undefined &&
+          !generation(value['placementEpoch'])) ||
         !signer(value['signer']) ||
         !Array.isArray(boxes) ||
         boxes.length > MAX_BOXES
@@ -277,18 +281,12 @@ export function isSigningParentMessage(
   }
 }
 
-/** Check the sender before dispatching any command into a rendered frame. */
+/** Check readiness and data from the authenticated parent channel. */
 export function isSigningParentEvent(
   event: MessageEvent<unknown>,
-  expectedSource: MessageEventSource | null,
   ready: boolean
 ): event is MessageEvent<SigningParentMessage> {
-  return (
-    ready &&
-    expectedSource !== null &&
-    event.source === expectedSource &&
-    isSigningParentMessage(event.data)
-  );
+  return ready && isSigningParentMessage(event.data);
 }
 
 /** The current page count and box count are supplied by the shell, never by the sender. */
@@ -312,6 +310,11 @@ export function isSigningFrameMessage(
       );
     case 'relic:signing-placed': {
       const results = value['results'];
+      if (
+        value['placementEpoch'] !== undefined &&
+        !generation(value['placementEpoch'])
+      )
+        return false;
       if (!Array.isArray(results) || results.length !== boxCount) return false;
       const seen = new Set<number>();
       for (const result of results) {
@@ -362,18 +365,12 @@ export function isSigningFrameMessage(
   }
 }
 
-/** Ignore other frames, stale frames and messages received before document ready. */
+/** Check readiness and data from the authenticated frame channel. */
 export function isSigningFrameEvent(
   event: MessageEvent<unknown>,
-  expectedSource: MessageEventSource | null,
   ready: boolean,
   pageCount: number,
   boxCount: number
 ): event is MessageEvent<SigningFrameMessage> {
-  return (
-    ready &&
-    expectedSource !== null &&
-    event.source === expectedSource &&
-    isSigningFrameMessage(event.data, pageCount, boxCount)
-  );
+  return ready && isSigningFrameMessage(event.data, pageCount, boxCount);
 }

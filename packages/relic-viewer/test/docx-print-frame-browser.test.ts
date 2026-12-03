@@ -7,7 +7,11 @@ import {
   launchChrome,
   type RunningChrome,
 } from '../../relic-mcp/src/cover/chrome.ts';
-import { chromeRequired, findHeadlessShell } from './headless-shell.ts';
+import {
+  assertHeadlessChrome,
+  chromeRequired,
+  findHeadlessShell,
+} from './headless-shell.ts';
 
 const shell = findHeadlessShell();
 const test = bunTest.skipIf(!shell && !chromeRequired);
@@ -16,6 +20,13 @@ const test = bunTest.skipIf(!shell && !chromeRequired);
 // rendered DOM and sends afterprint; this test does not claim printed output.
 const PRINT_STUB = `
 if (location.pathname === '/sandbox.html/document') {
+  if (location.search.includes('replacement=1')) {
+    window.addEventListener('message', event => {
+      if (event.source === parent && typeof event.data?.type === 'string' &&
+          event.data.type.startsWith('relic:'))
+        parent.postMessage({ type: 'test:replacement-message', received: event.data.type }, '*');
+    });
+  }
   window.print = () => {
     const pages = document.querySelectorAll('.docx-wrapper > section.docx');
     const box = [...pages]
@@ -163,12 +174,13 @@ test('DOCX print frame accepts anchored marks and rejects untrusted code and tam
     browser = await launchChrome(shell, {
       startupTimeoutMs: 10000,
       extraArgs: [
+        '--enable-automation',
         '--no-sandbox',
         '--proxy-bypass-list=127.0.0.1',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
       ],
     });
-    expect(browser.product).toContain('HeadlessChrome/');
+    await assertHeadlessChrome(browser);
     const target = await browser.cdp.send('Target.createTarget', {
       url: 'about:blank',
     });

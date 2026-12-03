@@ -100,7 +100,7 @@ export function resolveDocxSigningBox(
 }
 
 export interface DocxSigningLayer {
-  /** The host must first check event.source === window.parent and document readiness. */
+  /** The caller must first verify the parent channel and document readiness. */
   handle(data: unknown): boolean;
   isArmed(): boolean;
   destroy(): void;
@@ -282,6 +282,7 @@ export function createDocxSigningLayer(input: {
   let editable = false;
   let currentSigner = 0;
   let generation = 0;
+  let placementEpoch: number | undefined;
   let boxes: readonly SigningFrameBox[] = [];
   let armed = false;
   let selected: number | undefined;
@@ -634,7 +635,11 @@ export function createDocxSigningLayer(input: {
     const serialized = JSON.stringify(results);
     if (serialized !== lastResults) {
       lastResults = serialized;
-      post({ type: 'relic:signing-placed', results });
+      post({
+        type: 'relic:signing-placed',
+        ...(placementEpoch === undefined ? {} : { placementEpoch }),
+        results,
+      });
     }
     if (focusIndex !== undefined) {
       for (const { shadow } of layers) {
@@ -825,6 +830,8 @@ export function createDocxSigningLayer(input: {
           if (generation !== data.generation || currentSigner !== data.signer)
             drag = undefined;
           generation = data.generation;
+          if (placementEpoch !== data.placementEpoch) lastResults = undefined;
+          placementEpoch = data.placementEpoch;
           editable = data.editable;
           currentSigner = data.signer;
           boxes = data.boxes;

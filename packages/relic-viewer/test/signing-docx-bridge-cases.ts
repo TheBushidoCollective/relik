@@ -26,17 +26,17 @@ import {
 } from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { collectBlocks } from '../src/document-blocks.ts';
-import {
-  FrameHandshake,
-  registerFrameLifetime,
-  unregisterFrameLifetime,
-} from '../src/frame-handshake.ts';
+import { bindFrameChannel, frameChannel } from '../src/frame-channel.ts';
+import { openParentChannel } from '../src/frame-port.ts';
 import { openSigningComposer } from '../src/signing/composer.ts';
 import { mountSigning } from '../src/signing/controller.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
-import { mountDocxSigningHost } from '../src/signing/docx-host.ts';
 import {
-  isSigningParentEvent,
+  mountDocxSigningHost,
+  type DocxSigningHost,
+} from '../src/signing/docx-host.ts';
+import {
+  isSigningParentMessage,
   type SigningFrameBox,
   type SigningFrameMessage,
   type SigningParentMessage,
@@ -77,8 +77,15 @@ export function runDocxBridgeFrame(): void {
     snapshot?.blocks.length === 2,
     'frame fixture did not collect both blocks'
   );
+  const channel = openParentChannel('relic:sandbox-ready');
+  const windowRelicMessages: string[] = [];
   let hold: 'relic:signing-box-drawn' | 'relic:signing-box-changed' | undefined;
   let held: SigningFrameMessage | undefined;
+  let holdPlacementReports = false;
+  let heldPlacement:
+    | Extract<SigningFrameMessage, { type: 'relic:signing-placed' }>
+    | undefined;
+  let queuedPlacement: object | undefined;
   let lastDrawn:
     | Extract<SigningFrameMessage, { type: 'relic:signing-box-drawn' }>
     | undefined;
@@ -86,12 +93,16 @@ export function runDocxBridgeFrame(): void {
     root,
     snapshot,
     post: (message) => {
+      if (message.type === 'relic:signing-placed' && holdPlacementReports) {
+        heldPlacement = message;
+        return;
+      }
       if (message.type === 'relic:signing-box-drawn') lastDrawn = message;
       if (message.type === hold) {
         held = message;
         hold = undefined;
       } else {
-        window.parent.postMessage(message, '*');
+        channel.post(message);
       }
     },
   });
@@ -110,16 +121,22 @@ export function runDocxBridgeFrame(): void {
     }
     return null;
   };
+  channel.onMessage((data: unknown) => {
+    if (!isSigningParentMessage(data)) return;
+    if (data.type === 'relic:signing-layer') {
+      lastLayer = data;
+      layerUpdates++;
+    }
+    layer.handle(data);
+  });
   window.addEventListener('message', (event: MessageEvent<unknown>) => {
     if (event.source !== window.parent) return;
-    if (isSigningParentEvent(event, window.parent, true)) {
-      if (event.data.type === 'relic:signing-layer') {
-        lastLayer = event.data;
-        layerUpdates++;
-      }
-      layer.handle(event.data);
-      return;
-    }
+    if (
+      record(event.data) &&
+      typeof event.data['type'] === 'string' &&
+      event.data['type'].startsWith('relic:')
+    )
+      windowRelicMessages.push(event.data['type']);
     if (!record(event.data) || typeof event.data['id'] !== 'number') return;
     const id = event.data['id'];
     if (event.data['type'] === 'test:state') {
@@ -129,8 +146,10 @@ export function runDocxBridgeFrame(): void {
           type: 'test:reply',
           id,
           lastLayer,
+          windowRelicMessages,
           layerUpdates,
           held: held?.type ?? null,
+          heldPlacementEpoch: heldPlacement?.placementEpoch ?? null,
           armed: layer.isArmed(),
           rendered: box
             ? { text: box.textContent, anchor: box.dataset['anchor'] }
@@ -146,13 +165,36 @@ export function runDocxBridgeFrame(): void {
         '*'
       );
     } else if (event.data['type'] === 'test:placement') {
-      window.parent.postMessage(
-        {
-          type: 'relic:signing-placed',
-          results: event.data['results'],
-        },
-        '*'
+      channel.post({
+        type: 'relic:signing-placed',
+        placementEpoch:
+          event.data['placementEpoch'] ?? lastLayer?.placementEpoch,
+        results: event.data['results'],
+      });
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:hold-placements') {
+      holdPlacementReports = true;
+      heldPlacement = undefined;
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:queue-placement') {
+      assert(
+        lastLayer?.placementEpoch !== undefined,
+        'placement epoch missing'
       );
+      queuedPlacement = {
+        type: 'relic:signing-placed',
+        placementEpoch: lastLayer.placementEpoch,
+        results: event.data['results'],
+      };
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:release-queued-placement') {
+      assert(queuedPlacement, 'no queued placement report');
+      channel.post(queuedPlacement);
+      queuedPlacement = undefined;
+      window.parent.postMessage({ type: 'test:reply', id }, '*');
+    } else if (event.data['type'] === 'test:unhold-placements') {
+      holdPlacementReports = false;
+      heldPlacement = undefined;
       window.parent.postMessage({ type: 'test:reply', id }, '*');
     } else if (event.data['type'] === 'test:hold-drawn') {
       hold = 'relic:signing-box-drawn';
@@ -164,30 +206,24 @@ export function runDocxBridgeFrame(): void {
       window.parent.postMessage({ type: 'test:reply', id }, '*');
     } else if (event.data['type'] === 'test:release') {
       assert(held, 'no held authoring event to release');
-      window.parent.postMessage(held, '*');
+      channel.post(held);
       held = undefined;
       window.parent.postMessage({ type: 'test:reply', id }, '*');
     } else if (event.data['type'] === 'test:repeat-drawn') {
       assert(lastDrawn && lastLayer, 'no drawing available to replay');
-      window.parent.postMessage(
-        {
-          ...lastDrawn,
-          generation: lastLayer.generation,
-          signer: lastLayer.signer,
-        },
-        '*'
-      );
+      channel.post({
+        ...lastDrawn,
+        generation: lastLayer.generation,
+        signer: lastLayer.signer,
+      });
       window.parent.postMessage({ type: 'test:reply', id }, '*');
     } else if (event.data['type'] === 'test:wrong-signer') {
       assert(lastDrawn && lastLayer, 'no drawing available to replay');
-      window.parent.postMessage(
-        {
-          ...lastDrawn,
-          generation: lastLayer.generation,
-          signer: lastLayer.signer === 0 ? 1 : 0,
-        },
-        '*'
-      );
+      channel.post({
+        ...lastDrawn,
+        generation: lastLayer.generation,
+        signer: lastLayer.signer === 0 ? 1 : 0,
+      });
       window.parent.postMessage({ type: 'test:reply', id }, '*');
     } else if (event.data['type'] === 'test:draw-pointer') {
       const page = root.querySelectorAll<HTMLElement>('section.docx')[1];
@@ -227,6 +263,7 @@ export function runDocxBridgeFrame(): void {
     }
   });
   window.parent.postMessage({ type: 'test:frame-ready' }, '*');
+  channel.announce();
 }
 
 async function waitFor(
@@ -250,7 +287,180 @@ function findButton(root: ParentNode, text: string): HTMLButtonElement {
   return button;
 }
 
-/** Runs in the shell. The frame below is genuinely opaque and communicates only by postMessage. */
+/** A replaced opaque frame must not gain signing access when mounted later. */
+export async function runDocxEarlyNavigationCase(): Promise<void> {
+  const stage = document.createElement('main');
+  const documentRoot = document.createElement('div');
+  documentRoot.className = 'doc-document';
+  documentRoot.dataset['renderState'] = 'loading';
+  const frame = document.createElement('iframe');
+  frame.sandbox.add('allow-scripts');
+  const channel = bindFrameChannel({
+    frame,
+    role: 'docx',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => {},
+  });
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => loaded.resolve());
+  frame.src = '/frame';
+  let announcements = 0;
+  const onReady = (event: MessageEvent<unknown>): void => {
+    if (
+      event.source === frame.contentWindow &&
+      record(event.data) &&
+      event.data['type'] === 'test:frame-ready'
+    )
+      announcements++;
+  };
+  window.addEventListener('message', onReady);
+  documentRoot.appendChild(frame);
+  stage.appendChild(documentRoot);
+  document.body.appendChild(stage);
+  let readonly: DocxSigningHost | undefined;
+  try {
+    await waitFor(() => announcements === 1, 'original frame did not announce');
+    await waitFor(
+      () => channel.state === 'bound',
+      'original channel did not bind'
+    );
+    documentRoot.dataset['renderState'] = 'ready';
+    const original = frame.contentWindow;
+    frame.src = '/frame?replacement';
+    await waitFor(
+      () => announcements === 2,
+      'replacement frame did not announce'
+    );
+    await waitFor(
+      () => channel.state === 'revoked',
+      'replacement did not revoke the channel'
+    );
+    const release = await fetch('/release-frame-load', { method: 'POST' });
+    assert(release.ok, 'frame load barrier could not be released');
+    await loaded.promise;
+    assert(
+      frame.contentWindow === original,
+      'test replacement changed the iframe WindowProxy'
+    );
+    readonly = mountDocxSigningHost({
+      stage,
+      editable: false,
+      signer: () => 0,
+      generation: () => 0,
+      boxes: () => [
+        {
+          index: 0,
+          signer: 0,
+          page: 1,
+          state: 'mine',
+          rect: { x: 0.1, y: 0.65, w: 0.3, h: 0.06 },
+        },
+      ],
+      onMessage: () => {},
+    });
+    const response = Promise.withResolvers<Record<string, unknown>>();
+    const receive = (event: MessageEvent<unknown>): void => {
+      if (
+        event.source !== frame.contentWindow ||
+        !record(event.data) ||
+        event.data['type'] !== 'test:reply' ||
+        event.data['id'] !== 1
+      )
+        return;
+      window.removeEventListener('message', receive);
+      response.resolve(event.data);
+    };
+    window.addEventListener('message', receive);
+    frame.contentWindow?.postMessage({ type: 'test:state', id: 1 }, '*');
+    const state = await response.promise;
+    assert(
+      state['lastLayer'] === undefined &&
+        Array.isArray(state['windowRelicMessages']) &&
+        state['windowRelicMessages'].length === 0 &&
+        !readonly.canUse(frame) &&
+        channel.state === 'revoked',
+      'replacement frame received a signing layer after early navigation'
+    );
+  } finally {
+    readonly?.dispose();
+    channel.dispose();
+    window.removeEventListener('message', onReady);
+    stage.remove();
+  }
+}
+
+/** An inert replacement cannot answer the original document's liveness probe. */
+export async function runDocxBlankNavigationCase(): Promise<void> {
+  const stage = document.createElement('main');
+  const root = document.createElement('div');
+  root.className = 'doc-document';
+  root.dataset['renderState'] = 'loading';
+  const frame = document.createElement('iframe');
+  frame.sandbox.add('allow-scripts');
+  const bound = Promise.withResolvers<void>();
+  const channel = bindFrameChannel({
+    frame,
+    role: 'docx',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => bound.resolve(),
+  });
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => loaded.resolve(), { once: true });
+  frame.src = '/frame';
+  root.appendChild(frame);
+  stage.appendChild(root);
+  document.body.appendChild(stage);
+  let navigations = 0;
+  const host = mountDocxSigningHost({
+    stage,
+    editable: false,
+    signer: () => 0,
+    generation: () => 0,
+    boxes: () => [],
+    onNavigation: () => navigations++,
+    onMessage: () => {},
+  });
+  try {
+    await bound.promise;
+    root.dataset['renderState'] = 'ready';
+    stage.dispatchEvent(
+      new CustomEvent('relic:render-state', { detail: 'ready' })
+    );
+    assert(host.canUse(frame), 'bound DOCX was not usable');
+    const release = await fetch('/release-frame-load', { method: 'POST' });
+    assert(release.ok, 'frame load barrier could not be released');
+    await loaded.promise;
+    await waitFor(
+      () => channel.state === 'bound',
+      'initial load did not resume'
+    );
+    const replaced = Promise.withResolvers<void>();
+    frame.addEventListener('load', () => replaced.resolve(), { once: true });
+    frame.src = 'about:blank';
+    await replaced.promise;
+    assert(
+      channel.state === 'suspended' && !host.canUse(frame),
+      'blank replacement remained usable'
+    );
+    const tick = Promise.withResolvers<void>();
+    requestAnimationFrame(() => requestAnimationFrame(() => tick.resolve()));
+    await tick.promise;
+    assert(
+      channel.state === 'suspended' && !host.canUse(frame),
+      'blank replacement restored signing access'
+    );
+    assert(
+      navigations === 0,
+      'suspension was incorrectly reported as revocation'
+    );
+  } finally {
+    host.dispose();
+    channel.dispose();
+    stage.remove();
+  }
+}
+
+/** Runs in the shell with a genuinely opaque fixture frame. */
 export async function runDocxBridgeCase(): Promise<void> {
   const stage = document.createElement('main');
   const documentRoot = document.createElement('div');
@@ -258,10 +468,17 @@ export async function runDocxBridgeCase(): Promise<void> {
   documentRoot.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  const channel = bindFrameChannel({
+    frame,
+    role: 'docx',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => {},
+  });
+  let frameLoaded = false;
+  frame.addEventListener('load', () => {
+    frameLoaded = true;
+  });
   frame.src = '/frame';
-  const lifetime = new FrameHandshake();
-  registerFrameLifetime(frame, lifetime);
-  frame.addEventListener('load', () => lifetime.onLoad());
   frame.style.cssText = 'width:700px;height:600px;';
   documentRoot.appendChild(frame);
   stage.appendChild(documentRoot);
@@ -292,12 +509,14 @@ export async function runDocxBridgeCase(): Promise<void> {
     },
   };
   let activations = 0;
+  let navigations = 0;
   const readonly = mountDocxSigningHost({
     stage,
     editable: false,
     signer: () => 0,
     generation: () => 0,
     boxes: () => [existing],
+    onNavigation: () => navigations++,
     onMessage: (message) => {
       if (message.type === 'relic:signing-box-activate' && message.index === 0)
         activations++;
@@ -366,8 +585,11 @@ export async function runDocxBridgeCase(): Promise<void> {
     throw new Error(detail);
   };
   try {
-    await waitFor(() => frameReady, 'opaque frame did not report DOM ready');
-    assert(lifetime.onReady(), 'fixture frame handshake was not ready');
+    await waitFor(
+      () => frameReady && channel.state === 'bound',
+      'opaque frame did not bind'
+    );
+    assert(!frameLoaded, 'frame load barrier did not hold');
     documentRoot.dataset['renderState'] = 'ready';
     stage.dispatchEvent(
       new CustomEvent('relic:render-state', { detail: 'ready' })
@@ -377,6 +599,16 @@ export async function runDocxBridgeCase(): Promise<void> {
       record(initial['rendered']) &&
         initial['rendered']['anchor'] === 'confirmed',
       'existing box was not confirmed in the frame'
+    );
+    const release = await fetch('/release-frame-load', { method: 'POST' });
+    assert(release.ok, 'frame load barrier could not be released');
+    await waitFor(
+      () => frameLoaded && channel.state === 'bound',
+      'opaque frame did not finish initial load'
+    );
+    assert(
+      navigations === 0 && readonly.canUse(frame),
+      'initial frame load revoked a ready signing host'
     );
     assert(
       (await askFrame('test:activate'))['found'] === true,
@@ -919,7 +1151,7 @@ export async function runDocxBridgeCase(): Promise<void> {
     await controllerComposerCases(stage, documentRoot);
   } finally {
     readonly.dispose();
-    unregisterFrameLifetime(frame, lifetime);
+    channel.dispose();
     window.removeEventListener('message', onReady);
     stage.remove();
   }
@@ -1074,6 +1306,32 @@ async function controllerPlacementCase(
     versionDigest: cert.ciphertext_sha256,
     keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
   } as unknown as ReadyView;
+  const previousState = await askFrame('test:state');
+  const previousLayer = previousState['lastLayer'];
+  const previousEpoch = record(previousLayer)
+    ? previousLayer['placementEpoch']
+    : undefined;
+  const waitForLayerEpoch = async (
+    previous: unknown,
+    requireHeld: boolean
+  ): Promise<number> => {
+    for (let attempts = 0; attempts < 100; attempts++) {
+      const state = await askFrame('test:state');
+      const layer = state['lastLayer'];
+      if (
+        record(layer) &&
+        typeof layer['placementEpoch'] === 'number' &&
+        layer['placementEpoch'] !== previous &&
+        (!requireHeld ||
+          state['heldPlacementEpoch'] === layer['placementEpoch'])
+      )
+        return layer['placementEpoch'];
+      const tick = Promise.withResolvers<void>();
+      requestAnimationFrame(() => tick.resolve());
+      await tick.promise;
+    }
+    throw new Error('frame did not report a fresh placement epoch');
+  };
   const available = Promise.withResolvers<() => void>();
   const dispose = mountSigning({
     view,
@@ -1115,6 +1373,7 @@ async function controllerPlacementCase(
       !document.querySelector('aside[aria-label="Sign"]'),
       'unconfirmed frame box opened approval'
     );
+    const confirmedEpoch = await waitForLayerEpoch(previousEpoch, false);
 
     await askFrame('test:placement', {
       results: [{ index: 0, page: 2, anchored: true }],
@@ -1123,6 +1382,67 @@ async function controllerPlacementCase(
       () => !signButton.disabled,
       'confirmed reflowed box did not enable signing'
     );
+    await askFrame('test:hold-placements');
+    await askFrame('test:queue-placement', {
+      results: [{ index: 0, page: 2, anchored: true }],
+    });
+    const activeChannel = frameChannel(frame);
+    assert(activeChannel, 'DOCX channel was not registered');
+    const channelState = () => activeChannel.state;
+    assert(channelState() === 'bound', 'DOCX channel was not bound');
+    frame.dispatchEvent(new Event('load'));
+    assert(
+      channelState() === 'suspended' && signButton.disabled,
+      'suspension retained placement permission'
+    );
+    await waitFor(
+      () => channelState() === 'bound',
+      'DOCX channel did not rebound'
+    );
+    const reboundEpoch = await waitForLayerEpoch(confirmedEpoch, true);
+    assert(signButton.disabled, 'rebound reused the previous placement');
+    const staleDelivered = Promise.withResolvers<void>();
+    const staleTimer = window.setTimeout(
+      () =>
+        staleDelivered.reject(
+          new Error('stale placement did not arrive on the port')
+        ),
+      5000
+    );
+    const unsubscribeStale = activeChannel.subscribe((data) => {
+      if (
+        record(data) &&
+        data['type'] === 'relic:signing-placed' &&
+        data['placementEpoch'] === confirmedEpoch &&
+        JSON.stringify(data['results']) ===
+          JSON.stringify([{ index: 0, page: 2, anchored: true }])
+      )
+        staleDelivered.resolve();
+    });
+    try {
+      await Promise.all([
+        askFrame('test:release-queued-placement'),
+        staleDelivered.promise,
+      ]);
+    } finally {
+      clearTimeout(staleTimer);
+      unsubscribeStale();
+    }
+    assert(signButton.disabled, 'a stale queued placement restored signing');
+    statusSign.click();
+    assert(
+      !document.querySelector('aside[aria-label="Sign"]'),
+      'a stale queued placement opened approval'
+    );
+    await askFrame('test:placement', {
+      placementEpoch: reboundEpoch,
+      results: [{ index: 0, page: 2, anchored: true }],
+    });
+    await waitFor(
+      () => !signButton.disabled,
+      'fresh rebound placement did not enable signing'
+    );
+    await askFrame('test:unhold-placements');
     statusSign.click();
     const panel = document.querySelector<HTMLElement>(
       'aside[aria-label="Sign"]'
@@ -1766,30 +2086,24 @@ async function failedDetachedEditorCase(): Promise<void> {
   root.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
-  frame.src = '/frame';
-  const lifetime = new FrameHandshake();
-  registerFrameLifetime(frame, lifetime);
-  const loaded = Promise.withResolvers<void>();
-  frame.addEventListener('load', () => {
-    lifetime.onLoad();
-    loaded.resolve();
-  });
   const frameReady = Promise.withResolvers<void>();
-  const onFrameReady = (event: MessageEvent<unknown>): void => {
-    if (
-      event.source === frame.contentWindow &&
-      record(event.data) &&
-      event.data['type'] === 'test:frame-ready'
-    ) {
-      lifetime.onReady();
-      frameReady.resolve();
-    }
-  };
-  window.addEventListener('message', onFrameReady);
+  const channel = bindFrameChannel({
+    frame,
+    role: 'docx',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => frameReady.resolve(),
+  });
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => loaded.resolve(), { once: true });
+  frame.src = '/frame';
   root.appendChild(frame);
   stage.appendChild(root);
   document.body.appendChild(stage);
   await Promise.all([loaded.promise, frameReady.promise]);
+  await waitFor(
+    () => channel.state === 'bound',
+    'fixture channel did not resume after load'
+  );
   root.dataset['renderState'] = 'ready';
   let id = 0;
   const ask = (type: string): Promise<Record<string, unknown>> => {
@@ -1935,8 +2249,7 @@ async function failedDetachedEditorCase(): Promise<void> {
     disposeNext?.();
     disposeOld();
     readonly.dispose();
-    unregisterFrameLifetime(frame, lifetime);
-    window.removeEventListener('message', onFrameReady);
+    channel.dispose();
     stage.remove();
   }
 }

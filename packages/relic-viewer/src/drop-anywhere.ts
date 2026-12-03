@@ -183,14 +183,17 @@ export function armFileDrop(open: (dropped: DroppedFiles) => void): void {
     true
   );
 
-  window.addEventListener('message', (event) => {
-    if (!isFrameFileDragMessage(event.data)) return;
-    // Only the render frame this page holds, and not on a streak of reports
-    // that never turned into a drag.
-    const fromOwnFrame = [...document.querySelectorAll('iframe')].some(
-      (frame) => frame.contentWindow === event.source
-    );
-    if (!fromOwnFrame) return;
+  window.addEventListener('relic:frame-file-drag', (event) => {
+    const frame = event.target;
+    if (
+      !(frame instanceof HTMLIFrameElement) ||
+      !frame.classList.contains('usercontent-frame') ||
+      !isFrameFileDragMessage((event as CustomEvent).detail) ||
+      ![...document.querySelectorAll('iframe')].includes(frame)
+    )
+      return;
+    // A frame that repeatedly reports a drag that never reaches the curtain is
+    // ignored for a while.
     if (Date.now() - lastFalseAlarm < FALSE_ALARM_QUIET_MS) return;
     raise();
   });

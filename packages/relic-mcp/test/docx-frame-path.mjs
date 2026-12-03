@@ -147,7 +147,7 @@ const service = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request)
   }
   if (url.pathname !== '/' || !url.searchParams.has('kind')) return app.fetch(request);
   const entries = entriesFor(url.searchParams.get('kind'));
-  return new Response(`<!doctype html><style>body{margin:0}iframe{border:0;width:100%;height:850px}</style><script>window.results=[];addEventListener('message',e=>results.push(e.data));</script><iframe src="${usercontentOrigin}/sandbox.html" sandbox="allow-scripts"></iframe><script>window.begin=()=>document.querySelector('iframe').contentWindow.postMessage({type:'relic:render-document',format:'docx',module:${JSON.stringify(moduleText)},entries:${JSON.stringify(entries)}.map(([p,b])=>[p,new Uint8Array(b)])},'*')</script><script type="module" src="/proof-host.js"></script>`, { headers: { 'content-type': 'text/html' } });
+  return new Response(`<!doctype html><style>body{margin:0}iframe{border:0;width:100%;height:850px}</style><script>window.results=[];</script><iframe data-src="${usercontentOrigin}/sandbox.html" sandbox="allow-scripts"></iframe><script>window.begin=()=>window.docxChannel.post({type:'relic:render-document',format:'docx',module:${JSON.stringify(moduleText)},entries:${JSON.stringify(entries)}.map(([p,b])=>[p,new Uint8Array(b)])})</script><script type="module" src="/proof-host.js"></script>`, { headers: { 'content-type': 'text/html' } });
 } });
 const usercontent = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (request) => app.fetch(request) });
 const origin = `http://127.0.0.1:${service.port}`;
@@ -358,7 +358,7 @@ try {
     ['mimetype', encode.encode('application/epub+zip')],
     ['META-INF/container.xml', encode.encode('<container/>')],
   ]);
-  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__docxStates=[];window.__docxMessages=[];window.addEventListener('message',event=>{const frame=document.querySelector('iframe.usercontent-frame');if(frame&&event.source===frame.contentWindow)window.__docxMessages.push(event.data)});new MutationObserver(()=>{const stage=document.querySelector('.stage-sandboxed-document');if(stage){const state=stage.dataset.renderState;if(state&&window.__docxStates.at(-1)!==state)window.__docxStates.push(state)}}).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['data-render-state']})` }, sessionId);
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__docxStates=[];window.__docxMessages=[];const descriptor=Object.getOwnPropertyDescriptor(MessagePort.prototype,'onmessage');Object.defineProperty(MessagePort.prototype,'onmessage',{...descriptor,set(handler){descriptor.set.call(this,typeof handler==='function'?function(event){window.__docxMessages.push(event.data);return handler.call(this,event)}:handler)}});new MutationObserver(()=>{const stage=document.querySelector('.stage-sandboxed-document');if(stage){const state=stage.dataset.renderState;if(state&&window.__docxStates.at(-1)!==state)window.__docxStates.push(state)}}).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['data-render-state']})` }, sessionId);
   async function openReader(url, expectedState) {
     const loaded = cdp.waitForEvent('Page.loadEventFired', { sessionId, timeoutMs: 30000 });
     await cdp.send('Page.navigate', { url }, sessionId);
@@ -470,8 +470,10 @@ try {
   assert.equal(anchors[1].source_sha256, expectedDigests[1]);
   assert.notDeepEqual(anchors[0].path, anchors[2].path);
   assert.ok(!JSON.stringify(anchors).includes('blob:'));
-  const frameMessages = await evaluate("JSON.stringify(window.__docxMessages.filter(message => message?.type === 'relic:frame-image'))");
-  assert.ok(!frameMessages.includes('blob:') && !frameMessages.includes('word/media/'));
+  const frameMessages = await evaluate("window.__docxMessages.filter(message => message?.type === 'relic:frame-image')");
+  assert.ok(frameMessages.length > 0, 'no image messages were observed on the port');
+  const frameMessageText = JSON.stringify(frameMessages);
+  assert.ok(!frameMessageText.includes('blob:') && !frameMessageText.includes('word/media/'));
   const blankLoaded = cdp.waitForEvent('Page.loadEventFired', { sessionId, timeoutMs: 30000 });
   await cdp.send('Page.navigate', { url: 'about:blank' }, sessionId);
   await blankLoaded;

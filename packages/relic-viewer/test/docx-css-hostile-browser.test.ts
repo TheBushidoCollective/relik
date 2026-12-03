@@ -14,7 +14,11 @@ import { readDocumentParts } from '../src/document-route.ts';
 import type { SigningFrameBox } from '../src/signing/frame-protocol.ts';
 import type { SigningPrintSummary } from '../src/signing/print-summary.ts';
 import { printDocxShimToPdf } from './docx-print-pdf-harness.ts';
-import { chromeRequired, findHeadlessShell } from './headless-shell.ts';
+import {
+  assertHeadlessChrome,
+  chromeRequired,
+  findHeadlessShell,
+} from './headless-shell.ts';
 
 const shell = findHeadlessShell();
 const test = bunTest.skipIf(!shell && !chromeRequired);
@@ -173,13 +177,13 @@ test('hostile DOCX CSS cannot move the screen mark or printed caption', async ()
     browser = await launchChrome(shell, {
       startupTimeoutMs: 10_000,
       extraArgs: [
+        '--enable-automation',
         '--no-sandbox',
         '--proxy-bypass-list=127.0.0.1',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
       ],
     });
-    if (!browser.product.startsWith('HeadlessChrome/'))
-      throw new Error('Browser is not headless');
+    await assertHeadlessChrome(browser);
     const target = await browser.cdp.send('Target.createTarget', {
       url: 'about:blank',
     });

@@ -14,6 +14,7 @@ import {
 } from '@relic/format/signing';
 import { readSession } from '../comments.ts';
 import { decisionShareProof } from '../decisions.ts';
+import { frameChannel, type FrameChannel } from '../frame-channel.ts';
 import { privateApi } from '../private/fingerprint-input.ts';
 import { pinnedOwnerFor } from '../private/open.ts';
 import { rosterGrants } from '../private/rekey.ts';
@@ -376,7 +377,7 @@ export function mountSigning(input: {
     let docxBridge: DocxSigningHost | undefined;
     let placementReport:
       | {
-          readonly source: Window;
+          readonly channel: FrameChannel;
           readonly results: readonly SigningPlacementResult[];
         }
       | undefined;
@@ -395,7 +396,7 @@ export function mountSigning(input: {
         root?.dataset['renderState'] !== 'ready' ||
         !frame ||
         !docxBridge?.canUse(frame) ||
-        frame.contentWindow !== placementReport.source
+        frameChannel(frame) !== placementReport.channel
       )
         return undefined;
       const pages: number[] = [];
@@ -429,6 +430,11 @@ export function mountSigning(input: {
       }
       if (placementNotice && placementNotice.textContent !== (blocked ?? ''))
         placementNotice.textContent = blocked ?? '';
+    };
+    const invalidatePlacement = (): void => {
+      placementEpoch++;
+      placementReport = undefined;
+      updatePlacement();
     };
     if (request && trusted && signerIndex !== undefined) {
       const banner = document.createElement('div');
@@ -549,21 +555,22 @@ export function mountSigning(input: {
                   : {}),
               };
             }),
-          onNavigation: () => {
-            placementEpoch++;
-            placementReport = undefined;
-            updatePlacement();
+          onNavigation: invalidatePlacement,
+          onPlacementInvalidated: invalidatePlacement,
+          onAvailabilityChange: (state) => {
+            if (state === 'suspended') invalidatePlacement();
+            else updatePlacement();
           },
-          onMessage: (message, source) => {
+          onMessage: (message, channel) => {
             if (message.type === 'relic:signing-placed') {
               if (
                 !placementReport ||
-                placementReport.source !== source ||
+                placementReport.channel !== channel ||
                 JSON.stringify(placementReport.results) !==
                   JSON.stringify(message.results)
               )
                 placementEpoch++;
-              placementReport = { source, results: message.results };
+              placementReport = { channel, results: message.results };
               updatePlacement();
               return;
             }
@@ -584,7 +591,7 @@ export function mountSigning(input: {
           const frame = root?.querySelector<HTMLIFrameElement>('iframe');
           if (
             (placementReport &&
-              frame?.contentWindow !== placementReport.source) ||
+              (!frame || frameChannel(frame) !== placementReport.channel)) ||
             records.some(
               (record) =>
                 record.type === 'attributes' &&

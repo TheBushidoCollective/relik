@@ -1,7 +1,11 @@
 import type { AnchoredSigningBox } from '@relic/format/signing';
-import { frameCanPost } from '../frame-handshake.ts';
 import {
-  isSigningFrameEvent,
+  frameChannel,
+  type FrameChannel,
+  type FrameChannelState,
+} from '../frame-channel.ts';
+import {
+  isSigningFrameMessage,
   type SigningFrameBox,
   type SigningFrameMessage,
   type SigningParentMessage,
@@ -14,6 +18,7 @@ export interface DocxSigningHost {
   dispose(): void;
 }
 const editingStages = new WeakMap<HTMLElement, number>();
+const placementEpochs = new WeakMap<FrameChannel, number>();
 
 /** Connect only to the currently mounted, ready DOCX frame. */
 export function mountDocxSigningHost(input: {
@@ -22,90 +27,71 @@ export function mountDocxSigningHost(input: {
   readonly signer: () => number;
   readonly generation: () => number;
   readonly boxes: () => readonly SigningFrameBox[];
-  /** Fires when a ready frame loads a different document. */
+  /** Fires when the bound renderer is revoked after navigation. */
   readonly onNavigation?: () => void;
-  readonly onMessage: (message: SigningFrameMessage, source: Window) => void;
+  /** Refresh controls when liveness is suspended or restored. */
+  readonly onAvailabilityChange?: (state: FrameChannelState) => void;
+  /** The current renderer must issue a new placement confirmation. */
+  readonly onPlacementInvalidated?: () => void;
+  readonly onMessage: (
+    message: SigningFrameMessage,
+    channel: FrameChannel
+  ) => void;
 }): DocxSigningHost {
   let pageCount = 0;
-  let seenRenderReady = false;
   let frame: HTMLIFrameElement | null = null;
-  let rejectedFrame: HTMLIFrameElement | null = null;
+  let channel: FrameChannel | undefined;
+  let unsubscribeMessage: (() => void) | undefined;
+  let unsubscribeState: (() => void) | undefined;
+  let pendingPages:
+    | Extract<SigningFrameMessage, { type: 'relic:document-pages' }>
+    | undefined;
+  let placementEpoch: number | undefined;
   let ready = false;
   let disposed = false;
   if (input.editable) {
     editingStages.set(input.stage, (editingStages.get(input.stage) ?? 0) + 1);
   }
-  const onLoad = (): void => {
-    // This host may attach after the shim's first load, so a load after
-    // readiness is a navigation even when the browsing-context Window persists.
-    if ((!ready && !seenRenderReady) || frame === null || disposed) return;
-    rejectedFrame = frame;
-    ready = false;
-    pageCount = 0;
-    input.onNavigation?.();
+  const currentDocument = (): boolean => {
+    const root = input.stage.querySelector<HTMLElement>('.doc-document');
+    return (
+      frame !== null &&
+      root?.dataset['renderState'] === 'ready' &&
+      root.querySelector<HTMLIFrameElement>('iframe') === frame &&
+      channel !== undefined &&
+      frameChannel(frame) === channel &&
+      channel.role === 'docx'
+    );
   };
+  const usable = (): boolean =>
+    !disposed &&
+    (input.editable || (editingStages.get(input.stage) ?? 0) === 0) &&
+    ready &&
+    currentDocument() &&
+    channel?.state === 'bound' &&
+    placementEpoch !== undefined &&
+    placementEpochs.get(channel) === placementEpoch;
   const send = (message: SigningParentMessage): void => {
-    if (ready && frame && frameCanPost(frame))
-      frame.contentWindow?.postMessage(message, '*');
+    if (usable()) channel?.post(message);
   };
-  const update = (): void => {
-    if (disposed) return;
+  const onMessage = (data: unknown): void => {
     if (!input.editable && (editingStages.get(input.stage) ?? 0) > 0) return;
-    const documentRoot =
-      input.stage.querySelector<HTMLElement>('.doc-document');
-    const next =
-      documentRoot?.querySelector<HTMLIFrameElement>('iframe') ?? null;
-    if (next !== frame) {
-      frame?.removeEventListener('load', onLoad);
-      rejectedFrame = null;
-      frame = next;
-      frame?.addEventListener('load', onLoad);
-      seenRenderReady = false;
-      pageCount = 0;
-      ready = false;
-    }
-    if (
-      !frame ||
-      !frameCanPost(frame) ||
-      rejectedFrame === frame ||
-      documentRoot?.dataset['renderState'] !== 'ready'
-    )
-      return;
-    ready = true;
-    send({
-      type: 'relic:signing-layer',
-      generation: input.generation(),
-      editable: input.editable,
-      signer: Math.max(0, input.signer()),
-      boxes: input.boxes(),
-    });
-    send({ type: 'relic:signing-arm', armed: input.editable });
-  };
-  const onMessage = (event: MessageEvent<unknown>): void => {
-    if (!input.editable && (editingStages.get(input.stage) ?? 0) > 0) return;
-    const source = frame?.contentWindow ?? null;
-    if (
-      source === null ||
-      frame === null ||
-      !frameCanPost(frame) ||
-      !isSigningFrameEvent(
-        event,
-        source,
-        ready,
-        pageCount,
-        input.boxes().length
+    if (!ready || !currentDocument() || !channel) return;
+    if (channel.state === 'suspended') {
+      // Retain page metadata until the same document proves it is alive.
+      if (
+        isSigningFrameMessage(data, pageCount, input.boxes().length) &&
+        data.type === 'relic:document-pages'
       )
-    ) {
+        pendingPages = data;
+      return;
+    }
+    if (!usable()) return;
+    if (!isSigningFrameMessage(data, pageCount, input.boxes().length)) {
       // A removed box may no longer fit the current count, so the normal
       // protocol guard rejects the stale reply before the composer can resync.
-      const data: unknown = event.data;
       if (
-        source !== null &&
-        source === event.source &&
         input.editable &&
-        frame !== null &&
-        frameCanPost(frame) &&
-        ready &&
         typeof data === 'object' &&
         data !== null &&
         'type' in data &&
@@ -120,16 +106,84 @@ export function mountDocxSigningHost(input: {
         update();
       return;
     }
-    if (event.data.type === 'relic:document-pages')
-      pageCount = event.data.count;
-    input.onMessage(event.data, source);
+    if (
+      data.type === 'relic:signing-placed' &&
+      data.placementEpoch !== placementEpoch
+    )
+      return;
+    if (data.type === 'relic:document-pages') pageCount = data.count;
+    input.onMessage(data, channel);
+  };
+  const update = (): void => {
+    if (disposed) return;
+    const documentRoot =
+      input.stage.querySelector<HTMLElement>('.doc-document');
+    const next =
+      documentRoot?.querySelector<HTMLIFrameElement>('iframe') ?? null;
+    const nextChannel = next ? frameChannel(next) : undefined;
+    if (next !== frame || nextChannel !== channel) {
+      unsubscribeMessage?.();
+      unsubscribeState?.();
+      frame = next;
+      channel = nextChannel;
+      pageCount = 0;
+      pendingPages = undefined;
+      placementEpoch = undefined;
+      ready = false;
+      if (channel?.role === 'docx') {
+        unsubscribeMessage = channel.subscribe(onMessage);
+        unsubscribeState = channel.onState((state) => {
+          if (state === 'revoked') {
+            placementEpoch = undefined;
+            ready = false;
+            pageCount = 0;
+            pendingPages = undefined;
+            input.onNavigation?.();
+          } else if (state === 'suspended') {
+            placementEpoch = undefined;
+          } else if (state === 'bound') {
+            update();
+            if (pendingPages && usable() && channel) {
+              const pages = pendingPages;
+              pendingPages = undefined;
+              pageCount = pages.count;
+              input.onMessage(pages, channel);
+            }
+          }
+          input.onAvailabilityChange?.(state);
+        });
+      } else {
+        unsubscribeMessage = undefined;
+        unsubscribeState = undefined;
+      }
+    }
+    if (!input.editable && (editingStages.get(input.stage) ?? 0) > 0) return;
+    if (!currentDocument() || channel?.state !== 'bound') {
+      if (documentRoot?.dataset['renderState'] !== 'ready') ready = false;
+      return;
+    }
+    if (
+      placementEpoch === undefined ||
+      placementEpoch !== placementEpochs.get(channel)
+    ) {
+      placementEpoch = (placementEpochs.get(channel) ?? 0) + 1;
+      placementEpochs.set(channel, placementEpoch);
+      input.onPlacementInvalidated?.();
+    }
+    ready = true;
+    send({
+      type: 'relic:signing-layer',
+      generation: input.generation(),
+      placementEpoch,
+      editable: input.editable,
+      signer: Math.max(0, input.signer()),
+      boxes: input.boxes(),
+    });
+    send({ type: 'relic:signing-arm', armed: input.editable });
   };
   const onReady = (event: Event): void => {
-    if ((event as CustomEvent<unknown>).detail !== 'ready') return;
-    update();
-    seenRenderReady = true;
+    if ((event as CustomEvent<unknown>).detail === 'ready') update();
   };
-  window.addEventListener('message', onMessage);
   input.stage.addEventListener('relic:render-state', onReady);
   input.stage.addEventListener('relic:signing-refresh', update);
   const observer = new MutationObserver(update);
@@ -139,11 +193,10 @@ export function mountDocxSigningHost(input: {
     update,
     send,
     canUse(current) {
-      return !disposed && ready && frame === current && frameCanPost(current);
+      return frame === current && usable();
     },
     dispose() {
       if (disposed) return;
-      disposed = true;
       if (input.editable) {
         const remaining = (editingStages.get(input.stage) ?? 1) - 1;
         if (remaining > 0) editingStages.set(input.stage, remaining);
@@ -159,9 +212,10 @@ export function mountDocxSigningHost(input: {
           boxes: [],
         });
       }
-      frame?.removeEventListener('load', onLoad);
+      disposed = true;
+      unsubscribeMessage?.();
+      unsubscribeState?.();
       observer.disconnect();
-      window.removeEventListener('message', onMessage);
       input.stage.removeEventListener('relic:render-state', onReady);
       input.stage.removeEventListener('relic:signing-refresh', update);
     },

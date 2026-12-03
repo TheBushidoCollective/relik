@@ -2,6 +2,8 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { fileURLToPath } from 'node:url';
 import { contentFromBytes } from '../src/content.ts';
 import { documentWatchdog } from '../src/document-route.ts';
+import { bindFrameChannel, type FramePort } from '../src/frame-channel.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
 import {
   trackRenderState,
   reportDocumentState,
@@ -18,6 +20,35 @@ import {
   progressLine,
 } from '../src/viewer.ts';
 import { crc32, PHASE_RENDERING, planStoredZip } from '@relic/format';
+
+function bindTestFrame(frame: ElementStub, source: object) {
+  const port: FramePort = {
+    onmessage: null,
+    postMessage: (message) => {
+      if (isFramePing(message))
+        port.onmessage?.({
+          data: { type: 'relic:frame-pong', nonce: message.nonce },
+        });
+    },
+    close: () => {},
+  };
+  frame.contentWindow = source;
+  const channel = bindFrameChannel({
+    frame: frame as unknown as HTMLIFrameElement,
+    role: 'author',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => {},
+  });
+  const win = window as unknown as { dispatchEvent: (event: unknown) => void };
+  win.dispatchEvent({
+    type: 'message',
+    source,
+    origin: 'null',
+    data: { type: 'relic:sandbox-ready' },
+    ports: [port],
+  });
+  return { port, channel };
+}
 
 class ElementStub {
   readonly tagName: string;
@@ -1201,7 +1232,7 @@ describe('Spec B: V3 Render State, Version Progress, and Comparison Bytes', () =
     frame.className = 'usercontent-frame';
     const frameWindow = { name: 'frame-window' };
     const attackerWindow = { name: 'attacker-window' };
-    frame.contentWindow = frameWindow;
+    const { port, channel } = bindTestFrame(frame, frameWindow);
     stage.appendChild(frame);
     stageWrap.appendChild(stage);
     rootBody.appendChild(stageWrap);
@@ -1227,17 +1258,7 @@ describe('Spec B: V3 Render State, Version Progress, and Comparison Bytes', () =
     });
     expect(stage.dataset['renderState']).toBe('rendering');
 
-    // 2. Message from correct source but wrong type is ignored
-    (
-      globalThis.window as unknown as { dispatchEvent: (e: unknown) => void }
-    ).dispatchEvent({
-      type: 'message',
-      source: frameWindow,
-      data: { type: 'other:event' },
-    });
-    expect(stage.dataset['renderState']).toBe('rendering');
-
-    // 3. Message from correct frame window with relic:tree sets ready
+    // Window traffic cannot settle rendering, even from the frame's window.
     (
       globalThis.window as unknown as { dispatchEvent: (e: unknown) => void }
     ).dispatchEvent({
@@ -1245,12 +1266,16 @@ describe('Spec B: V3 Render State, Version Progress, and Comparison Bytes', () =
       source: frameWindow,
       data: { type: 'relic:tree' },
     });
+    port.onmessage?.({ data: { type: 'other:event' } });
+    expect(stage.dataset['renderState']).toBe('rendering');
+    port.onmessage?.({ data: { type: 'relic:tree' } });
 
     expect(stage.dataset['renderState']).toBe('ready');
     expect(stageWrap.getAttribute('aria-busy')).toBe('false');
     expect(
       rootBody.querySelector('div.render-status[data-render-status]')
     ).toBeNull();
+    channel.dispose();
   });
 
   test('HTML and JSX settle when a rendered tree is unavailable', () => {
@@ -1260,7 +1285,7 @@ describe('Spec B: V3 Render State, Version Progress, and Comparison Bytes', () =
       const frame = new ElementStub('iframe');
       frame.className = 'usercontent-frame';
       const frameWindow = {};
-      frame.contentWindow = frameWindow;
+      const { port, channel } = bindTestFrame(frame, frameWindow);
       stage.appendChild(frame);
       stageWrap.appendChild(stage);
       rootBody.appendChild(stageWrap);
@@ -1270,16 +1295,10 @@ describe('Spec B: V3 Render State, Version Progress, and Comparison Bytes', () =
         route
       );
       expect(stage.dataset['renderState']).toBe('rendering');
-      const win = globalThis.window as unknown as {
-        dispatchEvent: (event: unknown) => void;
-      };
-      win.dispatchEvent({
-        type: 'message',
-        source: frameWindow,
-        data: { type: 'relic:tree', tree: null },
-      });
+      port.onmessage?.({ data: { type: 'relic:tree', tree: null } });
       expect(stage.dataset['renderState']).toBe('ready');
       expect(stageWrap.getAttribute('aria-busy')).toBe('false');
+      channel.dispose();
     }
   });
 

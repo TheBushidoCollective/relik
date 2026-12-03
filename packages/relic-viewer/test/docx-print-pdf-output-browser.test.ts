@@ -11,9 +11,49 @@ import { sha256Hex } from '../../relic-format/src/sha256.ts';
 import type { SigningFrameBox } from '../src/signing/frame-protocol.ts';
 import type { SigningPrintSummary } from '../src/signing/print-summary.ts';
 import { printDocxShimToPdf } from './docx-print-pdf-harness.ts';
-import { chromeRequired, findHeadlessShell } from './headless-shell.ts';
+import {
+  assertHeadlessChrome,
+  chromeRequired,
+  findHeadlessShell,
+} from './headless-shell.ts';
 
 const test = bunTest.skipIf(!findHeadlessShell() && !chromeRequired);
+
+bunTest('headless verification uses the actual Chrome switches', async () => {
+  const browser = (args: unknown) => ({
+    product: 'Chrome/158.0.8127.0',
+    cdp: {
+      async send(method: string): Promise<Record<string, unknown>> {
+        expect(method).toBe('Browser.getBrowserCommandLine');
+        return { arguments: args };
+      },
+    },
+  });
+  const required = [
+    '--enable-automation',
+    '--remote-debugging-pipe',
+    '--user-data-dir=/tmp/relic-chrome-test',
+  ];
+  for (const flag of ['--headless', '--headless=new']) {
+    await expect(
+      assertHeadlessChrome(browser([...required, flag]))
+    ).resolves.toBeUndefined();
+  }
+  for (const args of [
+    required,
+    [...required, '--headless=false'],
+    [...required, '--headless', '--headless=new'],
+    [...required, '--', '--headless'],
+    [
+      '--enable-automation',
+      '--user-data-dir=/tmp/relic-chrome-test',
+      '--headless',
+    ],
+    null,
+  ]) {
+    await expect(assertHeadlessChrome(browser(args))).rejects.toThrow();
+  }
+});
 const digest = '0123456789abcdef'.repeat(4);
 const summary: SigningPrintSummary = {
   version: 7,

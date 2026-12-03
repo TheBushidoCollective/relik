@@ -1,9 +1,6 @@
 import { collectBlocks } from '../src/document-blocks.ts';
-import {
-  FrameHandshake,
-  registerFrameLifetime,
-  unregisterFrameLifetime,
-} from '../src/frame-handshake.ts';
+import { bindFrameChannel, type FrameChannel } from '../src/frame-channel.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
 import { mountDocxSigningHost } from '../src/signing/docx-host.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
 import type { SigningFrameMessage } from '../src/signing/frame-protocol.ts';
@@ -119,6 +116,35 @@ export async function docxSigningCases(): Promise<void> {
   const hostileAfter = hostile.cloneNode(true);
   document.head.appendChild(hostileAfter);
   assert(setLayer(true, []), 'initial layer rejected');
+  const emptyLayer = {
+    type: 'relic:signing-layer',
+    generation,
+    editable: true,
+    signer,
+    boxes: [],
+  };
+  assert(
+    layer.handle({ ...emptyLayer, placementEpoch: 41 }),
+    'first epoch rejected'
+  );
+  assert(
+    layer.handle({ ...emptyLayer, placementEpoch: 41 }),
+    'repeated epoch rejected'
+  );
+  assert(
+    layer.handle({ ...emptyLayer, placementEpoch: 42 }),
+    'new epoch rejected'
+  );
+  const epochs = posts.flatMap((message) =>
+    message.type === 'relic:signing-placed' &&
+    message.placementEpoch !== undefined
+      ? [message.placementEpoch]
+      : []
+  );
+  assert(
+    JSON.stringify(epochs) === JSON.stringify([41, 42]),
+    'unchanged placement was not reissued exactly once per lifecycle epoch'
+  );
   assert(
     posts.some(
       (message) =>
@@ -574,76 +600,110 @@ async function staleHostCase(): Promise<void> {
   documentRoot.className = 'doc-document';
   documentRoot.dataset['renderState'] = 'ready';
   const frame = document.createElement('iframe');
-  const lifetime = new FrameHandshake();
-  lifetime.onLoad();
-  lifetime.onReady();
-  registerFrameLifetime(frame, lifetime);
+  frame.sandbox.add('allow-scripts');
+  const bound = Promise.withResolvers<void>();
+  const channel = bindFrameChannel({
+    frame,
+    role: 'docx',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => bound.resolve(),
+  });
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => loaded.resolve(), { once: true });
   documentRoot.appendChild(frame);
   stage.appendChild(documentRoot);
   document.body.appendChild(stage);
+  await loaded.promise;
   const frameWindow = frame.contentWindow;
   assert(frameWindow, 'host test frame missing');
+  const ports = new MessageChannel();
   let updates = 0;
-  const sources: Window[] = [];
+  const sources: FrameChannel[] = [];
   let nextUpdate = Promise.withResolvers<void>();
-  const receive = (event: MessageEvent<unknown>) => {
+  const received = Promise.withResolvers<void>();
+  const observed: {
+    epoch?: number;
+    onEpoch?: (epoch: number) => void;
+  } = {};
+  ports.port2.onmessage = (event: MessageEvent<unknown>) => {
+    if (isFramePing(event.data)) {
+      ports.port2.postMessage({
+        type: 'relic:frame-pong',
+        nonce: event.data.nonce,
+      });
+      return;
+    }
     if (
       typeof event.data === 'object' &&
       event.data !== null &&
       'type' in event.data &&
       event.data.type === 'relic:signing-layer'
     ) {
+      if (
+        'placementEpoch' in event.data &&
+        typeof event.data.placementEpoch === 'number'
+      ) {
+        observed.epoch = event.data.placementEpoch;
+        observed.onEpoch?.(event.data.placementEpoch);
+      }
       updates++;
       nextUpdate.resolve();
     }
   };
-  frameWindow.addEventListener('message', receive);
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: frameWindow,
+      origin: 'null',
+      ports: [ports.port1],
+      data: { type: 'relic:sandbox-ready' },
+    })
+  );
+  await bound.promise;
+  assert(channel.state === 'bound', 'fixture channel did not bind');
   const host = mountDocxSigningHost({
     stage,
     editable: true,
     generation: () => 9,
     signer: () => 0,
     boxes: () => [],
-    onMessage: (_message, source) => sources.push(source),
+    onMessage: (_message, source) => {
+      sources.push(source);
+      received.resolve();
+    },
   });
   await nextUpdate.promise;
   nextUpdate = Promise.withResolvers<void>();
-  window.dispatchEvent(
-    new MessageEvent('message', {
-      source: frameWindow,
-      data: { type: 'relic:document-pages', count: 1, current: 1 },
-    })
-  );
+  ports.port2.postMessage({
+    type: 'relic:document-pages',
+    count: 1,
+    current: 1,
+  });
+  await received.promise;
   assert(
-    sources.length === 1 && sources[0] === frameWindow,
-    'validated source was not forwarded'
+    sources.length === 1 && sources[0] === channel,
+    'validated channel was not forwarded'
   );
-  window.dispatchEvent(
-    new MessageEvent('message', {
-      source: window,
-      data: { type: 'relic:document-pages', count: 1, current: 1 },
-    })
-  );
-  assert(sources.length === 1, 'an unrelated source reached the host callback');
-  const before = updates;
   window.dispatchEvent(
     new MessageEvent('message', {
       source: frameWindow,
-      data: {
-        type: 'relic:signing-box-changed',
-        generation: 8,
-        index: 0,
-        removed: true,
-      },
+      data: { type: 'relic:document-pages', count: 1, current: 1 },
     })
   );
+  assert(sources.length === 1, 'a window message reached the host callback');
+  const before = updates;
+  ports.port2.postMessage({
+    type: 'relic:signing-box-changed',
+    generation: 8,
+    index: 0,
+    removed: true,
+  });
   await nextUpdate.promise;
   assert(updates > before, 'out-of-range stale reply did not resync the host');
   const after = updates;
   nextUpdate = Promise.withResolvers<void>();
   window.dispatchEvent(
     new MessageEvent('message', {
-      source: window,
+      source: frameWindow,
       data: {
         type: 'relic:signing-box-changed',
         generation: 8,
@@ -654,9 +714,125 @@ async function staleHostCase(): Promise<void> {
   );
   host.update();
   await nextUpdate.promise;
-  assert(updates === after + 1, 'another frame triggered a signing resync');
+  assert(updates === after + 1, 'a window message triggered a signing resync');
+
+  const editorEpoch = observed.epoch;
+  assert(editorEpoch !== undefined, 'editor placement epoch missing');
+  const reports: SigningFrameMessage[] = [];
+  const freshReport = Promise.withResolvers<void>();
+  const reader = mountDocxSigningHost({
+    stage,
+    editable: false,
+    generation: () => 0,
+    signer: () => 0,
+    boxes: () => [],
+    onMessage: (message) => {
+      reports.push(message);
+      if (message.type === 'relic:signing-placed') freshReport.resolve();
+    },
+  });
+  assert(!reader.canUse(frame), 'reader became usable during editing');
   host.dispose();
-  frameWindow.removeEventListener('message', receive);
-  unregisterFrameLifetime(frame, lifetime);
+  const nextEpoch = Promise.withResolvers<number>();
+  observed.onEpoch = (epoch) => {
+    if (epoch !== editorEpoch) nextEpoch.resolve(epoch);
+  };
+  reader.update();
+  const readerEpoch = await nextEpoch.promise;
+  const staleArrived = Promise.withResolvers<void>();
+  const unsubscribe = channel.subscribe((data) => {
+    if (
+      typeof data === 'object' &&
+      data !== null &&
+      'type' in data &&
+      data.type === 'relic:signing-placed' &&
+      'placementEpoch' in data &&
+      data.placementEpoch === editorEpoch
+    )
+      staleArrived.resolve();
+  });
+  ports.port2.postMessage({
+    type: 'relic:document-pages',
+    count: 1,
+    current: 1,
+  });
+  ports.port2.postMessage({
+    type: 'relic:signing-placed',
+    placementEpoch: editorEpoch,
+    results: [],
+  });
+  await staleArrived.promise;
+  unsubscribe();
+  assert(
+    !reports.some((message) => message.type === 'relic:signing-placed'),
+    'reader accepted an editor placement after handoff'
+  );
+  ports.port2.postMessage({
+    type: 'relic:signing-placed',
+    placementEpoch: readerEpoch,
+    results: [],
+  });
+  await freshReport.promise;
+  assert(reader.canUse(frame), 'reader did not accept its own placement');
+
+  const authorFrame = document.createElement('iframe');
+  authorFrame.sandbox.add('allow-scripts');
+  const authorBound = Promise.withResolvers<void>();
+  const authorChannel = bindFrameChannel({
+    frame: authorFrame,
+    role: 'author',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => authorBound.resolve(),
+  });
+  const authorLoaded = Promise.withResolvers<void>();
+  authorFrame.addEventListener('load', () => authorLoaded.resolve(), {
+    once: true,
+  });
+  documentRoot.replaceChildren(authorFrame);
+  await authorLoaded.promise;
+  const authorWindow = authorFrame.contentWindow;
+  assert(authorWindow, 'author frame missing');
+  const authorPorts = new MessageChannel();
+  let authorMessages = 0;
+  authorPorts.port2.onmessage = (event: MessageEvent<unknown>) => {
+    if (isFramePing(event.data)) {
+      authorPorts.port2.postMessage({
+        type: 'relic:frame-pong',
+        nonce: event.data.nonce,
+      });
+    } else {
+      authorMessages++;
+    }
+  };
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: authorWindow,
+      origin: 'null',
+      ports: [authorPorts.port1],
+      data: { type: 'relic:sandbox-ready' },
+    })
+  );
+  await authorBound.promise;
+  reader.update();
+  authorPorts.port2.postMessage({
+    type: 'relic:document-pages',
+    count: 1,
+    current: 1,
+  });
+  const tick = Promise.withResolvers<void>();
+  requestAnimationFrame(() => tick.resolve());
+  await tick.promise;
+  assert(
+    authorChannel.state === 'bound' &&
+      !reader.canUse(authorFrame) &&
+      sources.length === 1 &&
+      authorMessages === 0,
+    'author frame gained DOCX signing access'
+  );
+  authorChannel.dispose();
+  authorPorts.port2.close();
+  reader.dispose();
+  channel.dispose();
+  ports.port2.close();
   stage.remove();
 }

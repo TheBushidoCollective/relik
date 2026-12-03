@@ -172,19 +172,28 @@ describe('file drags across the host and content frame', () => {
     expect(curtain).toBeDefined();
   });
 
+  test('window messages and unrelated frame events cannot raise the curtain', () => {
+    const detail = { type: 'relic:file-drag' };
+    fire('message', { source: frame.contentWindow, data: detail });
+    fire('relic:frame-file-drag', { target: frame, detail: {} });
+    fire('relic:frame-file-drag', {
+      target: new FrameStub(false),
+      detail,
+    });
+    fire('relic:frame-file-drag', { target: new FrameStub(true), detail });
+    expect(curtain).toBeUndefined();
+  });
+
   test('the frame shim reports an unclaimed file drag and the host takes the drop', async () => {
     const frameListeners = new Map<string, (event: DragEvent) => void>();
     const { promise, resolve } = Promise.withResolvers<void>();
     const shim: DragSignalWindow = {
       addEventListener: (type, listener) => frameListeners.set(type, listener),
-      parent: {
-        postMessage: (data) => {
-          fire('message', { source: frame.contentWindow, data });
-          resolve();
-        },
-      },
     };
-    announceUnclaimedFileDrags(shim);
+    announceUnclaimedFileDrags(shim, (data) => {
+      fire('relic:frame-file-drag', { target: frame, detail: data });
+      resolve();
+    });
     frame.setAttribute('data-file-drag-ready', '');
     fire('dragenter', { target: frame, dataTransfer: transfer });
     expect(curtain).toBeUndefined();
