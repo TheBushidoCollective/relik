@@ -13,6 +13,9 @@ async function runBrowserCase(
     | 'runDocxBridgeCase'
     | 'runDocxEarlyNavigationCase'
     | 'runDocxBlankNavigationCase'
+    | 'runDocxPendingNavigationCase'
+    | 'runDocxMutationRevocationCase'
+    | 'runDocxProvisionalMutationCase'
 ): Promise<void> {
   if (!shell) throw new Error('Headless Chrome is required');
   const build = await Bun.build({
@@ -24,6 +27,8 @@ async function runBrowserCase(
   const source = await build.outputs[0]!.text();
   const result = Promise.withResolvers<{ error?: string }>();
   const frameLoad = Promise.withResolvers<void>();
+  const navigationStarted = Promise.withResolvers<void>();
+  const releaseNavigation = Promise.withResolvers<void>();
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -48,6 +53,47 @@ async function runBrowserCase(
         frameLoad.resolve();
         return new Response('ok');
       }
+      if (path === '/pending-navigation') {
+        navigationStarted.resolve();
+        await releaseNavigation.promise;
+        return new Response('<p>replacement</p>', {
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (path === '/navigation-started') {
+        await navigationStarted.promise;
+        return new Response('ok');
+      }
+      if (path === '/release-navigation') {
+        releaseNavigation.resolve();
+        return new Response('ok');
+      }
+      if (path === '/provisional-frame')
+        return new Response(
+          `<!doctype html><script>
+          const channel = new MessageChannel();
+          let nonce = 0, released = false, payloads = 0;
+          channel.port1.onmessage = ({data}) => {
+            if (data && data.type === 'relic:frame-ping') {
+              nonce = data.nonce;
+              parent.postMessage({type:'test:challenge', nonce}, '*');
+              if (released) channel.port1.postMessage({type:'relic:frame-pong', nonce});
+            } else if (data && data.type === 'test:payload') {
+              payloads++;
+            } else if (data && data.type === 'test:barrier') {
+              parent.postMessage({type:'test:barrier-seen', payloads}, '*');
+            }
+          };
+          window.addEventListener('message', ({source, data}) => {
+            if (source !== parent || data?.type !== 'test:release-pong') return;
+            released = true;
+            if (nonce) channel.port1.postMessage({type:'relic:frame-pong', nonce});
+            parent.postMessage({type:'test:pong-released', payloads}, '*');
+          });
+          parent.postMessage({type:'relic:sandbox-ready'}, '*', [channel.port2]);
+        </script>`,
+          { headers: { 'content-type': 'text/html' } }
+        );
       if (path === '/frame')
         return new Response(
           `<script type="module">import {runDocxBridgeFrame} from '/case.js'; runDocxBridgeFrame();</script><img src="/frame-load">`,
@@ -82,6 +128,7 @@ async function runBrowserCase(
     expect(outcome.error).toBeUndefined();
   } finally {
     frameLoad.resolve();
+    releaseNavigation.resolve();
     browser.kill('SIGKILL');
     if (browser.exitCode === null && browser.signalCode === null)
       await once(browser, 'exit');
@@ -102,7 +149,22 @@ chromeTest(
   60000
 );
 chromeTest(
-  'an inert replacement suspends DOCX signing without calling navigation',
+  'an explicit inert replacement revokes DOCX signing',
   () => runBrowserCase('runDocxBlankNavigationCase'),
+  60000
+);
+chromeTest(
+  'pending source navigation cannot retain DOCX signing access',
+  () => runBrowserCase('runDocxPendingNavigationCase'),
+  60000
+);
+chromeTest(
+  'frame source and same-task reinsertion mutations revoke signing channels',
+  () => runBrowserCase('runDocxMutationRevocationCase'),
+  60000
+);
+chromeTest(
+  'a watched mutation revokes a provisional port before its first pong',
+  () => runBrowserCase('runDocxProvisionalMutationCase'),
   60000
 );

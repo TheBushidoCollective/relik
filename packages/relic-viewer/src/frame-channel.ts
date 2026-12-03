@@ -62,6 +62,8 @@ export function bindFrameChannel(input: {
   let state: FrameChannelState = 'waiting';
   let port: FramePort | undefined;
   let nonce = 0;
+  let observer: MutationObserver | undefined;
+  let seenConnected = frame.isConnected;
   const subscribers = new Set<(data: unknown) => void>();
   const stateListeners = new Set<(state: FrameChannelState) => void>();
 
@@ -75,6 +77,7 @@ export function bindFrameChannel(input: {
     if (state === 'revoked') return;
     window.removeEventListener('message', onWindowMessage);
     frame.removeEventListener('load', onLoad);
+    observer?.disconnect();
     if (port) {
       port.onmessage = null;
       port.close();
@@ -87,9 +90,11 @@ export function bindFrameChannel(input: {
     frame,
     role: input.role,
     get state() {
+      if (observer) onFrameMutations(observer.takeRecords());
       return state;
     },
     post(message, transfer = []) {
+      if (observer) onFrameMutations(observer.takeRecords());
       if ((state !== 'bound' && state !== 'suspended') || !port) return false;
       port.postMessage(message, transfer);
       return true;
@@ -138,12 +143,45 @@ export function bindFrameChannel(input: {
     }
     port.postMessage({ type: 'relic:frame-ping', nonce: ++nonce });
   };
+  const onFrameMutations = (records: readonly MutationRecord[]): void => {
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        if (port) {
+          revoke();
+          return;
+        }
+        continue;
+      }
+      for (const removed of record.removedNodes) {
+        if (seenConnected && (removed === frame || removed.contains(frame))) {
+          revoke();
+          return;
+        }
+      }
+      for (const added of record.addedNodes) {
+        if (added === frame || added.contains(frame)) {
+          if (seenConnected && port) {
+            revoke();
+            return;
+          }
+          seenConnected = true;
+        }
+      }
+    }
+  };
 
   const onWindowMessage = (event: MessageEvent<unknown>): void => {
     const source = frame.contentWindow;
     if (source === null || event.source !== source) return;
     const type = readyType(event.data);
     if (type === undefined) return;
+    if (observer) {
+      onFrameMutations(observer.takeRecords());
+      if (channel.state === 'revoked') {
+        for (const incoming of event.ports) incoming.close();
+        return;
+      }
+    }
     if (port || state === 'bound' || state === 'suspended') {
       for (const incoming of event.ports) incoming.close();
       revoke();
@@ -174,6 +212,18 @@ export function bindFrameChannel(input: {
   channels.set(frame, channel);
   window.addEventListener('message', onWindowMessage);
   frame.addEventListener('load', onLoad);
+  if (
+    typeof MutationObserver === 'function' &&
+    typeof Node === 'function' &&
+    frame instanceof Node
+  ) {
+    observer = new MutationObserver(onFrameMutations);
+    observer.observe(frame, {
+      attributes: true,
+      attributeFilter: ['src', 'srcdoc', 'sandbox'],
+    });
+    observer.observe(frame.ownerDocument, { childList: true, subtree: true });
+  }
   return channel;
 }
 

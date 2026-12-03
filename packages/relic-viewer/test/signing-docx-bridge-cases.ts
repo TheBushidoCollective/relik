@@ -437,26 +437,320 @@ export async function runDocxBlankNavigationCase(): Promise<void> {
     const replaced = Promise.withResolvers<void>();
     frame.addEventListener('load', () => replaced.resolve(), { once: true });
     frame.src = 'about:blank';
-    await replaced.promise;
+    await Promise.resolve();
+    const afterMutation = { state: channel.state, canUse: host.canUse(frame) };
     assert(
-      channel.state === 'suspended' && !host.canUse(frame),
-      'blank replacement remained usable'
+      afterMutation.state === 'revoked' && !afterMutation.canUse,
+      `blank source mutation did not revoke: ${JSON.stringify(afterMutation)}`
     );
+    await replaced.promise;
     const tick = Promise.withResolvers<void>();
     requestAnimationFrame(() => requestAnimationFrame(() => tick.resolve()));
     await tick.promise;
+    const afterLoad = { state: channel.state, canUse: host.canUse(frame) };
     assert(
-      channel.state === 'suspended' && !host.canUse(frame),
-      'blank replacement restored signing access'
+      afterLoad.state === 'revoked' && !afterLoad.canUse,
+      `blank replacement restored signing access: ${JSON.stringify(afterLoad)}`
     );
     assert(
-      navigations === 0,
-      'suspension was incorrectly reported as revocation'
+      navigations === 1,
+      `expected one navigation notification, got ${navigations}`
     );
   } finally {
     host.dispose();
     channel.dispose();
     stage.remove();
+  }
+}
+
+/** A pending source change must close signing before any replacement load. */
+export async function runDocxPendingNavigationCase(): Promise<void> {
+  const stage = document.createElement('main');
+  const root = document.createElement('div');
+  root.className = 'doc-document';
+  root.dataset['renderState'] = 'loading';
+  const frame = document.createElement('iframe');
+  frame.sandbox.add('allow-scripts');
+  const bound = Promise.withResolvers<void>();
+  const channel = bindFrameChannel({
+    frame,
+    role: 'docx',
+    readyType: 'relic:sandbox-ready',
+    onBound: () => bound.resolve(),
+  });
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => loaded.resolve(), { once: true });
+  frame.src = '/frame';
+  root.appendChild(frame);
+  stage.appendChild(root);
+  document.body.appendChild(stage);
+  let navigations = 0;
+  const host = mountDocxSigningHost({
+    stage,
+    editable: false,
+    signer: () => 0,
+    generation: () => 0,
+    boxes: () => [],
+    onNavigation: () => navigations++,
+    onMessage: () => {},
+  });
+  try {
+    await bound.promise;
+    root.dataset['renderState'] = 'ready';
+    stage.dispatchEvent(
+      new CustomEvent('relic:render-state', { detail: 'ready' })
+    );
+    const release = await fetch('/release-frame-load', { method: 'POST' });
+    assert(release.ok, 'frame load barrier could not be released');
+    await loaded.promise;
+    await waitFor(
+      () => channel.state === 'bound',
+      'initial frame did not resume'
+    );
+    assert(host.canUse(frame), 'initial DOCX was not usable');
+    frame.src = '/pending-navigation';
+    assert(
+      !channel.post({ type: 'test:marker' }),
+      'source navigation allowed a synchronous channel post'
+    );
+    const started = await fetch('/navigation-started');
+    assert(started.ok, 'replacement navigation did not start');
+    assert(
+      !host.canUse(frame),
+      'pending source navigation retained signing access'
+    );
+    assert(
+      !channel.post({ type: 'test:marker' }),
+      'pending source navigation retained the channel'
+    );
+    assert(
+      navigations === 1,
+      'pending source navigation did not notify the signing host'
+    );
+  } finally {
+    host.dispose();
+    channel.dispose();
+    stage.remove();
+    await fetch('/release-navigation', { method: 'POST' });
+  }
+}
+
+/** Attribute changes and synchronous reparenting end an established channel. */
+export async function runDocxMutationRevocationCase(): Promise<void> {
+  const release = await fetch('/release-frame-load', { method: 'POST' });
+  assert(release.ok, 'frame load barrier could not be released');
+  for (const mutation of [
+    'srcdoc',
+    'sandbox',
+    'frame-reinsert',
+    'ancestor-reinsert',
+    'dispose',
+  ] as const) {
+    const stage = document.createElement('main');
+    const root = document.createElement('div');
+    root.className = 'doc-document';
+    root.dataset['renderState'] = 'ready';
+    const frame = document.createElement('iframe');
+    frame.sandbox.add('allow-scripts');
+    const bound = Promise.withResolvers<void>();
+    const NativeObserver = window.MutationObserver;
+    let disconnected = 0;
+    class TrackingObserver extends NativeObserver {
+      override disconnect(): void {
+        disconnected++;
+        super.disconnect();
+      }
+    }
+    window.MutationObserver = TrackingObserver;
+    let channel: ReturnType<typeof bindFrameChannel>;
+    try {
+      channel = bindFrameChannel({
+        frame,
+        role: 'docx',
+        readyType: 'relic:sandbox-ready',
+        onBound: () => bound.resolve(),
+      });
+    } finally {
+      window.MutationObserver = NativeObserver;
+    }
+    const loaded = Promise.withResolvers<void>();
+    frame.addEventListener('load', () => loaded.resolve(), { once: true });
+    frame.src = '/frame';
+    root.appendChild(frame);
+    stage.appendChild(root);
+    document.body.appendChild(stage);
+    let navigations = 0;
+    const host = mountDocxSigningHost({
+      stage,
+      editable: false,
+      signer: () => 0,
+      generation: () => 0,
+      boxes: () => [],
+      onNavigation: () => navigations++,
+      onMessage: () => {},
+    });
+    try {
+      await Promise.all([bound.promise, loaded.promise]);
+      await waitFor(
+        () => channel.state === 'bound',
+        'initial frame did not resume'
+      );
+      assert(host.canUse(frame), `${mutation}: initial frame was not usable`);
+      switch (mutation) {
+        case 'srcdoc':
+          frame.srcdoc = '<p>replacement</p>';
+          break;
+        case 'sandbox':
+          frame.setAttribute('sandbox', '');
+          break;
+        case 'frame-reinsert':
+          frame.remove();
+          root.appendChild(frame);
+          break;
+        case 'ancestor-reinsert':
+          stage.remove();
+          document.body.appendChild(stage);
+          break;
+        case 'dispose':
+          channel.dispose();
+          break;
+      }
+      assert(
+        !host.canUse(frame),
+        `${mutation} retained signing access before the observer callback`
+      );
+      await Promise.resolve();
+      const result = {
+        state: channel.state,
+        canUse: host.canUse(frame),
+        navigations,
+      };
+      assert(
+        result.state === 'revoked' &&
+          !result.canUse &&
+          result.navigations === 1,
+        `${mutation} did not revoke the signing channel: ${JSON.stringify(result)}`
+      );
+      assert(
+        disconnected === 1,
+        `${mutation} left the channel observer connected`
+      );
+      assert(
+        !channel.post({ type: 'test:marker' }),
+        `${mutation} retained the channel`
+      );
+    } finally {
+      host.dispose();
+      channel.dispose();
+      stage.remove();
+    }
+  }
+}
+
+/** A provisional port cannot survive mutation while its initial pong is held. */
+export async function runDocxProvisionalMutationCase(): Promise<void> {
+  for (const mutate of [true, false]) {
+    const frame = document.createElement('iframe');
+    frame.sandbox.add('allow-scripts');
+    const challenged = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<number>();
+    const barrierSeen = Promise.withResolvers<number>();
+    const deadline = Promise.withResolvers<never>();
+    const timer = window.setTimeout(
+      () => deadline.reject(new Error('provisional channel control timed out')),
+      5000
+    );
+    const receive = (event: MessageEvent<unknown>): void => {
+      if (
+        event.source !== frame.contentWindow ||
+        event.origin !== 'null' ||
+        !record(event.data)
+      )
+        return;
+      if (event.data['type'] === 'test:challenge') challenged.resolve();
+      if (
+        event.data['type'] === 'test:pong-released' &&
+        typeof event.data['payloads'] === 'number'
+      )
+        released.resolve(event.data['payloads']);
+      if (
+        event.data['type'] === 'test:barrier-seen' &&
+        typeof event.data['payloads'] === 'number'
+      )
+        barrierSeen.resolve(event.data['payloads']);
+    };
+    window.addEventListener('message', receive);
+    let bindings = 0;
+    let revocations = 0;
+    const channel = bindFrameChannel({
+      frame,
+      role: 'docx',
+      readyType: 'relic:sandbox-ready',
+      onBound(bound) {
+        bindings++;
+        bound.post({ type: 'test:payload' });
+        bound.post({ type: 'test:barrier' });
+      },
+    });
+    channel.onState((state) => {
+      if (state === 'revoked') revocations++;
+    });
+    const snapshot = () => ({ state: channel.state, bindings, revocations });
+    frame.src = '/provisional-frame';
+    document.body.appendChild(frame);
+    try {
+      await Promise.race([challenged.promise, deadline.promise]);
+      const initial = snapshot();
+      assert(
+        initial.state === 'waiting' && initial.bindings === 0,
+        'held challenge bound early'
+      );
+      assert(
+        !channel.post({ type: 'test:payload' }),
+        'provisional channel accepted a payload'
+      );
+      if (mutate) {
+        frame.setAttribute('sandbox', 'allow-scripts allow-modals');
+        const changed = snapshot();
+        assert(
+          changed.state === 'revoked' && changed.revocations === 1,
+          'provisional mutation did not revoke'
+        );
+      }
+      frame.contentWindow?.postMessage({ type: 'test:release-pong' }, '*');
+      const beforeReply = await Promise.race([
+        released.promise,
+        deadline.promise,
+      ]);
+      const afterRelease = snapshot();
+      if (mutate) {
+        assert(
+          beforeReply === 0 &&
+            afterRelease.bindings === 0 &&
+            afterRelease.revocations === 1 &&
+            afterRelease.state === 'revoked',
+          'revoked provisional channel bound or released a payload'
+        );
+      } else {
+        const count = await Promise.race([
+          barrierSeen.promise,
+          deadline.promise,
+        ]);
+        const delivered = snapshot();
+        assert(
+          count === 1 &&
+            delivered.bindings === 1 &&
+            delivered.revocations === 0 &&
+            delivered.state === 'bound',
+          'live initial setup did not bind and deliver its payload'
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+      channel.dispose();
+      window.removeEventListener('message', receive);
+      frame.remove();
+    }
   }
 }
 
