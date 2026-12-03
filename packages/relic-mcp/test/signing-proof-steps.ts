@@ -192,48 +192,110 @@ async function checkCertificate(
 }
 
 interface FrameTree {
-  frame: { id: string; url: string };
+  frame: { id: string };
   childFrames?: FrameTree[];
 }
 
-async function docxWorld(browser: RunningProofBrowser): Promise<number> {
+interface DocxWorld {
+  readonly sessionId: string;
+  readonly contextId: number;
+}
+
+async function docxWorld(browser: RunningProofBrowser): Promise<DocxWorld> {
+  let diagnostic: Record<string, unknown> = {};
   const frame = await poll('DOCX sandbox frame', 25000, async () => {
+    const document = (await browser.cdp.send(
+      'DOM.getDocument',
+      { depth: 0 },
+      browser.sessionId
+    )) as { root: { nodeId: number } };
+    const selected = (await browser.cdp.send(
+      'DOM.querySelector',
+      { nodeId: document.root.nodeId, selector: '.doc-document iframe' },
+      browser.sessionId
+    )) as { nodeId: number };
+    if (!selected.nodeId) {
+      diagnostic = { iframe: 'missing' };
+      return undefined;
+    }
+    const described = (await browser.cdp.send(
+      'DOM.describeNode',
+      { nodeId: selected.nodeId },
+      browser.sessionId
+    )) as { node: { frameId?: string } };
+    const frameId = described.node.frameId;
+    if (!frameId) {
+      diagnostic = { iframe: 'present', frameId: 'missing' };
+      return undefined;
+    }
     const tree = (await browser.cdp.send(
       'Page.getFrameTree',
       {},
       browser.sessionId
     )) as { frameTree: FrameTree };
-    const find = (node: FrameTree): FrameTree | undefined =>
-      node.frame.url.includes('/sandbox.html')
-        ? node
-        : node.childFrames?.map(find).find(Boolean);
-    return find(tree.frameTree)?.frame.id;
+    const frameIds: string[] = [];
+    const collect = (node: FrameTree): void => {
+      frameIds.push(node.frame.id);
+      node.childFrames?.forEach(collect);
+    };
+    collect(tree.frameTree);
+    if (frameIds.includes(frameId))
+      return { frameId, sessionId: browser.sessionId };
+
+    // A cross-site iframe can be hosted in a separate renderer target, which
+    // is intentionally absent from the parent target's Page.getFrameTree.
+    const targets = (await browser.cdp.send('Target.getTargets')) as {
+      targetInfos: Array<{ targetId: string; type: string }>;
+    };
+    const iframes = targets.targetInfos.filter(
+      (target) => target.type === 'iframe'
+    );
+    diagnostic = {
+      iframe: 'present',
+      frameId,
+      parentFrameIds: frameIds,
+      iframeTargetIds: iframes.map((target) => target.targetId),
+    };
+    if (!iframes.some((target) => target.targetId === frameId))
+      return undefined;
+    const attached = (await browser.cdp.send('Target.attachToTarget', {
+      targetId: frameId,
+      flatten: true,
+    })) as { sessionId: string };
+    await browser.cdp.send('Page.enable', {}, attached.sessionId);
+    return { frameId, sessionId: attached.sessionId };
+  }).catch((error: unknown) => {
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}: ${JSON.stringify(diagnostic)}`
+    );
   });
   const world = (await browser.cdp.send(
     'Page.createIsolatedWorld',
     {
-      frameId: frame,
+      frameId: frame.frameId,
       worldName: 'signing-placement-proof',
     },
-    browser.sessionId
+    frame.sessionId
   )) as { executionContextId: number };
-  return world.executionContextId;
+  console.log(
+    `SIGNING_PATH_DOCX_FRAME mode=${frame.sessionId === browser.sessionId ? 'in-process' : 'out-of-process'}`
+  );
+  return { sessionId: frame.sessionId, contextId: world.executionContextId };
 }
-
 async function frameValue<T>(
   browser: RunningProofBrowser,
-  contextId: number,
+  world: DocxWorld,
   expression: string
 ): Promise<T> {
   const result = (await browser.cdp.send(
     'Runtime.evaluate',
     {
-      contextId,
+      contextId: world.contextId,
       expression,
       awaitPromise: true,
       returnByValue: true,
     },
-    browser.sessionId
+    world.sessionId
   )) as {
     result: { value: T };
     exceptionDetails?: unknown;
@@ -309,7 +371,7 @@ async function dragBox(browser: RunningProofBrowser, rect: Rect) {
 
 async function docxPageRect(
   browser: RunningProofBrowser,
-  world: number
+  world: DocxWorld
 ): Promise<Rect> {
   await browser.evaluate(
     `document.querySelector('.doc-document iframe').scrollIntoView({block:'start'})`
@@ -338,7 +400,7 @@ interface DocxMark {
   rect: { x: number; y: number; w: number; h: number };
 }
 
-async function docxMark(browser: RunningProofBrowser, world: number) {
+async function docxMark(browser: RunningProofBrowser, world: DocxWorld) {
   return poll(
     'anchored DOCX mark',
     25000,
