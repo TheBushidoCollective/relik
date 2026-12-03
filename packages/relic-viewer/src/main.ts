@@ -173,7 +173,11 @@ import {
   isFrameSelectionClearedMessage,
   isFrameSelectionMessage,
 } from './annotate-frame.ts';
-import { bindFrameChannel, frameChannel } from './frame-channel.ts';
+import {
+  bindFrameChannel,
+  createFrameSlot,
+  frameChannel,
+} from './frame-channel.ts';
 import { isFrameFileDragMessage } from './frame-file-drag.ts';
 import { createLinkConfirmBar } from './link-confirm-bar.ts';
 import { type ConfirmPrefs, createConfirmPrefs } from './confirm-prefs.ts';
@@ -1558,6 +1562,7 @@ type RenderPayload =
   | RenderDocumentMessage;
 interface FrameHandle {
   readonly frame: HTMLIFrameElement;
+  readonly mount: HTMLElement;
   /** The confirmation bar for this frame's link requests. Place it above the frame. */
   readonly linkConfirm: HTMLElement;
   readonly linkRemembered: HTMLElement;
@@ -1622,6 +1627,8 @@ export function sandboxFrame(
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('referrerpolicy', 'no-referrer');
   frame.title = `Version ${view.version} of ${visibleLabel(view.filename)}`;
+  frame.src = `${usercontentOrigin}/sandbox.html`;
+  const mount = createFrameSlot(frame);
 
   // The shim transfers a port bound to its own document before the payload is sent.
   let pendingPayload: RenderPayload | undefined = payload;
@@ -1844,10 +1851,10 @@ export function sandboxFrame(
     );
   };
   frame.addEventListener('load', onLoad);
-  frame.src = `${usercontentOrigin}/sandbox.html`;
 
   return {
     frame,
+    mount,
     linkConfirm: linkBar.element,
     linkRemembered: linkBar.remembered,
     post,
@@ -1904,7 +1911,7 @@ export function renderSandboxedHtml(
     type: 'relic:render',
     html: decodeText(documentBytes(view)),
   });
-  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
+  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return wrapper;
 }
 
@@ -1937,7 +1944,7 @@ export function renderSandboxedJsx(
   }
 
   const handle = sandboxFrame(view, usercontentOrigin, payload);
-  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
+  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return wrapper;
 }
 
@@ -2949,12 +2956,12 @@ function framePane(
 
   const { promise: snapshot, resolve: settle } =
     Promise.withResolvers<TreeNode | null>();
+  const host = document.createElement('div');
+  host.className = 'frame-pane-host';
   const handle = sandboxFrame(view, usercontentOrigin, payload, (reported) =>
     settle(reported)
   );
-  const host = document.createElement('div');
-  host.className = 'frame-pane-host';
-  host.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
+  host.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return {
     element: host,
     snapshot,

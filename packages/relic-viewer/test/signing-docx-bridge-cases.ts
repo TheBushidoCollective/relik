@@ -26,7 +26,11 @@ import {
 } from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { collectBlocks } from '../src/document-blocks.ts';
-import { bindFrameChannel, frameChannel } from '../src/frame-channel.ts';
+import {
+  bindFrameChannel,
+  createFrameSlot,
+  frameChannel,
+} from '../src/frame-channel.ts';
 import { openParentChannel } from '../src/frame-port.ts';
 import { openSigningComposer } from '../src/signing/composer.ts';
 import { mountSigning } from '../src/signing/controller.ts';
@@ -295,15 +299,17 @@ export async function runDocxEarlyNavigationCase(): Promise<void> {
   documentRoot.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  frame.src = '/frame';
+  const slot = createFrameSlot(frame);
   const channel = bindFrameChannel({
     frame,
     role: 'docx',
     readyType: 'relic:sandbox-ready',
     onBound: () => {},
   });
+  documentRoot.appendChild(slot);
   const loaded = Promise.withResolvers<void>();
   frame.addEventListener('load', () => loaded.resolve());
-  frame.src = '/frame';
   let announcements = 0;
   const onReady = (event: MessageEvent<unknown>): void => {
     if (
@@ -314,7 +320,6 @@ export async function runDocxEarlyNavigationCase(): Promise<void> {
       announcements++;
   };
   window.addEventListener('message', onReady);
-  documentRoot.appendChild(frame);
   stage.appendChild(documentRoot);
   document.body.appendChild(stage);
   let readonly: DocxSigningHost | undefined;
@@ -397,6 +402,8 @@ export async function runDocxBlankNavigationCase(): Promise<void> {
   root.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  frame.src = '/frame';
+  const slot = createFrameSlot(frame);
   const bound = Promise.withResolvers<void>();
   const channel = bindFrameChannel({
     frame,
@@ -404,10 +411,9 @@ export async function runDocxBlankNavigationCase(): Promise<void> {
     readyType: 'relic:sandbox-ready',
     onBound: () => bound.resolve(),
   });
+  root.appendChild(slot);
   const loaded = Promise.withResolvers<void>();
   frame.addEventListener('load', () => loaded.resolve(), { once: true });
-  frame.src = '/frame';
-  root.appendChild(frame);
   stage.appendChild(root);
   document.body.appendChild(stage);
   let navigations = 0;
@@ -471,6 +477,8 @@ export async function runDocxPendingNavigationCase(): Promise<void> {
   root.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  frame.src = '/frame';
+  const slot = createFrameSlot(frame);
   const bound = Promise.withResolvers<void>();
   const channel = bindFrameChannel({
     frame,
@@ -478,10 +486,9 @@ export async function runDocxPendingNavigationCase(): Promise<void> {
     readyType: 'relic:sandbox-ready',
     onBound: () => bound.resolve(),
   });
+  root.appendChild(slot);
   const loaded = Promise.withResolvers<void>();
   frame.addEventListener('load', () => loaded.resolve(), { once: true });
-  frame.src = '/frame';
-  root.appendChild(frame);
   stage.appendChild(root);
   document.body.appendChild(stage);
   let navigations = 0;
@@ -552,6 +559,8 @@ export async function runDocxMutationRevocationCase(): Promise<void> {
     root.dataset['renderState'] = 'ready';
     const frame = document.createElement('iframe');
     frame.sandbox.add('allow-scripts');
+    frame.src = '/frame';
+    const slot = createFrameSlot(frame);
     const bound = Promise.withResolvers<void>();
     const NativeObserver = window.MutationObserver;
     let disconnected = 0;
@@ -573,10 +582,9 @@ export async function runDocxMutationRevocationCase(): Promise<void> {
     } finally {
       window.MutationObserver = NativeObserver;
     }
+    root.appendChild(slot);
     const loaded = Promise.withResolvers<void>();
     frame.addEventListener('load', () => loaded.resolve(), { once: true });
-    frame.src = '/frame';
-    root.appendChild(frame);
     stage.appendChild(root);
     document.body.appendChild(stage);
     let navigations = 0;
@@ -680,6 +688,8 @@ export async function runDocxProvisionalMutationCase(): Promise<void> {
         barrierSeen.resolve(event.data['payloads']);
     };
     window.addEventListener('message', receive);
+    frame.src = '/provisional-frame';
+    const slot = createFrameSlot(frame);
     let bindings = 0;
     let revocations = 0;
     const channel = bindFrameChannel({
@@ -695,9 +705,8 @@ export async function runDocxProvisionalMutationCase(): Promise<void> {
     channel.onState((state) => {
       if (state === 'revoked') revocations++;
     });
+    document.body.appendChild(slot);
     const snapshot = () => ({ state: channel.state, bindings, revocations });
-    frame.src = '/provisional-frame';
-    document.body.appendChild(frame);
     try {
       await Promise.race([challenged.promise, deadline.promise]);
       const initial = snapshot();
@@ -754,6 +763,70 @@ export async function runDocxProvisionalMutationCase(): Promise<void> {
   }
 }
 
+/** Freeze configuration at bind and track the first connection synchronously. */
+export async function runDocxPreReadyMutationCase(): Promise<void> {
+  for (const scenario of [
+    'source',
+    'sandbox',
+    'frame-move',
+    'ancestor-move',
+    'remount',
+  ] as const) {
+    const frame = document.createElement('iframe');
+    frame.sandbox.add('allow-scripts');
+    frame.src = '/provisional-frame';
+    const slot = createFrameSlot(frame);
+    let bindings = 0;
+    let revocations = 0;
+    const channel = bindFrameChannel({
+      frame,
+      role: 'docx',
+      readyType: 'relic:sandbox-ready',
+      onBound(bound) {
+        bindings++;
+        bound.post({ type: 'test:payload' });
+      },
+    });
+    channel.onState((state) => {
+      if (state === 'revoked') revocations++;
+    });
+    const root = document.createElement('div');
+    const first = document.createElement('div');
+    const second = document.createElement('div');
+    first.appendChild(slot);
+    document.body.appendChild(root);
+    try {
+      if (scenario === 'source') {
+        frame.src = '/frame?replacement';
+      } else if (scenario === 'sandbox') {
+        frame.setAttribute('sandbox', 'allow-scripts allow-modals');
+      } else {
+        root.replaceChildren(first);
+        if (scenario === 'frame-move') {
+          second.appendChild(frame);
+        } else if (scenario === 'ancestor-move') {
+          first.remove();
+          second.appendChild(slot);
+          root.appendChild(second);
+        } else {
+          root.replaceChildren(first);
+        }
+      }
+      assert(
+        channel.state === 'revoked' && bindings === 0 && revocations === 1,
+        `${scenario} did not synchronously revoke before ready`
+      );
+      assert(
+        !channel.post({ type: 'test:payload' }),
+        `${scenario} allowed a payload`
+      );
+    } finally {
+      channel.dispose();
+      root.remove();
+    }
+  }
+}
+
 /** Runs in the shell with a genuinely opaque fixture frame. */
 export async function runDocxBridgeCase(): Promise<void> {
   const stage = document.createElement('main');
@@ -762,19 +835,20 @@ export async function runDocxBridgeCase(): Promise<void> {
   documentRoot.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  frame.src = '/frame';
+  const slot = createFrameSlot(frame);
   const channel = bindFrameChannel({
     frame,
     role: 'docx',
     readyType: 'relic:sandbox-ready',
     onBound: () => {},
   });
+  documentRoot.appendChild(slot);
   let frameLoaded = false;
   frame.addEventListener('load', () => {
     frameLoaded = true;
   });
-  frame.src = '/frame';
   frame.style.cssText = 'width:700px;height:600px;';
-  documentRoot.appendChild(frame);
   stage.appendChild(documentRoot);
   document.body.appendChild(stage);
 
@@ -2380,6 +2454,8 @@ async function failedDetachedEditorCase(): Promise<void> {
   root.dataset['renderState'] = 'loading';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  frame.src = '/frame';
+  const slot = createFrameSlot(frame);
   const frameReady = Promise.withResolvers<void>();
   const channel = bindFrameChannel({
     frame,
@@ -2387,10 +2463,9 @@ async function failedDetachedEditorCase(): Promise<void> {
     readyType: 'relic:sandbox-ready',
     onBound: () => frameReady.resolve(),
   });
+  root.appendChild(slot);
   const loaded = Promise.withResolvers<void>();
   frame.addEventListener('load', () => loaded.resolve(), { once: true });
-  frame.src = '/frame';
-  root.appendChild(frame);
   stage.appendChild(root);
   document.body.appendChild(stage);
   await Promise.all([loaded.promise, frameReady.promise]);

@@ -16,6 +16,7 @@ async function runBrowserCase(
     | 'runDocxPendingNavigationCase'
     | 'runDocxMutationRevocationCase'
     | 'runDocxProvisionalMutationCase'
+    | 'runDocxPreReadyMutationCase'
 ): Promise<void> {
   if (!shell) throw new Error('Headless Chrome is required');
   const build = await Bun.build({
@@ -166,5 +167,10 @@ chromeTest(
 chromeTest(
   'a watched mutation revokes a provisional port before its first pong',
   () => runBrowserCase('runDocxProvisionalMutationCase'),
+  60000
+);
+chromeTest(
+  'pre-ready frame configuration and first-turn reparenting revoke channels',
+  () => runBrowserCase('runDocxPreReadyMutationCase'),
   60000
 );

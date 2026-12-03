@@ -143,6 +143,7 @@ test('archive checks precede frame creation and timeout removes the frame', asyn
       frame = new ElementStub();
       return {
         frame,
+        mount: frame,
         linkConfirm: new ElementStub(),
         linkRemembered: new ElementStub(),
         dispose: () => {
@@ -554,6 +555,7 @@ function recordFrames(): {
     frames.push(record);
     return {
       frame: record.frame,
+      mount: record.frame,
       linkConfirm: new ElementStub(),
       linkRemembered: new ElementStub(),
       dispose: () => {

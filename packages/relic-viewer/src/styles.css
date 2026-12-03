@@ -1538,11 +1538,16 @@ body {
   background: #fff;
 }
 
+/* The custom element tracks frame connection without changing layout. */
+relic-frame-slot {
+  display: contents;
+}
+
 /* Framed content brings its own margins. Give it the pane; loading and
  * download states on the document route keep the normal reading gutter. */
 .stage-sandboxed-html,
 .stage-sandboxed-jsx,
-.stage-sandboxed-document:has(> .doc > .usercontent-frame) {
+.stage-sandboxed-document:has(> .doc > relic-frame-slot > .usercontent-frame) {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1554,7 +1559,7 @@ body {
  * 150px height. */
 .stage-sandboxed-html .doc,
 .stage-sandboxed-jsx .doc,
-.stage-sandboxed-document > .doc:has(> .usercontent-frame) {
+.stage-sandboxed-document > .doc:has(> relic-frame-slot > .usercontent-frame) {
   flex: 1 1 auto;
   min-height: 0;
   margin: 0;
@@ -1571,13 +1576,13 @@ body {
 
 /* In a document wrapper the frame fills the space below the in-flow
  * remembered-link strip, including when the strip wraps on a phone. */
-.stage-sandboxed-document > .doc:has(> .usercontent-frame) {
+.stage-sandboxed-document > .doc:has(> relic-frame-slot > .usercontent-frame) {
   display: flex;
   flex-direction: column;
   max-width: none;
 }
 
-.stage-sandboxed-document > .doc > .usercontent-frame {
+.stage-sandboxed-document > .doc > relic-frame-slot > .usercontent-frame {
   display: block;
   flex: 1 1 0;
   min-height: 0;
@@ -1587,7 +1592,7 @@ body {
 /* Notices take their own height and keep their gutter above the frame. */
 .stage-sandboxed-html .notice,
 .stage-sandboxed-jsx .notice,
-.stage-sandboxed-document:has(> .doc > .usercontent-frame) > .notice {
+.stage-sandboxed-document:has(> .doc > relic-frame-slot > .usercontent-frame) > .notice {
   flex: none;
   margin: 1rem 1.25rem;
 }

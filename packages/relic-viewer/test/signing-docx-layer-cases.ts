@@ -1,5 +1,9 @@
 import { collectBlocks } from '../src/document-blocks.ts';
-import { bindFrameChannel, type FrameChannel } from '../src/frame-channel.ts';
+import {
+  bindFrameChannel,
+  createFrameSlot,
+  type FrameChannel,
+} from '../src/frame-channel.ts';
 import { isFramePing } from '../src/frame-channel-protocol.ts';
 import { mountDocxSigningHost } from '../src/signing/docx-host.ts';
 import { createDocxSigningLayer } from '../src/signing/docx-layer.ts';
@@ -601,6 +605,8 @@ async function staleHostCase(): Promise<void> {
   documentRoot.dataset['renderState'] = 'ready';
   const frame = document.createElement('iframe');
   frame.sandbox.add('allow-scripts');
+  frame.src = 'about:blank';
+  const slot = createFrameSlot(frame);
   const bound = Promise.withResolvers<void>();
   const channel = bindFrameChannel({
     frame,
@@ -610,7 +616,7 @@ async function staleHostCase(): Promise<void> {
   });
   const loaded = Promise.withResolvers<void>();
   frame.addEventListener('load', () => loaded.resolve(), { once: true });
-  documentRoot.appendChild(frame);
+  documentRoot.appendChild(slot);
   stage.appendChild(documentRoot);
   document.body.appendChild(stage);
   await loaded.promise;
@@ -777,6 +783,8 @@ async function staleHostCase(): Promise<void> {
 
   const authorFrame = document.createElement('iframe');
   authorFrame.sandbox.add('allow-scripts');
+  authorFrame.src = 'about:blank';
+  const authorSlot = createFrameSlot(authorFrame);
   const authorBound = Promise.withResolvers<void>();
   const authorChannel = bindFrameChannel({
     frame: authorFrame,
@@ -788,7 +796,7 @@ async function staleHostCase(): Promise<void> {
   authorFrame.addEventListener('load', () => authorLoaded.resolve(), {
     once: true,
   });
-  documentRoot.replaceChildren(authorFrame);
+  documentRoot.replaceChildren(authorSlot);
   await authorLoaded.promise;
   const authorWindow = authorFrame.contentWindow;
   assert(authorWindow, 'author frame missing');

@@ -99,6 +99,7 @@ export interface CompareStage {
 /** A document in its own frame, and the handle a comparison drives it with. */
 export interface DocumentFrameHandle {
   readonly frame: HTMLIFrameElement;
+  readonly mount: HTMLElement;
   readonly linkConfirm: HTMLElement;
   readonly linkRemembered: HTMLElement;
   dispose(): void;

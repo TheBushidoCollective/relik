@@ -18,6 +18,7 @@ const LIMITS = {
 
 export interface DocumentFrame {
   readonly frame: HTMLIFrameElement;
+  readonly mount: HTMLElement;
   readonly linkConfirm: HTMLElement;
   readonly linkRemembered: HTMLElement;
   dispose(): void;
@@ -310,10 +311,10 @@ export async function mountDocumentRoute(
         return;
       }
       if (state.state === 'failed') {
-        const frame = handle?.frame;
+        const mount = handle?.mount;
         report({ kind: 'unavailable', reason: 'failed' });
         dispose();
-        frame?.remove();
+        mount?.remove();
         fail(state.reason);
       } else {
         if (compare !== undefined) awaitBlocks();
@@ -333,7 +334,7 @@ export async function mountDocumentRoute(
     root.replaceChildren(
       handle.linkRemembered,
       handle.linkConfirm,
-      handle.frame
+      handle.mount
     );
   } catch {
     if (disposed || !root.isConnected) {

@@ -9,6 +9,7 @@ import {
   waitForDocxLayout,
 } from '../src/frame-docx-paginate.ts';
 import { ImageBudget } from '../src/frame-zip-entries.ts';
+import { isSigningFrameMessage } from '../src/signing/frame-protocol.ts';
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -119,23 +120,41 @@ export async function docxPaginationCases() {
     count: number;
     current: number;
   }>();
-  const onMessage = (event: MessageEvent) => {
-    if (event.data?.type === 'relic:document-pages')
-      pageMessage.resolve(event.data);
-  };
-  window.addEventListener('message', onMessage);
   const real = document.createElement('div');
   document.body.appendChild(real);
-  const outcome = await render(real, { entries });
-  const announced = await pageMessage.promise;
-  window.removeEventListener('message', onMessage);
-  check(
-    announced.count === result.count && announced.current === 1,
-    'the frame did not report its page count'
-  );
+  const outcome = await render(real, {
+    entries,
+    post(message) {
+      if ('type' in message && message.type === 'relic:document-pages') {
+        if (
+          isSigningFrameMessage(message, result.count, 0) &&
+          message.type === 'relic:document-pages'
+        )
+          pageMessage.resolve(message);
+        else pageMessage.reject(new Error('Invalid DOCX page message'));
+      }
+    },
+  });
   check(
     outcome.state === 'ready',
     `renderer failed: ${JSON.stringify(outcome)}`
+  );
+  const pageTimer = setTimeout(
+    () =>
+      pageMessage.reject(
+        new Error('DOCX did not report pages through input.post')
+      ),
+    5_000
+  );
+  let announced: { count: number; current: number };
+  try {
+    announced = await pageMessage.promise;
+  } finally {
+    clearTimeout(pageTimer);
+  }
+  check(
+    announced.count === result.count && announced.current === 1,
+    'the frame did not report its page count'
   );
   check(
     real.querySelectorAll('.docx-wrapper > section.docx').length ===

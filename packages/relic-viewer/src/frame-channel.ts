@@ -27,6 +27,7 @@ export interface FramePort {
 
 export interface FrameChannel {
   readonly frame: HTMLIFrameElement;
+  readonly mount: HTMLElement;
   readonly role: FrameRole;
   readonly state: FrameChannelState;
   /** True means postMessage returned without throwing on the retained port, not that it enqueued or delivered anything. */
@@ -37,6 +38,55 @@ export interface FrameChannel {
 }
 
 const channels = new WeakMap<HTMLIFrameElement, FrameChannel>();
+
+interface FrameSlotHooks {
+  connect(): void;
+  disconnect(): void;
+}
+const frameSlotHooks = new WeakMap<HTMLElement, FrameSlotHooks>();
+const frameSlots = new WeakMap<HTMLIFrameElement, HTMLElement>();
+const FRAME_SLOT = 'relic-frame-slot';
+let frameSlotConstructor: CustomElementConstructor | undefined;
+
+/** Create a frame's stable lifecycle boundary before connecting it. */
+export function createFrameSlot(frame: HTMLIFrameElement): HTMLElement {
+  const doc = frame.ownerDocument ?? document;
+  const registry = doc.defaultView?.customElements;
+  const elementBase = doc.defaultView?.HTMLElement;
+  if (!registry || !elementBase) {
+    if (typeof Node === 'function' && frame instanceof Node)
+      throw new Error(
+        'Custom elements are required for frame lifecycle tracking'
+      );
+    const slot = doc.createElement(FRAME_SLOT);
+    slot.appendChild(frame);
+    frameSlots.set(frame, slot);
+    return slot;
+  }
+  if (!frameSlotConstructor) {
+    const Slot = class RelicFrameSlot extends elementBase {
+      connectedCallback(): void {
+        frameSlotHooks.get(this)?.connect();
+      }
+      disconnectedCallback(): void {
+        frameSlotHooks.get(this)?.disconnect();
+      }
+      adoptedCallback(): void {
+        frameSlotHooks.get(this)?.disconnect();
+      }
+    };
+    registry.define(FRAME_SLOT, Slot);
+    frameSlotConstructor = Slot;
+  } else if (registry.get(FRAME_SLOT) !== frameSlotConstructor) {
+    throw new Error('Invalid frame slot registration');
+  }
+  const slot = doc.createElement(FRAME_SLOT);
+  if (!(slot instanceof frameSlotConstructor))
+    throw new Error('Invalid frame lifecycle slot');
+  slot.appendChild(frame);
+  frameSlots.set(frame, slot);
+  return slot;
+}
 
 /** Only a plain, data-free ready message can attempt to bind a frame. */
 function readyType(data: unknown): FrameReadyType | undefined {
@@ -58,12 +108,26 @@ export function bindFrameChannel(input: {
   readonly onBound: (channel: FrameChannel) => void;
 }): FrameChannel {
   const { frame } = input;
+  const parent = frame.parentNode as HTMLElement | null;
+  if (
+    typeof Node === 'function' &&
+    frame instanceof Node &&
+    (!parent || frameSlots.get(frame) !== parent || parent.isConnected)
+  )
+    throw new Error('Frame must be in its lifecycle slot before binding');
+  if (
+    typeof Node === 'function' &&
+    frame instanceof Node &&
+    frame.hasAttribute('src') === frame.hasAttribute('srcdoc')
+  )
+    throw new Error('Frame must have exactly one configured source');
   if (channels.has(frame)) throw new Error('Frame already has a channel');
   let state: FrameChannelState = 'waiting';
   let port: FramePort | undefined;
   let nonce = 0;
   let observer: MutationObserver | undefined;
-  let seenConnected = frame.isConnected;
+  let connected = false;
+  let pinned: Window | null = null;
   const subscribers = new Set<(data: unknown) => void>();
   const stateListeners = new Set<(state: FrameChannelState) => void>();
 
@@ -78,6 +142,7 @@ export function bindFrameChannel(input: {
     window.removeEventListener('message', onWindowMessage);
     frame.removeEventListener('load', onLoad);
     observer?.disconnect();
+    if (parent) frameSlotHooks.delete(parent);
     if (port) {
       port.onmessage = null;
       port.close();
@@ -88,13 +153,18 @@ export function bindFrameChannel(input: {
 
   const channel: FrameChannel = {
     frame,
+    mount: parent!,
     role: input.role,
     get state() {
       if (observer) onFrameMutations(observer.takeRecords());
+      if (connected && (!frame.isConnected || frame.contentWindow !== pinned))
+        revoke();
       return state;
     },
     post(message, transfer = []) {
       if (observer) onFrameMutations(observer.takeRecords());
+      if (connected && (!frame.isConnected || frame.contentWindow !== pinned))
+        revoke();
       if ((state !== 'bound' && state !== 'suspended') || !port) return false;
       port.postMessage(message, transfer);
       return true;
@@ -144,37 +214,18 @@ export function bindFrameChannel(input: {
     port.postMessage({ type: 'relic:frame-ping', nonce: ++nonce });
   };
   const onFrameMutations = (records: readonly MutationRecord[]): void => {
-    for (const record of records) {
-      if (record.type === 'attributes') {
-        if (port) {
-          revoke();
-          return;
-        }
-        continue;
-      }
-      for (const removed of record.removedNodes) {
-        if (seenConnected && (removed === frame || removed.contains(frame))) {
-          revoke();
-          return;
-        }
-      }
-      for (const added of record.addedNodes) {
-        if (added === frame || added.contains(frame)) {
-          if (seenConnected && port) {
-            revoke();
-            return;
-          }
-          seenConnected = true;
-        }
-      }
-    }
+    if (records.length > 0 || (parent && frame.parentNode !== parent)) revoke();
   };
 
   const onWindowMessage = (event: MessageEvent<unknown>): void => {
-    const source = frame.contentWindow;
-    if (source === null || event.source !== source) return;
     const type = readyType(event.data);
     if (type === undefined) return;
+    const source = frame.contentWindow;
+    if (source === null || event.source !== source) return;
+    if (parent && (!connected || source !== pinned || !frame.isConnected)) {
+      for (const incoming of event.ports) incoming.close();
+      return;
+    }
     if (observer) {
       onFrameMutations(observer.takeRecords());
       if (channel.state === 'revoked') {
@@ -212,6 +263,20 @@ export function bindFrameChannel(input: {
   channels.set(frame, channel);
   window.addEventListener('message', onWindowMessage);
   frame.addEventListener('load', onLoad);
+  if (parent) {
+    frameSlotHooks.set(parent, {
+      connect() {
+        if (connected || !frame.isConnected || frame.parentNode !== parent) {
+          revoke();
+          return;
+        }
+        connected = true;
+        pinned = frame.contentWindow;
+        if (!pinned) revoke();
+      },
+      disconnect: revoke,
+    });
+  }
   if (
     typeof MutationObserver === 'function' &&
     typeof Node === 'function' &&
@@ -220,9 +285,19 @@ export function bindFrameChannel(input: {
     observer = new MutationObserver(onFrameMutations);
     observer.observe(frame, {
       attributes: true,
-      attributeFilter: ['src', 'srcdoc', 'sandbox'],
+      attributeFilter: [
+        'src',
+        'srcdoc',
+        'sandbox',
+        'allow',
+        'credentialless',
+        'csp',
+        'referrerpolicy',
+        'name',
+        'loading',
+      ],
     });
-    observer.observe(frame.ownerDocument, { childList: true, subtree: true });
+    observer.observe(parent!, { childList: true });
   }
   return channel;
 }

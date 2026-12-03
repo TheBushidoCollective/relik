@@ -452,7 +452,10 @@ describe('the usercontent frame the render routes build', () => {
     // The render functions return HTMLElement but build with this file's
     // stubs, so the children read needs one unchecked cast to the stub type.
     const wrapperChildren = (wrapper as unknown as ElementStub).children;
-    expect(wrapperChildren).toContain(frame);
+    const slot = wrapperChildren.find(
+      (element) => element.tagName === 'RELIC-FRAME-SLOT'
+    );
+    expect(slot?.children).toContain(frame);
     return frame.attributes.get('sandbox') ?? '';
   };
 

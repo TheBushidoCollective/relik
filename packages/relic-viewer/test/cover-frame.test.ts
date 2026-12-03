@@ -118,7 +118,8 @@ function coverHarness() {
         return frame;
       }
       return new FakeElement((child) => {
-        if (child instanceof FakeFrame) listenersAtInsertion = listeners.size;
+        if (child.children.some((item) => item instanceof FakeFrame))
+          listenersAtInsertion = listeners.size;
       });
     },
   };

@@ -540,12 +540,21 @@ function recordFramePosts(frame: MockNode): unknown[] {
     },
     close: () => {},
   };
-  const channel = bindFrameChannel({
-    frame: frame as unknown as HTMLIFrameElement,
-    role: 'author',
-    readyType: 'relic:sandbox-ready',
-    onBound: () => {},
-  });
+  // The adapter stub has no custom-element lifecycle. Bind it without its
+  // fake host parent; real slot connection is exercised by browser tests.
+  const parent = frame.parentNode;
+  parent?.removeChild(frame);
+  let channel: FrameChannel;
+  try {
+    channel = bindFrameChannel({
+      frame: frame as unknown as HTMLIFrameElement,
+      role: 'author',
+      readyType: 'relic:sandbox-ready',
+      onBound: () => {},
+    });
+  } finally {
+    parent?.appendChild(frame);
+  }
   testChannels.push(channel);
   for (const listener of [...(mockWin.listeners.get('message') ?? [])]) {
     listener({
@@ -555,6 +564,8 @@ function recordFramePosts(frame: MockNode): unknown[] {
       ports: [port],
     });
   }
+  if (channel.state !== 'bound')
+    throw new Error('frame test channel did not bind');
   return posted;
 }
 

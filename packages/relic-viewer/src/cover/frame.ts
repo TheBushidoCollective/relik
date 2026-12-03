@@ -1,5 +1,5 @@
 import type { CoverRenderResult } from '@relic/format/cover';
-import { bindFrameChannel } from '../frame-channel.ts';
+import { bindFrameChannel, createFrameSlot } from '../frame-channel.ts';
 import { transpileJsx } from '../jsx.ts';
 
 export const FRAME_SETTLE_MS = 1_000;
@@ -65,6 +65,8 @@ export async function renderFrameCover(
   iframe.setAttribute('sandbox', 'allow-scripts');
   iframe.setAttribute('referrerpolicy', 'no-referrer');
   iframe.setAttribute('title', kind === 'html' ? 'HTML content' : 'Component');
+  iframe.srcdoc = frameHtml;
+  const mount = createFrameSlot(iframe);
 
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   let timerId: number | undefined;
@@ -80,6 +82,7 @@ export async function renderFrameCover(
       );
     },
   });
+  doc.appendChild(mount);
   const unsubscribe = channel.subscribe((data) => {
     if (
       data &&
@@ -108,7 +111,7 @@ export async function renderFrameCover(
     channel.dispose();
   }
 
-  doc.appendChild(iframe);
+  // The frame was attached to its stable parent before binding.
   main.appendChild(doc);
   cv.appendChild(main);
   root.replaceChildren(cv);
@@ -117,8 +120,6 @@ export async function renderFrameCover(
     cleanup();
     reject(new Error('Frame render timed out waiting for relic:tree'));
   }, FRAME_TIMEOUT_MS);
-
-  iframe.srcdoc = frameHtml;
 
   try {
     await promise;

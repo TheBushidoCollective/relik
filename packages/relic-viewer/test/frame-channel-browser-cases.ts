@@ -1,5 +1,6 @@
 import {
   bindFrameChannel,
+  createFrameSlot,
   type FrameChannel,
   type FrameRole,
 } from '../src/frame-channel.ts';
@@ -64,6 +65,8 @@ function newFrame(
     };
     window.addEventListener('message', hold);
   }
+  frame.src = url;
+  const mount = createFrameSlot(frame);
   const channel = bindFrameChannel({
     frame,
     role,
@@ -74,9 +77,8 @@ function newFrame(
     },
   });
   channel.onState((state) => states.push(state));
+  document.body.append(mount);
   channel.subscribe((data) => messages.push(data));
-  frame.src = url;
-  document.body.append(frame);
   return {
     frame,
     channel,
@@ -228,7 +230,7 @@ async function renderedFrame(contentOrigin: string): Promise<FrameCase> {
 
 function dispose(frame: FrameCase): void {
   frame.channel.dispose();
-  frame.frame.remove();
+  frame.channel.mount.remove();
 }
 
 export async function frameChannelCases(contentOrigin: string): Promise<void> {
@@ -273,10 +275,10 @@ export async function frameChannelCases(contentOrigin: string): Promise<void> {
     'replacement did not retain the original WindowProxy'
   );
   assert(
-    replayReady(captured, originalWindow) === 1,
-    'old ready was not provisionally accepted and challenged'
+    delayedReady.channel.state === 'revoked' &&
+      replayReady(captured, originalWindow) === 0,
+    'pre-ready source change did not revoke before a replay'
   );
-  await delay(200);
   assert(delayedReady.bound() === 0, 'old ready bound after inert replacement');
   assert(
     !delayedReady.channel.post({ type: 'relic:render', html: '<p>secret</p>' }),
@@ -413,15 +415,10 @@ export async function frameChannelCases(contentOrigin: string): Promise<void> {
   nonopaqueAlive!.ports[0]!.close();
   nonopaque.frame.setAttribute('sandbox', 'allow-scripts');
   nonopaque.frame.src = `${contentOrigin}/sandbox.html`;
-  await until(
-    () => nonopaque!.channel.state === 'bound',
-    'opaque shim did not bind after wrong origin'
-  );
   assert(
-    nonopaque.frame.contentWindow === nonopaqueWindow,
-    'valid replacement changed the WindowProxy'
+    nonopaque.channel.state === 'revoked' && nonopaque.bound() === 0,
+    'pre-ready replacement after a wrong-origin sender did not revoke'
   );
-  await expectWorkingRender(nonopaque, 'wrong-origin control');
   dispose(nonopaque);
 
   const navigated = await renderedFrame(contentOrigin);

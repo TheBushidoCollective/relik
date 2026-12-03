@@ -2,7 +2,11 @@ import { sha256Hex } from '../../relic-format/src/sha256.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { selectDocxParts } from '../src/document-payload-docx.ts';
 import { readDocumentParts } from '../src/document-route.ts';
-import { bindFrameChannel, frameChannel } from '../src/frame-channel.ts';
+import {
+  bindFrameChannel,
+  createFrameSlot,
+  frameChannel,
+} from '../src/frame-channel.ts';
 import type { SigningFrameBox } from '../src/signing/frame-protocol.ts';
 import { printDocx } from '../src/signing/print-docx.ts';
 
@@ -119,6 +123,8 @@ async function run(): Promise<void> {
   iframe.setAttribute('sandbox', 'allow-scripts allow-modals');
   iframe.setAttribute('referrerpolicy', 'no-referrer');
   iframe.style.cssText = 'position:fixed;left:-200vw;width:1200px;height:900px';
+  iframe.src = `${origin}/sandbox.html/document`;
+  const mount = createFrameSlot(iframe);
   const ready = Promise.withResolvers<void>();
   const channel = bindFrameChannel({
     frame: iframe,
@@ -155,8 +161,7 @@ async function run(): Promise<void> {
       printed.resolve(event.data as Record<string, unknown>);
   };
   window.addEventListener('message', receive);
-  iframe.src = `${origin}/sandbox.html/document`;
-  document.body.appendChild(iframe);
+  document.body.appendChild(mount);
   try {
     await Promise.race([ready.promise, deadline.promise]);
     const layer = {
@@ -231,7 +236,7 @@ async function run(): Promise<void> {
     window.removeEventListener('message', receive);
     unsubscribe();
     channel.dispose();
-    iframe.remove();
+    mount.remove();
   }
 
   const replacementMessages: unknown[] = [];

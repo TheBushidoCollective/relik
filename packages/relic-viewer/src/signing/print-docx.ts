@@ -1,7 +1,11 @@
 import type { RelicContent } from '../content.ts';
 import { selectDocxParts } from '../document-payload-docx.ts';
 import { readDocumentParts } from '../document-route.ts';
-import { bindFrameChannel, type FrameChannel } from '../frame-channel.ts';
+import {
+  bindFrameChannel,
+  createFrameSlot,
+  type FrameChannel,
+} from '../frame-channel.ts';
 import {
   confirmedDocxPrintPlacements,
   isDocxPrintRenderMessage,
@@ -58,6 +62,8 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
   frame.style.cssText =
     'position:fixed;top:0;left:-200vw;width:1200px;height:900px;border:0;pointer-events:none;';
   const frameUrl = `${new URL(options.usercontentOrigin).origin}/sandbox.html/document`;
+  frame.src = frameUrl;
+  const mount = createFrameSlot(frame);
 
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   let channel: FrameChannel | undefined;
@@ -84,7 +90,7 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
     unsubscribeState?.();
     channel?.dispose();
     options.signal?.removeEventListener('abort', onAbort);
-    frame.remove();
+    mount.remove();
     if (error) reject(error);
     else resolve();
   }
@@ -193,15 +199,13 @@ export async function printDocx(options: PrintDocxOptions): Promise<void> {
       if (stage === 'printing') window.clearTimeout(timer);
     }
   });
+  if (!settled) document.body.appendChild(mount);
   options.signal?.addEventListener('abort', onAbort, { once: true });
   if (options.signal?.aborted) onAbort();
-  if (!settled) {
-    frame.src = frameUrl;
+  if (!settled)
     navigationObserver.observe(frame, {
       attributes: true,
       attributeFilter: ['src', 'srcdoc', 'sandbox'],
     });
-    document.body.appendChild(frame);
-  }
   return promise;
 }
