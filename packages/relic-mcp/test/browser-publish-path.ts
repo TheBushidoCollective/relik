@@ -106,7 +106,9 @@ interface Seen {
 }
 const seen: Seen[] = [];
 
-const browser = await launchProofBrowser(chromePath, serviceOrigin);
+const browser = await launchProofBrowser(chromePath, serviceOrigin, {
+  extraArgs: ['--site-per-process'],
+});
 browser.cdp.onEvent((event) => {
   if (
     event.method !== 'Network.requestWillBeSent' ||
@@ -634,8 +636,9 @@ try {
   await openHtmlRelic(
     'claims-drops.html',
     `<!doctype html><title>Claims</title><body style="margin:0"><h1>Drop a file here</h1><script>
-      window.addEventListener('dragover', (e) => e.preventDefault());
-      window.addEventListener('drop', (e) => { e.preventDefault(); parent.postMessage({ type: 'relic-got-file' }, '*'); });
+      window.addEventListener('dragenter', e => parent.postMessage({ type:'relic-drag-enter', trusted:e.isTrusted }, '*'));
+      window.addEventListener('dragover', e => { e.preventDefault(); parent.postMessage({ type:'relic-drag-over', trusted:e.isTrusted, types:[...e.dataTransfer.types], prevented:e.defaultPrevented }, '*'); });
+      window.addEventListener('drop', e => { e.preventDefault(); parent.postMessage({ type:'relic-got-file', trusted:e.isTrusted, files:[...e.dataTransfer.files].map(f=>f.name) }, '*'); });
       parent.postMessage({ type: 'relic-file-drop-ready' }, '*');
     </script></body>`
   );
@@ -651,15 +654,49 @@ try {
     return promise;
   })()`);
   const claimed = await frameCentre();
-  await browser.evaluate<void>(
-    `window.__got = []; window.addEventListener('message', (e) => window.__got.push(e.data && e.data.type));`
-  );
+  await browser.evaluate<void>(`(() => {
+    window.__claimEvents = [];
+    window.addEventListener('message', e => {
+      if (e.source === document.querySelector('iframe.usercontent-frame')?.contentWindow &&
+          typeof e.data?.type === 'string' && e.data.type.startsWith('relic-'))
+        window.__claimEvents.push(e.data);
+    });
+    window.__claimCurtains = 0;
+    new MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes)
+        if (node instanceof HTMLElement &&
+            (node.hasAttribute('data-file-curtain') || node.querySelector('[data-file-curtain]')))
+          window.__claimCurtains++;
+    }).observe(document.body, { childList:true, subtree:true });
+  })()`);
   const claimedPath = await draggedFile('claimed.md');
+  const initialHit = await browser.evaluate<boolean>(
+    `document.elementFromPoint(${claimed.x}, ${claimed.y}) === document.querySelector('iframe.usercontent-frame')`
+  );
+  assert.ok(initialHit, 'claimed drag must start over the rendered iframe');
   await sendDrag('dragEnter', claimed.x, claimed.y, claimedPath);
   await sendDrag('dragOver', claimed.x, claimed.y, claimedPath);
-  // The drop acknowledgement below proves this drag reached the frame. The
-  // curtain check alone can pass after its watchdog has already hidden it.
-  await sendDrag('dragOver', claimed.x, claimed.y, claimedPath);
+  // A CDP drag command can return before a remote renderer has dispatched the
+  // event. Do not send drop until the frame has actually cancelled dragover.
+  await browser.evaluate<void>(`(() => {
+    const {promise, resolve, reject} = Promise.withResolvers();
+    const deadline = Date.now() + 15000;
+    const look = () => {
+      const events = window.__claimEvents;
+      if (events.some(e => e.type === 'relic-drag-over' && e.trusted && e.prevented && e.types.includes('Files'))) return resolve();
+      if (window.__claimCurtains) return reject(new Error('curtain appeared before frame claimed drag: ' + JSON.stringify(events)));
+      if (Date.now() > deadline) return reject(new Error('frame never claimed trusted file drag: ' + JSON.stringify(events)));
+      setTimeout(look, 20);
+    };
+    look();
+    return promise;
+  })()`);
+  const beforeDrop = await browser.evaluate<unknown>(`(() => {
+    const target = document.elementFromPoint(${claimed.x}, ${claimed.y});
+    const frame = document.querySelector('iframe.usercontent-frame');
+    return { events: window.__claimEvents, curtains: window.__claimCurtains,
+      hitFrame: target === frame, hit: target?.outerHTML.slice(0, 300), ready: frame?.hasAttribute('data-file-drag-ready') };
+  })()`);
   await sendDrag('drop', claimed.x, claimed.y, claimedPath);
   // The relik's message crosses postMessage asynchronously. A fixed sleep was
   // too short on loaded runners (main's deploy failed here three times), so
@@ -667,11 +704,48 @@ try {
   let received = false;
   for (let attempt = 0; attempt < 50 && !received; attempt++) {
     received = await browser.evaluate<boolean>(
-      `window.__got.includes('relic-got-file')`
+      `window.__claimEvents.some(event => event.type === 'relic-got-file')`
     );
     if (!received) await Bun.sleep(100);
   }
-  assert.ok(received, 'the relik did not receive its own drop');
+  const claimTrace = await browser.evaluate<{
+    events: Array<{
+      type: string;
+      trusted: boolean;
+      files?: string[];
+      types?: string[];
+      prevented?: boolean;
+    }>;
+    curtains: number;
+  }>('({ events: window.__claimEvents, curtains: window.__claimCurtains })');
+  assert.ok(
+    received,
+    `the relik did not receive its own drop: ${JSON.stringify({ claimed, beforeDrop, claimTrace })}`
+  );
+  assert.ok(
+    claimTrace.events.some(
+      (event) =>
+        event.type === 'relic-drag-over' &&
+        event.trusted &&
+        event.prevented &&
+        event.types?.includes('Files')
+    ),
+    `the frame did not claim a trusted file drag: ${JSON.stringify(claimTrace)}`
+  );
+  assert.ok(
+    claimTrace.events.some(
+      (event) =>
+        event.type === 'relic-got-file' &&
+        event.trusted &&
+        event.files?.includes('claimed.md')
+    ),
+    `the frame did not receive the expected trusted file drop: ${JSON.stringify(claimTrace)}`
+  );
+  assert.equal(
+    claimTrace.curtains,
+    0,
+    'a curtain appeared during the claimed drag'
+  );
   assert.equal(
     await browser.evaluate<boolean>(
       `!document.querySelector('[data-file-curtain]')`

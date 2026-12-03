@@ -158,7 +158,7 @@ export async function callMcp(
 export async function launchProofBrowser(
   chromeExecutable: string,
   serviceOrigin: string,
-  authenticator?: { hasPrf?: boolean }
+  authenticator?: { hasPrf?: boolean; extraArgs?: readonly string[] }
 ): Promise<RunningProofBrowser> {
   const profile = await mkdtemp(join(tmpdir(), 'relic-decision-chrome-'));
   const shared = chromeArgs(chromeExecutable, profile);
@@ -202,6 +202,15 @@ export async function launchProofBrowser(
       }),
       '--autoplay-policy=no-user-gesture-required',
     ];
+  }
+
+  if (authenticator?.extraArgs) {
+    const end = customArgs.indexOf('about:blank');
+    customArgs.splice(
+      end < 0 ? customArgs.length : end,
+      0,
+      ...authenticator.extraArgs
+    );
   }
 
   const launch = createBrowserHeadlessLaunch(customArgs, profile);
