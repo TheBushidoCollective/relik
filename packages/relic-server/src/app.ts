@@ -7900,11 +7900,12 @@ export function landingPage(config: RelicConfig): Response {
           : `export RELIC_SERVICE_ORIGIN=${origin}
 `
       }claude plugin marketplace add TheBushidoCollective/relik
-claude plugin install relic@relic</code></pre>
+claude plugin install relik@relik</code></pre>
       <p class="after">Then tell your agent <em>publish ./report.md as a relik</em>.
       The plugin includes a skill that teaches it when sharing a file is the
       right move and what to tell you about the link. Using another client?
       <a href="#elsewhere">It installs there too</a>.</p>
+      <p class="after"><a href="https://github.com/TheBushidoCollective/relik#upgrading-an-existing-claude-code-plugin">Upgrading from relic@relic?</a></p>
       <p class="after">No agent handy? <a href="/publish">Drop a file on the
       publish page</a> and your browser does the encrypting.</p>
     </div>
