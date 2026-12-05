@@ -1,10 +1,24 @@
 import { expect, test } from 'bun:test';
-import type { SigningRequestJSON } from '@relic/format/signing';
+import {
+  attestationChallenge,
+  encodeBase64url,
+  parseStatement,
+  signStatement,
+  statementBytes,
+} from '@relic/format/private';
+import {
+  layoutCiphertextSha256,
+  sealSigningLayout,
+  verifySigningRequest,
+  type SigningRequestJSON,
+} from '@relic/format/signing';
 import {
   buildCertificate,
+  identityWire,
   RELIC_ID,
   VERSION,
 } from '../../relic-format/test/support/signing-builder.ts';
+import { virtualPasskey } from '../../relic-format/test/support/virtual-passkey.ts';
 import { contentFromBytes } from '../src/content.ts';
 import {
   signingApi,
@@ -131,7 +145,8 @@ test('a valid signed request opens its layout and rejects changed content', asyn
     version: VERSION,
     request: payload,
     owner: built.cert.owner,
-  } as SigningRequestJSON;
+    signers: [{ index: 0, email: 'signer0@harbor.test', identity: null }],
+  } as unknown as SigningRequestJSON;
   const input = {
     request,
     relicId: RELIC_ID,
@@ -144,6 +159,31 @@ test('a valid signed request opens its layout and rejects changed content', asyn
     pdf: true,
   };
   expect((await verifyViewerSigningRequest(input)).boxes).toHaveLength(1);
+  for (const signers of [
+    [{ index: 0, email: 'impostor@example.test', identity: null }],
+    [
+      {
+        index: 0,
+        email: 'signer0@harbor.test',
+        identity: { identity_id: 'fake' },
+      },
+    ],
+    [{ index: 1, email: 'signer0@harbor.test', identity: null }],
+    [{ index: 0, email: 'signer0@harbor.test' }],
+    [null],
+    [],
+  ]) {
+    await expect(
+      verifyViewerSigningRequest({
+        ...input,
+        request: { ...request, signers } as unknown as SigningRequestJSON,
+      })
+    ).rejects.toThrow('signing_request_invalid');
+  }
+  const folderInput = { ...input, folder: true };
+  await expect(verifyViewerSigningRequest(folderInput)).rejects.toThrow(
+    'signing_layout_ambiguous'
+  );
   await expect(
     verifyViewerSigningRequest({ ...input, digest: '0'.repeat(64) })
   ).rejects.toThrow('signing_digest_mismatch');
@@ -154,6 +194,192 @@ test('a valid signed request opens its layout and rejects changed content', asyn
     })
   ).rejects.toThrow('signing_content_mismatch');
 });
+
+test('private signer row identities match the owner-signed roster', async () => {
+  const built = await buildCertificate({ access: 'private', signers: 1 });
+  const payload = built.cert.request as SigningRequestJSON['request'];
+  const statement = parseStatement('signing_request', payload.statement);
+  const identity = identityWire(
+    built.signerKeys[0]!,
+    statement.signers[0]!.email
+  );
+  const row = { index: 0, email: statement.signers[0]!.email, identity };
+  const request = {
+    request_id: statement.request_id,
+    version: VERSION,
+    request: payload,
+    owner: built.cert.owner,
+    signers: [row],
+  } as unknown as SigningRequestJSON;
+  const input = {
+    request,
+    relicId: RELIC_ID,
+    version: VERSION,
+    digest: built.cert.ciphertext_sha256 as string,
+    content: contentFromBytes(built.content),
+    signingKey: built.signingKey,
+    access: 'private' as const,
+    origin: built.origin,
+    pinnedOwnerIdentityId: built.owner.identityId,
+    pdf: false,
+  };
+  expect(await verifyViewerSigningRequest(input)).toEqual({ v: 1, boxes: [] });
+  for (const changed of [
+    { ...identity, identity_id: '0'.repeat(64) },
+    { ...identity, email: 'impostor@example.test' },
+  ]) {
+    await expect(
+      verifyViewerSigningRequest({
+        ...input,
+        request: {
+          ...request,
+          signers: [{ ...row, identity: changed }],
+        } as unknown as SigningRequestJSON,
+      })
+    ).rejects.toThrow('signing_request_invalid');
+  }
+  expect(
+    await verifyViewerSigningRequest({
+      ...input,
+      request: {
+        ...request,
+        signers: [{ ...row, identity: null }],
+      } as unknown as SigningRequestJSON,
+    })
+  ).toEqual({ v: 1, boxes: [] });
+});
+
+for (const example of [
+  {
+    name: 'DOCX',
+    layout: {
+      v: 2,
+      member: null,
+      boxes: [
+        {
+          signer: 0,
+          page: 1,
+          rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.05 },
+          anchor: { block: 3, offset: 0.05, sha256: 'a'.repeat(64) },
+        },
+      ],
+    },
+    paged: 'docx',
+    pdf: false,
+  },
+  {
+    name: 'folder PDF',
+    layout: {
+      v: 2,
+      member: 'contracts/lease.pdf',
+      boxes: [
+        {
+          signer: 0,
+          page: 1,
+          rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.05 },
+        },
+      ],
+    },
+    paged: 'pdf',
+    pdf: true,
+  },
+] as const) {
+  test(`a valid v2 ${example.name} request receives the explicit upgrade refusal`, async () => {
+    const built = await buildCertificate({ access: 'public', signers: 1 });
+    const original = built.cert['request'] as SigningRequestJSON['request'];
+    const owner = built.cert['owner'] as SigningRequestJSON['owner'];
+    const ciphertext = await sealSigningLayout({
+      signingKey: built.signingKey,
+      relicId: RELIC_ID,
+      version: VERSION,
+      signerCount: 1,
+      layout: example.layout,
+      paged: example.paged,
+      member: example.layout.member,
+    });
+    const statement = {
+      ...parseStatement('signing_request', original.statement),
+      layout_sha256: layoutCiphertextSha256(ciphertext),
+    };
+    const requestBytes = statementBytes('signing_request', statement);
+    const ownerPasskey = await virtualPasskey();
+    const nonce = crypto.getRandomValues(new Uint8Array(32));
+    const payload: SigningRequestJSON['request'] = {
+      ...original,
+      statement: { ...statement },
+      layout_ciphertext: ciphertext,
+      signature: await signStatement(
+        async (bytes) =>
+          new Uint8Array(
+            await crypto.subtle.sign(
+              { name: 'ECDSA', hash: 'SHA-256' },
+              built.owner.sig.privateKey,
+              bytes.slice().buffer as ArrayBuffer
+            )
+          ),
+        requestBytes
+      ),
+      attestation: {
+        nonce: encodeBase64url(nonce),
+        credential: await ownerPasskey.assert({
+          challenge: encodeBase64url(
+            await attestationChallenge(nonce, [requestBytes])
+          ),
+          origin: built.origin,
+          rpId: built.rpId,
+        }),
+        credential_id: ownerPasskey.credentialId,
+        public_key_jwk: ownerPasskey.publicKeyJwk,
+        alg: -7,
+        passkey_registered_at: null,
+      },
+    };
+    const request = {
+      request_id: statement.request_id,
+      version: VERSION,
+      request: payload,
+      owner,
+      signers: statement.signers.map((signer, index) => ({
+        index,
+        email: signer.email,
+        identity: null,
+      })),
+    } as unknown as SigningRequestJSON;
+    const digest = built.cert['ciphertext_sha256'] as string;
+    const checks = await verifySigningRequest({
+      request: payload,
+      owner,
+      expect: {
+        access: 'public',
+        relicId: RELIC_ID,
+        version: VERSION,
+        ciphertextSha256: digest,
+        contentMac: statement.content_mac,
+        origin: built.origin,
+        rpId: built.rpId,
+      },
+    });
+    expect(checks.filter((check) => !check.ok)).toEqual([]);
+    await expect(
+      verifyViewerSigningRequest({
+        request,
+        relicId: RELIC_ID,
+        version: VERSION,
+        digest,
+        content: contentFromBytes(built.content),
+        signingKey: built.signingKey,
+        access: 'public',
+        origin: built.origin,
+        pdf: example.pdf,
+      })
+    ).rejects.toThrow('signing_layout_unsupported');
+    expect(
+      signingRefusalMessage('signing_layout_unsupported', 'owner@example.test')
+    ).toBe(
+      'This request was made with a newer version of Relik. Reload the page to view it.'
+    );
+  });
+}
 
 test('PDF signing refuses a box beyond the last page or unknown page count', () => {
   const box = { signer: 0, page: 7, rect: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } };

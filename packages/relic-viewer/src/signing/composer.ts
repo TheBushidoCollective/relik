@@ -123,10 +123,12 @@ export function openSigningComposer(input: {
   /** The owner's own identity, so the owner can be added as a private signer. */
   readonly owner?: { readonly identityId: string; readonly email: string };
   readonly pdf: boolean;
+  readonly folder?: boolean;
   readonly stage: HTMLElement;
   readonly shareUrl: string;
   readonly onSent: () => void;
 }): HTMLElement {
+  const canPlaceBoxes = input.pdf && !input.folder;
   const panel = document.createElement('aside');
   panel.className = 'access-panel signing-panel';
   panel.setAttribute('role', 'dialog');
@@ -146,8 +148,11 @@ export function openSigningComposer(input: {
   body.className = 'panel-body';
   const lead = document.createElement('p');
   lead.className = 'panel-lead';
-  lead.textContent =
-    'Pick a signer, then drag on a page to place their box. A signer with no boxes signs in a block after the document.';
+  lead.textContent = input.folder
+    ? 'Signature boxes cannot be placed on folder files because their location cannot be bound to a file. Signers sign in a block after the document.'
+    : canPlaceBoxes
+      ? 'Pick a signer, then drag on a page to place their box. A signer with no boxes signs in a block after the document.'
+      : 'Signers sign in a block after the document.';
   const list = document.createElement('div');
   list.className = 'panel-section';
   const listTitle = document.createElement('h3');
@@ -201,7 +206,7 @@ export function openSigningComposer(input: {
   openedLabel.hidden = !input.private;
   const placement = document.createElement('section');
   placement.className = 'panel-section';
-  placement.hidden = !input.pdf;
+  placement.hidden = !canPlaceBoxes;
   const placementTitle = document.createElement('h3');
   placementTitle.textContent = 'Place with the keyboard';
   const pageSelect = document.createElement('select');
@@ -284,7 +289,7 @@ export function openSigningComposer(input: {
             : `${count} ${count === 1 ? 'box' : 'boxes'}`;
     });
   };
-  const dispose = input.pdf
+  const dispose = canPlaceBoxes
     ? mountSigningBoxes({
         stage: input.stage,
         boxes: () => boxes,
@@ -339,6 +344,7 @@ export function openSigningComposer(input: {
   }
   add.addEventListener('click', appendSigner);
   keyboard.addEventListener('click', () => {
+    if (!canPlaceBoxes) return;
     const canvas =
       input.stage.querySelector<HTMLCanvasElement>('canvas.relic-page');
     if (!canvas || boxes.filter((box) => box.signer === current).length >= 20)
@@ -473,7 +479,7 @@ export function openSigningComposer(input: {
         version: input.version,
         layout: { v: 1, boxes },
         signerCount: signers.length,
-        pdf: input.pdf,
+        pdf: canPlaceBoxes,
       });
       const mac = await contentMac(
         input.signingKey,
