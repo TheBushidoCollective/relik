@@ -145,7 +145,7 @@ await Bun.write(
   './.claude-plugin/plugin.json',
   `${JSON.stringify(
     {
-      name: 'relic',
+      name: 'relik',
       version: pkg.version,
       description: PLUGIN_DESCRIPTION,
       mcpServers: './mcp-servers.json',
@@ -174,14 +174,14 @@ await Bun.write(
   `${JSON.stringify(
     {
       $schema: 'https://anthropic.com/claude-code/marketplace.schema.json',
-      name: 'relic',
+      name: 'relik',
       description:
         'Relik: zero-knowledge publishing for agent output. Turns a local ' +
         'file into a shareable link without handing the file to anybody.',
       owner: author,
       plugins: [
         {
-          name: 'relic',
+          name: 'relik',
           description: PLUGIN_DESCRIPTION,
           version: pkg.version,
           source: './',

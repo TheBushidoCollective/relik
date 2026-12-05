@@ -170,11 +170,15 @@ if (process.env['RELIC_MCP_HTTP'] === '1') {
   });
 } else {
   // Node's stdin is a classic Readable; the transport reads a web stream.
+  // How often a watched relik's comments are asked for. Unset or unusable
+  // falls back to the default, and the server enforces a floor either way.
+  const pollMs = Number(process.env['RELIC_MCP_POLL_MS']);
   await serveStdio(
     deps,
     Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>,
     (line) => {
       process.stdout.write(`${line}\n`);
-    }
+    },
+    Number.isFinite(pollMs) && pollMs > 0 ? { pollMs } : {}
   );
 }

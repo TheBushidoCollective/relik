@@ -159,7 +159,7 @@ function nodeOnlyEnvironment(overrides = {}) {
       delete environment[name];
     }
   }
-  return { ...environment, ...overrides, PATH: nodeOnlyPath };
+  return { ...environment, PATH: nodeOnlyPath, ...overrides };
 }
 
 async function assertAbsent(path, label) {
@@ -245,6 +245,18 @@ async function assertPackagedLaunchContract(packageRoot) {
     plugins[0],
     'installed marketplace manifest.plugins[0]'
   );
+  const identity = [
+    ['package.json.name', packageName, 'relic-mcp'],
+    ['plugin.json.name', stringAt(plugin, 'name', 'installed plugin manifest'), 'relik'],
+    ['marketplace.json.name', stringAt(marketplace, 'name', 'installed marketplace manifest'), 'relik'],
+    ['marketplace.json.plugins[0].name', stringAt(marketplacePlugin, 'name', 'installed marketplace manifest.plugins[0]'), 'relik'],
+    ['marketplace.json.plugins[0].source', stringAt(marketplacePlugin, 'source', 'installed marketplace manifest.plugins[0]'), './'],
+  ];
+  for (const [field, actual, expected] of identity) {
+    if (actual !== expected) {
+      throw new Error(`installed ${field} must be ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+    }
+  }
   const manifestVersions = [
     stringAt(plugin, 'version', 'installed plugin manifest'),
     stringAt(
@@ -403,6 +415,60 @@ function run(command, args, options = {}) {
       }
     });
   });
+}
+
+async function assertPackagedClaudeInstall(packageRoot, runtime) {
+  const home = join(runtime, 'claude-home');
+  const fakeBin = join(runtime, 'fake-claude-bin');
+  const calls = join(runtime, 'claude-calls');
+  await mkdir(home);
+  await mkdir(fakeBin);
+  await writeFile(
+    join(fakeBin, 'claude'),
+    '#!/bin/sh\nprintf "%s\\n" "$@" >> "$FAKE_CLAUDE_CALLS"\n',
+    { mode: 0o700 }
+  );
+  const options = {
+    cwd: runtime,
+    env: {
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: join(home, '.config'),
+      CLAUDE_CONFIG_DIR: join(home, '.claude'),
+      RELIC_PUBLISH_STATE: join(home, 'state.json'),
+      RELIC_SERVICE_ORIGIN: '',
+      FAKE_CLAUDE_CALLS: calls,
+      PATH: fakeBin,
+    },
+  };
+  const args = [
+    join(packageRoot, 'dist', 'relic-mcp.js'),
+    'install',
+    '--client',
+    'claude-code',
+  ];
+  const dryRun = await run(process.execPath, [...args, '--dry-run'], options);
+  if (
+    dryRun.stdout !==
+    `Would add marketplace ${packageRoot} and install relik@relik\n`
+  ) {
+    throw new Error(`unexpected Claude installer dry-run: ${dryRun.stdout}`);
+  }
+  await assertAbsent(calls, 'Claude CLI calls during dry-run');
+  await run(process.execPath, args, options);
+  const actual = (await readFile(calls, 'utf8')).trimEnd().split('\n');
+  const expected = [
+    'plugin',
+    'marketplace',
+    'add',
+    packageRoot,
+    'plugin',
+    'install',
+    'relik@relik',
+  ];
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`unexpected Claude installer commands: ${JSON.stringify(actual)}`);
+  }
 }
 
 async function listen(server) {
@@ -898,6 +964,7 @@ async function main() {
 
     const packageRoot = join(install, 'node_modules', 'relic-mcp');
     await assertPackagedLaunchContract(packageRoot);
+    await assertPackagedClaudeInstall(packageRoot, runtime);
     const { nativeBinary, nativeLoader } = await assertPackagedNativeFiles(packageRoot);
     await probeSecureEnclaveHelper(packageRoot);
     await run(

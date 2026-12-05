@@ -243,7 +243,7 @@ The plugin is the packaged version: it wires the server, points at the hosted
 service, and adds a skill telling the agent when publishing is the right move
 and what to disclose when it hands over a link.
 
-`npx -y relic-mcp@latest install --client claude-code` does this for you. By hand,
+`npx -y relic-mcp@0.22.0 install --client claude-code` does this for you. By hand,
 from the marketplace in this repository:
 
 ```bash
@@ -254,7 +254,7 @@ claude plugin install relic@relic
 or from the installed package, with no clone and no network:
 
 ```bash
-npm i -g relic-mcp
+npm i -g relic-mcp@0.22.0
 claude plugin marketplace add "$(npm root -g)/relic-mcp"
 claude plugin install relic@relic
 ```
@@ -264,8 +264,8 @@ sources the plugin from npm rather than from this checkout, because the plugin
 manifest is generated at build time and is not committed: a checkout has the
 skill but no manifest wiring the server. The npm package **is** the plugin: the
 manifests are generated from `package.json` at build time and ship in the
-tarball, so the version can never disagree with itself. The marketplace entry
-carries no version, so it always resolves the latest published package.
+tarball, so the version can never disagree with itself. The repository
+marketplace is pinned to 0.22.0 while it retains the `relic@relic` identity.
 
 ### Claude Code, server only
 
