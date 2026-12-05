@@ -7,6 +7,7 @@ import {
 } from '@relic/format/private';
 import {
   deriveSigningKey,
+  openSignatureMark,
   verifySignatureRecord,
   type SigningLayout,
 } from '@relic/format/signing';
@@ -22,7 +23,7 @@ import { mountSigningBoxes, signingPagesFit } from './boxes.ts';
 import { openSigningCertificate } from './certificate.ts';
 import { openSigningComposer } from './composer.ts';
 import { openSignerPanel } from './panel.ts';
-import { openSigningStatus } from './status.ts';
+import { openSigningStatus, signingCancelButton } from './status.ts';
 export function showPausedSigning(
   signingEnabled: boolean,
   status: string | undefined,
@@ -192,7 +193,19 @@ export function mountSigning(input: {
           record.opened_receipt_withheld === true &&
             record.opened_receipt === null
         );
-        if (evidence !== 'invalid') verifiedSignatures.add(entry.index);
+        if (evidence === 'invalid') continue;
+        try {
+          await openSignatureMark({
+            signingKey,
+            relicId: input.relicId,
+            version: request.version,
+            ciphertext: record.mark_ciphertext,
+          });
+        } catch {
+          // A signed hash alone does not make the mark readable.
+          continue;
+        }
+        verifiedSignatures.add(entry.index);
         if (evidence === 'withheld') withheldSignatures.add(entry.index);
       }
     }
@@ -406,7 +419,24 @@ export function mountSigning(input: {
         close.className = 'btn';
         close.textContent = 'Close';
         close.addEventListener('click', () => panel.remove());
-        body.append(message, close);
+        body.appendChild(message);
+        if (owner && request.status === 'open') {
+          const notice = document.createElement('p');
+          notice.className = 'panel-notice';
+          notice.setAttribute('role', 'status');
+          body.append(
+            signingCancelButton({
+              deps: input.deps,
+              relicId: input.relicId,
+              requestId: request.request_id,
+              panel,
+              notice,
+              onChanged: refresh,
+            }),
+            notice
+          );
+        }
+        body.appendChild(close);
         panel.appendChild(body);
         document.body.appendChild(panel);
         return;

@@ -6,7 +6,10 @@ import {
   statementBytes,
 } from '@relic/format/private';
 import {
+  deriveSigningKey,
   layoutCiphertextSha256,
+  markCiphertextSha256,
+  sealSignatureMark,
   sealSigningLayout,
   type SigningRequestJSON,
 } from '@relic/format/signing';
@@ -17,6 +20,7 @@ import {
   type Built,
 } from '../../relic-format/test/support/signing-builder.ts';
 import { virtualPasskey } from '../../relic-format/test/support/virtual-passkey.ts';
+import type { AttestRequest, StatementDraft } from '../src/private/keys.ts';
 import { contentFromBytes } from '../src/content.ts';
 import { mountSigning } from '../src/signing/controller.ts';
 import type { ReadyView, ViewerDeps } from '../src/viewer.ts';
@@ -117,7 +121,13 @@ async function mountCase(input: {
   readonly folderIndex?: number;
   readonly owner?: boolean;
   readonly version?: number;
-}): Promise<{ stage: HTMLElement; open: () => void; dispose: () => void }> {
+}): Promise<{
+  stage: HTMLElement;
+  open: () => void;
+  dispose: () => void;
+  cancellation: Promise<{ attestation: { statements: StatementDraft[] } }>;
+  cancellationAttempts: () => number;
+}> {
   const stage = document.createElement('main');
   const page = document.createElement('div');
   const canvas = document.createElement('canvas');
@@ -160,13 +170,36 @@ async function mountCase(input: {
     locked_versions: input.request ? [input.request.version] : [],
     me: input.request?.status === 'open' ? { signer_index: 0 } : null,
   };
+  const cancellation = Promise.withResolvers<{
+    attestation: { statements: StatementDraft[] };
+  }>();
+  let cancellationAttempts = 0;
   const deps = {
     serviceOrigin: location.origin,
     locationHref: location.href,
-    fetch: async (url: string) => {
+    privateKeys: {
+      attest: async (_: unknown, attestation: AttestRequest) => {
+        check(
+          attestation.purpose === 'signing_cancel',
+          'wrong attestation purpose'
+        );
+        check(attestation.relicId === RELIC_ID, 'wrong attestation relik');
+        cancellationAttempts++;
+        return {
+          bundle: {
+            statements: attestation.build(input.built.owner.identityId),
+          },
+        };
+      },
+    },
+    fetch: async (url: string, init?: RequestInit) => {
       if (url.endsWith('/api/auth/session'))
         return Response.json({ email: null });
       if (url.endsWith('/signing/read')) return Response.json(state);
+      if (url.endsWith('/signing/cancel')) {
+        cancellation.resolve(JSON.parse(String(init?.body)));
+        return Response.json({ ...input.request, status: 'cancelled' });
+      }
       throw new Error(`unexpected test request: ${url}`);
     },
   } as unknown as ViewerDeps;
@@ -185,6 +218,8 @@ async function mountCase(input: {
   return {
     stage,
     open: await ready.promise,
+    cancellation: cancellation.promise,
+    cancellationAttempts: () => cancellationAttempts,
     dispose: () => {
       dispose();
       stage.remove();
@@ -378,9 +413,59 @@ export async function signingReaderCases(): Promise<void> {
       refusal?.textContent?.includes('folder'),
       `folder member ${index} did not explain the refusal`
     );
+    check(
+      ![...refusal.querySelectorAll('button')].some(
+        (button) => button.textContent === 'Cancel request'
+      ),
+      'a non-owner could cancel the request'
+    );
     refusal.querySelector<HTMLButtonElement>('button')?.click();
     mounted.dispose();
   }
+  const ownerRefusal = await mountCase({
+    built,
+    request: { ...request, status: 'open' },
+    folderIndex: 0,
+    owner: true,
+  });
+  ownerRefusal.open();
+  const ownerPanel = document.querySelector<HTMLElement>(
+    '[aria-label="Signing request refused"]'
+  );
+  check(ownerPanel, 'owner signing refusal panel missing');
+  const ownerCancel = [...ownerPanel.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Cancel request'
+  );
+  check(ownerCancel, 'owner cannot cancel a refused folder request');
+  ownerCancel.click();
+  check(ownerCancel.textContent === 'Confirm cancellation', 'no confirmation');
+  check(
+    ownerRefusal.cancellationAttempts() === 0,
+    'cancelled before confirmation'
+  );
+  const cancellationClosed = Promise.withResolvers<void>();
+  const observer = new MutationObserver(() => {
+    if (!ownerPanel.isConnected) {
+      observer.disconnect();
+      cancellationClosed.resolve();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  ownerCancel.click();
+  const cancellation = await ownerRefusal.cancellation;
+  check(
+    cancellation.attestation.statements.length === 1 &&
+      cancellation.attestation.statements[0]?.kind === 'signing_cancel' &&
+      cancellation.attestation.statements[0]?.statement['request_id'] ===
+        request.request_id &&
+      cancellation.attestation.statements[0]?.statement['relic_id'] ===
+        RELIC_ID &&
+      cancellation.attestation.statements[0]?.statement['owner_identity_id'] ===
+        built.owner.identityId,
+    'owner cancellation did not send the correct signed statement'
+  );
+  await cancellationClosed.promise;
+  ownerRefusal.dispose();
   await composerCase(built, 0);
   await composerCase(built);
 
@@ -398,6 +483,68 @@ export async function signingReaderCases(): Promise<void> {
     'unsigned server completion time appeared as verified'
   );
   valid.dispose();
+
+  const wrongKeyMark = await sealSignatureMark({
+    signingKey: await deriveSigningKey(new Uint8Array(16)),
+    relicId: RELIC_ID,
+    version: VERSION,
+    mark: { v: 1, name: 'Signer 1', strokes: null },
+  });
+  const originalSignature = request.signers[1]!.signature!;
+  const wrongMarkStatement = {
+    ...parseStatement('signature', originalSignature.statement),
+    mark_sha256: markCiphertextSha256(wrongKeyMark),
+  };
+  const wrongMarkBytes = statementBytes('signature', wrongMarkStatement);
+  const passkey = built.passkeys[1]!;
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const credential = await passkey.assert({
+    challenge: encodeBase64url(
+      await attestationChallenge(nonce, [wrongMarkBytes])
+    ),
+    origin: built.origin,
+    rpId: built.rpId,
+  });
+  const wrongMarkRequest = {
+    ...request,
+    signers: request.signers.map((entry, index) =>
+      index === 1
+        ? {
+            ...entry,
+            signature: {
+              ...originalSignature,
+              statement: { ...wrongMarkStatement },
+              mark_ciphertext: wrongKeyMark,
+              webauthn: {
+                ...originalSignature.webauthn,
+                nonce: encodeBase64url(nonce),
+                credential,
+              },
+            },
+          }
+        : entry
+    ),
+  };
+  const wrongMarkView = await mountCase({ built, request: wrongMarkRequest });
+  check(
+    !wrongMarkView.stage
+      .querySelector('.signing-lock')
+      ?.textContent?.includes('signed by everyone'),
+    'a hash-bound mark sealed with another key produced a completion claim'
+  );
+  wrongMarkView.open();
+  const wrongMarkStatus = document.querySelector<HTMLElement>(
+    '[aria-label="Signing"]'
+  );
+  check(wrongMarkStatus, 'signing status panel missing for wrong-key mark');
+  check(
+    wrongMarkStatus.textContent?.includes('Signature unverified'),
+    'a hash-bound mark sealed with another key was not shown as unverified'
+  );
+  wrongMarkStatus
+    .querySelector<HTMLButtonElement>('[aria-label="Close signing"]')
+    ?.click();
+  wrongMarkView.dispose();
 
   const missing = {
     ...request,

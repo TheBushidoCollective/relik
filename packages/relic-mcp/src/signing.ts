@@ -430,15 +430,19 @@ export async function readSigning(
               rpId: new URL(deps.serviceOrigin).hostname,
             });
             if (signatureChecks.every((check) => check.ok)) {
-              name = (
-                await openSignatureMark({
-                  signingKey: key,
-                  relicId: input.relicId,
-                  version: request.version,
-                  ciphertext: record.mark_ciphertext,
-                })
-              ).name;
-              signatureVerification = 'cryptographically_valid';
+              try {
+                name = (
+                  await openSignatureMark({
+                    signingKey: key,
+                    relicId: input.relicId,
+                    version: request.version,
+                    ciphertext: record.mark_ciphertext,
+                  })
+                ).name;
+                signatureVerification = 'cryptographically_valid';
+              } catch {
+                // An unreadable or malformed mark leaves only this row unverified.
+              }
             }
           }
         }

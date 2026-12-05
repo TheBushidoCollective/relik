@@ -984,6 +984,7 @@ test('exports only internally consistent certificates from the independent respo
   ]);
   await saveSigningFixtureState();
   let returnedCertificate: unknown = fixture!.certificate;
+  let returnedRequest = signingReadRequest(fixture!.certificate);
   deps = {
     ...deps,
     serviceOrigin: fixture!.origin,
@@ -993,7 +994,7 @@ test('exports only internally consistent certificates from the independent respo
           relic_id: RELIC_ID,
           current_version: VERSION,
           locked_versions: [VERSION],
-          requests: [signingReadRequest(fixture!.certificate)],
+          requests: [returnedRequest],
         });
       }
       if (String(url).endsWith('/signing/certificate'))
@@ -1077,6 +1078,67 @@ test('exports only internally consistent certificates from the independent respo
   expect(
     wrongMarkReport.checks.filter((check) => !check.ok).map((check) => check.id)
   ).toEqual(['appearance']);
+  returnedRequest = signingReadRequest(differentKeyCertificate);
+  const wrongMarkState = await readSigning(
+    { relicId: RELIC_ID, requestId },
+    deps
+  );
+  expect(wrongMarkState.requests[0]?.signers[0]).toMatchObject({
+    signature_verification: 'unverified',
+    name: null,
+  });
+  const multiple = parseSigningCertificate(
+    (
+      await buildCertificate({
+        access: 'public',
+        signers: 2,
+        origin: fixture!.origin,
+      })
+    ).cert
+  );
+  const first = multiple.signatures[0]!;
+  const firstStatement = {
+    ...parseStatement('signature', first.statement),
+    mark_sha256: markCiphertextSha256(wrongKeyMark),
+  };
+  const firstBytes = statementBytes('signature', firstStatement);
+  const firstPasskey = await virtualPasskey();
+  const firstNonce = crypto.getRandomValues(new Uint8Array(32));
+  const multiWithWrongMark = {
+    ...multiple,
+    signatures: [
+      {
+        ...first,
+        statement: { ...firstStatement },
+        mark_ciphertext: wrongKeyMark,
+        webauthn: {
+          nonce: encodeBase64url(firstNonce),
+          credential: await firstPasskey.assert({
+            challenge: encodeBase64url(
+              await attestationChallenge(firstNonce, [firstBytes])
+            ),
+            origin: fixture!.origin,
+            rpId: new URL(fixture!.origin).hostname,
+          }),
+          credential_id: firstPasskey.credentialId,
+          public_key_jwk: firstPasskey.publicKeyJwk,
+          alg: -7 as const,
+          passkey_registered_at: null,
+        },
+      },
+      multiple.signatures[1]!,
+    ],
+  };
+  returnedRequest = signingReadRequest(multiWithWrongMark);
+  const mixedMarkState = await readSigning(
+    { relicId: RELIC_ID, requestId: returnedRequest.request_id },
+    deps
+  );
+  expect(mixedMarkState.requests[0]?.signers).toMatchObject([
+    { signature_verification: 'unverified', name: null },
+    { signature_verification: 'cryptographically_valid', name: 'Signer 1' },
+  ]);
+  returnedRequest = signingReadRequest(fixture!.certificate);
   const invalidCertificates = [
     { ...fixture!.certificate, signatures: [] },
     {
