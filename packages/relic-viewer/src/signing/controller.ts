@@ -2,10 +2,12 @@ import {
   formatFingerprint,
   identityFingerprint,
   rosterAdmits,
+  parseStatement,
   type GrantJSON,
 } from '@relic/format/private';
 import {
   deriveSigningKey,
+  openSignatureMark,
   verifySignatureRecord,
   type SigningLayout,
 } from '@relic/format/signing';
@@ -21,7 +23,7 @@ import { mountSigningBoxes, signingPagesFit } from './boxes.ts';
 import { openSigningCertificate } from './certificate.ts';
 import { openSigningComposer } from './composer.ts';
 import { openSignerPanel } from './panel.ts';
-import { openSigningStatus } from './status.ts';
+import { openSigningStatus, signingCancelButton } from './status.ts';
 export function showPausedSigning(
   signingEnabled: boolean,
   status: string | undefined,
@@ -44,6 +46,10 @@ export function signingRefusalMessage(
     return `This request places a signature box beyond the last page. Don't sign it. Ask ${ownerEmail} (claimed) to send the request again.`;
   if (failure === 'signing_owner_mismatch')
     return "This signing request isn't signed by this relik's owner.";
+  if (failure === 'signing_layout_ambiguous')
+    return "This request places signature boxes on a folder PDF without identifying the file. Don't sign it. Ask the owner to send a new request without boxes.";
+  if (failure === 'signing_layout_unsupported')
+    return 'This request was made with a newer version of Relik. Reload the page to view it.';
   return "This signing request could not be verified. Don't sign it.";
 }
 
@@ -117,6 +123,7 @@ export function mountSigning(input: {
           origin: input.deps.serviceOrigin,
           ...(pin ? { pinnedOwnerIdentityId: pin.identityId } : {}),
           pdf: view.route === 'pdf',
+          folder: view.folder !== undefined,
         });
         trusted = true;
       } catch (error) {
@@ -150,10 +157,24 @@ export function mountSigning(input: {
     }
     const verifiedSignatures = new Set<number>();
     const withheldSignatures = new Set<number>();
+    let signedRosterCount = 0;
     if (request && trusted) {
+      signedRosterCount = parseStatement(
+        'signing_request',
+        request.request.statement
+      ).signers.length;
       for (const entry of request.signers) {
         const record = entry.signature;
         if (!record) continue;
+        try {
+          if (
+            parseStatement('signature', record.statement).signer_index !==
+            entry.index
+          )
+            continue;
+        } catch {
+          continue;
+        }
         const checks = await verifySignatureRecord({
           request: request.request,
           record: {
@@ -172,14 +193,26 @@ export function mountSigning(input: {
           record.opened_receipt_withheld === true &&
             record.opened_receipt === null
         );
-        if (evidence !== 'invalid') verifiedSignatures.add(entry.index);
+        if (evidence === 'invalid') continue;
+        try {
+          await openSignatureMark({
+            signingKey,
+            relicId: input.relicId,
+            version: request.version,
+            ciphertext: record.mark_ciphertext,
+          });
+        } catch {
+          // A signed hash alone does not make the mark readable.
+          continue;
+        }
+        verifiedSignatures.add(entry.index);
         if (evidence === 'withheld') withheldSignatures.add(entry.index);
       }
     }
     if (disposed) return;
     const signerIndex = state.me?.signer_index;
     const signer =
-      signerIndex === undefined
+      !trusted || signerIndex === undefined
         ? undefined
         : request?.signers.find((entry) => entry.index === signerIndex);
     const paused = view.settings?.signing === false;
@@ -284,16 +317,18 @@ export function mountSigning(input: {
         additions.push(block);
       }
     }
-    if (
-      request?.status === 'complete' &&
-      state.locked_versions.includes(request.version)
-    ) {
+    if (state.locked_versions?.includes(view.version)) {
+      const allSigned =
+        trusted &&
+        request?.version === view.version &&
+        request.status === 'complete' &&
+        signedRosterCount > 0 &&
+        verifiedSignatures.size === signedRosterCount;
       const banner = document.createElement('p');
       banner.className = 'signing-lock';
-      banner.textContent =
-        view.access === 'private'
-          ? `Version ${request.version} was signed by everyone on ${request.completed_at}. It can't be deleted.`
-          : `Version ${request.version} was signed by everyone on ${request.completed_at}. It's locked: this relik can't be republished.`;
+      banner.textContent = allSigned
+        ? `Version ${view.version} was signed by everyone. The service reports this version is locked.`
+        : `The service reports version ${view.version} is locked.`;
       input.stage.prepend(banner);
       additions.push(banner);
     }
@@ -351,6 +386,7 @@ export function mountSigning(input: {
             }),
         grants,
         pdf: view.route === 'pdf',
+        folder: view.folder !== undefined,
         stage: input.stage,
         shareUrl: view.shareUrl,
         onSent: refresh,
@@ -383,7 +419,24 @@ export function mountSigning(input: {
         close.className = 'btn';
         close.textContent = 'Close';
         close.addEventListener('click', () => panel.remove());
-        body.append(message, close);
+        body.appendChild(message);
+        if (owner && request.status === 'open') {
+          const notice = document.createElement('p');
+          notice.className = 'panel-notice';
+          notice.setAttribute('role', 'status');
+          body.append(
+            signingCancelButton({
+              deps: input.deps,
+              relicId: input.relicId,
+              requestId: request.request_id,
+              panel,
+              notice,
+              onChanged: refresh,
+            }),
+            notice
+          );
+        }
+        body.appendChild(close);
         panel.appendChild(body);
         document.body.appendChild(panel);
         return;

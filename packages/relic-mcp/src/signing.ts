@@ -7,7 +7,11 @@ import {
   relicUrl,
   streamAnyRelicContent,
 } from '@relic/format';
-import { encodeBase64url, SIGN_CONSENT_ID } from '@relic/format/private';
+import {
+  encodeBase64url,
+  parseStatement,
+  SIGN_CONSENT_ID,
+} from '@relic/format/private';
 import {
   contentMac,
   deriveSigningKey,
@@ -16,6 +20,10 @@ import {
   parseSigningCertificate,
   layoutCiphertextSha256,
   sealSigningLayout,
+  signingRequestSha256,
+  verifySigningCertificate,
+  verifySigningRequest,
+  verifySignatureRecord,
   type SigningStateJSON,
 } from '@relic/format/signing';
 import type { StatementMap } from '@relic/format/private';
@@ -272,6 +280,15 @@ export async function readSigning(
   deps: PublishDeps
 ) {
   const local = await localRelic(input.relicId);
+  if (
+    local.access === 'private' &&
+    local.state.service_origin !== deps.serviceOrigin
+  ) {
+    throw new PublishError(
+      'no_local_publish_state',
+      'This private relik was published to a different service.'
+    );
+  }
   const value = await postJson(
     deps,
     `${deps.serviceOrigin}/api/relics/${input.relicId}/signing/read`,
@@ -308,6 +325,60 @@ export async function readSigning(
     );
   const requests = [];
   for (const request of selected) {
+    const invalidRequest = () =>
+      new PublishError(
+        'app_response_unusable',
+        'The service returned an invalid signing request.'
+      );
+    let statement: StatementMap['signing_request'];
+    try {
+      statement = parseStatement('signing_request', request.request.statement);
+    } catch {
+      throw invalidRequest();
+    }
+    if (
+      request.request_id !== statement.request_id ||
+      request.version !== statement.version ||
+      !Array.isArray(request.signers) ||
+      request.signers.length !== statement.signers.length ||
+      request.signers.some((signer, index) => {
+        const signed = statement.signers[index];
+        return (
+          signer === null ||
+          typeof signer !== 'object' ||
+          signed === undefined ||
+          signer.index !== index ||
+          signer.email !== signed.email ||
+          (signer.identity != null &&
+            signer.identity.identity_id !== signed.identity_id)
+        );
+      })
+    ) {
+      throw invalidRequest();
+    }
+    if (
+      local.access === 'private' &&
+      request.owner?.identity?.identity_id !== local.state.owner_identity_id
+    ) {
+      throw new PublishError(
+        'owner_pin_mismatch',
+        "The signing request does not match this relik's pinned owner."
+      );
+    }
+    const checks = await verifySigningRequest({
+      request: request.request,
+      owner: request.owner,
+      expect: {
+        access: local.access,
+        relicId: input.relicId,
+        version: statement.version,
+        ciphertextSha256: statement.ciphertext_sha256,
+        contentMac: statement.content_mac,
+        origin: deps.serviceOrigin,
+        rpId: new URL(deps.serviceOrigin).hostname,
+      },
+    });
+    if (checks.some((check) => !check.ok)) throw invalidRequest();
     const key = await deriveSigningKey(
       local.access === 'public'
         ? decodeKey(local.state.key)
@@ -323,27 +394,74 @@ export async function readSigning(
       relicId: input.relicId,
       version: request.version,
       ciphertext: request.request.layout_ciphertext,
-      signerCount: request.signers.length,
+      signerCount: statement.signers.length,
     });
     const signers = await Promise.all(
-      request.signers.map(async (signer) => ({
-        index: signer.index,
-        email: signer.email,
-        status: signer.status,
-        served_at: signer.served_at,
-        opened_at: signer.opened_at,
-        name:
-          signer.signature === null
-            ? null
-            : (
-                await openSignatureMark({
-                  signingKey: key,
-                  relicId: input.relicId,
-                  version: request.version,
-                  ciphertext: signer.signature.mark_ciphertext,
-                })
-              ).name,
-      }))
+      request.signers.map(async (signer) => {
+        let name: string | null = null;
+        let signatureVerification:
+          | 'not_present'
+          | 'unverified'
+          | 'cryptographically_valid' = 'not_present';
+        const record = signer.signature;
+        if (record != null) {
+          signatureVerification = 'unverified';
+          let signedIndex: number | undefined;
+          try {
+            signedIndex = parseStatement(
+              'signature',
+              record.statement
+            ).signer_index;
+          } catch {
+            // An unparseable signature remains unverified.
+          }
+          if (signedIndex === signer.index) {
+            const signatureChecks = await verifySignatureRecord({
+              request: request.request,
+              record: {
+                statement: record.statement,
+                identity_signature: record.identity_signature ?? '',
+                mark_ciphertext: record.mark_ciphertext,
+                webauthn: record.webauthn,
+                signer_identity: signer.identity,
+                opened_receipt: record.opened_receipt,
+              },
+              origin: deps.serviceOrigin,
+              rpId: new URL(deps.serviceOrigin).hostname,
+            });
+            if (signatureChecks.every((check) => check.ok)) {
+              try {
+                name = (
+                  await openSignatureMark({
+                    signingKey: key,
+                    relicId: input.relicId,
+                    version: request.version,
+                    ciphertext: record.mark_ciphertext,
+                  })
+                ).name;
+                signatureVerification = 'cryptographically_valid';
+              } catch {
+                // An unreadable or malformed mark leaves only this row unverified.
+              }
+            }
+          }
+        }
+        return {
+          index: signer.index,
+          email: signer.email,
+          status: signer.status,
+          status_source: 'server_reported' as const,
+          served_at: signer.served_at,
+          opened_at: signer.opened_at,
+          signature_verification: signatureVerification,
+          signer_identity_trust:
+            local.access === 'private' &&
+            signatureVerification === 'cryptographically_valid'
+              ? 'owner_pinned'
+              : 'unverified',
+          name,
+        };
+      })
     );
     if (input.saveCertificateTo !== undefined) {
       if (selected.length !== 1 || request.status !== 'complete')
@@ -364,12 +482,34 @@ export async function readSigning(
       if (
         certificate.relic_id !== input.relicId ||
         certificate.version !== request.version ||
-        certificate.request.statement['request_id'] !== request.request_id
+        certificate.access !== local.access ||
+        certificate.owner.identity.identity_id !==
+          statement.owner_identity_id ||
+        signingRequestSha256(
+          parseStatement('signing_request', certificate.request.statement)
+        ) !== signingRequestSha256(statement)
       )
         throw new PublishError(
           'app_response_unusable',
           'The certificate does not match the requested version.'
         );
+      const certificateReport = await verifySigningCertificate(certificate, {
+        signingKey: key,
+        expectedOrigin: deps.serviceOrigin,
+        ...(local.access === 'private'
+          ? { trustedOwnerIdentityId: local.state.owner_identity_id }
+          : {}),
+      });
+      if (
+        !certificateReport.internal_consistency ||
+        (local.access === 'private' &&
+          certificateReport.trust.owner !== 'matches')
+      ) {
+        throw new PublishError(
+          'app_response_unusable',
+          'The certificate failed offline verification.'
+        );
+      }
       await writeFile(
         input.saveCertificateTo,
         JSON.stringify({ ...certificate, signing_key: encodeBase64url(key) }),
@@ -380,12 +520,16 @@ export async function readSigning(
       request_id: request.request_id,
       version: request.version,
       status: request.status,
+      status_source: 'server_reported' as const,
+      owner_trust: local.access === 'private' ? 'pinned' : 'unverified',
+      content_verification: 'not_checked' as const,
       layout,
       signers,
     });
   }
   return {
     relic_id: input.relicId,
+    state_source: 'server_reported' as const,
     current_version: state.current_version,
     locked_versions: state.locked_versions,
     requests,

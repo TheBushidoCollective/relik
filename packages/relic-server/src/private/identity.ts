@@ -650,10 +650,10 @@ export async function ownedAndShared(
   record: IdentityRecord,
   withCoverage: boolean
 ): Promise<{ owned: unknown[]; shared_with_me: unknown[] }> {
-  const owned: unknown[] = [];
-  for (const entry of await env.store.listOwnedRelics(record.identityId)) {
+  const entries = await env.store.listOwnedRelics(record.identityId);
+  const owned = await mapInBatches(entries, async (entry) => {
     const row = await env.store.getRelic(entry.relicId);
-    if (row === undefined) continue;
+    if (row === undefined) return undefined;
     const pending = (await env.store.listAccessRequests(row.id)).filter(
       (r) => r.status === 'pending'
     ).length;
@@ -668,16 +668,17 @@ export async function ownedAndShared(
     if (withCoverage) {
       item['coverage_gaps'] = await coverageGaps(env, row, record);
     }
-    owned.push(item);
-  }
+    return item;
+  });
 
-  const shared: unknown[] = [];
-  for (const grant of await env.store.listGrantsForGrantee(record.identityId)) {
-    if (grant.revokedAt !== undefined) continue;
+  const grants = (
+    await env.store.listGrantsForGrantee(record.identityId)
+  ).filter((grant) => grant.revokedAt === undefined);
+  const shared = await mapInBatches(grants, async (grant) => {
     const row = await env.store.getRelic(grant.relicId);
     const owner = await env.store.getIdentity(grant.ownerIdentityId);
-    if (row === undefined || owner === undefined) continue;
-    shared.push({
+    if (row === undefined || owner === undefined) return undefined;
+    return {
       relic_id: row.id,
       readable_versions: await readableVersions(
         env,
@@ -688,9 +689,27 @@ export async function ownedAndShared(
       ),
       expires_at: row.expiresAt === undefined ? null : iso(row.expiresAt),
       owner: partyJson(owner),
-    });
-  }
+    };
+  });
   return { owned, shared_with_me: shared };
+}
+
+/** How many store reads one dashboard request keeps in flight. */
+const DASHBOARD_READ_BATCH = 8;
+
+/** Run `read` over `items` a batch at a time, in order, dropping `undefined` results. */
+async function mapInBatches<T, R>(
+  items: readonly T[],
+  read: (item: T) => Promise<R | undefined>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let start = 0; start < items.length; start += DASHBOARD_READ_BATCH) {
+    const batch = await Promise.all(
+      items.slice(start, start + DASHBOARD_READ_BATCH).map(read)
+    );
+    for (const result of batch) if (result !== undefined) results.push(result);
+  }
+  return results;
 }
 
 /**

@@ -1004,7 +1004,10 @@ describe('the landing page', () => {
       .fetch(new Request('https://relik.link/'))
       .then((r) => r.text());
     expect(body).toContain(
-      'claude plugin marketplace add TheBushidoCollective/relik\nclaude plugin install relic@relic'
+      'claude plugin marketplace add TheBushidoCollective/relik\nclaude plugin install relik@relik'
+    );
+    expect(body).toContain(
+      'href="https://github.com/TheBushidoCollective/relik#upgrading-an-existing-claude-code-plugin"'
     );
     expect(body).not.toContain('RELIC_SERVICE_ORIGIN');
   });
@@ -1012,7 +1015,7 @@ describe('the landing page', () => {
   test('a self-hosted plugin install says which service to publish to', async () => {
     const body = await app.fetch(req('/')).then((r) => r.text());
     expect(body).toContain(
-      'export RELIC_SERVICE_ORIGIN=https://relic.example\nclaude plugin marketplace add TheBushidoCollective/relik'
+      'export RELIC_SERVICE_ORIGIN=https://relic.example\nclaude plugin marketplace add TheBushidoCollective/relik\nclaude plugin install relik@relik'
     );
   });
 

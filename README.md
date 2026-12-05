@@ -243,20 +243,20 @@ The plugin is the packaged version: it wires the server, points at the hosted
 service, and adds a skill telling the agent when publishing is the right move
 and what to disclose when it hands over a link.
 
-`npx -y relic-mcp@0.22.0 install --client claude-code` does this for you. By hand,
-from the marketplace in this repository:
+`npx -y relic-mcp@latest install --client claude-code` installs it at user scope.
+By hand, from the marketplace in this repository:
 
 ```bash
 claude plugin marketplace add TheBushidoCollective/relik
-claude plugin install relic@relic
+claude plugin install relik@relik
 ```
 
 or from the installed package, with no clone and no network:
 
 ```bash
-npm i -g relic-mcp@0.22.0
+npm i -g relic-mcp
 claude plugin marketplace add "$(npm root -g)/relic-mcp"
-claude plugin install relic@relic
+claude plugin install relik@relik
 ```
 
 Both install the published npm package. The repository's marketplace entry
@@ -264,8 +264,67 @@ sources the plugin from npm rather than from this checkout, because the plugin
 manifest is generated at build time and is not committed: a checkout has the
 skill but no manifest wiring the server. The npm package **is** the plugin: the
 manifests are generated from `package.json` at build time and ship in the
-tarball, so the version can never disagree with itself. The repository
-marketplace is pinned to 0.22.0 while it retains the `relic@relic` identity.
+tarball, so the version can never disagree with itself.
+
+#### Upgrading an existing Claude Code plugin
+
+The old `relic@relic` installation does not migrate automatically. To replace
+it without losing your configuration or publisher state:
+
+1. Run `claude plugin list --json` from each project where you use the old
+   plugin. Record each `relic@relic` installation's scope and whether it is
+   enabled. Run `claude plugin marketplace list --json` to find the `relic`
+   marketplace's source. Check `extraKnownMarketplaces` in the relevant user,
+   project, and local Claude settings files to find its registration scopes.
+   A managed installation must be changed by its administrator. Project-scope
+   changes affect the repository's shared settings, so coordinate those with
+   your collaborators.
+2. Keep a secure backup of your publisher state, which contains the keys and
+   tokens needed to republish. The default path is
+   `~/.config/relic-mcp/publish-state.json`; `XDG_CONFIG_HOME` changes its
+   parent and `RELIC_PUBLISH_STATE` can set the file directly. Record any
+   custom plugin settings and environment, including `RELIC_SERVICE_ORIGIN`,
+   and retain them for the new installation.
+3. For every recorded plugin scope, run the following command, replacing
+   `<plugin-scope>` with `user`, `project`, or `local`. Run project and local
+   commands from the relevant project. Repeat for each project before removing
+   the marketplace.
+
+   ```bash
+   claude plugin uninstall relic@relic --scope <plugin-scope> --keep-data
+   ```
+
+   `--keep-data` preserves Claude's old plugin-data directory, but does not
+   copy it to the new plugin's directory. Leave it in place.
+4. After removing the old plugin from every scope, remove the old marketplace
+   registration from each of its recorded scopes. Marketplace removal also
+   uninstalls any remaining plugins from that marketplace, so check its source
+   and other plugins before doing this.
+
+   ```bash
+   claude plugin marketplace remove relic --scope <marketplace-scope>
+   ```
+
+5. Add the marketplace back in the same registration scope. For a project or
+   local registration, run this in the relevant project:
+
+   ```bash
+   claude plugin marketplace add TheBushidoCollective/relik --scope <marketplace-scope>
+   ```
+
+   If you use the globally installed package as the marketplace source, update
+   it with `npm i -g relic-mcp` first and use
+   `"$(npm root -g)/relic-mcp"` in place of the repository. If `relik` is
+   already registered, check its source before adding it again.
+6. Install the new plugin in each recorded plugin scope and project:
+
+   ```bash
+   claude plugin install relik@relik --scope <plugin-scope>
+   ```
+
+   Restore any disabled state and custom settings, then restart Claude Code or
+   run `/reload-plugins` in the session. Leave an existing standalone `relic`
+   MCP server configuration in place if you use it.
 
 ### Claude Code, server only
 

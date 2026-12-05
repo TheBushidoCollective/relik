@@ -31,7 +31,7 @@ import {
   type UnlockedIdentity,
 } from '../private/keys.ts';
 import type { ViewerDeps } from '../viewer.ts';
-import { signingApi } from './api.ts';
+import { signingApi, type SigningOptions } from './api.ts';
 import { createMarkPad } from './mark-pad.ts';
 
 interface Prepared {
@@ -110,7 +110,12 @@ export function openSignerPanel(input: {
   tabs.append(typed, drawn);
   const preview = document.createElement('div');
   preview.className = 'typed-mark';
-  const pad = createMarkPad(changed);
+  const pad = createMarkPad(changed, () => {
+    prepared = undefined;
+    sign.disabled = true;
+    generation++;
+    window.clearTimeout(timer);
+  });
   const clear = document.createElement('button');
   clear.type = 'button';
   clear.className = 'link-button';
@@ -166,6 +171,13 @@ export function openSignerPanel(input: {
     | { mode: 'assert'; options: RequestOptionsJSON }
     | undefined;
   let generation = 0;
+  let timer: number | undefined;
+  let cached:
+    | { readonly options: SigningOptions; readonly expiresAt: number }
+    | undefined;
+  let pendingOptions:
+    | Promise<{ readonly options: SigningOptions; readonly expiresAt: number }>
+    | undefined;
   function updateMode(): void {
     typed.setAttribute('aria-pressed', String(mode === 'typed'));
     drawn.setAttribute('aria-pressed', String(mode === 'drawn'));
@@ -178,7 +190,12 @@ export function openSignerPanel(input: {
     prepared = undefined;
     sign.disabled = true;
     const current = ++generation;
-    if (!consent.checked || name.value.trim() === '') {
+    window.clearTimeout(timer);
+    if (name.value.trim() === '') {
+      status.textContent = 'Type your name to sign.';
+      return;
+    }
+    if (!consent.checked) {
       status.textContent = 'Tick the box above to sign.';
       return;
     }
@@ -187,7 +204,14 @@ export function openSignerPanel(input: {
       return;
     }
     status.textContent = 'Preparing your signature.';
-    void prepare()
+    window.clearTimeout(timer);
+    const settled = Promise.withResolvers<void>();
+    timer = window.setTimeout(settled.resolve, 400);
+    void settled.promise
+      .then(() => {
+        if (current !== generation) throw new Error('superseded');
+        return prepare();
+      })
       .then((value) => {
         if (current !== generation) return;
         prepared = value;
@@ -213,16 +237,41 @@ export function openSignerPanel(input: {
           return;
         }
         status.textContent =
-          error instanceof Error
-            ? error.message
-            : 'Could not prepare the signature.';
+          error instanceof PrivateRequestError &&
+          error.code === 'signing_rate_limited'
+            ? 'Too many signing attempts. Wait and try again.'
+            : error instanceof Error
+              ? error.message
+              : 'Could not prepare the signature.';
       });
   }
-  async function prepare(): Promise<Prepared> {
+  const now = (): number => (input.deps.now ? input.deps.now() : Date.now());
+  /**
+   * One nonce serves every edit to the name or mark. Asking for a new one on
+   * each keystroke or drawn point spent the whole signing budget before the
+   * signer finished typing.
+   */
+  async function obtainOptions(): Promise<{
+    readonly options: SigningOptions;
+    readonly expiresAt: number;
+  }> {
+    if (cached !== undefined && cached.expiresAt - 30_000 > now())
+      return cached;
+    if (pendingOptions !== undefined) return pendingOptions;
+    pendingOptions = fetchOptions();
+    try {
+      return await pendingOptions;
+    } finally {
+      pendingOptions = undefined;
+    }
+  }
+  async function fetchOptions(): Promise<{
+    readonly options: SigningOptions;
+    readonly expiresAt: number;
+  }> {
     const options = await api.options(request.request_id);
-    const now = input.deps.now ? input.deps.now() : Date.now();
-    const expiresAt = Math.min(Date.parse(options.expires_at), now + 240_000);
-    if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+    const expiresAt = Math.min(Date.parse(options.expires_at), now() + 240_000);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now()) {
       throw new Error('The signing request expired. Try again.');
     }
     if (
@@ -249,6 +298,11 @@ export function openSignerPanel(input: {
       (signer.identity_id === null && input.identity !== undefined)
     )
       throw new Error('The signing identity changed.');
+    cached = { options, expiresAt };
+    return cached;
+  }
+  async function prepare(): Promise<Prepared> {
+    const { options, expiresAt } = await obtainOptions();
     const mark = await sealSignatureMark({
       signingKey: input.signingKey,
       relicId: input.relicId,
@@ -433,6 +487,7 @@ export function openSignerPanel(input: {
       .catch((error: unknown) => {
         status.textContent =
           error instanceof Error ? error.message : 'Could not sign.';
+        cached = undefined;
         prepared = undefined;
         changed();
       });
