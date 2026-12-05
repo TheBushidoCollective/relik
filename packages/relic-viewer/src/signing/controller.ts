@@ -359,7 +359,8 @@ export function mountSigning(input: {
     const appearances = evidence.appearances;
     const signedRosterCount =
       request && trusted
-        ? parseStatement('signing_request', request.request.statement).signers.length
+        ? parseStatement('signing_request', request.request.statement).signers
+            .length
         : 0;
     if (disposed) return;
     const signerIndex = state.me?.signer_index;
