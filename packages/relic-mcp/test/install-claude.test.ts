@@ -13,18 +13,17 @@ import { join } from 'node:path';
 
 const source = new URL('../src/', import.meta.url);
 
-test('the legacy repository marketplace keeps the matching published plugin', async () => {
+test('the repository marketplace resolves the published relik plugin', async () => {
   const marketplace = await Bun.file(
     new URL('../../../.claude-plugin/marketplace.json', import.meta.url)
   ).json();
 
-  expect(marketplace.name).toBe('relic');
+  expect(marketplace.name).toBe('relik');
   expect(marketplace.plugins).toHaveLength(1);
-  expect(marketplace.plugins[0].name).toBe('relic');
+  expect(marketplace.plugins[0].name).toBe('relik');
   expect(marketplace.plugins[0].source).toEqual({
     source: 'npm',
     package: 'relic-mcp',
-    version: '0.22.0',
   });
 });
 

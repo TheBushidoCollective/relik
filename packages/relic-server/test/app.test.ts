@@ -913,18 +913,17 @@ describe('the landing page', () => {
     }
   });
 
-  test('the landing page does not list a format no reader can receive yet', async () => {
+  test('the landing page lists exactly the released formats, no more', async () => {
     const body = await app.fetch(req('/')).then((r) => r.text());
     const list = body.slice(
       body.indexOf('<dl class="types">'),
       body.indexOf('</dl>', body.indexOf('<dl class="types">'))
     );
-    const pending = HOMEPAGE_FORMATS.filter(
-      (row) => row.availability === 'pending'
+    expect((list.match(/<dt>/g) ?? []).length).toBe(
+      RELEASED_HOMEPAGE_FORMATS.length
     );
-    expect(pending.length).toBeGreaterThan(0);
-    for (const { label } of pending) {
-      expect(list).not.toContain(label);
+    for (const { label, availability } of HOMEPAGE_FORMATS) {
+      if (availability === 'pending') expect(list).not.toContain(label);
     }
   });
 
@@ -1004,7 +1003,10 @@ describe('the landing page', () => {
       .fetch(new Request('https://relik.link/'))
       .then((r) => r.text());
     expect(body).toContain(
-      'claude plugin marketplace add TheBushidoCollective/relik\nclaude plugin install relic@relic'
+      'claude plugin marketplace add TheBushidoCollective/relik\nclaude plugin install relik@relik'
+    );
+    expect(body).toContain(
+      'href="https://github.com/TheBushidoCollective/relik#upgrading-an-existing-claude-code-plugin"'
     );
     expect(body).not.toContain('RELIC_SERVICE_ORIGIN');
   });
@@ -1012,7 +1014,7 @@ describe('the landing page', () => {
   test('a self-hosted plugin install says which service to publish to', async () => {
     const body = await app.fetch(req('/')).then((r) => r.text());
     expect(body).toContain(
-      'export RELIC_SERVICE_ORIGIN=https://relic.example\nclaude plugin marketplace add TheBushidoCollective/relik'
+      'export RELIC_SERVICE_ORIGIN=https://relic.example\nclaude plugin marketplace add TheBushidoCollective/relik\nclaude plugin install relik@relik'
     );
   });
 

@@ -5,6 +5,7 @@ import {
 } from '@relic/format/private';
 import {
   SIGN_CONSENT_TEXT,
+  openSignatureMark,
   signingRequestSha256,
   type SigningRequestJSON,
 } from '@relic/format/signing';
@@ -34,15 +35,43 @@ export async function signerCases(): Promise<void> {
   let insideClick = false;
   let calledSynchronously = false;
   let optionCalls = 0;
+  let submitCredential = false;
+  let submittedMark = '';
   const deps = {
     serviceOrigin: location.origin,
     credentials: {
       get: () => {
         calledSynchronously = insideClick;
-        return Promise.resolve(null);
+        if (!submitCredential) return Promise.resolve(null);
+        const bytes = new Uint8Array([1]).buffer;
+        return Promise.resolve({
+          id: 'AQ',
+          rawId: bytes,
+          type: 'public-key',
+          response: {
+            clientDataJSON: bytes,
+            authenticatorData: bytes,
+            signature: bytes,
+            userHandle: null,
+          },
+        } as unknown as Credential);
       },
     },
-    fetch: async () => {
+    fetch: async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/signing/signatures')) {
+        if (typeof init?.body !== 'string')
+          throw new Error('Missing signature body');
+        const body: unknown = JSON.parse(init.body);
+        if (
+          body === null ||
+          typeof body !== 'object' ||
+          !('mark_ciphertext' in body) ||
+          typeof body.mark_ciphertext !== 'string'
+        )
+          throw new Error('Missing encrypted signature mark');
+        submittedMark = body.mark_ciphertext;
+        return Response.json({});
+      }
       optionCalls++;
       return Response.json({
         nonce: encodeBase64url(new Uint8Array(32)),
@@ -148,12 +177,38 @@ export async function signerCases(): Promise<void> {
   if (button.disabled) throw new Error('A drawn mark did not enable Sign');
   if (optionCalls !== calls)
     throw new Error(`Drawing asked for ${optionCalls - calls} nonces`);
-  at('pointerdown', 0.2);
-  if (!button.disabled)
-    throw new Error('Sign remained enabled during a stroke');
-  at('pointermove', 0.7);
-  at('pointerup', 0.7);
+  at('pointerdown', 0.3);
+  if (!button.disabled) throw new Error('Sign stayed enabled during drawing');
+  at('pointermove', 0.4);
+  at('pointerup', 0.4);
   await untilStatus('Your passkey confirms it.');
+  submitCredential = true;
+  insideClick = true;
+  button.click();
+  insideClick = false;
+  await untilStatus('You signed.');
+  const mark = await openSignatureMark({
+    signingKey: new Uint8Array(32),
+    relicId,
+    version: 1,
+    ciphertext: submittedMark,
+  });
+  if (
+    mark.name !== 'Ana Ruiz' ||
+    mark.strokes?.length !== 2 ||
+    mark.strokes[0]?.[0] !== 0.1 ||
+    mark.strokes[0]?.[1] !== 0.26 ||
+    mark.strokes[0]?.at(-2) !== 0.85 ||
+    mark.strokes[0]?.at(-1) !== 0.71 ||
+    mark.strokes[1]?.[0] !== 0.3 ||
+    mark.strokes[1]?.[1] !== 0.38
+  )
+    throw new Error(
+      `The signed mark has the wrong position: ${JSON.stringify(mark)}`
+    );
+  if (optionCalls !== calls)
+    throw new Error(`Signing asked for ${optionCalls - calls} nonces`);
+  submitCredential = false;
   tabs.find((entry) => entry.textContent === 'Type')!.click();
   await untilStatus('Your passkey confirms it.');
   insideClick = true;

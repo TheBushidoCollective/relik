@@ -37,7 +37,7 @@ import { createSignatureMarkSvg } from './mark-svg.ts';
 import { openSigningComposer } from './composer.ts';
 import { openSignerPanel } from './panel.ts';
 import { formatSignedAt, type SigningPrintSummary } from './print-summary.ts';
-import { openSigningStatus } from './status.ts';
+import { openSigningStatus, signingCancelButton } from './status.ts';
 export function showPausedSigning(
   signingEnabled: boolean,
   status: string | undefined,
@@ -130,16 +130,16 @@ export async function verifyViewerSignatures(input: {
       if (statement.signer_index !== row.index)
         throw new Error('signature_invalid');
       const index = statement.signer_index;
+      const mark = await openSignatureMark({
+        signingKey: input.signingKey,
+        relicId: input.relicId,
+        version: input.request.version,
+        ciphertext: record.mark_ciphertext,
+      });
       if (evidence === 'withheld') {
         appearances.set(index, { state: 'withheld' });
         withheld.add(index);
       } else {
-        const mark = await openSignatureMark({
-          signingKey: input.signingKey,
-          relicId: input.relicId,
-          version: input.request.version,
-          ciphertext: record.mark_ciphertext,
-        });
         appearances.set(index, {
           state: 'signed',
           mark,
@@ -357,6 +357,10 @@ export function mountSigning(input: {
     const verifiedSignatures = evidence.verified;
     const withheldSignatures = evidence.withheld;
     const appearances = evidence.appearances;
+    const signedRosterCount =
+      request && trusted
+        ? parseStatement('signing_request', request.request.statement).signers.length
+        : 0;
     if (disposed) return;
     const signerIndex = state.me?.signer_index;
     const signer =
@@ -767,7 +771,9 @@ export function mountSigning(input: {
         trusted &&
         request?.version === view.version &&
         request.status === 'complete' &&
-        request.signers.length > 0 &&
+        signedRosterCount > 0 &&
+        request.signers.length === signedRosterCount &&
+        verifiedSignatures.size === signedRosterCount &&
         request.signers.every(
           (entry, index) =>
             entry.index === index && verifiedSignatures.has(index)
@@ -947,7 +953,24 @@ export function mountSigning(input: {
         close.className = 'btn';
         close.textContent = 'Close';
         close.addEventListener('click', () => panel.remove());
-        body.append(message, close);
+        body.appendChild(message);
+        if (owner && request.status === 'open') {
+          const notice = document.createElement('p');
+          notice.className = 'panel-notice';
+          notice.setAttribute('role', 'status');
+          body.append(
+            signingCancelButton({
+              deps: input.deps,
+              relicId: input.relicId,
+              requestId: request.request_id,
+              panel,
+              notice,
+              onChanged: refresh,
+            }),
+            notice
+          );
+        }
+        body.appendChild(close);
         panel.appendChild(body);
         document.body.appendChild(panel);
         return;

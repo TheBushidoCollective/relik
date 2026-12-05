@@ -203,53 +203,74 @@ export function openSigningStatus(input: {
     body.appendChild(certificate);
   }
   if (input.owner && input.request.status === 'open') {
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'btn';
-    cancel.textContent = 'Cancel request';
-    cancel.addEventListener('click', () => {
-      if (cancel.dataset['confirm'] !== 'true') {
-        cancel.dataset['confirm'] = 'true';
-        cancel.textContent = 'Confirm cancellation';
-        notice.textContent = 'Cancel this signing request?';
-        return;
-      }
-      cancel.disabled = true;
-      void privateKeysOf(input.deps)
-        .attest(input.deps, {
-          purpose: 'signing_cancel',
-          relicId: input.relicId,
-          build: (identityId) => [
-            {
-              kind: 'signing_cancel',
-              statement: {
-                at: nowMs(input.deps),
-                owner_identity_id: identityId,
-                relic_id: input.relicId,
-                request_id: input.request.request_id,
-                signer_id: identityId,
-              },
-            },
-          ],
-        })
-        .then(({ bundle }) =>
-          signingApi(input.deps, input.relicId).cancel(bundle)
-        )
-        .then(() => {
-          panel.remove();
-          input.onChanged();
-        })
-        .catch((error: unknown) => {
-          notice.textContent =
-            error instanceof Error
-              ? error.message
-              : 'Could not cancel the request.';
-          cancel.disabled = false;
-        });
-    });
-    body.appendChild(cancel);
+    body.appendChild(
+      signingCancelButton({
+        deps: input.deps,
+        relicId: input.relicId,
+        requestId: input.request.request_id,
+        panel,
+        notice,
+        onChanged: input.onChanged,
+      })
+    );
   }
   panel.append(head, body);
   document.body.appendChild(panel);
   return panel;
+}
+
+/** Cancellation needs the request ID and the owner's attestation, not its layout. */
+export function signingCancelButton(input: {
+  readonly deps: ViewerDeps;
+  readonly relicId: string;
+  readonly requestId: string;
+  readonly panel: HTMLElement;
+  readonly notice: HTMLElement;
+  readonly onChanged: () => void;
+}): HTMLButtonElement {
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'btn';
+  cancel.textContent = 'Cancel request';
+  cancel.addEventListener('click', () => {
+    if (cancel.dataset['confirm'] !== 'true') {
+      cancel.dataset['confirm'] = 'true';
+      cancel.textContent = 'Confirm cancellation';
+      input.notice.textContent = 'Cancel this signing request?';
+      return;
+    }
+    cancel.disabled = true;
+    void privateKeysOf(input.deps)
+      .attest(input.deps, {
+        purpose: 'signing_cancel',
+        relicId: input.relicId,
+        build: (identityId) => [
+          {
+            kind: 'signing_cancel',
+            statement: {
+              at: nowMs(input.deps),
+              owner_identity_id: identityId,
+              relic_id: input.relicId,
+              request_id: input.requestId,
+              signer_id: identityId,
+            },
+          },
+        ],
+      })
+      .then(({ bundle }) =>
+        signingApi(input.deps, input.relicId).cancel(bundle)
+      )
+      .then(() => {
+        input.panel.remove();
+        input.onChanged();
+      })
+      .catch((error: unknown) => {
+        input.notice.textContent =
+          error instanceof Error
+            ? error.message
+            : 'Could not cancel the request.';
+        cancel.disabled = false;
+      });
+  });
+  return cancel;
 }

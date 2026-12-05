@@ -2535,6 +2535,83 @@ describe('the owner surfaces are mounted from the reader, lazily', () => {
     expect(seen.map((entry) => entry.route)).toContain('GET /api/identity');
   });
 
+  test('the private dashboard keeps the key and lists when recovery coverage fails', async () => {
+    const relicId = freshRelicId();
+    const sharedId = freshRelicId();
+    const world = await sealedWorld(relicId);
+    const { fetch, seen } = service({
+      ...world.routes,
+      'GET /api/identity/relics?coverage=1': () =>
+        json({ code: 'service_unavailable' }, 503),
+      'GET /api/identity/relics': () =>
+        json({
+          owned: [
+            {
+              relic_id: relicId,
+              current_version: 1,
+              sealed_version: 1,
+              expires_at: null,
+              pending_requests: 0,
+            },
+          ],
+          shared_with_me: [
+            {
+              relic_id: sharedId,
+              readable_versions: [1],
+              expires_at: null,
+              owner: { email: 'owner@example.com' },
+            },
+          ],
+        }),
+    });
+    const deps = depsFor(
+      fetch,
+      authenticator(() =>
+        assertion(world.readerPasskey.rawId, world.readerPasskey.prf)
+      )
+    );
+    const root = shellRootInPage();
+
+    await mountPrivateDashboard(deps);
+    await until(() => root.querySelector('#owned') !== null, 'the owned list');
+    expect(root.querySelector('#identity-title')?.textContent).toBe(
+      'Private-share key'
+    );
+    expect(root.querySelector('#owned')?.textContent).toContain(relicId);
+    expect(root.querySelector('#shared')?.textContent).toContain(sharedId);
+    expect(root.textContent).toContain(
+      "Couldn't check recovery coverage. Try again later."
+    );
+    expect(seen.map((entry) => entry.route)).toContain(
+      'GET /api/identity/relics'
+    );
+  });
+
+  test('the private dashboard does not retry a coverage authorization refusal', async () => {
+    const world = await sealedWorld(freshRelicId());
+    const { fetch, seen } = service({
+      ...world.routes,
+      'GET /api/identity/relics?coverage=1': () =>
+        json({ code: 'sign_in_required' }, 401),
+    });
+    const deps = depsFor(
+      fetch,
+      authenticator(() =>
+        assertion(world.readerPasskey.rawId, world.readerPasskey.prf)
+      )
+    );
+    const root = shellRootInPage();
+
+    await mountPrivateDashboard(deps);
+    await until(
+      () => root.textContent.includes('Sign in to change settings.'),
+      'the sign-in refusal'
+    );
+    expect(seen.map((entry) => entry.route)).not.toContain(
+      'GET /api/identity/relics'
+    );
+  });
+
   test('the private sections mount inside the dashboard column, not beside it on the body', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId);
