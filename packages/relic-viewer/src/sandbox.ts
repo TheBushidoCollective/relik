@@ -34,6 +34,13 @@
 // First, so the WebRTC constructors are gone before any other module runs.
 import './rtc-guard.ts';
 import type { AnchorRect } from '@relic/format';
+import { documentSize } from './frame-geometry.ts';
+import {
+  type DocxMarkSpace,
+  gestureForStoredLayout,
+  markForCurrentLayout,
+  revealForCurrentLayout,
+} from './frame-docx-marks.ts';
 import {
   COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES,
   COMMENT_ANCHOR_QUOTE_LIMIT_BYTES,
@@ -495,22 +502,6 @@ export function unwrapFrameQuotes(root: HTMLElement, id?: string): void {
   }
 }
 
-/** The scrolling document's size in pixels, or undefined before it has one. */
-function documentSize(
-  doc: Document
-): { readonly width: number; readonly height: number } | undefined {
-  const width = Math.max(
-    doc.documentElement.scrollWidth,
-    doc.body?.scrollWidth ?? 0
-  );
-  const height = Math.max(
-    doc.documentElement.scrollHeight,
-    doc.body?.scrollHeight ?? 0
-  );
-  if (width <= 0 || height <= 0) return undefined;
-  return { width, height };
-}
-
 // Authored elements cannot claim ownership by copying a class or attribute.
 const frameOwnedNodes = new WeakSet<Node>();
 const frameRegionOverlays = new WeakMap<Document, HTMLElement>();
@@ -855,6 +846,12 @@ export function applyDocumentScrollFraction(
   applyDocumentScrollTop(doc, win, bounded * travel);
 }
 
+/**
+ * The DOCX mark space of the document this frame shows, while it is paginated.
+ * Stored pins and regions are in its legacy coordinates (see frame-docx-marks.ts).
+ */
+let docxMarkSpace: DocxMarkSpace | undefined;
+
 export interface ImageIdentitySource {
   readonly settled: Promise<void>;
   digest(img: HTMLImageElement): Promise<string>;
@@ -879,6 +876,9 @@ export function createImageIdentitySource(): {
         void digest.catch(() => {});
         identities.set(url, digest);
       }
+    },
+    registerMarkSpace(space) {
+      docxMarkSpace = space;
     },
   };
   return {
@@ -2267,10 +2267,11 @@ export function setupFrameInteraction(
       size.height
     );
     if (gesture === undefined) return;
-    if (gesture.kind === 'region') {
+    const stored = gestureForStoredLayout(docxMarkSpace, gesture);
+    if (stored.kind === 'region') {
       const msg: FrameRegionMessage = {
         type: 'relic:frame-region',
-        rect: gesture.rect,
+        rect: stored.rect,
         ...(regionBox !== undefined ? { box: regionBox } : {}),
       };
       post(msg);
@@ -2285,8 +2286,8 @@ export function setupFrameInteraction(
       };
       const msg: FramePointMessage = {
         type: 'relic:frame-point',
-        x: gesture.x,
-        y: gesture.y,
+        x: stored.x,
+        y: stored.y,
         box: pointBox,
       };
       post(msg);
@@ -2307,7 +2308,8 @@ export function setupFrameInteraction(
       return armed;
     },
 
-    onPaintMark(mark: FrameMarkPayload): boolean {
+    onPaintMark(incoming: FrameMarkPayload): boolean {
+      const mark = markForCurrentLayout(docxMarkSpace, incoming);
       if (mark.kind === 'image') {
         imageMarks.paint(mark);
         return true;
@@ -2360,7 +2362,8 @@ export function setupFrameInteraction(
       scheduleTrackReport();
     },
 
-    onRevealMark(msg: RevealMarkMessage) {
+    onRevealMark(incoming: RevealMarkMessage) {
+      const msg = revealForCurrentLayout(docxMarkSpace, incoming);
       if (!doc.body) return;
       if (msg.id && imageMarks.reveal(msg.id)) return;
       if (msg.id) {
@@ -2759,6 +2762,7 @@ export async function mountDocument(
       requestExternalLink: interaction.requestExternalLink,
       ...(message.book === undefined ? {} : { book: message.book }),
     };
+    docxMarkSpace = undefined;
     const outcome = identity
       ? await module.render(root, input, identity.hooks)
       : await module.render(root, input);

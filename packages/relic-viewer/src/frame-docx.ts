@@ -6,6 +6,7 @@ import {
   installHighlightCss,
 } from './document-blocks.ts';
 import { DocxLimitError, XmlReadBudget } from './document-xml-budget.ts';
+import { captureDocxMarkSpace } from './frame-docx-marks.ts';
 import {
   DocxPaginationLimitError,
   paginateDocx,
@@ -302,7 +303,11 @@ export async function render(
     if (xmlBudget.omittedEmbeddedContent || omittedMetafile)
       imageNotices.add('Embedded content was not shown.');
     const layoutReady = await waitForDocxLayout(root);
+    const markSpace = captureDocxMarkSpace(root);
     const pagination = paginateDocx(root, MAX_ELEMENTS, MAX_PAGES);
+    hooks?.registerMarkSpace?.(
+      pagination.restored || pagination.unmeasurable ? undefined : markSpace
+    );
     if (!layoutReady)
       imageNotices.add(
         'Some fonts or images were not ready when pages were laid out.'

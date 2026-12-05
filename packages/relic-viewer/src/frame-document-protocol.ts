@@ -1,4 +1,5 @@
 import { isRecord } from '../../relic-format/src/guards.ts';
+import type { DocxMarkSpace } from './frame-docx-marks.ts';
 import type { Anchor, Mark } from './rendered-tree.ts';
 
 export interface EpubBook {
@@ -42,6 +43,11 @@ export interface DocumentRenderHooks {
   registerImageIdentities(
     identities: ReadonlyMap<string, Promise<string>>
   ): void;
+  /**
+   * DOCX only: where stored pins and regions sit in the paginated layout, or
+   * undefined when they already sit where they were placed.
+   */
+  registerMarkSpace?(space: DocxMarkSpace | undefined): void;
 }
 
 export type DocumentOutcome =
