@@ -9,14 +9,18 @@
 
 export * from './comments.ts';
 export * from './container.ts';
+export * from './containers.ts';
 export * from './crc32c.ts';
 export * from './decision.ts';
 export * from './email.ts';
 export * from './envelope.ts';
+export * from './epub-package.ts';
 export * from './errors.ts';
 export * from './fragment.ts';
 export * from './folder-container.ts';
 export * from './folder-stream.ts';
+export * from './gitignore.ts';
+export * from './guards.ts';
 export * from './hosted.ts';
 export * from './id.ts';
 export * from './json-tree.ts';
@@ -40,6 +44,8 @@ export * from './stream.ts';
 export * from './stream-any.ts';
 export * from './supported-formats.ts';
 export * from './share.ts';
+export * from './xlsx.ts';
+export * from './xml.ts';
 export * from './zip-write.ts';
 export * from './title.ts';
 export { Crc32, indexZip } from './zip-index.ts';

@@ -235,13 +235,15 @@ describe('the version the server reports', () => {
     const plugin = (await Bun.file(
       `${root}.claude-plugin/plugin.json`
     ).json()) as {
+      name: string;
       version: string;
       mcpServers: string;
     };
     const marketplace = (await Bun.file(
       `${root}.claude-plugin/marketplace.json`
     ).json()) as {
-      plugins: Array<{ version: string }>;
+      name: string;
+      plugins: Array<{ name: string; source: string; version: string }>;
       metadata: { version: string };
     };
     const mcpServers = (await Bun.file(`${root}mcp-servers.json`).json()) as {
@@ -253,6 +255,12 @@ describe('the version the server reports', () => {
       };
     };
 
+    expect(pkg.name).toBe('relic-mcp');
+    expect(plugin.name).toBe('relik');
+    expect(marketplace.name).toBe('relik');
+    expect(marketplace.plugins).toHaveLength(1);
+    expect(marketplace.plugins[0]?.name).toBe('relik');
+    expect(marketplace.plugins[0]?.source).toBe('./');
     expect(plugin.version).toBe(pkg.version);
     expect(plugin.mcpServers).toBe('./mcp-servers.json');
     expect(marketplace.plugins[0]?.version).toBe(pkg.version);
@@ -317,7 +325,9 @@ describe('the handshake carries instructions', () => {
   });
 
   test('stays short because it costs context every session', () => {
-    expect(INSTRUCTIONS.length).toBeLessThan(2600);
+    // 2750: the plan's item 11 (grant_url and the owner passkey) lifted the
+    // handshake from 2600 to about 2730. Flagged to the parent as a decision.
+    expect(INSTRUCTIONS.length).toBeLessThan(2750);
   });
 });
 

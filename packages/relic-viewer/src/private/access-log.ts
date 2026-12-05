@@ -54,12 +54,27 @@ export function describeVersions(versions: readonly number[]): string {
   return `${versions.slice(0, -1).join(', ')} and ${versions[versions.length - 1]}`;
 }
 
+/** A version list with its noun, singular or plural: "version 4", "versions 2 and 3". */
+export function versionsPhrase(versions: readonly number[]): string {
+  return `${versions.length === 1 ? 'version' : 'versions'} ${describeVersions(versions)}`;
+}
+
+/** The same at the start of a sentence: "Version 4", "Versions 2 and 3". */
+export function versionsSentence(versions: readonly number[]): string {
+  const phrase = versionsPhrase(versions);
+  return `${phrase.charAt(0).toUpperCase()}${phrase.slice(1)}`;
+}
+
 const KIND_LABEL: Readonly<Record<AccessEventJSON['kind'], string>> = {
   request: 'Access requested',
   grant: 'Access granted',
+  share: 'Shared directly',
+  invite: 'Invited',
+  claim: 'Invitation accepted',
   revoke: 'Access revoked',
   wrap_fetch: 'Key fetched',
   delete: 'Deleted',
+  settings: 'Settings changed',
 };
 
 function actorLabel(event: AccessEventJSON, me: string): string {
@@ -161,7 +176,7 @@ export function accessLogSection(ctx: AccessLogContext): HTMLElement {
     h(
       'p',
       { class: 'dashboard-section-note' },
-      'Requests, grants, revocations, key fetches and deletions on your private relics. Kept after a relic is deleted, for the retention below.'
+      'Requests, grants, revocations, key fetches and deletions on your private reliks. Kept after a relik is deleted, for the retention below.'
     ),
     log,
     h('h3', { class: 'dash-sub' }, 'Retention'),

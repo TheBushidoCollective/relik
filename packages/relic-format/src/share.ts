@@ -96,22 +96,58 @@ export function composeShareEmail(p: {
   const thing = p.title === null ? 'a file' : `"${p.title}"`;
   const subject =
     p.title === null
-      ? 'A file shared with you on Relic'
+      ? 'A file shared with you on Relik'
       : `Shared with you: ${p.title}`;
   const next =
     p.sender === 'publisher'
       ? 'When someone comments or I publish a new version'
       : 'When someone comments or a new version is published';
   const text = [
-    `I've shared ${thing} with you on Relic. Open it here:`,
+    `I've shared ${thing} with you on Relik. Open it here:`,
     '',
     p.url,
     '',
-    'Anyone with this whole link can read it, including the part after the #, which is the key that decrypts it. Relic never receives that part.',
+    'Anyone with this whole link can read it, including the part after the #, which is the key that decrypts it. Relik never receives that part.',
     '',
-    `${next}, Relic will email you. That email never contains the key, and it has a link to stop those emails. Relic keeps your address for that.`,
+    `${next}, Relik will email you. That email never contains the key, and it has a link to stop those emails. Relik keeps your address for that.`,
   ].join('\n');
   return { to: [...p.to], subject, text };
+}
+
+/** Compose a keyless private-share invitation for the owner's mailbox. */
+export function composePrivateInvitation(p: {
+  readonly url: string;
+  readonly to: readonly string[];
+}): ShareEmail {
+  return {
+    to: [...p.to],
+    subject: 'A private file shared with you on Relik',
+    text: [
+      "I've shared a private file with you on Relik. Open the link below and sign in. The link alone opens nothing: ask for access on the page, and I will grant it.",
+      '',
+      p.url,
+      '',
+      'Relik emails you about activity on the file. Those emails never name the file or who wrote on it, and they have a link to stop them.',
+    ].join('\n'),
+  };
+}
+
+export function composeInviteEmail(p: {
+  readonly url: string;
+  readonly to: readonly string[];
+  readonly expiresAt: string;
+}): ShareEmail {
+  return {
+    to: [...p.to],
+    subject: 'Invitation to a private file on Relik',
+    text: [
+      "I've invited you to a private file on Relik. Open this link and confirm your address with the code Relik emails you, then set up a passkey there to keep access.",
+      '',
+      p.url,
+      '',
+      `The link holds the key to the file, so don't forward it. It works until ${p.expiresAt}.`,
+    ].join('\n'),
+  };
 }
 
 /**

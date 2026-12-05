@@ -4,6 +4,11 @@ import { createApp, type RelicApp } from './app.ts';
 import { diskAssets } from './assets.ts';
 import { assertConfig, DEFAULT_CONFIG, type RelicConfig } from './config.ts';
 import {
+  createErrorReporter,
+  type ErrorReporter,
+  serverErrorResponse,
+} from './error-report.ts';
+import {
   gcsStorage,
   metadataAccessToken,
   metadataSigner,
@@ -54,7 +59,7 @@ async function resolveStorage(): Promise<ObjectStorage> {
   }
 
   console.warn(
-    'relic: no GCS credentials, using in-memory storage. Every relic is lost ' +
+    'relic: no GCS credentials, using in-memory storage. Every relik is lost ' +
       'on restart.'
   );
   return new MemoryStorage();
@@ -86,6 +91,9 @@ async function resolveStore(): Promise<RelicStore> {
     return gcsStore({
       bucket,
       getAccessToken: () => metadataAccessToken(),
+      ...(process.env['RELIC_GCS_PREFIX']
+        ? { ciphertextPrefix: process.env['RELIC_GCS_PREFIX'] }
+        : {}),
       ...(process.env['RELIC_STORE_PREFIX']
         ? { prefix: process.env['RELIC_STORE_PREFIX'] }
         : {}),
@@ -94,14 +102,14 @@ async function resolveStore(): Promise<RelicStore> {
 
   if (process.env['NODE_ENV'] === 'production') {
     throw new Error(
-      'A durable relic store is required in production. Refusing to start on ' +
-        'an in-memory store: every relic would be lost on the next revision, ' +
+      'A durable relik store is required in production. Refusing to start on ' +
+        'an in-memory store: every relik would be lost on the next revision, ' +
         'and invisible to every other instance before then.'
     );
   }
 
   console.warn(
-    'relic: no durable store, using memory. Relics do not survive a restart ' +
+    'relic: no durable store, using memory. Reliks do not survive a restart ' +
       'and are invisible across instances.'
   );
   return new MemoryStore();
@@ -139,6 +147,7 @@ export function startRelicServer(options: {
   readonly config: RelicConfig;
   readonly app?: RelicApp;
   readonly role?: RelicRole;
+  readonly errorReporter?: ErrorReporter | undefined;
 }): Bun.Server<PresenceSocketData> {
   const role = options.role ?? roleFromEnv();
   if (role !== 'presence' && options.app === undefined) {
@@ -153,12 +162,26 @@ export function startRelicServer(options: {
     });
   }
   const relay = createPresenceRelay(options.config);
+  const reporter =
+    options.errorReporter ??
+    createErrorReporter({ revision: options.config.revision });
   return Bun.serve<PresenceSocketData>({
     port: options.port,
     fetch(request, server) {
       const path = new URL(request.url).pathname;
-      if (path.startsWith('/api/presence/'))
-        return relay.fetch(request, server);
+      if (path.startsWith('/api/presence/')) {
+        try {
+          return relay.fetch(request, server);
+        } catch (error) {
+          return serverErrorResponse(
+            error,
+            'GET',
+            '/api/presence/room',
+            options.config.revision,
+            reporter
+          );
+        }
+      }
       if (role === 'all' && app !== undefined) return app.fetch(request);
       if (path === '/health' && request.method === 'GET') {
         return Response.json({ status: 'ok' });
@@ -177,6 +200,7 @@ if (import.meta.main) {
       process.env['RELIC_SERVICE_ORIGIN'] ?? 'http://localhost:8080',
     usercontentOrigin:
       process.env['RELIC_USERCONTENT_ORIGIN'] ?? 'http://localhost:8081',
+    revision: process.env['RELIC_REVISION'] || undefined,
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
     ...(process.env['RELIC_TRUSTED_PROXY_HOPS'] !== undefined
       ? { trustedProxyHops: Number(process.env['RELIC_TRUSTED_PROXY_HOPS']) }
@@ -188,6 +212,7 @@ if (import.meta.main) {
     const mailer = mailerFromEnv(process.env);
     app = createApp({
       config,
+      acceptErrorReports: process.env['RELIC_ACCEPT_ERROR_REPORTS'] !== 'false',
       storage: await resolveStorage(),
       store: await resolveStore(),
       assets: diskAssets(
@@ -205,7 +230,7 @@ if (import.meta.main) {
     role,
     ...(app === undefined ? {} : { app }),
   });
-  console.log(`relic ${role} listening on :${port}`);
+  console.log(`relik ${role} listening on :${port}`);
 }
 
 export { createApp };

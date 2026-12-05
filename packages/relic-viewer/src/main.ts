@@ -32,6 +32,12 @@ import {
   sniffModelFormat,
   TRANSFER_LABEL,
 } from '@relic/format';
+import type {
+  PublicAccessJSON,
+  RelicSettingsJSON,
+} from '@relic/format/private';
+import { openSettingsPanel } from './private/settings-panel.ts';
+
 import { registerBuiltInAnchorAdapters } from './anchor-adapters.ts';
 import {
   drawnStructuredView,
@@ -92,10 +98,27 @@ import {
   decorateDecisionControl,
   tallyFromList,
 } from './decisions.ts';
+import {
+  type DocumentBlock,
+  type DocumentStateMessage,
+  isDocumentBlocksMessage,
+  isDocumentStateMessage,
+  type RenderDocumentMessage,
+} from './frame-document-protocol.ts';
+import type {
+  ChangeNav,
+  ChangeReport,
+  CompareStage,
+  CompareStageOptions,
+  CompareUi,
+  ComparisonPane,
+  PairedComparisonSpec,
+} from './compare-ui.ts';
 import { isFrameScrollMessage } from './frame-scroll.ts';
 import {
   type Concealment,
   concealMarks,
+  isRendered,
   createScrollportWatch,
   type ScrollportWatch,
 } from './mark-visibility.ts';
@@ -133,7 +156,6 @@ import {
   type FrameMarkClickMessage,
   type FrameMarkHoverMessage,
   type FrameMarkRectMessage,
-  type FrameOpenLinkMessage,
   type FramePointMessage,
   type FrameRect,
   type FrameRegionMessage,
@@ -158,6 +180,13 @@ import { deleteRememberedStrip, rememberControl } from './confirmation-ui.ts';
 import { installSkippedConfirmations } from './skipped-confirmations.ts';
 import { describeLinkRequest, LinkConfirmGate } from './open-link-confirm.ts';
 import { armFileDrop } from './drop-anywhere.ts';
+import { openPublisher } from './publish-entry.ts';
+import { installErrorReporter, reportViewerError } from './error-report.ts';
+import {
+  armUploadButtons,
+  ensureUploadButton,
+  uploadLink,
+} from './upload-button.ts';
 import {
   type AddressedBy,
   addressedBadgeLabel,
@@ -227,31 +256,33 @@ import {
   DIFF_LIMIT_LABEL,
   FOLDER_COMPARE_MAX_BYTES,
   FOLDER_COMPARE_LIMIT_COPY,
+  IDENTICAL_CONTENT_COPY,
   bytesEqual,
   comparisonAvailability,
   createImageDiff,
   createTextDiff,
-  diffModeForRoute,
-  diffModeForRoutes,
+  diffModeForView,
+  diffModeForViews,
+  type DiffSegment,
   type TextDiffPart,
   uncomparableClassNoun,
   unpromptedComparisonNotice,
   versionHistoryAvailability,
 } from './diff.ts';
-import {
-  type ChangeJump,
-  diffTrees,
-  type RenderedChange,
-  type TreeDiff,
-} from './domdiff.ts';
+import { type ChangeJump, diffTrees, type RenderedChange } from './domdiff.ts';
+import { visibleText } from './json-tree-rows.ts';
 import { renderMarkdown } from './markdown.ts';
+import { visibleLabel } from './visible-label.ts';
 import type { DashboardSearch, RowMatch } from './dashboard-search.ts';
+import { loadCovers } from './dashboard-covers.ts';
 import {
   buildCommentedDashboardRows,
   buildLocalDashboardRows,
   type CommentedRelic,
   type DashboardRelicRow,
+  expiryPhrase,
 } from './relic-rows.ts';
+import { createForgetControl } from './forget-confirm.ts';
 import {
   type Anchor,
   applyAnchors,
@@ -352,12 +383,22 @@ const MARKER_LABELS: Record<RenderRoute, string> = {
   model: 'Shown as a 3D model, no author code',
   pdf: 'Rendered as a document, no author code',
   notebook: 'Rendered as a notebook, no author code',
+  'sandboxed-document': 'Downloads to your device, no author code',
+  spreadsheet: 'Shown as a table, no author code',
   'sandboxed-html': 'Runs author code, isolated',
   'sandboxed-jsx': 'Runs author code, isolated',
   download: 'Downloads to your device, no author code',
 };
 
-export function markerLabelFor(route: RenderRoute): string {
+export function markerLabelFor(
+  route: RenderRoute,
+  documentKind?: 'docx' | 'epub'
+): string {
+  if (
+    route === 'sandboxed-document' &&
+    (documentKind === 'docx' || documentKind === 'epub')
+  )
+    return 'Rendered as a document, no author code';
   return MARKER_LABELS[route];
 }
 
@@ -661,7 +702,7 @@ export function confirmLargeOpen(
           version: metadata.version,
         },
         open,
-        "Don't ask again for this relic"
+        "Don't ask again for this relik"
       )
     );
   actions.append(cancel, open);
@@ -760,6 +801,7 @@ export interface BarOptions {
    * this relic) and absent (still loading) both leave it off the band.
    */
   readonly decisionTally?: DecisionTally | null;
+  readonly onSigning?: () => void;
 }
 
 /**
@@ -1002,9 +1044,9 @@ export function buildBar(
   // which is exactly the mismatch that breaks speech control.
   // Keyed on the route the viewer resolved, so the sentence describes what
   // this relic does rather than what the riskiest relic would.
-  const markerLabel = markerLabelFor(view.route);
+  const markerLabel = markerLabelFor(view.route, view.documentKind);
   marker.setAttribute('aria-label', markerLabel);
-  marker.title = `${markerLabel}. What Relic knows.`;
+  marker.title = `${markerLabel}. What Relik knows.`;
   marker.appendChild(icon(ICONS.source));
   const markerText = document.createElement('span');
   markerText.textContent = markerLabel;
@@ -1019,12 +1061,12 @@ export function buildBar(
   relicsLink.href = `${SERVICE_ORIGIN}/dashboard`;
   relicsLink.target = '_blank';
   relicsLink.rel = 'noopener';
-  relicsLink.setAttribute('aria-label', 'Relics list');
+  relicsLink.setAttribute('aria-label', 'Reliks list');
   relicsLink.title =
-    'Relics list. Open your saved and commented relics in a new tab.';
+    'Reliks list. Open your saved and commented reliks in a new tab.';
   relicsLink.appendChild(icon(ICONS.grid));
   const relicsText = document.createElement('span');
-  relicsText.textContent = 'Relics';
+  relicsText.textContent = 'Reliks';
   relicsLink.appendChild(relicsText);
   actions.appendChild(relicsLink);
 
@@ -1053,7 +1095,7 @@ export function buildBar(
       comments.appendChild(count);
       comments.title = threadCountLabel(options.commentCount);
     } else {
-      comments.title = 'Comments on this relic';
+      comments.title = 'Comments on this relik';
     }
     actions.appendChild(comments);
   }
@@ -1066,6 +1108,11 @@ export function buildBar(
     const decide = button('Decisions', ICONS.stamp, () => onDecide(decide));
     decorateDecisionControl(decide, view.version, tally);
     actions.appendChild(decide);
+  }
+  if (options.onSigning !== undefined) {
+    const signing = button('Signing', ICONS.stamp, options.onSigning);
+    signing.dataset['action'] = 'open-signing';
+    actions.appendChild(signing);
   }
 
   // Gated on there being history, not on the history being comparable. Those
@@ -1095,14 +1142,14 @@ export function buildBar(
         ? `Return to viewing version ${view.version}`
         : canCompare
           ? `Compare version ${view.version} with its history`
-          : 'Open an earlier version of this relic'
+          : 'Open an earlier version of this relik'
     );
     compare.title =
       options.comparisonOpen === true
         ? `Return to viewing version ${view.version}`
         : canCompare
           ? `Compare version ${view.version} with its history`
-          : 'Open an earlier version of this relic';
+          : 'Open an earlier version of this relik';
     compare.classList.add('action-history');
     actions.appendChild(compare);
   }
@@ -1142,7 +1189,7 @@ export function buildBar(
     const share = button('Share', ICONS.share, () => onShare(share));
     share.classList.add('action-share');
     share.setAttribute('aria-haspopup', 'dialog');
-    share.title = 'Share this relic with people by email';
+    share.title = 'Share this relik with people by email';
     actions.appendChild(share);
   }
 
@@ -1201,7 +1248,7 @@ export function buildBar(
   moreMarker.href = `${SERVICE_ORIGIN}/policy`;
   moreMarker.rel = 'noopener noreferrer';
   moreMarker.setAttribute('aria-label', markerLabel);
-  moreMarker.title = `${markerLabel}. What Relic knows.`;
+  moreMarker.title = `${markerLabel}. What Relik knows.`;
   moreMarker.appendChild(icon(ICONS.source));
   const moreMarkerText = document.createElement('span');
   moreMarkerText.textContent = markerLabel;
@@ -1213,10 +1260,10 @@ export function buildBar(
   moreRelics.target = '_blank';
   moreRelics.rel = 'noopener';
   moreRelics.title =
-    'Relics list. Open your saved and commented relics in a new tab.';
+    'Reliks list. Open your saved and commented reliks in a new tab.';
   moreRelics.appendChild(icon(ICONS.grid));
   const moreRelicsText = document.createElement('span');
-  moreRelicsText.textContent = 'Relics';
+  moreRelicsText.textContent = 'Reliks';
   moreRelics.appendChild(moreRelicsText);
 
   const moreDownload = button('Download', ICONS.download, () => {
@@ -1272,6 +1319,8 @@ export function buildBar(
 
   moreWrap.append(moreBtn, moreList);
   actions.appendChild(moreWrap);
+  // Last in the row, so it is the rightmost control on the bar.
+  actions.appendChild(uploadLink());
 
   bar.appendChild(actions);
   return bar;
@@ -1504,12 +1553,15 @@ function renderImageView(view: ReadyView): HTMLElement {
  */
 type RenderPayload =
   | { readonly type: 'relic:render'; readonly html: string }
-  | { readonly type: 'relic:render-jsx'; readonly code: string };
+  | { readonly type: 'relic:render-jsx'; readonly code: string }
+  | RenderDocumentMessage;
 interface FrameHandle {
   readonly frame: HTMLIFrameElement;
   /** The confirmation bar for this frame's link requests. Place it above the frame. */
   readonly linkConfirm: HTMLElement;
   readonly linkRemembered: HTMLElement;
+  post(message: object, transfer?: Transferable[]): void;
+  dispose(): void;
   /**
    * Mark this frame's own rendered nodes, once the parent holds a diff.
    *
@@ -1546,27 +1598,35 @@ interface FrameHandle {
  * recipient has decided to trust what they are looking at, and a second
  * render is exactly that swap.
  */
-function sandboxFrame(
+export function sandboxFrame(
   view: ReadyView,
   usercontentOrigin: string,
   payload: RenderPayload,
-  onTree?: (tree: TreeNode) => void
+  onTree?: (tree: TreeNode | null) => void,
+  transfer: Transferable[] = [],
+  onDocumentState?: (state: DocumentStateMessage) => void,
+  onDocumentBlocks?: (
+    blocks: readonly DocumentBlock[] | null | 'invalid'
+  ) => void
 ): FrameHandle {
   const frame = document.createElement('iframe');
   frame.className = 'usercontent-frame';
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('referrerpolicy', 'no-referrer');
   frame.src = `${usercontentOrigin}/sandbox.html`;
-  frame.title = view.filename;
+  frame.title = `Version ${view.version} of ${visibleLabel(view.filename)}`;
 
   // The frame is opaque, so no targetOrigin can name it and '*' is the only
   // value that reaches it. What limits who receives a post is the handshake: the
   // payload goes once, to the document that announced itself, and nothing goes
   // to a frame whose document changed after its first load.
   const handshake = new FrameHandshake();
-  const post = (message: object): void => {
-    if (!handshake.canPost()) return;
-    frame.contentWindow?.postMessage(message, '*');
+  let pendingPayload: RenderPayload | undefined = payload;
+  let pendingTransfer = transfer;
+  let disposed = false;
+  const post = (message: object, transferList: Transferable[] = []): void => {
+    if (disposed || !handshake.canPost()) return;
+    frame.contentWindow?.postMessage(message, '*', transferList);
   };
 
   // A link the frame asks to open is confirmed by the reader, in host chrome,
@@ -1610,12 +1670,22 @@ function sandboxFrame(
   // That message comes from the shim's own document, which is listening before
   // it announces itself, so nothing is lost. Later ready messages, and any load
   // after the first, post nothing: see FrameHandshake.
+  // One document state and one blocks message per frame. Blocks are taken only
+  // once the payload is posted and the document has said it is ready. A second
+  // message of either kind is ignored, not counted.
+  let documentStateReceived = false;
+  let documentReady = false;
+  let documentBlocksReceived = false;
   const onMessage = (event: MessageEvent): void => {
-    if (event.source !== frame.contentWindow) return;
+    if (disposed || event.source !== frame.contentWindow) return;
     const type = (event.data as { type?: unknown } | null)?.type;
     if (type === 'relic:sandbox-ready') {
       if (!handshake.onReady()) return;
-      post(payload);
+      // The shim installs its file-drag listener before announcing readiness.
+      frame.setAttribute('data-file-drag-ready', '');
+      if (pendingPayload !== undefined) post(pendingPayload, pendingTransfer);
+      pendingPayload = undefined;
+      pendingTransfer = [];
       reportVisibility();
       // Announced on this origin too, because marks are posted into the
       // frame and a post that arrives before the frame is listening is
@@ -1627,11 +1697,39 @@ function sandboxFrame(
       );
       return;
     }
-    // The captured tree is tag names, a fixed attribute allowlist, and text.
-    // No markup crosses back to this origin, so nothing here has to be
-    // sanitized before it is read: there is nothing to sanitize.
-    if (onTree !== undefined && isTreeMessage(event.data)) {
-      onTree(event.data.tree);
+    if (
+      !documentStateReceived &&
+      handshake.rendered &&
+      handshake.canPost() &&
+      isDocumentStateMessage(event.data)
+    ) {
+      documentStateReceived = true;
+      documentReady = event.data.state === 'ready';
+      onDocumentState?.(event.data);
+      return;
+    }
+    if (type === 'relic:document-blocks') {
+      // Before the document is ready a frame has nothing to compare yet, so the
+      // message is ignored. A malformed one counts as the single message.
+      if (
+        onDocumentBlocks === undefined ||
+        !documentReady ||
+        documentBlocksReceived ||
+        !handshake.rendered ||
+        !handshake.canPost()
+      ) {
+        return;
+      }
+      documentBlocksReceived = true;
+      onDocumentBlocks(
+        isDocumentBlocksMessage(event.data) ? event.data.blocks : 'invalid'
+      );
+      return;
+    }
+    // Refuse an oversized or malformed snapshot without retaining it. The
+    // rendered panes remain available even when their comparison is not.
+    if (onTree !== undefined && type === 'relic:tree') {
+      onTree(isTreeMessage(event.data) ? event.data.tree : null);
       return;
     }
     if (isFrameSelectionMessage(event.data)) {
@@ -1731,19 +1829,32 @@ function sandboxFrame(
   if (typeof window !== 'undefined') {
     window.addEventListener('message', onMessage);
   }
-  frame.addEventListener('load', () => {
+  const onLoad = (): void => {
     // No payload here. The payload waits for the frame's own ready message, and
     // a later load means the document changed, which FrameHandshake records.
     handshake.onLoad();
+    if (handshake.navigated) frame.removeAttribute('data-file-drag-ready');
     frame.dispatchEvent(
       new CustomEvent('relic:frame-navigation', { bubbles: true })
     );
-  });
+  };
+  frame.addEventListener('load', onLoad);
 
   return {
     frame,
     linkConfirm: linkBar.element,
     linkRemembered: linkBar.remembered,
+    post,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      frame.removeAttribute('data-file-drag-ready');
+      pendingPayload = undefined;
+      pendingTransfer = [];
+      visibility?.disconnect();
+      window.removeEventListener('message', onMessage);
+      frame.removeEventListener('load', onLoad);
+    },
     annotate: (marks, anchors) =>
       post({ type: 'relic:annotate', marks, anchors }),
     setScroll: (position: ScrollPosition) =>
@@ -2013,6 +2124,36 @@ export function renderMediaView(view: ReadyView): HTMLElement {
   return wrapper;
 }
 
+/** Relay readiness only when the document watchdog accepts this state. */
+export function reportDocumentState(
+  root: HTMLElement,
+  onState: (state: DocumentStateMessage) => void,
+  state: DocumentStateMessage
+): void {
+  if (state.state !== 'ready') {
+    onState(state);
+    return;
+  }
+  let accepted = false;
+  const onRepaint = (event: Event): void => {
+    if (event.target === root) accepted = true;
+  };
+  root.addEventListener('relic-repaint', onRepaint);
+  try {
+    onState(state);
+  } finally {
+    root.removeEventListener('relic-repaint', onRepaint);
+  }
+  if (accepted) {
+    root.dispatchEvent(
+      new CustomEvent('relic:render-state', {
+        detail: 'ready',
+        bubbles: true,
+      })
+    );
+  }
+}
+
 export function buildCurrentStage(
   view: ReadyView,
   usercontentOrigin: string,
@@ -2149,6 +2290,121 @@ export function buildCurrentStage(
     case 'pdf':
       main.appendChild(renderPdfView(view));
       break;
+    case 'spreadsheet': {
+      const root = document.createElement('section');
+      root.textContent = 'Loading spreadsheet';
+      main.appendChild(root);
+      void import('./spreadsheet-view.ts')
+        .then(({ renderSpreadsheetRoute }) => {
+          if (root.isConnected)
+            renderSpreadsheetRoute(root, view, () => downloadContent(view));
+        })
+        .catch(() => {
+          if (!root.isConnected) return;
+          root.replaceChildren(
+            notice(
+              'This spreadsheet could not be shown. Download it to inspect it.'
+            ),
+            renderDownloadView(view)
+          );
+          root.dispatchEvent(
+            new CustomEvent('relic:render-state', {
+              bubbles: true,
+              detail: 'error',
+            })
+          );
+        });
+      break;
+    }
+    case 'sandboxed-document': {
+      if (view.documentKind === 'docx') {
+        const root = document.createElement('div');
+        root.className = 'doc doc-document';
+        root.textContent = 'Loading document';
+        main.appendChild(root);
+        void Promise.all([
+          import('./document-route.ts'),
+          import('./document-payload-docx.ts'),
+        ])
+          .then(([{ mountDocumentRoute }, { selectDocxParts }]) =>
+            mountDocumentRoute(
+              root,
+              view.content,
+              'docx',
+              selectDocxParts,
+              (payload, transfer, onState) =>
+                sandboxFrame(
+                  view,
+                  usercontentOrigin,
+                  payload,
+                  undefined,
+                  transfer,
+                  (state) => reportDocumentState(root, onState, state)
+                ),
+              () => downloadContent(view)
+            )
+          )
+          .catch(() => {
+            if (!root.isConnected) return;
+            root.replaceChildren(
+              notice('This document could not be shown.'),
+              renderDownloadView(view)
+            );
+            root.dispatchEvent(
+              new CustomEvent('relic:render-state', {
+                detail: 'error',
+                bubbles: true,
+              })
+            );
+          });
+        break;
+      }
+      if (view.documentKind !== 'epub') {
+        main.appendChild(
+          notice(
+            'The viewer cannot show this file yet. Download it to inspect it.'
+          )
+        );
+        main.appendChild(renderDownloadView(view));
+        break;
+      }
+      const root = document.createElement('div');
+      root.className = 'doc doc-html';
+      main.appendChild(root);
+      void Promise.all([
+        import('./document-route.ts'),
+        import('@relic/format/epub-package'),
+      ])
+        .then(([route, epub]) =>
+          route.mountDocumentRoute(
+            root,
+            view.content,
+            'epub',
+            epub.readEpubPackage,
+            (payload, transfer, onState) =>
+              sandboxFrame(
+                view,
+                usercontentOrigin,
+                payload,
+                undefined,
+                transfer,
+                onState
+              ),
+            () => downloadContent(view)
+          )
+        )
+        .catch(() => {
+          if (!root.isConnected) return;
+          root.replaceChildren(renderDownloadView(view));
+          root.dispatchEvent(
+            new CustomEvent('relic:render-state', {
+              detail: 'error',
+              bubbles: true,
+            })
+          );
+        });
+      break;
+    }
     default:
       main.appendChild(renderDownloadView(view));
       break;
@@ -2289,10 +2545,18 @@ export function renderCodeComparison(
   return wrapper;
 }
 
-/** What a reader sees changed, in rendered terms rather than source terms. */
-function renderChangeList(
+/**
+ * What a reader sees changed, in rendered terms rather than source terms.
+ *
+ * `more` counts the changes the list does not carry. They are named by one row
+ * at the end and reached through change navigation, so that row is text and
+ * not a control: a row that looked pressable and did nothing would be false.
+ */
+export function renderChangeList(
   changes: readonly RenderedChange[],
-  onJump?: (index: number) => void
+  onJump?: (index: number) => void,
+  more = 0,
+  moreCopy: (n: number) => string = moreChangesCopy
 ): HTMLElement {
   const list = document.createElement('ul');
   list.className = 'diff-change-list';
@@ -2323,28 +2587,103 @@ function renderChangeList(
     what.className = 'diff-change-what';
     what.textContent = change.label;
 
-    // Rendered text from the compared versions, and it reaches the DOM as a
-    // text node. Nothing parses it, so content that is secretly markup shows
-    // as its own source and does nothing, which is the correct outcome on the
-    // origin that holds the key.
     const detail = document.createElement('span');
-    detail.className = 'diff-change-detail';
-    if (change.kind === 'changed') {
-      const before = document.createElement('del');
-      before.textContent = change.before;
-      const after = document.createElement('ins');
-      after.textContent = change.after;
-      detail.append(before, after);
-    } else {
-      detail.textContent =
-        change.kind === 'added' ? change.after : change.before;
-    }
+    detail.className =
+      change.kind === 'changed' && change.segments !== undefined
+        ? 'diff-change-detail diff-change-words'
+        : 'diff-change-detail';
+    appendChangeDetail(detail, change);
 
     item.append(kind, what, detail);
     list.appendChild(item);
   }
 
+  if (more > 0) {
+    const row = document.createElement('li');
+    row.className = 'diff-change-more';
+    row.textContent = moreCopy(more);
+    list.appendChild(row);
+  }
   return list;
+}
+
+/**
+ * The words of one change, as its row quotes them.
+ *
+ * A changed row with word segments reads as one sentence: unchanged words as
+ * text, removed words in `del`, added words in `ins`, in the order the document
+ * reads them. A changed row without segments keeps two lines, the old text and
+ * the new. Every piece is its own element, isolated for bidi, so a control or
+ * bidi character in one piece cannot reorder the words beside it. Each piece is
+ * shown escaped, as the JSON and spreadsheet views show their text. Rendered
+ * text reaches the DOM as text nodes or as the text of a mark, never as markup.
+ */
+function appendChangeDetail(detail: HTMLElement, change: RenderedChange): void {
+  if (change.kind === 'changed' && change.segments !== undefined) {
+    for (const segment of mergeSegments(
+      change.segments.before,
+      change.segments.after
+    )) {
+      let tag = 'bdi';
+      if (segment.kind === 'removed') tag = 'del';
+      else if (segment.kind === 'added') tag = 'ins';
+      const run = document.createElement(tag);
+      run.textContent = visibleText(segment.text);
+      detail.appendChild(run);
+    }
+    return;
+  }
+  if (change.kind === 'changed') {
+    const before = document.createElement('del');
+    before.textContent = visibleText(change.before);
+    const after = document.createElement('ins');
+    after.textContent = visibleText(change.after);
+    detail.append(before, after);
+    return;
+  }
+  const shown = change.kind === 'added' ? change.after : change.before;
+  detail.textContent = visibleText(shown);
+}
+
+/**
+ * The two sides of a changed row, in the order the document reads them.
+ *
+ * Each side keeps its unchanged words and marks only its own changes. Walking
+ * the two in step rebuilds the sequence that was compared: a removal comes from
+ * the before side, an addition from the after side, and an unchanged run is
+ * taken once.
+ */
+function mergeSegments(
+  before: readonly DiffSegment[],
+  after: readonly DiffSegment[]
+): DiffSegment[] {
+  const merged: DiffSegment[] = [];
+  let b = 0;
+  let a = 0;
+  while (b < before.length || a < after.length) {
+    const removal = before[b];
+    const addition = after[a];
+    if (removal?.kind === 'removed') {
+      merged.push(removal);
+      b += 1;
+    } else if (addition?.kind === 'added') {
+      merged.push(addition);
+      a += 1;
+    } else {
+      // Both sides stand on the same unchanged run, or one side has ended.
+      const same = removal ?? addition;
+      if (same === undefined) break;
+      merged.push({ kind: 'unchanged', text: same.text });
+      if (removal !== undefined) b += 1;
+      if (addition !== undefined) a += 1;
+    }
+  }
+  return merged;
+}
+
+function moreChangesCopy(count: number): string {
+  const noun = count === 1 ? 'change' : 'changes';
+  return `${count} more ${noun}. Use Next change to reach them.`;
 }
 
 /** Where a jumped-to change is placed in the pane, in CSS pixels. */
@@ -2362,16 +2701,6 @@ export function paneForJump<T>(jump: ChangeJump, before: T, after: T): T {
   return jump.side === 'before' ? before : after;
 }
 
-export interface ChangeNav {
-  readonly element: HTMLElement;
-  /** Handed the diff's stops once the trees arrive. */
-  setJumps(jumps: readonly ChangeJump[]): void;
-  /** Move by one stop, wrapping at each end. Returns the new position. */
-  step(delta: 1 | -1): number | undefined;
-  /** Go to one stop by index, for a press on a row in the change list. */
-  goTo(index: number): void;
-}
-
 /**
  * Previous, next, and where you are.
  *
@@ -2386,7 +2715,8 @@ export function buildChangeNav(deps: {
 }): ChangeNav {
   const element = document.createElement('div');
   element.className = 'compare-nav';
-  let jumps: readonly ChangeJump[] = [];
+  let jumps: ArrayLike<ChangeJump> = [];
+  let emptyNote = 'No changes';
   let at = -1;
   /**
    * Whether the comparison has been computed yet.
@@ -2409,7 +2739,7 @@ export function buildChangeNav(deps: {
     position.textContent = !counted
       ? 'Comparing'
       : jumps.length === 0
-        ? 'No changes'
+        ? emptyNote
         : at < 0
           ? `${jumps.length} ${jumps.length === 1 ? 'change' : 'changes'}`
           : `Change ${at + 1} of ${jumps.length}`;
@@ -2445,8 +2775,9 @@ export function buildChangeNav(deps: {
 
   return {
     element,
-    setJumps: (value) => {
+    setJumps: (value, note) => {
       jumps = value;
+      emptyNote = note ?? 'No changes';
       at = -1;
       counted = true;
       show();
@@ -2454,24 +2785,6 @@ export function buildChangeNav(deps: {
     step,
     goTo,
   };
-}
-
-/** One side of a rendered comparison, and how to mark it once a diff exists. */
-interface ComparisonPane {
-  readonly element: HTMLElement;
-  /** Resolves with the pane's captured tree, or never when it cannot render. */
-  readonly tree: Promise<TreeNode>;
-  annotate(marks: readonly Mark[], anchors: readonly Anchor[]): void;
-  readonly setScroll?: (position: ScrollPosition) => void;
-  /**
-   * Put one change at `top` inside this pane, and say whether it landed.
-   *
-   * The pane does it rather than the caller, because for a framed version
-   * the node is in another origin and only the frame can measure or move
-   * it. The other pane is not moved here: the two are already synced, and
-   * moving both would fight that.
-   */
-  readonly revealChange?: (changeId: string, top: number) => boolean;
 }
 
 /** Paired changed node nearest the top of one same-origin pane. */
@@ -2516,13 +2829,13 @@ const TREE_TIMEOUT_MS = 6000;
  * versions are ordinary DOM on this origin, and the comparison needs no frame
  * and no protocol.
  */
-function markdownPane(view: ReadyView): ComparisonPane {
+function markdownPane(view: ReadyView): ComparisonPane<TreeNode> {
   const prose = document.createElement('article');
   prose.className = 'prose';
   prose.innerHTML = renderMarkdown(decodeText(documentBytes(view)));
   return {
     element: prose,
-    tree: Promise.resolve(captureTree(prose)),
+    snapshot: Promise.resolve(captureTree(prose)),
     annotate: (marks, anchors) => {
       applyMarks(prose, marks);
       // Second, because the first call clears authored ids before painting
@@ -2608,7 +2921,10 @@ export function revealChangeIn(
  * render frame is an opaque origin, so the frame reports its own rendered
  * structure and the parent posts back marks that carry no content.
  */
-function framePane(view: ReadyView, usercontentOrigin: string): ComparisonPane {
+function framePane(
+  view: ReadyView,
+  usercontentOrigin: string
+): ComparisonPane<TreeNode> {
   const payload = payloadFor(view);
   if (payload === undefined) {
     return {
@@ -2616,24 +2932,23 @@ function framePane(view: ReadyView, usercontentOrigin: string): ComparisonPane {
         `Version ${view.version} is named like a React component and does ` +
           'not compile as one, so it cannot be rendered for comparison.'
       ),
-      tree: new Promise<TreeNode>(() => {}),
+      // Never settles. The comparison's own timeout is what reports it.
+      snapshot: Promise.withResolvers<TreeNode | null>().promise,
       annotate: () => {},
     };
   }
 
-  let settle: ((tree: TreeNode) => void) | undefined;
-  const tree = new Promise<TreeNode>((resolve) => {
-    settle = resolve;
-  });
+  const { promise: snapshot, resolve: settle } =
+    Promise.withResolvers<TreeNode | null>();
   const handle = sandboxFrame(view, usercontentOrigin, payload, (reported) =>
-    settle?.(reported)
+    settle(reported)
   );
   const host = document.createElement('div');
   host.className = 'frame-pane-host';
   host.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
   return {
     element: host,
-    tree,
+    snapshot,
     annotate: handle.annotate,
     setScroll: handle.setScroll,
     revealChange: (changeId, top) => {
@@ -2647,113 +2962,46 @@ function framePane(view: ReadyView, usercontentOrigin: string): ComparisonPane {
 }
 
 /**
- * The visual comparison for every class that has a rendered form.
+ * The layout, labels and swipe of one comparison, around two panes the caller
+ * has built.
  *
- * Two panes, each showing one version as it actually renders, stacked under a
- * swipe control so the reader can wipe between them, or laid side by side.
- * On top of that, each pane's own changed nodes are outlined where they sit,
- * so a change is visible without hunting for it. Markdown defaults to side by
- * side because prose is read, and a page or a component defaults to the swipe
- * because what matters there is whether the pixels moved.
+ * The caller knows what is in each pane. This builds only what a reader uses
+ * to move between them, so every class lays out the same way.
  */
-export function renderRenderedComparison(
-  current: ReadyView,
-  historical: ReadyView,
-  mode: 'markdown' | 'rendered',
-  usercontentOrigin: string,
-  onChanges?: (
-    changes: readonly RenderedChange[],
-    summary: string,
-    /**
-     * How to take the reader to one of those changes.
-     *
-     * Handed out because the list is rendered by whoever owns the sidebar,
-     * and a row that names a change without going to it leaves the reader
-     * running the search themselves.
-     */
-    onJump?: (index: number) => void
-  ) => void
-): HTMLElement {
-  const wrapper = document.createElement('section');
-  wrapper.className = `diff-view diff-view-${mode}`;
-
-  const summary = document.createElement('div');
-  summary.className = 'diff-summary';
-  const label = document.createElement('strong');
-  label.textContent = 'Rendered comparison';
-  const counts = document.createElement('span');
-  counts.textContent = 'Rendering both versions.';
-  summary.append(label, counts);
-  wrapper.appendChild(summary);
-
-  const before =
-    mode === 'markdown'
-      ? markdownPane(historical)
-      : framePane(historical, usercontentOrigin);
-  const after =
-    mode === 'markdown'
-      ? markdownPane(current)
-      : framePane(current, usercontentOrigin);
-
+export function buildCompareStage(o: CompareStageOptions): CompareStage {
   const stage = document.createElement('div');
   stage.className = 'compare-stage';
   // Side by side, whatever the class. These are documents people read, and
-  // reading two of them at once is what the pane pair is for; the swipe
-  // answers "did the pixels move", which is a narrower question and one
-  // press away. A remembered choice beats this default.
+  // reading two of them at once is what the pane pair is for; the swipe answers
+  // "did the pixels move", which is a narrower question and one press away. A
+  // remembered choice beats this default.
   stage.dataset['layout'] = readCompareLayout() ?? 'split';
   stage.style.setProperty('--split', '50%');
 
   const beforePane = document.createElement('div');
   beforePane.className = 'compare-pane compare-pane-before';
-  beforePane.appendChild(before.element);
+  beforePane.appendChild(o.before);
 
   const afterPane = document.createElement('div');
   afterPane.className = 'compare-pane compare-pane-current';
-  afterPane.appendChild(after.element);
+  afterPane.appendChild(o.after);
 
   const beforeLabel = document.createElement('span');
   beforeLabel.className = 'compare-label compare-label-before';
   beforeLabel.textContent =
-    historical.version === historical.currentVersion
-      ? `Version ${historical.version}, current`
-      : `Version ${historical.version}`;
+    o.historical.version === o.historical.currentVersion
+      ? `Version ${o.historical.version}, current`
+      : `Version ${o.historical.version}`;
   const afterLabel = document.createElement('span');
   afterLabel.className = 'compare-label compare-label-current';
   afterLabel.textContent =
-    current.version === current.currentVersion
-      ? `Version ${current.version}, current`
-      : `Version ${current.version}`;
+    o.current.version === o.current.currentVersion
+      ? `Version ${o.current.version}, current`
+      : `Version ${o.current.version}`;
   const divider = document.createElement('span');
   divider.className = 'compare-divider';
   divider.setAttribute('aria-hidden', 'true');
-
   stage.append(beforePane, afterPane, beforeLabel, afterLabel, divider);
-
-  // The listeners live on the panes, so they go when the stage does.
-  if (mode === 'markdown') {
-    syncScrollers([beforePane, afterPane], undefined, {
-      read: paneScrollLandmark,
-      apply: applyPaneScrollLandmark,
-    });
-  } else if (before.setScroll !== undefined && after.setScroll !== undefined) {
-    syncFrameScrollers([
-      {
-        setScrollPosition: before.setScroll,
-        addEventListener: (type, listener) =>
-          before.element.addEventListener(type, listener),
-        removeEventListener: (type, listener) =>
-          before.element.removeEventListener(type, listener),
-      },
-      {
-        setScrollPosition: after.setScroll,
-        addEventListener: (type, listener) =>
-          after.element.addEventListener(type, listener),
-        removeEventListener: (type, listener) =>
-          after.element.removeEventListener(type, listener),
-      },
-    ]);
-  }
 
   const controls = document.createElement('div');
   controls.className = 'compare-controls';
@@ -2761,7 +3009,7 @@ export function renderRenderedComparison(
   const swipeControl = document.createElement('label');
   swipeControl.className = 'compare-swipe';
   const swipeText = document.createElement('span');
-  const swipeLabel = `Reveal version ${current.version} over version ${historical.version}`;
+  const swipeLabel = `Reveal version ${o.current.version} over version ${o.historical.version}`;
   swipeText.textContent = swipeLabel;
   const slider = document.createElement('input');
   slider.type = 'range';
@@ -2801,14 +3049,48 @@ export function renderRenderedComparison(
   }
   setLayout(stage.dataset['layout'] === 'split' ? 'split' : 'swipe');
 
-  // Moving through the changes, rather than hunting for the outlines.
-  // A comparison with forty marked nodes is a search problem without this,
-  // and the reader is the one who has to solve it.
+  controls.append(layout, o.nav.element, swipeControl);
+  return { stage, controls, beforePane, afterPane };
+}
+
+/**
+ * Two versions side by side, with their changes listed beside them.
+ *
+ * What differs by class is the spec: how each side is read, how the two are
+ * diffed, and what the copy says. What a reader does with them (swipe, move
+ * through the changes, keep the panes in step) is the same for every class.
+ */
+export function renderPairedComparison<S>(
+  spec: PairedComparisonSpec<S>,
+  current: ReadyView,
+  historical: ReadyView,
+  onChanges?: (report: ChangeReport) => void
+): HTMLElement {
+  const wrapper = document.createElement('section');
+  wrapper.className = `diff-view diff-view-${spec.mode}`;
+
+  const summary = document.createElement('div');
+  summary.className = 'diff-summary';
+  const label = document.createElement('strong');
+  label.textContent = spec.label;
+  const counts = document.createElement('span');
+  counts.textContent = 'Rendering both versions.';
+  summary.append(label, counts);
+  wrapper.appendChild(summary);
+
+  const before = spec.pane(historical);
+  const after = spec.pane(current);
+  const result = document.createElement('div');
+  result.className = 'diff-rendered-result';
+
+  // Moving through the changes, rather than hunting for the outlines. A
+  // comparison with forty marked nodes is a search problem without this, and
+  // the reader is the one who has to solve it.
   const nav = buildChangeNav({
     reveal: (jumpTarget, top) => {
-      // Offered to both. The pane that does not hold this stop clears its
-      // own light and does nothing else, which is how the two stop
-      // disagreeing about where the reader is.
+      // Offered to both. The pane that does not hold this stop clears its own
+      // light and does nothing else, which is how the two stop disagreeing
+      // about where the reader is.
       paneForJump(jumpTarget, after, before).revealChange?.(
         jumpTarget.changeId,
         top
@@ -2818,50 +3100,205 @@ export function renderRenderedComparison(
     },
   });
 
-  controls.append(layout, nav.element, swipeControl);
-
-  const result = document.createElement('div');
-  result.className = 'diff-rendered-result';
-
-  wrapper.append(controls, stage, result);
+  const stage = buildCompareStage({
+    before: before.element,
+    after: after.element,
+    current,
+    historical,
+    nav,
+  });
+  // The listeners live on the panes, so they go when the stage does.
+  if (spec.sync === 'landmark') {
+    syncScrollers([stage.beforePane, stage.afterPane], undefined, {
+      read: paneScrollLandmark,
+      apply: applyPaneScrollLandmark,
+    });
+  } else if (before.setScroll !== undefined && after.setScroll !== undefined) {
+    syncFrameScrollers([
+      {
+        setScrollPosition: before.setScroll,
+        addEventListener: (type, listener) =>
+          before.element.addEventListener(type, listener),
+        removeEventListener: (type, listener) =>
+          before.element.removeEventListener(type, listener),
+      },
+      {
+        setScrollPosition: after.setScroll,
+        addEventListener: (type, listener) =>
+          after.element.addEventListener(type, listener),
+        removeEventListener: (type, listener) =>
+          after.element.removeEventListener(type, listener),
+      },
+    ]);
+  }
+  wrapper.append(stage.controls, stage.stage, result);
 
   // The structural comparison is the annotation, and the two live renders are
-  // the evidence. So a frame that never reports a tree costs the outlines and
-  // the change list, and leaves the reader everything a swipe can show.
-  const timeout = new Promise<undefined>((resolve) => {
-    setTimeout(() => resolve(undefined), TREE_TIMEOUT_MS);
-  });
-  void Promise.race([Promise.all([before.tree, after.tree]), timeout]).then(
-    (trees) => {
-      if (typeof document === 'undefined') return;
-      if (trees === undefined) {
-        counts.textContent =
-          'Both versions are shown. Relik could not read their rendered ' +
-          'structure, so changes are not outlined.';
-        return;
-      }
-      const [beforeTree, afterTree] = trees;
-      const diff: TreeDiff = diffTrees(beforeTree, afterTree);
-      counts.textContent = diff.summary;
-      before.annotate(diff.removedMarks, diff.beforeAnchors);
-      after.annotate(diff.addedMarks, diff.afterAnchors);
-      nav.setJumps(diff.jumps);
-      if (onChanges !== undefined) {
-        onChanges(diff.changes, diff.summary, nav.goTo);
-      }
-      if (!diff.changed) {
-        if (onChanges === undefined) {
-          result.replaceChildren(noChanges(diff.summary));
-        }
-        return;
-      }
-      if (diff.changes.length > 0 && onChanges === undefined) {
-        result.replaceChildren(renderChangeList(diff.changes, nav.goTo));
-      }
+  // the evidence. So a pane that never reports costs the outlines and the
+  // change list, and leaves the reader everything a swipe can show.
+  const { promise: timeout, resolve: giveUp } =
+    Promise.withResolvers<undefined>();
+  setTimeout(() => giveUp(undefined), spec.snapshotTimeoutMs);
+  // What is compared and what is not. It sits with the changes when there is a
+  // list, and in the result when there is none.
+  const scope = spec.scope === undefined ? undefined : scopeLine(spec.scope);
+  void Promise.race([
+    Promise.all([before.snapshot, after.snapshot]),
+    timeout,
+  ]).then((snapshots) => {
+    if (typeof document === 'undefined') return;
+    const beforeSnapshot = snapshots?.[0] ?? null;
+    const afterSnapshot = snapshots?.[1] ?? null;
+    if (beforeSnapshot === null || afterSnapshot === null) {
+      counts.textContent =
+        (beforeSnapshot === null ? before : after).failure?.() ??
+        spec.unavailable;
+      result.replaceChildren(...(scope === undefined ? [] : [scope]));
+      return;
     }
-  );
+    const diff = spec.diff(beforeSnapshot, afterSnapshot, nav.goTo);
+    if ('unavailable' in diff) {
+      counts.textContent = diff.unavailable;
+      result.replaceChildren(...(scope === undefined ? [] : [scope]));
+      return;
+    }
+    counts.textContent = diff.summary;
+    before.annotate(diff.removedMarks, diff.beforeAnchors);
+    after.annotate(diff.addedMarks, diff.afterAnchors);
+    nav.setJumps(diff.jumps);
+    const preface = prefaceFor(scope, diff.preface);
+    if (onChanges !== undefined) {
+      onChanges({
+        changes: diff.changes,
+        total: diff.total,
+        summary: diff.summary,
+        onJump: nav.goTo,
+        ...(preface === undefined ? {} : { preface }),
+      });
+      return;
+    }
+    // With no sidebar, the same content goes in the result.
+    const parts: HTMLElement[] = [];
+    if (preface !== undefined) parts.push(preface);
+    if (!diff.changed) {
+      parts.push(noChanges(diff.summary));
+    } else if (diff.changes.length > 0) {
+      parts.push(
+        renderChangeList(
+          diff.changes,
+          nav.goTo,
+          diff.total - diff.changes.length
+        )
+      );
+    }
+    result.replaceChildren(...parts);
+  });
 
   return wrapper;
+}
+
+/**
+ * The rendered comparison of markdown and HTML, through the paired shell.
+ *
+ * Markdown renders on this origin, so its panes are ordinary DOM and keep in
+ * step by their landmarks. A page or a component renders in its own frame and
+ * reports its structure back, so its panes keep in step through the frame.
+ */
+export function renderRenderedComparison(
+  current: ReadyView,
+  historical: ReadyView,
+  mode: 'markdown' | 'rendered',
+  usercontentOrigin: string,
+  onChanges?: (report: ChangeReport) => void
+): HTMLElement {
+  return renderPairedComparison<TreeNode>(
+    {
+      mode,
+      label: 'Rendered comparison',
+      snapshotTimeoutMs: TREE_TIMEOUT_MS,
+      unavailable:
+        'Both versions are shown. Relik could not read their rendered ' +
+        'structure, so changes are not outlined.',
+      sync: mode === 'markdown' ? 'landmark' : 'frame',
+      pane: (view) =>
+        mode === 'markdown'
+          ? markdownPane(view)
+          : framePane(view, usercontentOrigin),
+      diff: (before, after) => {
+        const diff = diffTrees(before, after);
+        return { ...diff, total: diff.jumps.length };
+      },
+    },
+    current,
+    historical,
+    onChanges
+  );
+}
+
+function scopeLine(text: string): HTMLElement {
+  const line = document.createElement('p');
+  line.className = 'diff-scope';
+  line.textContent = text;
+  return line;
+}
+
+/** The scope line, then whatever preface the diff brings with it. */
+function prefaceFor(
+  scope: HTMLElement | undefined,
+  preface: HTMLElement | undefined
+): HTMLElement | undefined {
+  if (scope === undefined) return preface;
+  if (preface === undefined) return scope;
+  const both = document.createElement('div');
+  both.append(scope, preface);
+  return both;
+}
+
+/** What the Changes sidebar shows under its count: the preface, then the list. */
+export function changeSidebarContent(
+  report: ChangeReport
+): HTMLElement | undefined {
+  const beyond = report.more;
+  const more = beyond?.count ?? report.total - report.changes.length;
+  const moreCopy =
+    beyond === undefined ? undefined : (n: number): string => beyond.copy(n);
+  const list =
+    report.changes.length > 0 || more > 0
+      ? renderChangeList(report.changes, report.onJump, more, moreCopy)
+      : undefined;
+  if (report.preface === undefined) return list;
+  if (list === undefined) return report.preface;
+  const content = document.createElement('div');
+  content.append(report.preface, list);
+  return content;
+}
+
+/**
+ * The shell's services for the lazily loaded comparison modules, bound to this
+ * viewer's usercontent origin. Those modules take them as a parameter and never
+ * import this file.
+ */
+export function compareUiFor(usercontentOrigin: string): CompareUi {
+  return {
+    buildCompareStage,
+    buildChangeNav,
+    renderChangeList,
+    notice,
+    noChanges,
+    renderSingleVersion: (view, reason) =>
+      renderSingleVersion(view, usercontentOrigin, reason),
+    documentFrame: (view, payload, transfer, onState, onBlocks) =>
+      sandboxFrame(
+        view,
+        usercontentOrigin,
+        payload,
+        undefined,
+        transfer,
+        onState,
+        onBlocks
+      ),
+    download: downloadContent,
+  };
 }
 
 async function loadImage(
@@ -2905,9 +3342,7 @@ export function renderImageComparison(
       }
       if (bytesEqual(beforeBytes, currentBytes)) {
         status.textContent = 'No changed pixels or metadata bytes.';
-        wrapper.appendChild(
-          noChanges('No changes. These versions have identical content.')
-        );
+        wrapper.appendChild(noChanges(IDENTICAL_CONTENT_COPY));
         return;
       }
 
@@ -3357,13 +3792,13 @@ export function uncomparableReason(
       'open here on its own.'
     );
   }
-  if (diffModeForRoute(historical.route) === undefined) {
+  if (diffModeForView(historical) === undefined) {
     return (
       `Version ${selectedVersion} is download-only, so it cannot be shown ` +
       `beside version ${current.version}. It is open here on its own.`
     );
   }
-  if (diffModeForRoute(current.route) === undefined) {
+  if (diffModeForView(current) === undefined) {
     return (
       `Version ${current.version} is download-only, so it cannot be shown ` +
       `beside version ${selectedVersion}. Version ${selectedVersion} is ` +
@@ -3399,13 +3834,122 @@ export function renderSingleVersion(
 
   const label = document.createElement('p');
   label.className = 'diff-single-label';
-  label.textContent = `Version ${view.version}: ${view.filename}`;
+  label.textContent = `Version ${view.version}: ${visibleLabel(view.filename)}`;
   wrap.appendChild(label);
 
   wrap.appendChild(
     buildCurrentStage(view, usercontentOrigin, { comparisonNotice: false })
   );
   return wrap;
+}
+
+/**
+ * The version a comparison shows alone when one side is over the limit.
+ *
+ * The version that can be read is the one shown, and the reason names the one
+ * that cannot. When only the older version is over, the newer one is shown.
+ * When only the newer one is over, the older one is shown. When both are, the
+ * older one is shown and the reason names both.
+ */
+export function oversizeSingle(
+  current: ReadyView,
+  historical: ReadyView
+): { readonly shown: ReadyView; readonly reason: string } | undefined {
+  const historicalOver = historical.content.size > MAX_DIFF_BYTES;
+  const currentOver = current.content.size > MAX_DIFF_BYTES;
+  if (historicalOver && currentOver) {
+    return {
+      shown: historical,
+      reason:
+        `Versions ${historical.version} and ${current.version} are larger ` +
+        `than the ${DIFF_LIMIT_LABEL} comparison limit, so Relik cannot show ` +
+        `them side by side. Version ${historical.version} is open here on ` +
+        'its own.',
+    };
+  }
+  if (historicalOver) {
+    return {
+      shown: current,
+      reason: oversizeReason(historical.version, current.version),
+    };
+  }
+  if (currentOver) {
+    return {
+      shown: historical,
+      reason: oversizeReason(current.version, historical.version),
+    };
+  }
+  return undefined;
+}
+
+function oversizeReason(failed: number, shown: number): string {
+  return (
+    `Version ${failed} is larger than the ${DIFF_LIMIT_LABEL} comparison ` +
+    `limit, so Relik cannot show it beside another. Version ${shown} is open ` +
+    'here on its own.'
+  );
+}
+
+/**
+ * A comparison whose module loads on first use, so the shell never carries it.
+ *
+ * The slot says it is rendering at once. When the module arrives, the
+ * comparison is built and put in the slot within the same turn: a pane mounts
+ * on the next microtask, and only a pane already on the page mounts. A module
+ * that fails to load leaves the readable version on its own, with the reason.
+ */
+export function lazyComparison<M>(
+  load: () => Promise<M>,
+  build: (loaded: M) => HTMLElement,
+  historical: ReadyView,
+  usercontentOrigin: string
+): HTMLElement {
+  const slot = document.createElement('div');
+  // The slot sits between .diff-result and the comparison, so it carries the
+  // same flex column; without it the stage collapses to its iframe's 150 px.
+  slot.className = 'diff-lazy';
+  const rendering = document.createElement('p');
+  rendering.className = 'diff-loading';
+  rendering.setAttribute('role', 'status');
+  rendering.textContent = 'Rendering both versions.';
+  slot.append(rendering);
+  void load()
+    .then((loaded) => {
+      if (!slot.isConnected) return;
+      slot.replaceChildren(build(loaded));
+    })
+    .catch(() => {
+      if (!slot.isConnected) return;
+      slot.replaceChildren(
+        renderSingleVersion(
+          historical,
+          usercontentOrigin,
+          `Relik could not load this comparison. Version ${historical.version} is open here on its own.`
+        )
+      );
+    });
+  return slot;
+}
+
+/**
+ * Whether two versions hold the same bytes. Sizes settle most pairs before a
+ * byte is read. A version that cannot be read is left to the comparison that
+ * follows, which says what failed.
+ */
+async function identicalBytes(
+  before: ReadyView,
+  after: ReadyView
+): Promise<boolean> {
+  if (before.content.size !== after.content.size) return false;
+  try {
+    const [left, right] = await Promise.all([
+      before.content.readWhole(MAX_DIFF_BYTES),
+      after.content.readWhole(MAX_DIFF_BYTES),
+    ]);
+    return left !== undefined && right !== undefined && bytesEqual(left, right);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -3419,38 +3963,61 @@ export function renderLoadedVersion(
   historical: ReadyView,
   selectedVersion: number,
   usercontentOrigin: string,
-  onChanges?: (
-    changes: readonly RenderedChange[],
-    summary: string,
-    onJump?: (index: number) => void
-  ) => void
+  onChanges?: (report: ChangeReport) => void
 ): HTMLElement {
-  if (
-    current.content.size > MAX_DIFF_BYTES ||
-    historical.content.size > MAX_DIFF_BYTES
-  ) {
+  const oversize = oversizeSingle(current, historical);
+  if (oversize !== undefined) {
     return renderSingleVersion(
-      historical,
+      oversize.shown,
       usercontentOrigin,
-      `This version is larger than the ${DIFF_LIMIT_LABEL} comparison limit.`
+      oversize.reason
     );
   }
-  const mode = diffModeForRoutes(current.route, historical.route);
-  if (mode === undefined) {
-    return renderSingleVersion(
-      historical,
-      usercontentOrigin,
-      uncomparableReason(current, historical, selectedVersion)
-    );
-  }
+  const mode = diffModeForViews(current, historical);
   if (mode === 'image') return renderImageComparison(current, historical);
   if (mode === 'code') return renderCodeComparison(current, historical);
-  return renderRenderedComparison(
-    current,
+  if (mode === 'markdown' || mode === 'rendered') {
+    return renderRenderedComparison(
+      current,
+      historical,
+      mode,
+      usercontentOrigin,
+      onChanges
+    );
+  }
+  if (mode === 'docx' || mode === 'epub') {
+    return lazyComparison(
+      () => import('./document-compare.ts'),
+      ({ documentComparisonSpec }) =>
+        renderPairedComparison(
+          documentComparisonSpec(mode, compareUiFor(usercontentOrigin)),
+          current,
+          historical,
+          onChanges
+        ),
+      historical,
+      usercontentOrigin
+    );
+  }
+  if (mode === 'xlsx') {
+    return lazyComparison(
+      () => import('./spreadsheet-compare.ts'),
+      ({ renderSpreadsheetComparison }) =>
+        renderSpreadsheetComparison(
+          current,
+          historical,
+          compareUiFor(usercontentOrigin),
+          onChanges
+        ),
+      historical,
+      usercontentOrigin
+    );
+  }
+  // Anything else has no side-by-side comparison, so it is shown on its own.
+  return renderSingleVersion(
     historical,
-    mode,
     usercontentOrigin,
-    onChanges
+    uncomparableReason(current, historical, selectedVersion)
   );
 }
 
@@ -3562,7 +4129,12 @@ export function buildChangesSidebar(): ChangesSidebarHandle {
       } else {
         body.replaceChildren(noChanges('No changes between these versions.'));
       }
-      setOpen(count > 0);
+      // On a narrow screen the list is a drawer over the panes, so it waits
+      // for its tab rather than covering the comparison it lists.
+      const narrow =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(max-width: 44rem)').matches;
+      setOpen(count > 0 && !narrow);
     },
   };
 }
@@ -3641,7 +4213,7 @@ export function renderComparison(
   initialLeft?: number,
   initialRight?: number,
   afterRender?: (page: HTMLElement) => void
-): void {
+): () => void {
   const defaultPair = seedComparisonPair(
     current.version,
     current.currentVersion
@@ -3653,12 +4225,22 @@ export function renderComparison(
   const pinned = new Set<number>();
 
   let request = 0;
+  let entryPreparation: AbortController | undefined;
+  const cancelEntryPreparation = (): void => {
+    entryPreparation?.abort();
+    entryPreparation = undefined;
+  };
+
+  const disposeComparison = (): void => {
+    request += 1;
+    cancelEntryPreparation();
+    for (const version of pinned) store.unpin(version);
+    pinned.clear();
+  };
 
   /** Leaving the comparison invalidates any result still in flight. */
   const closeComparison = (): void => {
-    request += 1;
-    for (const version of pinned) store.unpin(version);
-    pinned.clear();
+    disposeComparison();
     onClose();
   };
 
@@ -3698,6 +4280,7 @@ export function renderComparison(
   };
 
   const updateSelected = async (): Promise<void> => {
+    cancelEntryPreparation();
     const thisRequest = ++request;
 
     // Refuse comparison if both sides are identical
@@ -3823,13 +4406,16 @@ export function renderComparison(
           button.addEventListener('click', () => {
             if (file.kind !== 'changed') return;
             const selected = ++selection;
+            cancelEntryPreparation();
+            const preparation = new AbortController();
+            entryPreparation = preparation;
             void Promise.all([
               file.beforeIndex === undefined
                 ? leftRes.view
-                : entryView(leftRes.view, file.beforeIndex),
+                : entryView(leftRes.view, file.beforeIndex, preparation.signal),
               file.afterIndex === undefined
                 ? rightRes.view
-                : entryView(rightRes.view, file.afterIndex),
+                : entryView(rightRes.view, file.afterIndex, preparation.signal),
             ])
               .then(([before, after]) => {
                 if (thisRequest !== request || selected !== selection) return;
@@ -3847,6 +4433,11 @@ export function renderComparison(
                   detail.replaceChildren(
                     notice('This file could not be compared.')
                   );
+              })
+              .finally(() => {
+                preparation.abort();
+                if (entryPreparation === preparation)
+                  entryPreparation = undefined;
               });
           });
           item.appendChild(button);
@@ -3857,9 +4448,7 @@ export function renderComparison(
         container.append(fileList);
         if (unchangedCount) container.append(unchanged);
         if (!files.some((file) => file.kind !== 'unchanged'))
-          container.appendChild(
-            noChanges('No changes. These versions have identical content.')
-          );
+          container.appendChild(noChanges(IDENTICAL_CONTENT_COPY));
         container.appendChild(detail);
         scaffold.result.replaceChildren(container);
         changesSidebar.setChanges(
@@ -3890,7 +4479,7 @@ export function renderComparison(
       return;
     }
 
-    const mode = diffModeForRoutes(leftRes.view.route, rightRes.view.route);
+    const mode = diffModeForViews(leftRes.view, rightRes.view);
     const comparable = mode !== undefined;
     scaffold.headline.textContent = comparisonCopy(
       leftVersion,
@@ -3898,6 +4487,24 @@ export function renderComparison(
       current.currentVersion,
       comparable
     ).headline;
+
+    // Identical bytes need no comparison, so they are answered before any
+    // frame or worker starts, and the left version is shown on its own.
+    if (
+      (mode === 'docx' || mode === 'epub' || mode === 'xlsx') &&
+      (await identicalBytes(leftRes.view, rightRes.view))
+    ) {
+      if (thisRequest !== request) return;
+      scaffold.result.replaceChildren(
+        renderSingleVersion(
+          leftRes.view,
+          usercontentOrigin,
+          IDENTICAL_CONTENT_COPY
+        )
+      );
+      changesSidebar.setChanges(0, undefined);
+      return;
+    }
 
     if (mode === 'code') {
       const textDiff = createTextDiff(
@@ -3930,12 +4537,9 @@ export function renderComparison(
         leftRes.view,
         leftVersion,
         usercontentOrigin,
-        (changes, _summary, onJump) => {
+        (report) => {
           if (thisRequest !== request) return;
-          changesSidebar.setChanges(
-            changes.length,
-            changes.length > 0 ? renderChangeList(changes, onJump) : undefined
-          );
+          changesSidebar.setChanges(report.total, changeSidebarContent(report));
         }
       )
     );
@@ -3964,6 +4568,7 @@ export function renderComparison(
   afterRender?.(document.body);
   scaffold.headline.focus();
   void updateSelected();
+  return disposeComparison;
 }
 
 /* ---------- the comment thread ---------- */
@@ -3994,7 +4599,7 @@ function field(
 
 /** Said when the session could not be read, so the address is asked for. */
 const UNKNOWN_SESSION_NOTE =
-  'Relic could not tell whether this browser is already verified, so it is ' +
+  'Relik could not tell whether this browser is already verified, so it is ' +
   'asking. Entering an address you have used before costs nothing but the ' +
   'email.';
 
@@ -4004,7 +4609,7 @@ function policyLink(): HTMLElement {
   link.className = 'thread-policy';
   link.href = `${SERVICE_ORIGIN}/policy`;
   link.rel = 'noopener noreferrer';
-  link.textContent = 'What Relic knows';
+  link.textContent = 'What Relik knows';
   return link;
 }
 
@@ -4231,7 +4836,7 @@ export function commentRow(
     // holds one.
     const badge = document.createElement('span');
     badge.className = 'comment-badge';
-    badge.textContent = 'Published this relic';
+    badge.textContent = 'Published this relik';
     head.appendChild(badge);
   }
   if (entry.version === null || entry.version === undefined) {
@@ -4311,7 +4916,7 @@ export function commentRow(
       line(
         'comment-body comment-sealed',
         'This comment did not decrypt. It was either written under a ' +
-          'different key for this relic or altered in storage, and there is ' +
+          'different key for this relik or altered in storage, and there is ' +
           'no way to tell which from here. It is shown rather than dropped, ' +
           'because a thread that quietly hides what it cannot read is one ' +
           'you cannot trust the length of.'
@@ -4370,7 +4975,7 @@ export function threadRefusal(
 /** Copy for a thread with nothing in it yet, which is not an error. */
 export const THREAD_EMPTY_NOTE =
   'No comments yet. Anyone holding this link can leave one, and the text is ' +
-  'encrypted the same way the file is, so Relic stores it without being ' +
+  'encrypted the same way the file is, so Relik stores it without being ' +
   'able to read it.';
 
 /**
@@ -5409,6 +6014,15 @@ export function buildMarkControls(deps: MarkDeps): MarkControls {
   };
 
   const onMouseDown = (event: MouseEvent): void => {
+    // A new press changes the selection before its next offer is drawn.
+    // Keep the previous offer from being used for the wrong selection.
+    if (
+      bubble !== undefined &&
+      event.target instanceof Element &&
+      !bubble.contains(event.target)
+    ) {
+      dismiss();
+    }
     if (!armed()) return;
     if (!(event.target instanceof Element)) return;
     if (
@@ -6366,6 +6980,38 @@ function visibleOtioEntryAtVersion(
 }
 
 /**
+ * A data-table cell, header or body, named by the record and column its
+ * element carries.
+ *
+ * The grid draws and drops rows as it scrolls, so a cell is held by these
+ * values rather than by an element that may be gone the next frame. The
+ * header row is record 0 wherever it is drawn, so a card on it follows that
+ * record when the header row is turned on or off.
+ */
+interface TableCell {
+  readonly record: string;
+  readonly column: string;
+}
+
+/** The data-table cell `node` is drawn in, if it is drawn in one. */
+function tableCellOf(node: Element): TableCell | undefined {
+  // Header cells carry both classes. Naming `.dt-hcell` keeps the header
+  // row's indicators counted without relying on that.
+  const cell = node.closest<HTMLElement>(
+    '.dt-cell[data-r][data-c], .dt-hcell[data-r][data-c]'
+  );
+  const record = cell?.dataset['r'];
+  const column = cell?.dataset['c'];
+  return record === undefined || column === undefined
+    ? undefined
+    : { record, column };
+}
+
+function sameTableCell(cell: TableCell, other: TableCell | undefined): boolean {
+  return other?.record === cell.record && other.column === cell.column;
+}
+
+/**
  * The thread, in the service-origin chrome.
  *
  * It cannot live in the render frame and this is not a preference: the frame
@@ -6382,6 +7028,10 @@ export function buildThread(
   onViewOriginal?: (version: number) => void,
   onFileCounts?: (counts: ReadonlyMap<string, number>) => void
 ): ThreadHandle {
+  const canComment =
+    view.viewOnly !== true &&
+    (view.settings?.comments !== false || view.manage === true);
+  const canSuggest = view.settings?.suggestions !== false && canComment;
   const section = document.createElement('aside');
   section.className = 'thread';
   section.id = 'comment-thread';
@@ -6481,7 +7131,8 @@ export function buildThread(
       )
         return true;
       if (host === undefined || popover === undefined) return false;
-      if (session.kind !== 'verified' || cipher === undefined) return false;
+      if (!canComment || session.kind !== 'verified' || cipher === undefined)
+        return false;
       const targetBox =
         anchor.kind === 'image' ? box : (anchorBoxFor(PENDING_MARK_ID) ?? box);
       if (targetBox === undefined) return false;
@@ -6489,8 +7140,9 @@ export function buildThread(
       return true;
     },
     suggestionSelection: (range) => {
+      const selectedSurface = host ? suggestionSurfaceFor(host) : undefined;
       const selectedRoot =
-        (host && suggestionSurfaceFor(host)?.root) ??
+        selectedSurface?.root ??
         host?.querySelector(
           view.route === 'code' || view.route === 'notebook'
             ? 'pre.code-body'
@@ -6500,8 +7152,13 @@ export function buildThread(
         applied: suggestionController?.applied ?? false,
         suggesting: suggestionController?.suggesting ?? false,
         canSuggest:
+          canSuggest &&
           sourceIssue() === null &&
-          !!selectedRoot?.contains(range.commonAncestorContainer),
+          !!selectedRoot?.contains(range.commonAncestorContainer) &&
+          (selectedSurface?.acceptsSelection?.(range.startContainer) ??
+            true) === true &&
+          (selectedSurface?.acceptsSelection?.(range.endContainer) ?? true) ===
+            true,
         replyId: suggestionController?.selectedSuggestion(range) ?? null,
       };
     },
@@ -6640,6 +7297,10 @@ export function buildThread(
       suggestionController.sync();
       return;
     }
+    readingMode.setAttribute('aria-pressed', 'true');
+    suggestingMode.setAttribute('aria-pressed', 'false');
+    appliedMode.hidden = false;
+    appliedMode.setAttribute('aria-checked', 'false');
     const reason =
       sourceIssue() ??
       (session.kind === 'verified' ? null : 'Sign in to suggest edits.');
@@ -6651,6 +7312,7 @@ export function buildThread(
     initialSelection?: Range
   ): Promise<SuggestController | undefined> => {
     if (suggestionController) return Promise.resolve(suggestionController);
+    if (!canSuggest) return Promise.resolve(undefined);
     if (suggestionLoading) return suggestionLoading;
     const stage = host;
     if (!stage || suggestionDisposed) return Promise.resolve(undefined);
@@ -6712,7 +7374,15 @@ export function buildThread(
                   stage
                 )
               : undefined;
-            cardForId(id, box, true);
+            // A conflict member opened from a card on a table cell stays on
+            // that cell, whose indicator carries every member.
+            const cell =
+              target !== undefined &&
+              popover?.contains(target) === true &&
+              tableCardMembers?.includes(id) === true
+                ? tableCardCell
+                : undefined;
+            cardForId(id, box, true, cell);
           },
         });
         suggestionController = controller;
@@ -7109,6 +7779,71 @@ export function buildThread(
   let hostWatch: ScrollportWatch | undefined;
   let hostObserver: MutationObserver | undefined;
   let hostConcealScheduled = false;
+  // A virtualized table may unmount the indicator while its card is open.
+  let tableCardMembers: readonly string[] | undefined;
+  // The cell the open card was opened on. A conflict paints all of its
+  // members, first id included, on every cell it touches, so the ids alone
+  // cannot say which of those cells the card belongs to.
+  let tableCardCell: TableCell | undefined;
+  let inertTableCard: { node: HTMLElement; wasInert: boolean } | undefined;
+
+  function setMissingTableCardInert(missing: boolean): void {
+    const current = missing ? popover?.current() : undefined;
+    if (inertTableCard && inertTableCard.node !== current) {
+      if (!inertTableCard.wasInert)
+        inertTableCard.node.removeAttribute('inert');
+      inertTableCard = undefined;
+    }
+    if (current && !inertTableCard) {
+      inertTableCard = {
+        node: current,
+        wasInert: current.hasAttribute('inert'),
+      };
+      current.setAttribute('inert', '');
+    }
+  }
+
+  function tableIndicatorFor(
+    id: string,
+    visibleOnly = false,
+    cell?: TableCell
+  ): HTMLElement | undefined {
+    if (!host) return undefined;
+    for (const indicator of host.querySelectorAll<HTMLElement>(
+      '.dt-suggestion-indicator[data-comment-id]'
+    )) {
+      const members = (indicator.dataset['clusterMembers'] ?? '').split(/\s+/);
+      if (
+        indicator.closest('.popover') ||
+        (indicator.dataset['commentId'] !== id && !members.includes(id)) ||
+        (cell !== undefined && !sameTableCell(cell, tableCellOf(indicator)))
+      )
+        continue;
+      if (
+        visibleOnly &&
+        (indicator.hasAttribute('data-concealed') ||
+          !isRendered(indicator) ||
+          hostWatch?.inView(indicator) === false)
+      )
+        continue;
+      return indicator;
+    }
+    return undefined;
+  }
+
+  function rememberTableCard(id: string, cell?: TableCell): void {
+    const indicator = tableIndicatorFor(id, false, cell);
+    if (indicator) {
+      const members = indicator.dataset['clusterMembers'];
+      tableCardMembers = members ? members.split(/\s+/).filter(Boolean) : [id];
+    } else if (
+      !tableCardMembers?.includes(id) ||
+      (cell !== undefined && !sameTableCell(cell, tableCardCell))
+    ) {
+      tableCardMembers = undefined;
+    }
+    tableCardCell = tableCardMembers === undefined ? undefined : cell;
+  }
 
   // A pin or a box is drawn on the surface it sits over, so the surface being
   // hidden hides it. A text highlight is its own subject: it is the thing.
@@ -7124,12 +7859,44 @@ export function buildThread(
     const nodes = Array.from(
       host.querySelectorAll<HTMLElement>('[data-comment-id]')
     ).filter((node) => node.closest('.popover') === null);
-    hostConcealed = concealMarks(
+    const concealed = concealMarks(
       nodes.map((node) => ({ node, subject: hostSubject(node) })),
       hostWatch,
       true
     );
+    const id = cardId;
+    const tableCard =
+      id !== undefined && tableCardMembers?.includes(id) === true;
+    // A card opened on a cell answers to that cell's marks alone: the same
+    // ids drawn in another cell say nothing about this one.
+    const cell = tableCard ? tableCardCell : undefined;
+    const drawn = nodes.filter(
+      (node) =>
+        tableCard &&
+        id !== undefined &&
+        (cell === undefined || sameTableCell(cell, tableCellOf(node))) &&
+        (node.dataset['commentId'] === id ||
+          (node.dataset['clusterMembers'] ?? '').split(/\s+/).includes(id))
+    );
+    const missingTableMark = tableCard && drawn.length === 0;
+    if (missingTableMark && id) {
+      const withMissing = new Map(concealed);
+      withMissing.set(id, 'offscreen');
+      hostConcealed = withMissing;
+    } else if (cell !== undefined && id !== undefined) {
+      // The concealment above is merged across every cell drawing the id,
+      // so the card takes its own cell's instead.
+      const reasons = drawn.map((node) => node.getAttribute('data-concealed'));
+      const forCell = new Map(concealed);
+      if (reasons.includes(null)) forCell.delete(id);
+      else if (reasons.includes('hidden')) forCell.set(id, 'hidden');
+      else forCell.set(id, 'offscreen');
+      hostConcealed = forCell;
+    } else {
+      hostConcealed = concealed;
+    }
     applyCardConcealment();
+    setMissingTableCardInert(!!missingTableMark);
   };
 
   const scheduleHostConceal = (): void => {
@@ -7191,6 +7958,9 @@ export function buildThread(
       });
       window.removeEventListener('resize', scheduleHostConceal);
     }
+    setMissingTableCardInert(false);
+    tableCardMembers = undefined;
+    tableCardCell = undefined;
     hostConcealed = new Map();
   };
 
@@ -7589,6 +8359,9 @@ export function buildThread(
   const closeCard = (): void => {
     cardGeneration++;
     cardId = undefined;
+    tableCardMembers = undefined;
+    tableCardCell = undefined;
+    setMissingTableCardInert(false);
     clearTimeout(hoverTimer);
     clearTimeout(leaveTimer);
     popover?.hide();
@@ -7638,8 +8411,15 @@ export function buildThread(
 
   /**
    * Where a painted mark sits, in the stage's content coordinates.
+   *
+   * With `cell`, only what is drawn in that table cell counts. A conflict
+   * draws its ids on every cell it touches, and a card opened on one of them
+   * must never be placed on another.
    */
-  const anchorBoxFor = (id: string): AnchorBox | undefined => {
+  const anchorBoxFor = (
+    id: string,
+    cell?: TableCell
+  ): AnchorBox | undefined => {
     if (host === undefined) return undefined;
     const viewHeight = host.clientHeight;
 
@@ -7683,16 +8463,40 @@ export function buildThread(
         }
       }
     }
+    // Prefer the visible table indicator over a potentially clipped inline mark.
+    const tableIndicator = tableIndicatorFor(id, true, cell);
+    if (tableIndicator) {
+      return anchorFromClientRect(
+        tableIndicator.getBoundingClientRect(),
+        host.getBoundingClientRect(),
+        host
+      );
+    }
 
+    const inCell = (node: Element): boolean =>
+      cell === undefined || sameTableCell(cell, tableCellOf(node));
     const candidates: HTMLElement[] = [];
     for (const node of host.querySelectorAll<HTMLElement>(
       `[data-comment-id="${id}"]`
     )) {
-      if (!node.closest('.popover')) {
+      if (!node.closest('.popover') && inCell(node)) {
         const painted =
           node.closest<HTMLElement>('[data-cluster-members]') ?? node;
         candidates.push(painted);
       }
+    }
+    for (const cluster of host.querySelectorAll<HTMLElement>(
+      '[data-cluster-members]'
+    )) {
+      if (
+        cluster.closest('.popover') ||
+        !inCell(cluster) ||
+        !(cluster.dataset['clusterMembers'] ?? '').split(/\s+/).includes(id) ||
+        candidates.includes(cluster)
+      )
+        continue;
+      if (!cluster.hasAttribute('data-concealed')) candidates.unshift(cluster);
+      else if (candidates.length === 0) candidates.push(cluster);
     }
     if (candidates.length === 0 && id === PENDING_MARK_ID) {
       for (const node of host.querySelectorAll<HTMLElement>(
@@ -8014,7 +8818,7 @@ export function buildThread(
         confirmPrefs(),
         { kind: 'delete-comment', relicId },
         remove,
-        "Don't ask again for my comments on this relic"
+        "Don't ask again for my comments on this relik"
       )
     );
     const cleanUp = (): void => {
@@ -8064,13 +8868,16 @@ export function buildThread(
   const openCard = (
     entry: CommentEntry,
     box: AnchorBox,
-    sticky: boolean
+    sticky: boolean,
+    cell?: TableCell
   ): void => {
     if (host === undefined || entry.id === null) return;
     const layer = popover;
     if (layer === undefined) return;
+    setMissingTableCardInert(false);
     cardGeneration++;
     cardId = entry.id ?? undefined;
+    rememberTableCard(entry.id, cell);
     clearTimeout(leaveTimer);
     // The card takes the panel, so a composer that held it is over.
     dropComposing();
@@ -8089,77 +8896,78 @@ export function buildThread(
     const reopen = (): void => {
       if (layer.current() !== activePanel) return;
       const fresh = entryById(id);
-      const at = anchorBoxFor(id) ?? box;
-      if (fresh !== undefined) openCard(fresh, at, true);
+      const at = anchorBoxFor(id, cell) ?? box;
+      if (fresh !== undefined) openCard(fresh, at, true, cell);
       else closeCard();
     };
 
-    actions.push({
-      label: 'Reply',
-      className: 'popover-reply',
-      onSelect: () => {
-        stickyId = id;
-        if (session.kind !== 'verified' || cipher === undefined) {
-          // Replying needs an identity, verifying one needs the magic-link
-          // flow, and that flow lives in the sidebar. Saying so beats a
-          // field nobody could post from.
-          setOpen(true);
-          const note = document.createElement('p');
-          note.className = 'popover-note';
-          note.textContent =
-            'Verify an address in the comments panel, then reply here.';
-          layer.current()?.appendChild(note);
+    if (canComment)
+      actions.push({
+        label: 'Reply',
+        className: 'popover-reply',
+        onSelect: () => {
+          stickyId = id;
+          if (session.kind !== 'verified' || cipher === undefined) {
+            // Replying needs an identity, verifying one needs the magic-link
+            // flow, and that flow lives in the sidebar. Saying so beats a
+            // field nobody could post from.
+            setOpen(true);
+            const note = document.createElement('p');
+            note.className = 'popover-note';
+            note.textContent =
+              'Verify an address in the comments panel, then reply here.';
+            layer.current()?.appendChild(note);
+            layer.reposition();
+            return;
+          }
+          cardGeneration++;
+          const dismiss =
+            activePanel.querySelector<HTMLElement>('.popover-dismiss');
+          if (dismiss) dismiss.hidden = true;
+          const composer = inlineComposer({
+            placeholder: `Reply to ${plainLabel(entry.author ?? 'this comment')}`,
+            submitLabel: 'Post reply',
+            onCancel: reopen,
+            onSubmit: (body) => {
+              const opener = cipher;
+              if (opener === undefined) return;
+              const replyPanel = activePanel;
+              composer.setBusy(true);
+              void (async () => {
+                const result = await postComment(
+                  relicId,
+                  {
+                    body,
+                    display_name: readDisplayName() || null,
+                    // A reply answers a comment that already carries a mark,
+                    // so it does not get one of its own. The thread nests it
+                    // under what it answers.
+                    anchor: null,
+                    addresses: id,
+                    ...(entry.kind === 'open' && entry.entry !== undefined
+                      ? { entry: entry.entry }
+                      : {}),
+                  },
+                  deps,
+                  opener,
+                  view.version
+                );
+                if (result.kind === 'refused') {
+                  composer.setBusy(false);
+                  composer.setNote(result.refusal.headline);
+                  return;
+                }
+                await refresh();
+                if (layer.current() === replyPanel) reopen();
+              })();
+            },
+          });
+          composer.element.style.flex = 'none';
+          layer.current()?.appendChild(composer.element);
           layer.reposition();
-          return;
-        }
-        cardGeneration++;
-        const dismiss =
-          activePanel.querySelector<HTMLElement>('.popover-dismiss');
-        if (dismiss) dismiss.hidden = true;
-        const composer = inlineComposer({
-          placeholder: `Reply to ${plainLabel(entry.author ?? 'this comment')}`,
-          submitLabel: 'Post reply',
-          onCancel: reopen,
-          onSubmit: (body) => {
-            const opener = cipher;
-            if (opener === undefined) return;
-            const replyPanel = activePanel;
-            composer.setBusy(true);
-            void (async () => {
-              const result = await postComment(
-                relicId,
-                {
-                  body,
-                  display_name: readDisplayName() || null,
-                  // A reply answers a comment that already carries a mark,
-                  // so it does not get one of its own. The thread nests it
-                  // under what it answers.
-                  anchor: null,
-                  addresses: id,
-                  ...(entry.kind === 'open' && entry.entry !== undefined
-                    ? { entry: entry.entry }
-                    : {}),
-                },
-                deps,
-                opener,
-                view.version
-              );
-              if (result.kind === 'refused') {
-                composer.setBusy(false);
-                composer.setNote(result.refusal.headline);
-                return;
-              }
-              await refresh();
-              if (layer.current() === replyPanel) reopen();
-            })();
-          },
-        });
-        composer.element.style.flex = 'none';
-        layer.current()?.appendChild(composer.element);
-        layer.reposition();
-        composer.field.focus();
-      },
-    });
+          composer.field.focus();
+        },
+      });
 
     const permissionActions = (): PopoverAction[] => {
       const actions: PopoverAction[] = [];
@@ -8167,6 +8975,7 @@ export function buildThread(
       if (entry === undefined) return actions;
       if (
         entry.kind === 'open' &&
+        canComment &&
         !entry.suggestion &&
         canEditComment(entry, session)
       ) {
@@ -8236,7 +9045,7 @@ export function buildThread(
             panel.appendChild(composer.element);
             activePanel = panel;
             layer.show(panel, box, {
-              follow: () => anchorBoxFor(id),
+              follow: () => anchorBoxFor(id, cell),
               reveal: sticky,
               prefer: preferFor(editKind),
             });
@@ -8354,7 +9163,7 @@ export function buildThread(
     card.dataset['anchorKind'] = cardKind;
     holdOnHover(card);
     layer.show(card, box, {
-      follow: () => anchorBoxFor(id),
+      follow: () => anchorBoxFor(id, cell),
       reveal: sticky,
       prefer: preferFor(cardKind),
     });
@@ -8384,11 +9193,15 @@ export function buildThread(
    * stacked in one panel, because each card already carries its own reply,
    * edit and resolve. A stack would need those per thread or lose them, and
    * a list keeps every comment one press away.
+   *
+   * With `cell`, the list and every member's card stay on that table cell,
+   * however many other cells draw the same ids.
    */
   const openClusterCard = (
     ids: readonly string[],
     box: AnchorBox,
-    sticky: boolean
+    sticky: boolean,
+    cell?: TableCell
   ): void => {
     const layer = popover;
     if (host === undefined || layer === undefined) return;
@@ -8400,8 +9213,10 @@ export function buildThread(
     if (first === undefined || firstId === null || firstId === undefined) {
       return;
     }
+    setMissingTableCardInert(false);
     cardGeneration++;
     cardId = firstId;
+    rememberTableCard(firstId, cell);
     clearTimeout(leaveTimer);
     dropComposing();
 
@@ -8459,7 +9274,7 @@ export function buildThread(
         if (surface !== undefined && anchor !== null) {
           adapterFor(anchor, surface)?.reveal?.(surface, anchor, memberId);
         }
-        openCard(member, anchorBoxFor(memberId) ?? box, true);
+        openCard(member, anchorBoxFor(memberId, cell) ?? box, true, cell);
       });
       const item = document.createElement('li');
       item.appendChild(pick);
@@ -8484,11 +9299,11 @@ export function buildThread(
     card.dataset['anchorKind'] = firstAnchor?.kind ?? 'time';
     holdOnHover(card);
     layer.show(card, box, {
-      follow: () => anchorBoxFor(firstId),
+      follow: () => anchorBoxFor(firstId, cell),
       reveal: sticky,
       prefer: preferFor(firstAnchor?.kind ?? 'time'),
     });
-    reanchor = () => anchorBoxFor(firstId);
+    reanchor = () => anchorBoxFor(firstId, cell);
     if (sticky) stickyId = firstId;
     setActiveMark(firstId);
   };
@@ -8764,7 +9579,8 @@ export function buildThread(
   const cardForId = (
     id: string,
     box: AnchorBox | undefined,
-    sticky: boolean
+    sticky: boolean,
+    cell?: TableCell
   ): void => {
     // A press on a mark is not a reason to throw away what somebody is
     // typing in the open panel, and nothing here could give it back.
@@ -8787,30 +9603,32 @@ export function buildThread(
       otioControllerFor(host)?.reveal(entry.anchor, id);
       box = anchorBoxFor(id) ?? box;
     }
-    const at = box ?? anchorBoxFor(id);
+    const at = box ?? anchorBoxFor(id, cell);
     if (at === undefined) return;
-    openCard(entry, at, sticky);
+    openCard(entry, at, sticky, cell);
   };
 
   /**
    * The card for whatever mark the pointer or the focus landed on: one
-   * comment's, or the list for a cluster of them on the timeline.
+   * comment's, or the list for a cluster of them on the timeline. A mark in
+   * a table cell keeps its card on that cell.
    */
   const cardForMark = (mark: HTMLElement, sticky: boolean): void => {
     if (suggestionController?.suggesting && mark.hasAttribute('data-sg-id'))
       return;
+    const cell = tableCellOf(mark);
     const members = (mark.dataset['clusterMembers'] ?? '')
       .split(' ')
       .filter((member) => member.length > 0);
     const first = members[0];
     if (members.length > 1 && first !== undefined) {
       if (holdsUnsavedText()) return;
-      const at = anchorBoxFor(first);
-      if (at !== undefined) openClusterCard(members, at, sticky);
+      const at = anchorBoxFor(first, cell);
+      if (at !== undefined) openClusterCard(members, at, sticky, cell);
       return;
     }
     const id = mark.dataset['commentId'];
-    if (id !== undefined) cardForId(id, undefined, sticky);
+    if (id !== undefined) cardForId(id, undefined, sticky, cell);
   };
 
   const bindMarkPointing = (root: HTMLElement): void => {
@@ -9322,7 +10140,7 @@ export function buildThread(
       const rows: HTMLElement[] = [];
       if (whole.length) {
         const heading = document.createElement('li');
-        heading.textContent = 'Whole relic';
+        heading.textContent = 'Whole relik';
         rows.push(
           heading,
           ...whole.map((node) => {
@@ -9577,11 +10395,23 @@ export function buildThread(
     sidebarName = undefined;
     sidebarPost = undefined;
     sidebarPaintCount = undefined;
+    if (!canComment) {
+      composer.replaceChildren(line('thread-note', 'Comments are closed.'));
+      return;
+    }
     if (session.kind === 'verified') {
       const commentEl = composeComment(session.email);
       composer.replaceChildren(
         ...(offerHost !== undefined ? [offerHost, commentEl] : [commentEl])
       );
+      if (view.settings?.comments === false) {
+        composer.prepend(
+          line(
+            'thread-note',
+            'Comments are closed to readers. You can still comment.'
+          )
+        );
+      }
     } else {
       composer.replaceChildren(composeIdentity());
     }
@@ -9720,10 +10550,14 @@ export function buildThread(
     element: section,
     tab,
     resizer,
-    ...(textSuggestions ? { suggestionBar } : {}),
+    ...(textSuggestions && canSuggest ? { suggestionBar } : {}),
     dispose: () => {
       if (suggestionController && !suggestionController.destroy()) return false;
       suggestionDisposed = true;
+      // A hover still counting down would open or close a card on a thread
+      // that has gone. Nothing may fire into it once it is disposed.
+      clearTimeout(hoverTimer);
+      clearTimeout(leaveTimer);
       stopPresence();
       presenceWindow?.removeEventListener('pagehide', hidePresence);
       presenceWindow?.removeEventListener('pageshow', showPresence);
@@ -9752,16 +10586,36 @@ export function buildThread(
         next.dataset.pairBind = '1';
         next.addEventListener('relic:before-structured-swap', (event) => {
           if (host !== next) return;
-          const reason = guardSurfaceSwap(suggestionController);
+          const reason =
+            guardSurfaceSwap(suggestionController) ??
+            (suggestionController?.postInFlight &&
+            event instanceof CustomEvent &&
+            event.detail === 'table-cell'
+              ? 'Wait for the suggestion to finish sending.'
+              : null);
           if (reason) {
             event.preventDefault();
             suggestionNotice.textContent = reason;
           }
         });
-        next.addEventListener('relic:structured-state', () => {
+        next.addEventListener('relic:structured-state', (event) => {
           if (host !== next) return;
           if (suggestionController?.destroy()) suggestionController = undefined;
           updateSuggestionStub();
+          if (
+            event instanceof CustomEvent &&
+            event.detail === 'structured' &&
+            allEntries.some(
+              (entry) => entry.kind === 'open' && entry.suggestion
+            )
+          )
+            void ensureSuggestion();
+        });
+        next.addEventListener('relic:table-suggest', () => {
+          if (host !== next) return;
+          void ensureSuggestion().then((controller) =>
+            controller?.setSuggesting(true)
+          );
         });
         bindHostConcealment(next);
         bindPairing(next);
@@ -10252,7 +11106,7 @@ export function openSharePanel(
   title.className = 'share-title';
   title.id = 'share-title';
   title.tabIndex = -1;
-  title.textContent = 'Share this relic';
+  title.textContent = 'Share this relik';
   const dismiss = document.createElement('button');
   dismiss.type = 'button';
   dismiss.className = 'share-close';
@@ -10642,6 +11496,8 @@ export function openSharePanel(
   };
 }
 
+let disposeReadyReader: (() => void) | undefined;
+
 export function renderReady(
   view: ReadyView,
   relicId: string,
@@ -10649,8 +11505,48 @@ export function renderReady(
   deps: ViewerDeps,
   afterRender?: (page: HTMLElement) => void
 ): void {
+  disposeReadyReader?.();
   const lifecycle = createLifecycle();
-  /** The attached taskbar, so a count arriving can replace just that row. */
+  let entryPreparation: AbortController | undefined;
+  let disposeComparison: (() => void) | undefined;
+  let disposeSigning: (() => void) | undefined;
+  let folderHistoryHandler: ((event: PopStateEvent) => void) | undefined;
+  let disposed = false;
+  const readerWindow = typeof window === 'undefined' ? undefined : window;
+  const advance = (): void => {
+    lifecycle.advance();
+    entryPreparation?.abort();
+    entryPreparation = undefined;
+  };
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    advance();
+    disposeComparison?.();
+    disposeSigning?.();
+    disposeSigning = undefined;
+    disposeComparison = undefined;
+    if (
+      readerWindow &&
+      folderHistoryHandler !== undefined &&
+      readerWindow.onpopstate === folderHistoryHandler
+    ) {
+      readerWindow.onpopstate = null;
+    }
+    folderHistoryHandler = undefined;
+    readerWindow?.removeEventListener('unload', dispose);
+    if (disposeReadyReader === dispose) disposeReadyReader = undefined;
+  };
+  disposeReadyReader = dispose;
+  readerWindow?.addEventListener('unload', dispose, { once: true });
+  const prepareEntry = (base: ReadyView, index: number): Promise<ReadyView> => {
+    const controller = new AbortController();
+    entryPreparation = controller;
+    return entryView(base, index, controller.signal).finally(() => {
+      if (entryPreparation === controller) entryPreparation = undefined;
+    });
+  };
+  /** The attached taskbar, updated in place as collaboration data arrives. */
   let bar: HTMLElement | undefined;
   let commentCount: number | undefined;
   let thread: ThreadHandle | undefined;
@@ -10658,16 +11554,82 @@ export function renderReady(
   let decisionTally: DecisionTally | null | undefined;
   let decisionPanel: DecisionPanelHandle | undefined;
   let decisionPanelLoading = false;
+  let signingOpen: (() => void) | undefined;
 
   let activeView = view;
   const versionStore = versionsFor(relicId, view, deps);
 
-  /** Swaps in a band carrying the new counts, while this page still shows it. */
-  const replaceBar = (): void => {
+  /**
+   * Keep existing controls mounted while counts and capabilities arrive. A
+   * replacement between pointerdown and pointerup drops the reader's click.
+   */
+  const updateBar = (): void => {
     if (bar === undefined || bar.isConnected !== true) return;
-    const replacement = barFor(false);
-    bar.replaceWith(replacement);
-    bar = replacement;
+    const actions = bar.querySelector<HTMLElement>('.actions');
+    if (!actions) return;
+
+    const comments = actions.querySelector<HTMLElement>('.action-comments');
+    if (comments && commentCount !== undefined) {
+      let count = comments.querySelector<HTMLElement>('.action-count');
+      if (!count) {
+        count = document.createElement('span');
+        count.className = 'action-count';
+        comments.appendChild(count);
+      }
+      count.textContent = String(commentCount);
+      comments.title = threadCountLabel(commentCount);
+    }
+
+    const signing = actions.querySelector<HTMLButtonElement>(
+      '[data-action="open-signing"]'
+    );
+    if (signingOpen === undefined) {
+      signing?.remove();
+    } else if (!signing) {
+      const control = button('Signing', ICONS.stamp, () => signingOpen?.());
+      control.dataset['action'] = 'open-signing';
+      actions.insertBefore(
+        control,
+        actions.querySelector('.action-history, [data-action="copy-link"]')
+      );
+    }
+
+    let decide = actions.querySelector<HTMLButtonElement>(
+      '[data-decision-open]'
+    );
+    const tally = decisionTally;
+    if (
+      tally === undefined ||
+      tally === null ||
+      activeView.viewOnly === true ||
+      activeView.settings?.decisions === false
+    ) {
+      decide?.remove();
+    } else {
+      if (!decide) {
+        const control = button('Decisions', ICONS.stamp, () =>
+          toggleDecisions(control)
+        );
+        decorateDecisionControl(control, activeView.version, tally);
+        actions.insertBefore(
+          control,
+          actions.querySelector(
+            '[data-action="open-signing"], .action-history, [data-action="copy-link"]'
+          )
+        );
+        decide = control;
+      } else if (
+        decide.getAttribute('data-decision-approvals') !==
+          String(tally.approve) ||
+        decide.getAttribute('data-decision-rejections') !== String(tally.reject)
+      ) {
+        const expanded = decide.getAttribute('aria-expanded');
+        decide.querySelector('.decision-tally')?.remove();
+        decorateDecisionControl(decide, activeView.version, tally);
+        if (expanded !== null) decide.setAttribute('aria-expanded', expanded);
+      }
+      decisionPanel?.setOpener(decide);
+    }
   };
 
   const refreshDecisionTally = (shown: ReadyView): void => {
@@ -10681,7 +11643,7 @@ export function renderReady(
     void access.listDecisions().then((listed) => {
       if (activeView !== shown) return;
       decisionTally = tallyFromList(listed, shown.version);
-      replaceBar();
+      updateBar();
     });
   };
 
@@ -10724,7 +11686,7 @@ export function renderReady(
           onTally: (tally) => {
             if (activeView !== shown) return;
             decisionTally = tally;
-            replaceBar();
+            updateBar();
           },
           onOpenVersion: (version) => {
             void showVersion(version);
@@ -10759,11 +11721,21 @@ export function renderReady(
           showComparison(pair.left, pair.right);
         }
       },
-      onShare: (opener) => {
-        openSharePanel(activeView, relicId, deps, opener);
-      },
-      onDecide: toggleDecisions,
+      ...(activeView.viewOnly === true
+        ? {}
+        : {
+            onShare: (opener: HTMLElement) => {
+              openSharePanel(activeView, relicId, deps, opener);
+            },
+          }),
+      ...(activeView.settings?.decisions === false ||
+      activeView.viewOnly === true
+        ? {}
+        : { onDecide: toggleDecisions }),
       ...(decisionTally === undefined ? {} : { decisionTally }),
+      ...(signingOpen === undefined
+        ? {}
+        : { onSigning: () => signingOpen?.() }),
       ...(thread === undefined
         ? {}
         : {
@@ -10771,6 +11743,31 @@ export function renderReady(
             ...(commentCount === undefined ? {} : { commentCount }),
           }),
     });
+    if (activeView.manage && activeView.settings) {
+      const control = document.createElement('button');
+      control.type = 'button';
+      control.className = 'action';
+      control.textContent = 'Settings';
+      control.dataset['action'] = 'open-settings';
+      control.addEventListener('click', () => {
+        const settings = activeView.settings;
+        if (!settings) return;
+        openSettingsPanel({
+          relicId,
+          private: activeView.access === 'private',
+          settings,
+          deps,
+          onSaved: (next: RelicSettingsJSON) => {
+            showSingle({ ...activeView, settings: next });
+          },
+          onDeleted: () => {
+            // The link now answers that the relik was removed.
+            window.location.reload();
+          },
+        });
+      });
+      built.append(control);
+    }
     if (activeView.folder) {
       const more = built.querySelector<HTMLElement>('.band-more-list');
       const downloadAll = button('Download all', ICONS.download, () => {
@@ -10780,8 +11777,6 @@ export function renderReady(
       });
       more?.appendChild(downloadAll);
     }
-    // The band is rebuilt whenever a count lands; an open sheet follows its
-    // control so focus and `aria-expanded` land on the one on screen.
     const decide = built.querySelector?.<HTMLElement>('[data-decision-open]');
     if (decisionPanel !== undefined && decide) decisionPanel.setOpener(decide);
     installSkippedConfirmations(
@@ -10795,13 +11790,21 @@ export function renderReady(
   }
   let pinnedView: number | undefined;
   const showSingle = (viewToShow: ReadyView, alreadyPinned = false): void => {
-    lifecycle.advance();
+    advance();
     if (thread && !thread.dispose()) {
       if (alreadyPinned) versionStore.unpin(viewToShow.version);
       return;
     }
+    disposeComparison?.();
+    disposeSigning?.();
+    disposeSigning = undefined;
+    signingOpen = undefined;
+    disposeComparison = undefined;
     decisionPanel?.close();
-    if (viewToShow !== activeView || decisionTally === undefined) {
+    if (
+      viewToShow.viewOnly !== true &&
+      (viewToShow !== activeView || decisionTally === undefined)
+    ) {
       refreshDecisionTally(viewToShow);
     }
     if (pinnedView !== viewToShow.version) {
@@ -10815,17 +11818,18 @@ export function renderReady(
     let setFolderCounts:
       | ((counts: ReadonlyMap<string, number>) => void)
       | undefined;
-    if (viewToShow.route !== 'download' || viewToShow.folder) {
+    if (
+      viewToShow.viewOnly !== true &&
+      (viewToShow.route !== 'download' || viewToShow.folder)
+    ) {
       thread = buildThread(
         viewToShow,
         relicId,
         deps,
         (count) => {
+          if (activeView !== viewToShow) return;
           commentCount = count;
-          if (bar === undefined) return;
-          const replacement = barFor(false);
-          bar.replaceWith(replacement);
-          bar = replacement;
+          updateBar();
         },
         (version) => {
           void showVersion(version);
@@ -10847,9 +11851,9 @@ export function renderReady(
     let toolbar: HTMLElement | undefined;
     if (viewToShow.folder) {
       const openEntry = (index: number, fragment = ''): void => {
-        lifecycle.advance();
+        advance();
         const selection = lifecycle.token();
-        void entryView(viewToShow, index)
+        void prepareEntry(viewToShow, index)
           .then((next) => {
             if (!lifecycle.isCurrent(selection)) return;
             history.pushState(
@@ -10905,13 +11909,65 @@ export function renderReady(
     );
     thread?.attach(wrap);
     afterRender?.(document.body);
-    trackRenderState(stage, wrap, viewToShow.route);
+    trackRenderState(stage, wrap, viewToShow.route, viewToShow.documentKind);
+    void import('./signing/controller.ts')
+      .then(({ mountSigning }) => {
+        if (
+          disposed ||
+          activeView !== viewToShow ||
+          viewToShow.viewOnly === true ||
+          !stage.isConnected
+        )
+          return;
+        disposeSigning = mountSigning({
+          view: viewToShow,
+          relicId,
+          deps,
+          stage,
+          onAvailable: (open) => {
+            if (disposed || activeView !== viewToShow) return;
+            signingOpen = open;
+            updateBar();
+          },
+          onOpenVersion: (version) => {
+            void showVersion(version);
+          },
+          onSignIn: (done) => {
+            const panel = document.createElement('aside');
+            panel.className = 'access-panel signing-panel';
+            panel.setAttribute('role', 'dialog');
+            panel.setAttribute('aria-label', 'Sign in to sign');
+            const body = document.createElement('div');
+            body.className = 'panel-body';
+            const outcome = document.createElement('p');
+            outcome.setAttribute('aria-live', 'polite');
+            const { form } = signInForm([], {
+              relicId,
+              fragment:
+                viewToShow.access === 'private'
+                  ? ''
+                  : new URL(viewToShow.shareUrl).hash,
+              deps,
+              outcome,
+              label: 'Your email address',
+              onSignedIn: () => {
+                panel.remove();
+                done();
+              },
+            });
+            body.append(form, outcome);
+            panel.appendChild(body);
+            document.body.appendChild(panel);
+          },
+        });
+      })
+      .catch(() => {});
   };
 
   const showVersion = async (v: number): Promise<void> => {
     // Every selection starts a new state. A result still in flight for an
     // earlier selection, or for a screen the reader has left, may not act.
-    lifecycle.advance();
+    advance();
     const selection = lifecycle.token();
     // A pill left by an earlier selection belongs to that selection. Removing
     // it here means this selection never writes into or removes another's.
@@ -10980,7 +12036,7 @@ export function renderReady(
         );
         if (index >= 0 && index !== next.folder.index) {
           try {
-            next = await entryView(next, index);
+            next = await prepareEntry(next, index);
           } catch {
             versionStore.unpin(v);
             if (lifecycle.isCurrent(selection))
@@ -11016,12 +12072,12 @@ export function renderReady(
   };
 
   const showComparison = (left?: number, right?: number): void => {
-    lifecycle.advance();
+    advance();
     if (thread && !thread.dispose()) return;
     decisionPanel?.close();
     if (pinnedView !== undefined) versionStore.unpin(pinnedView);
     pinnedView = undefined;
-    renderComparison(
+    disposeComparison = renderComparison(
       activeView,
       relicId,
       usercontentOrigin,
@@ -11044,7 +12100,8 @@ export function renderReady(
       },
       ''
     );
-    window.onpopstate = (event: PopStateEvent) => {
+    folderHistoryHandler = (event: PopStateEvent) => {
+      if (disposed) return;
       const folder = activeView.folder;
       if (
         !folder ||
@@ -11055,10 +12112,11 @@ export function renderReady(
       const index = folder.manifest.entries.findIndex(
         (entry) => entry.path === event.state.relicEntry
       );
-      if (index < 0 || index === folder.index) return;
-      lifecycle.advance();
+      if (index < 0) return;
+      advance();
+      if (index === folder.index) return;
       const selection = lifecycle.token();
-      void entryView(activeView, index)
+      void prepareEntry(activeView, index)
         .then((next) => {
           if (lifecycle.isCurrent(selection)) showSingle(next);
         })
@@ -11067,8 +12125,34 @@ export function renderReady(
             toast('This file could not be opened.');
         });
     };
+    window.onpopstate = folderHistoryHandler;
   }
   showSingle(activeView);
+  if (view.access !== 'private') {
+    void readSession(deps)
+      .then(async (session) => {
+        if (session.kind !== 'verified' || disposed) return;
+        const response = await deps.fetch(
+          `${deps.serviceOrigin}/api/relics/${encodeURIComponent(relicId)}/access`
+        );
+        if (!response.ok || disposed) return;
+        const access = (await response.json()) as PublicAccessJSON;
+        // A reader who owns nothing learns nothing new: redrawing the whole view
+        // would discard selection, scroll and half-painted marks for no change.
+        if (
+          access.manage !== true &&
+          JSON.stringify(access.settings) ===
+            JSON.stringify(activeView.settings)
+        )
+          return;
+        showSingle({
+          ...activeView,
+          manage: access.manage,
+          settings: access.settings,
+        });
+      })
+      .catch(() => {});
+  }
 }
 
 interface PlateHandles {
@@ -11152,6 +12236,7 @@ export function adoptOrMountPlate(relicId: string): PlateHandles {
       document.body.appendChild(bar);
     }
   }
+  ensureUploadButton(bar);
 
   let plate = document.querySelector(
     'main.stage.stage-loading[data-load-plate]'
@@ -11328,7 +12413,8 @@ export function adoptOrMountPlate(relicId: string): PlateHandles {
 export function trackRenderState(
   stage: HTMLElement,
   stageWrap: HTMLElement,
-  route: RenderRoute
+  route: RenderRoute,
+  documentKind?: ReadyView['documentKind']
 ): void {
   if (typeof document === 'undefined' || !document.querySelector) {
     return;
@@ -11424,8 +12510,21 @@ export function trackRenderState(
       }
       break;
     }
+    case 'spreadsheet':
     case 'notebook':
     case 'model': {
+      stage.addEventListener('relic:render-state', (event: Event) => {
+        const detail = (event as CustomEvent).detail;
+        if (detail === 'ready') setReady();
+        else if (detail === 'error') setError();
+      });
+      break;
+    }
+    case 'sandboxed-document': {
+      if (documentKind !== 'docx') {
+        setReady();
+        break;
+      }
       stage.addEventListener('relic:render-state', (event: Event) => {
         const detail = (event as CustomEvent).detail;
         if (detail === 'ready') setReady();
@@ -11524,6 +12623,7 @@ export function renderDead(
   onRetry?: () => void
 ): void {
   if (typeof document === 'undefined') return;
+  disposeReadyReader?.();
 
   let bar = document.querySelector
     ? (document.querySelector('header.bar') as HTMLElement | null)
@@ -11541,6 +12641,7 @@ export function renderDead(
       document.body.appendChild(bar);
     }
   }
+  if (bar) ensureUploadButton(bar);
 
   const custodyEl = bar?.querySelector?.(
     '[data-load-custody]'
@@ -11639,7 +12740,7 @@ export function renderDead(
     const submit = document.createElement('button');
     submit.type = 'submit';
     submit.className = 'action primary key-entry-submit';
-    submit.textContent = 'Open relic';
+    submit.textContent = 'Open relik';
 
     inputRow.append(input, submit);
 
@@ -11728,12 +12829,29 @@ export function renderDead(
   document.body.appendChild(main);
 }
 
-/** A small cover for a dashboard row, built only from local/plain metadata. */
+/** Cover image URLs by relic id, filled in after the dashboard paints. */
+const dashboardCovers = new Map<string, string>();
+/** Ids already asked about, so a repaint never asks again. */
+const dashboardCoversAsked = new Set<string>();
+
+/** When this relik expires, as plain text under its title. */
+function expiryNote(row: DashboardRelicRow): HTMLElement {
+  const note = document.createElement('p');
+  note.className = 'relic-expiry';
+  note.textContent = expiryPhrase(row.expiresAt);
+  return note;
+}
+
+/**
+ * A small cover for a dashboard row. It is the relic's own link-preview image
+ * when the service has one, and otherwise a tile built only from local/plain
+ * metadata.
+ */
 function dashboardThumbnail(row: DashboardRelicRow): HTMLElement {
   const thumb = document.createElement('span');
   thumb.className = `relic-thumbnail relic-thumbnail-${row.previewKind}`;
   thumb.setAttribute('role', 'img');
-  thumb.setAttribute('aria-label', `${row.previewLabel} relic`);
+  thumb.setAttribute('aria-label', `${row.previewLabel} relik`);
 
   const rule = document.createElement('span');
   rule.className = 'relic-thumbnail-rule';
@@ -11744,7 +12862,42 @@ function dashboardThumbnail(row: DashboardRelicRow): HTMLElement {
   label.textContent = row.previewLabel;
 
   thumb.append(rule, label);
+
+  const cover = dashboardCovers.get(row.relicId);
+  if (cover !== undefined) {
+    const image = document.createElement('img');
+    image.className = 'relic-thumbnail-cover';
+    image.alt = '';
+    image.loading = 'lazy';
+    image.decoding = 'async';
+    image.src = cover;
+    image.addEventListener('error', () => {
+      dashboardCovers.delete(row.relicId);
+      thumb.classList.remove('has-cover');
+      image.remove();
+    });
+    thumb.classList.add('has-cover');
+    thumb.append(image);
+  }
   return thumb;
+}
+
+/** Asks the service for the covers of rows not yet asked about, then repaints. */
+function fetchDashboardCovers(
+  deps: ViewerDeps,
+  rows: readonly DashboardRelicRow[],
+  repaint: () => void
+): void {
+  const missing = rows
+    .map((row) => row.relicId)
+    .filter((id) => !dashboardCoversAsked.has(id));
+  if (missing.length === 0) return;
+  for (const id of missing) dashboardCoversAsked.add(id);
+  void loadCovers(deps, missing).then((found) => {
+    if (found.size === 0) return;
+    for (const [id, url] of found) dashboardCovers.set(id, url);
+    repaint();
+  });
 }
 
 export async function renderDashboard(deps: ViewerDeps): Promise<void> {
@@ -11769,6 +12922,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
   identity.append(title, meta);
   bar.appendChild(identity);
 
+  ensureUploadButton(bar);
   document.body.replaceChildren(bar);
 
   const main = document.createElement('main');
@@ -11779,7 +12933,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
   const h1 = document.createElement('h1');
   h1.className = 'dashboard-title';
-  h1.textContent = 'Relic Dashboard';
+  h1.textContent = 'Relik Dashboard';
   container.appendChild(h1);
 
   // Search over titles and contents. The search itself loads on the first
@@ -11796,7 +12950,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
   searchInput.type = 'search';
   searchInput.className = 'compose-input dashboard-search-input';
   searchInput.placeholder = 'Search titles and contents';
-  searchInput.setAttribute('aria-label', 'Search relics by title and contents');
+  searchInput.setAttribute('aria-label', 'Search reliks by title and contents');
   searchInput.autocomplete = 'off';
   const searchStatus = document.createElement('p');
   searchStatus.className = 'dashboard-search-status';
@@ -11850,12 +13004,12 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
   const localHeading = document.createElement('h2');
   localHeading.className = 'dashboard-section-title';
-  localHeading.textContent = 'Relics this browser can open';
+  localHeading.textContent = 'Reliks this browser can open';
 
   const localNote = document.createElement('p');
   localNote.className = 'dashboard-section-note';
   localNote.textContent =
-    'These keys are saved in this browser. You can open these relics without signing in.';
+    'These keys are saved in this browser. You can open these reliks without signing in.';
 
   localSection.append(localHeading, localNote);
 
@@ -11871,8 +13025,8 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
       empty.className = 'relic-list-empty';
       empty.textContent =
         localRows.length === 0
-          ? 'No relics currently saved in this browser.'
-          : 'No relics saved in this browser match your search.';
+          ? 'No reliks currently saved in this browser.'
+          : 'No reliks saved in this browser match your search.';
       localListContainer.appendChild(empty);
       return;
     }
@@ -11893,20 +13047,20 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
       link.textContent = row.title;
       info.appendChild(link);
       const snippet = matchSnippet(match);
+      info.appendChild(expiryNote(row));
       if (snippet !== undefined) info.appendChild(snippet);
 
       const actions = document.createElement('div');
       actions.className = 'dashboard-relic-actions';
-
-      const forgetBtn = document.createElement('button');
-      forgetBtn.type = 'button';
-      forgetBtn.className = 'action action-forget';
-      forgetBtn.textContent = 'Forget';
-      forgetBtn.addEventListener('click', () => {
-        deps.keyVault.forget(row.relicId);
-        paintLocalList();
-      });
-      actions.appendChild(forgetBtn);
+      actions.appendChild(
+        createForgetControl({
+          title: row.title,
+          onForget: () => {
+            deps.keyVault.forget(row.relicId);
+            paintLocalList();
+          },
+        }).element
+      );
 
       li.append(dashboardThumbnail(row), info, actions);
       ul.appendChild(li);
@@ -11916,6 +13070,10 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
   repaintLocal = paintLocalList;
   paintLocalList();
+  fetchDashboardCovers(deps, localRows, () => {
+    paintLocalList();
+    repaintCommented();
+  });
   localSection.appendChild(localListContainer);
 
   // Vault export & import tools
@@ -11929,7 +13087,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
   const toolsNote = document.createElement('p');
   toolsNote.className = 'vault-tools-note';
   toolsNote.textContent =
-    'Exporting creates a backup file containing the decryption keys for every relic listed above. Anyone holding this backup can open your relics. Keep it safe and treat it as a credential.';
+    'Exporting creates a backup file containing the decryption keys for every relik listed above. Anyone holding this backup can open your reliks. Keep it safe and treat it as a credential.';
 
   const toolsRow = document.createElement('div');
   toolsRow.className = 'vault-tools-actions';
@@ -12012,7 +13170,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
     const commentedHeading = document.createElement('h2');
     commentedHeading.className = 'dashboard-section-title';
-    commentedHeading.textContent = 'Relics you have commented on';
+    commentedHeading.textContent = 'Reliks you have commented on';
 
     const sessionInfo = document.createElement('p');
     sessionInfo.className = 'dashboard-session-info';
@@ -12071,7 +13229,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
     const commentedList = document.createElement('div');
     commentedList.className = 'commented-relics-list-container';
-    commentedList.textContent = 'Loading commented relics...';
+    commentedList.textContent = 'Loading commented reliks...';
     commentedSection.appendChild(commentedList);
 
     container.appendChild(commentedSection);
@@ -12086,8 +13244,8 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
         empty.className = 'relic-list-empty';
         empty.textContent =
           commentedLoaded === null
-            ? 'Could not load commented relics.'
-            : 'You have not commented on any relics yet.';
+            ? 'Could not load commented reliks.'
+            : 'You have not commented on any reliks yet.';
         commentedList.appendChild(empty);
         return;
       }
@@ -12097,7 +13255,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
         const empty = document.createElement('p');
         empty.className = 'relic-list-empty';
         empty.textContent =
-          'No relics you have commented on match your search.';
+          'No reliks you have commented on match your search.';
         commentedList.appendChild(empty);
         return;
       }
@@ -12127,10 +13285,12 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
           const unopenableNote = document.createElement('p');
           unopenableNote.className = 'relic-unopenable-note';
           unopenableNote.textContent =
-            'This browser does not hold the key for this relic. The original link is the only way in.';
+            'This browser does not hold the key for this relik. The original link is the only way in.';
 
           info.append(titleSpan, unopenableNote);
         }
+
+        info.appendChild(expiryNote(row));
 
         li.append(dashboardThumbnail(row), info);
         ul.appendChild(li);
@@ -12145,6 +13305,10 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
           ? []
           : buildCommentedDashboardRows(commented, deps.keyVault);
       repaintCommented();
+      fetchDashboardCovers(deps, commentedRows, () => {
+        paintLocalList();
+        repaintCommented();
+      });
       search?.refresh();
     });
   } else {
@@ -12154,12 +13318,12 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
     const authHeading = document.createElement('h2');
     authHeading.className = 'dashboard-section-title';
-    authHeading.textContent = 'Relics you have commented on';
+    authHeading.textContent = 'Reliks you have commented on';
 
     const authPrompt = document.createElement('p');
     authPrompt.className = 'dashboard-section-note';
     authPrompt.textContent =
-      'Sign in with your email address to view relics you have commented on.';
+      'Sign in with your email address to view reliks you have commented on.';
 
     const form = document.createElement('form');
     form.className = 'compose compose-identity-dashboard';
@@ -12308,6 +13472,7 @@ export async function renderDocument(
 
   const main = document.createElement('main');
   main.className = 'stage stage-markdown';
+  ensureUploadButton(bar);
   document.body.replaceChildren(bar, main);
 
   if (!SERVICE_DOCUMENTS.includes(path)) {
@@ -12330,7 +13495,7 @@ export async function renderDocument(
   const heading = /^#\s+(.+)$/m.exec(source)?.[1]?.trim();
   if (heading !== undefined && heading.length > 0) {
     title.textContent = heading;
-    document.title = `${heading} · Relic`;
+    document.title = `${heading} · Relik`;
   }
   main.appendChild(renderMarkdownSource(source, `${heading ?? 'document'}.md`));
 }
@@ -12412,7 +13577,7 @@ export async function boot(
       plate.remove();
       renderDead(
         {
-          headline: 'This relic could not be opened',
+          headline: 'This relik could not be opened',
           detail: 'Something went wrong reaching the service.',
           action: 'retry',
           code: 'service_unreachable',
@@ -12457,11 +13622,12 @@ export async function boot(
           () => void runOpen(deadResume)
         );
       }
-    } catch {
+    } catch (error) {
+      reportViewerError(error);
       plate.remove();
       renderDead(
         {
-          headline: 'This relic could not be opened',
+          headline: 'This relik could not be opened',
           detail: 'Something went wrong rendering the document.',
           action: 'retry',
           code: 'render_failed',
@@ -12482,16 +13648,17 @@ if (typeof document !== 'undefined') {
   // register-sw.js reads this once the page has loaded: a viewer module whose
   // graph failed to fetch never reaches this line.
   document.documentElement.dataset['viewerBooted'] = '1';
+  installErrorReporter(
+    window,
+    document.getElementById('relic-root'),
+    (...args) => window.fetch(...args)
+  );
   void boot();
-  // Any page that runs this bundle takes a dropped file as a new relic. The
-  // publish page is left out because its own drop zone is the target there.
+  // Any page that runs this bundle takes a dropped file, or a file chosen with
+  // the bar's Upload button, as a new relic. The publish page is left out
+  // because its own drop zone and button are the target there.
   if (document.getElementById('relic-root')?.dataset['view'] !== 'publish') {
-    armFileDrop((dropped) => {
-      // The publisher is a lazy chunk, so a reader who never drops a file
-      // never downloads it.
-      void import('./publish-view.ts').then((view) =>
-        view.openPublishDialog(dropped.files, dropped.isFolder)
-      );
-    });
+    armFileDrop(openPublisher);
+    armUploadButtons(openPublisher);
   }
 }

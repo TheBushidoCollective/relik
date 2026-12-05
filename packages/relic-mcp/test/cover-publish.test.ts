@@ -4,6 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
+import { planStoredZip } from '@relic/format';
+import { planCover } from '../src/cover/inputs.ts';
 import {
   COVER_HEIGHT,
   COVER_WIDTH,
@@ -357,6 +359,45 @@ describe('publish flow with cover options', () => {
     await rm(scratch, { recursive: true, force: true });
   });
 
+  test('publishes a DOCX with its MIME and no public cover', async () => {
+    const entries = ['[Content_Types].xml', 'word/document.xml'];
+    const layout = planStoredZip(
+      entries.map((name) => ({ name, size: 0, crc32: 0 }))
+    );
+    const bytes = new Uint8Array(layout.totalBytes);
+    let at = 0;
+    for (const header of layout.localHeaders) {
+      bytes.set(header, at);
+      at += header.length;
+    }
+    bytes.set(layout.centralDirectory, at);
+    at += layout.centralDirectory.length;
+    bytes.set(layout.end, at);
+    const path = join(scratch, 'private.docx');
+    await writeFile(path, bytes);
+    let observedMime = '';
+    const deps = makeTestDeps(fakeFetch());
+    const result = await publish(
+      { path },
+      {
+        ...deps,
+        renderCover: async (source) => {
+          observedMime = source.mimetype;
+          const plan = await planCover(source);
+          if (plan.kind !== 'skip')
+            throw new Error('document cover must be skipped');
+          return plan.outcome;
+        },
+      }
+    );
+    expect(result.renderer_class).toBe('document');
+    expect(observedMime).toBe(
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    );
+    expect(result.cover.status).toBe('skipped');
+    expect(coverRequests).toHaveLength(0);
+  });
+
   test('cover: false makes zero renderCover calls and zero /cover requests', async () => {
     const filePath = join(scratch, 'doc.md');
     await writeFile(filePath, '# Document\n\nContent.\n');
@@ -371,6 +412,9 @@ describe('publish flow with cover options', () => {
     const state = await loadPublishState(result.relic_id);
     expect(state).toBeDefined();
     expect(state?.cover_uploaded).toBe(false);
+    expect(state?.version_formats).toEqual({
+      '1': { shape: 'file', extension: 'md' },
+    });
   });
 
   test('a large-source fallback is reported without uploading a cover', async () => {
@@ -520,6 +564,7 @@ describe('republish duplicate gate table (five rows)', () => {
       publish_token: 'tok123',
       version: 1,
       filename: 'doc.md',
+      version_formats: { '1': { shape: 'file', extension: 'md' } },
       content_sha256: contentSha256,
       published_at: new Date().toISOString(),
       expires_at: null,
@@ -639,6 +684,10 @@ describe('republish duplicate gate table (five rows)', () => {
 
     const state = await loadPublishState(relicId);
     expect(state?.cover_uploaded).toBe(true);
+    expect(state?.version_formats).toEqual({
+      '1': { shape: 'file', extension: 'md' },
+      '2': { shape: 'file', extension: 'md' },
+    });
   });
 
   test('Row 5b: same && requested && !previous with skipped outcome -> duplicate_version with detail', async () => {
@@ -725,7 +774,7 @@ describe('state validation of cover_uploaded', () => {
     );
 
     await expect(loadPublishState('badrelic')).rejects.toThrow(
-      'holds a malformed entry for relic badrelic'
+      'holds a malformed entry for relik badrelic'
     );
 
     const inventory = await loadPublishInventory();
@@ -860,7 +909,7 @@ describe('server result text formatting for cover', () => {
     expect(result.structuredContent.cover.status).toBe('declined');
     const text = result.content[0]?.text ?? '';
     expect(text).toContain(
-      'Cover image: none, as asked. Link previews show the generic Relic card.'
+      'Cover image: none, as asked. Link previews show the generic Relik card.'
     );
   });
 
@@ -894,7 +943,7 @@ describe('server result text formatting for cover', () => {
     expect(result.structuredContent.cover.status).toBe('skipped');
     const text = result.content[0]?.text ?? '';
     expect(text).toContain(
-      'Cover image: none. ffmpeg is needed to depict audio and video and was not found. Link previews show the generic Relic card.'
+      'Cover image: none. ffmpeg is needed to depict audio and video and was not found. Link previews show the generic Relik card.'
     );
   });
 });

@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "relic",
-  "description": "Relic: zero-knowledge publishing for agent output. Install the plugin to give your agent a tool that turns a local file into a shareable link without handing the file to anybody.",
+  "description": "Relik: zero-knowledge publishing for agent output. Install the plugin to give your agent a tool that turns a local file into a shareable link without handing the file to anybody.",
   "owner": {
     "name": "The Bushido Collective",
     "url": "https://withbushido.ai"
@@ -12,7 +12,8 @@
       "description": "Publish a file from your machine as an encrypted, shareable link. The agent encrypts locally, uploads only ciphertext, and hands back a URL whose fragment holds the key, so the service stores something it cannot read.",
       "source": {
         "source": "npm",
-        "package": "relic-mcp"
+        "package": "relic-mcp",
+        "version": "0.22.0"
       },
       "author": {
         "name": "The Bushido Collective",

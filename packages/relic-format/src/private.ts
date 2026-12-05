@@ -31,6 +31,8 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
 /** WebAuthn PRF `eval.first` for the identity ceremony: UTF8('relic/identity-prf/v1'). */
 export const PRF_SALT: Uint8Array = utf8('relic/identity-prf/v1');
 
+export const PRIVATE_SHARE_MAX_GRANTS = 20;
+
 const NUL = Uint8Array.of(0x00);
 const WRAP_LABEL = utf8('relic/wrap/v1');
 const KEY_COMMIT_LABEL = utf8('relic/key-commit/v1');
@@ -38,6 +40,8 @@ const KEK_LABEL = utf8('relic/identity-kek/v1');
 const BUNDLE_LABEL = utf8('relic/identity-bundle/v1');
 const ATTEST_LABEL = utf8('relic-attest/v1');
 const STATEMENT_PREFIX = 'relic-statement/v1';
+/** The consent a signer agrees to, bound into every signature statement. */
+export const SIGN_CONSENT_ID = 'relic/sign-consent/v1';
 
 /** The statement kinds, one per signed or device-signed message (section 4.3). */
 export type StatementKind =
@@ -46,6 +50,8 @@ export type StatementKind =
   | 'identity_settings'
   | 'access_request'
   | 'grant'
+  | 'invite'
+  | 'invite_claim'
   | 'revocation'
   | 'republish'
   | 'delete'
@@ -56,7 +62,13 @@ export type StatementKind =
   | 'device_enroll'
   | 'device_request'
   | 'owner_bind'
-  | 'private_publish';
+  | 'private_publish'
+  | 'owner_publish'
+  | 'relic_settings'
+  | 'signing_request'
+  | 'signing_cancel'
+  | 'signature'
+  | 'open_receipt';
 
 export interface IdentityRegisterStatement {
   readonly at: number;
@@ -91,6 +103,24 @@ export interface GrantStatement {
   readonly grantee_email: string;
   readonly grantee_identity_id: string;
   readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly versions: readonly number[];
+}
+
+export interface InviteStatement {
+  readonly at: number;
+  readonly expires_at: number;
+  readonly invite_public_key: string;
+  readonly invited_email: string;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly versions: readonly number[];
+}
+
+export interface InviteClaimStatement {
+  readonly at: number;
+  readonly claimant_identity_id: string;
+  readonly invite_id: string;
   readonly relic_id: string;
   readonly versions: readonly number[];
 }
@@ -187,6 +217,104 @@ export interface PrivatePublishStatement {
   readonly ttl_days: number | null;
 }
 
+/** An identity's authorization of the exact first private grant. */
+export interface OwnerPublishStatement {
+  readonly at: number;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly challenge_nonce: string;
+  readonly body_sha256: string;
+}
+
+/**
+ * An owner identity's choice of a relik's live settings: what readers can do
+ * and for how long the relik lives. Every field is stated, so a stored change
+ * reads back as the full snapshot the owner approved. `lifetime` is `keep`
+ * (leave the expiry alone), `never` (no expiry, public reliks only) or a
+ * number of days from `at`.
+ */
+export interface RelicSettingsStatement {
+  readonly at: number;
+  readonly comments: boolean;
+  readonly decisions: boolean;
+  readonly lifetime: 'keep' | 'never' | number;
+  readonly notifications: boolean;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly signing: boolean;
+  readonly suggestions: boolean;
+}
+
+/** The order a signing request's signers sign in (plan 3.1). */
+export type SigningOrder = 'parallel' | 'sequential';
+
+/** One named signer: their address and, on a private relik, their identity. */
+export interface SigningSignerEntry {
+  readonly email: string;
+  readonly identity_id: string | null;
+}
+
+/**
+ * An owner's request for named addresses to sign one exact version. `signer_id`
+ * is the owner identity, or the owner device that signed it. A signature commits
+ * to these bytes through `request_sha256`.
+ */
+export interface SigningRequestStatement {
+  readonly at: number;
+  readonly ciphertext_sha256: string;
+  readonly consent: typeof SIGN_CONSENT_ID;
+  readonly content_mac: string;
+  readonly layout_sha256: string;
+  readonly order: SigningOrder;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly request_id: string;
+  readonly require_opened: boolean;
+  readonly signer_id: string;
+  readonly signers: readonly SigningSignerEntry[];
+  readonly version: number;
+}
+
+/** The owner's cancellation of one open request. */
+export interface SigningCancelStatement {
+  readonly at: number;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly request_id: string;
+  readonly signer_id: string;
+}
+
+/**
+ * One signer's signature on one exact version. A public signature carries no
+ * identity (`signer_identity_id` and `opened_receipt_sha256` are null); the
+ * passkey assertion is its only proof.
+ */
+export interface SignatureStatement {
+  readonly at: number;
+  readonly ciphertext_sha256: string;
+  readonly consent: typeof SIGN_CONSENT_ID;
+  readonly content_mac: string;
+  readonly mark_sha256: string;
+  readonly opened_receipt_sha256: string | null;
+  readonly relic_id: string;
+  readonly request_id: string;
+  readonly request_sha256: string;
+  readonly signer_email: string;
+  readonly signer_identity_id: string | null;
+  readonly signer_index: number;
+  readonly version: number;
+}
+
+/** A reader's statement that their browser decrypted and checked one private version. */
+export interface OpenReceiptStatement {
+  readonly at: number;
+  readonly ciphertext_sha256: string;
+  readonly key_commitment: string;
+  readonly reader_identity_id: string;
+  readonly relic_id: string;
+  readonly version: number;
+}
+
 /** The statement for each kind. Every field is listed; nullable fields are typed `| null`. */
 export interface StatementMap {
   readonly identity_register: IdentityRegisterStatement;
@@ -194,6 +322,8 @@ export interface StatementMap {
   readonly identity_settings: IdentitySettingsStatement;
   readonly access_request: AccessRequestStatement;
   readonly grant: GrantStatement;
+  readonly invite: InviteStatement;
+  readonly invite_claim: InviteClaimStatement;
   readonly revocation: RevocationStatement;
   readonly republish: RepublishStatement;
   readonly delete: DeleteStatement;
@@ -205,6 +335,12 @@ export interface StatementMap {
   readonly device_request: DeviceRequestStatement;
   readonly owner_bind: OwnerBindStatement;
   readonly private_publish: PrivatePublishStatement;
+  readonly owner_publish: OwnerPublishStatement;
+  readonly relic_settings: RelicSettingsStatement;
+  readonly signing_request: SigningRequestStatement;
+  readonly signing_cancel: SigningCancelStatement;
+  readonly signature: SignatureStatement;
+  readonly open_receipt: OpenReceiptStatement;
 }
 
 /** The reason a statement was refused. The service reports it as `statement_check`. */
@@ -216,7 +352,9 @@ export type StatementCheck =
   | 'format'
   | 'range'
   | 'order'
-  | 'designation';
+  | 'designation'
+  | 'signers'
+  | 'require_opened';
 
 /** A statement that does not parse exactly. The message names the field, never its value. */
 export class InvalidStatementError extends RelicFormatError {
@@ -292,6 +430,16 @@ export function canonicalJson(value: unknown): string {
   throw new TypeError(
     'canonical JSON takes strings, booleans, null, integers, arrays and plain objects'
   );
+}
+
+/** Hash the canonical grant without its attestation on both sides of the wire. */
+export async function ownerPublishBodySha256(
+  body: Readonly<Record<string, unknown>>
+): Promise<string> {
+  const fields = Object.fromEntries(
+    Object.entries(body).filter(([key]) => key !== 'owner_attestation')
+  );
+  return bytesToHex(await sha256(utf8(canonicalJson(fields))));
 }
 
 /** The exact bytes a statement is signed over: `relic-statement/v1`, the kind, then canonical JSON. */
@@ -583,6 +731,84 @@ export function deviceIdOf(
 export async function kemKeyIdOf(kemPub: Uint8Array): Promise<Uint8Array> {
   requireLength(kemPub, 65, 'KEM public key');
   return sha256(kemPub);
+}
+
+export async function inviteIdOf(publicKey: Uint8Array): Promise<string> {
+  return bytesToHex(await kemKeyIdOf(publicKey));
+}
+
+export async function generateInviteKeyPair(): Promise<{
+  publicKey: Uint8Array;
+  d: Uint8Array;
+}> {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits']
+  );
+  const publicKey = new Uint8Array(
+    await crypto.subtle.exportKey('raw', pair.publicKey)
+  );
+  const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  if (!jwk.d) throw new RelicFormatError('missing invitation private key');
+  return { publicKey, d: decodeBase64url(jwk.d) };
+}
+
+export async function inviteRecipient(
+  d: Uint8Array,
+  publicKey: Uint8Array
+): Promise<HpkeRecipient> {
+  requireLength(d, 32, 'invitation private key');
+  requireLength(publicKey, 65, 'invitation public key');
+  if (publicKey[0] !== 4)
+    throw new RelicFormatError('invalid invitation public key');
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    {
+      kty: 'EC',
+      crv: 'P-256',
+      d: encodeBase64url(d),
+      x: encodeBase64url(publicKey.subarray(1, 33)),
+      y: encodeBase64url(publicKey.subarray(33, 65)),
+    },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits']
+  );
+  return {
+    publicKey: publicKey.slice(),
+    async dh(peer) {
+      const peerKey = await crypto.subtle.importKey(
+        'raw',
+        peer.slice().buffer,
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        []
+      );
+      return new Uint8Array(
+        await crypto.subtle.deriveBits(
+          { name: 'ECDH', public: peerKey },
+          key,
+          256
+        )
+      );
+    },
+  };
+}
+
+export function inviteFragment(d: Uint8Array): string {
+  requireLength(d, 32, 'invitation private key');
+  return `k=${encodeBase64url(d)}`;
+}
+
+export function parseInviteFragment(hash: string): Uint8Array | undefined {
+  if (!/^k=[A-Za-z0-9_-]{43}$/.test(hash)) return undefined;
+  try {
+    const d = decodeBase64url(hash.slice(2));
+    return d.length === 32 ? d : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -899,6 +1125,8 @@ const FINGERPRINT_TYPED: Rule = (value) => {
 };
 
 const AT: Rule = integer(0);
+/** A JSON boolean. */
+const BOOL: Rule = (value) => (typeof value === 'boolean' ? undefined : 'type');
 
 const EMAIL: Rule = (value) => {
   if (typeof value !== 'string') return 'type';
@@ -927,6 +1155,25 @@ const SERVICE_TOKEN: Rule = (value) => {
 };
 const PUBLIC_KEY: Rule = base64urlBytes(65, 65, 0x04);
 const CREDENTIAL_ID: Rule = base64urlBytes(1, 1023);
+/** Exactly 16 bytes of base64url: a signing request's identifier. */
+const REQUEST_ID: Rule = base64urlBytes(16, 16);
+/** 1 to 20 named signers, each with an address and an identity or null. */
+const SIGNER_LIST: Rule = (value) => {
+  if (!Array.isArray(value)) return 'type';
+  if (value.length < 1 || value.length > 20) return 'range';
+  for (const entry of value as unknown[]) {
+    if (!isPlainObject(entry)) return 'type';
+    const keys = Object.keys(entry).sort();
+    if (keys.length !== 2 || keys[0] !== 'email' || keys[1] !== 'identity_id') {
+      return 'format';
+    }
+    const email = EMAIL(entry.email);
+    if (email !== undefined) return email;
+    const identity = nullable(HEX_ID)(entry.identity_id);
+    if (identity !== undefined) return identity;
+  }
+  return undefined;
+};
 
 /** Ascending, unique, positive integers. Empty only when `nonEmpty` is false. */
 function versionList(nonEmpty: boolean): Rule {
@@ -1048,6 +1295,22 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
       relic_id: RELIC_ID,
       versions: versionList(true),
     },
+    invite: {
+      at: AT,
+      expires_at: AT,
+      invite_public_key: PUBLIC_KEY,
+      invited_email: EMAIL,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      versions: versionList(true),
+    },
+    invite_claim: {
+      at: AT,
+      claimant_identity_id: HEX_ID,
+      invite_id: HEX_ID,
+      relic_id: RELIC_ID,
+      versions: versionList(true),
+    },
     revocation: {
       at: AT,
       grantee_identity_id: HEX_ID,
@@ -1127,6 +1390,69 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
       relic_id: RELIC_ID,
       ttl_days: nullable(integer(1)),
     },
+    owner_publish: {
+      at: AT,
+      body_sha256: HEX_ID,
+      challenge_nonce: SERVICE_TOKEN,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+    },
+    relic_settings: {
+      at: AT,
+      comments: BOOL,
+      decisions: BOOL,
+      lifetime: either(literal('keep'), literal('never'), integer(1)),
+      notifications: BOOL,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      signing: BOOL,
+      suggestions: BOOL,
+    },
+    signing_request: {
+      at: AT,
+      ciphertext_sha256: HEX_ID,
+      consent: literal(SIGN_CONSENT_ID),
+      content_mac: HEX_ID,
+      layout_sha256: HEX_ID,
+      order: either(literal('parallel'), literal('sequential')),
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      request_id: REQUEST_ID,
+      require_opened: BOOL,
+      signer_id: HEX_ID,
+      signers: SIGNER_LIST,
+      version: integer(1),
+    },
+    signing_cancel: {
+      at: AT,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      request_id: REQUEST_ID,
+      signer_id: HEX_ID,
+    },
+    signature: {
+      at: AT,
+      ciphertext_sha256: HEX_ID,
+      consent: literal(SIGN_CONSENT_ID),
+      content_mac: HEX_ID,
+      mark_sha256: HEX_ID,
+      opened_receipt_sha256: nullable(HEX_ID),
+      relic_id: RELIC_ID,
+      request_id: REQUEST_ID,
+      request_sha256: HEX_ID,
+      signer_email: EMAIL,
+      signer_identity_id: nullable(HEX_ID),
+      signer_index: integer(0),
+      version: integer(1),
+    },
+    open_receipt: {
+      at: AT,
+      ciphertext_sha256: HEX_ID,
+      key_commitment: HEX_ID,
+      reader_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      version: integer(1),
+    },
   };
 
 /**
@@ -1139,6 +1465,8 @@ const CROSS_CHECKS: Partial<
     (value: Record<string, unknown>) => StatementCheck | undefined
   >
 > = {
+  invite: (value) =>
+    (value.expires_at as number) > (value.at as number) ? undefined : 'range',
   recovery_designation: (value) => {
     const nulls = [
       value.fingerprint_typed,
@@ -1146,6 +1474,26 @@ const CROSS_CHECKS: Partial<
       value.recovery_identity_id,
     ].filter((field) => field === null).length;
     return nulls === 0 || nulls === 3 ? undefined : 'designation';
+  },
+  signing_request: (value) => {
+    const signers = value.signers as readonly {
+      readonly email: string;
+      readonly identity_id: string | null;
+    }[];
+    const emails = signers.map((signer) => normalizeEmail(signer.email));
+    if (new Set(emails).size !== emails.length) return 'signers';
+    const identities = signers.flatMap((signer) =>
+      signer.identity_id === null ? [] : [signer.identity_id]
+    );
+    if (new Set(identities).size !== identities.length) return 'signers';
+    const anonymous = signers.filter(
+      (signer) => signer.identity_id === null
+    ).length;
+    if (anonymous !== 0 && anonymous !== signers.length) return 'signers';
+    if (value.require_opened === true && anonymous !== 0) {
+      return 'require_opened';
+    }
+    return undefined;
   },
 };
 
@@ -1178,7 +1526,7 @@ function relicVersionInfo(
 ): Uint8Array {
   if (!RELIC_ID_RE.test(relicId)) {
     throw new RelicFormatError(
-      'relic id must be 26 characters of the alphabet'
+      'relik id must be 26 characters of the alphabet'
     );
   }
   if (!Number.isSafeInteger(version) || version < 1 || version > 0xffff_ffff) {

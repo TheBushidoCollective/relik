@@ -8,10 +8,12 @@ import {
   MemoryStore,
   type PasskeyCredential,
   type RelicRow,
+  type RelicStore,
 } from '../src/store.ts';
 import { fakeGcs, storeOn } from './fake-gcs.ts';
 import {
   accessEvent,
+  attestation,
   accessRequest,
   DAY,
   GRANTEE_ID,
@@ -46,8 +48,162 @@ function row(overrides: Partial<RelicRow> = {}): RelicRow {
   };
 }
 
+test('invitation lifetimes retain their expiry while claim indexes extend under a prefix', async () => {
+  const gcs = fakeGcs();
+  const store = gcsStore({
+    bucket: 'relics',
+    prefix: 'tenant/m',
+    getAccessToken: async () => 'token',
+    host: 'https://gcs.test',
+    fetch: gcs.fetch,
+  });
+  await store.putRelic(privateRelic());
+  const inviteId = 'a'.repeat(64);
+  await store.putInvite({
+    relicId: RELIC_ID,
+    inviteId,
+    ownerIdentityId: OWNER_ID,
+    invitedEmail: 'ada@example.com',
+    invitePublicKey: 'public',
+    versions: [1],
+    expiresAt: NOW + DAY,
+    createdAt: NOW,
+    status: 'open',
+    wraps: [],
+    attestation: attestation(),
+  });
+  await store.addInviteClaimIndex(RELIC_ID, GRANTEE_ID, inviteId);
+  await store.putWrap(wrap(RECIPIENT_A, 1));
+  const invitePath = `tenant/m/invite/${RELIC_ID}/${inviteId}.json`;
+  const claimPath = `tenant/m/invite-claim/${RELIC_ID}/${GRANTEE_ID}.json`;
+  const wrapPath = `tenant/m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+  expect(gcs.objects.get(invitePath)?.customTime).toBe(
+    new Date(NOW + DAY).toISOString()
+  );
+  await store.updateInvite(RELIC_ID, inviteId, (invite) => ({
+    ...invite,
+    wraps: [],
+  }));
+  expect(gcs.objects.get(invitePath)?.customTime).toBe(
+    new Date(NOW + DAY).toISOString()
+  );
+  await store.extendPrivateLifetime(RELIC_ID, NOW + 40 * DAY);
+  expect(gcs.objects.get(invitePath)?.customTime).toBe(
+    new Date(NOW + DAY).toISOString()
+  );
+  expect(gcs.objects.get(claimPath)?.customTime).toBe(
+    new Date(NOW + 40 * DAY).toISOString()
+  );
+  expect(gcs.objects.get(wrapPath)?.customTime).toBe(
+    new Date(NOW + 40 * DAY).toISOString()
+  );
+  await store.deleteInvitesForRelic(RELIC_ID);
+  await store.deleteInviteClaimsForRelic(RELIC_ID);
+  await store.deleteWraps(RELIC_ID, {});
+  expect(gcs.objects.has(invitePath)).toBe(false);
+  expect(gcs.objects.has(claimPath)).toBe(false);
+  expect(gcs.objects.has(wrapPath)).toBe(false);
+});
+
+test('operator deletion removes invitation, claim and wrap objects under a prefix', async () => {
+  const gcs = fakeGcs();
+  const store = gcsStore({
+    bucket: 'relics',
+    prefix: 'tenant/m',
+    getAccessToken: async () => 'token',
+    host: 'https://gcs.test',
+    fetch: gcs.fetch,
+  });
+  await store.putRelic(privateRelic());
+  const inviteId = 'a'.repeat(64);
+  await store.putInvite({
+    relicId: RELIC_ID,
+    inviteId,
+    ownerIdentityId: OWNER_ID,
+    invitedEmail: 'ada@example.com',
+    invitePublicKey: 'public',
+    versions: [1],
+    expiresAt: NOW + DAY,
+    createdAt: NOW,
+    status: 'open',
+    wraps: [],
+    attestation: attestation(),
+  });
+  await store.addInviteClaimIndex(RELIC_ID, GRANTEE_ID, inviteId);
+  await store.putWrap(wrap(RECIPIENT_A, 1));
+  const storage = new MemoryStorage();
+  storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+  const app = createApp({
+    store,
+    storage,
+    now: () => NOW,
+    operatorTokens: new Map([['test', 'secret']]),
+  });
+  const response = await app.fetch(
+    new Request(`https://relic.example/api/relics/${RELIC_ID}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer secret' },
+    })
+  );
+  expect(response.status).toBe(200);
+  expect(await store.listInvites(RELIC_ID)).toEqual([]);
+  expect(await store.getInviteClaimIndex(RELIC_ID, GRANTEE_ID)).toBeUndefined();
+  expect(await store.listWraps(RELIC_ID)).toEqual([]);
+});
+
+test.each(['memory', 'gcs'] as const)(
+  'conditional grant rollback and claim index on %s',
+  async (backend) => {
+    const fake = fakeGcs();
+    const store = backend === 'memory' ? new MemoryStore() : storeOn(fake);
+    await store.putRelic(privateRelic());
+    await store.putGrant(grant());
+    expect(await store.deleteGrantIf(RELIC_ID, GRANTEE_ID, () => false)).toBe(
+      false
+    );
+    expect(await store.getGrant(RELIC_ID, GRANTEE_ID)).toBeDefined();
+    expect(await store.deleteGrantIf(RELIC_ID, GRANTEE_ID, () => true)).toBe(
+      true
+    );
+    expect(await store.getGrant(RELIC_ID, GRANTEE_ID)).toBeUndefined();
+    expect(await store.listGrantsForGrantee(GRANTEE_ID)).toEqual([]);
+    if (backend === 'gcs') {
+      expect(
+        fake.objects.has(`m/grant-by-grantee/${GRANTEE_ID}/${RELIC_ID}.json`)
+      ).toBe(true);
+    }
+    await Promise.all([
+      store.addInviteClaimIndex(RELIC_ID, GRANTEE_ID, '1'.repeat(64)),
+      store.addInviteClaimIndex(RELIC_ID, GRANTEE_ID, '2'.repeat(64)),
+      store.addInviteClaimIndex(RELIC_ID, GRANTEE_ID, '1'.repeat(64)),
+    ]);
+    const index = await store.getInviteClaimIndex(RELIC_ID, GRANTEE_ID);
+    expect([...(index?.inviteIds ?? [])].sort()).toEqual([
+      '1'.repeat(64),
+      '2'.repeat(64),
+    ]);
+  }
+);
+
+test('a failed grant index write does not erase a concurrently revoked row', async () => {
+  const fake = fakeGcs();
+  const store = storeOn(fake);
+  await store.putRelic(privateRelic());
+  const index = `m/grant-by-grantee/${GRANTEE_ID}/${RELIC_ID}.json`;
+  fake.beforeNextUpload(index, async () => {
+    await store.updateGrant(RELIC_ID, GRANTEE_ID, (current) => ({
+      ...current,
+      revokedAt: NOW,
+      revocation: attestation(),
+    }));
+    throw new Error('index unavailable');
+  });
+  await expect(store.putGrant(grant())).rejects.toThrow('index unavailable');
+  expect((await store.getGrant(RELIC_ID, GRANTEE_ID))?.revokedAt).toBe(NOW);
+});
+
 describe('gcsStore', () => {
-  test('a relic survives being written and read back', async () => {
+  test('a relik survives being written and read back', async () => {
     const store = storeOn(fakeGcs());
     await store.putRelic(row());
 
@@ -56,7 +212,7 @@ describe('gcsStore', () => {
     expect(found?.rendererClass).toBe('html');
   });
 
-  test('a relic title survives being written and read back', async () => {
+  test('a relik title survives being written and read back', async () => {
     const store = storeOn(fakeGcs());
     await store.putRelic(row({ title: 'GCS Title' }));
 
@@ -135,7 +291,7 @@ describe('gcsStore', () => {
   });
 
   // The whole point of the change: a second reader is a different instance.
-  test('a second store over the same bucket sees the relic', async () => {
+  test('a second store over the same bucket sees the relik', async () => {
     const gcs = fakeGcs();
     await storeOn(gcs).putRelic(row());
 
@@ -143,7 +299,7 @@ describe('gcsStore', () => {
     expect(await other.getRelic('gdk6rpv49hftg5216ev7dejesc')).toBeDefined();
   });
 
-  test('an unknown relic is undefined, not an error', async () => {
+  test('an unknown relik is undefined, not an error', async () => {
     const store = storeOn(fakeGcs());
     expect(await store.getRelic('nope')).toBeUndefined();
   });
@@ -198,13 +354,13 @@ describe('gcsStore', () => {
     ).rejects.toThrow(/compare-and-swap/);
   });
 
-  test('minting a relic that is gone does not invent one', async () => {
+  test('minting a relik that is gone does not invent one', async () => {
     const store = storeOn(fakeGcs());
     expect(await store.consumeMint('missing')).toBe(0);
     expect(await store.getRelic('missing')).toBeUndefined();
   });
 
-  test('a tombstone outlives the relic it replaces', async () => {
+  test('a tombstone outlives the relik it replaces', async () => {
     const store = storeOn(fakeGcs());
     await store.putTombstone({
       id: 'gdk6rpv49hftg5216ev7dejesc',
@@ -268,7 +424,7 @@ describe('gcsStore', () => {
     ).toBeUndefined();
   });
 
-  test('dedup is per ip, not per relic', async () => {
+  test('dedup is per ip, not per relik', async () => {
     const store = storeOn(fakeGcs());
     await store.rememberMint('relic', '203.0.113.7', {
       url: 'https://signed',
@@ -385,7 +541,7 @@ describe('gcsStore', () => {
     expect(await store.listComments('other')).toEqual([]);
   });
 
-  test('deleting one comment leaves the rest, and deleting the relic takes all of them', async () => {
+  test('deleting one comment leaves the rest, and deleting the relik takes all of them', async () => {
     const store = storeOn(fakeGcs());
     await store.putComment({
       id: 'one',
@@ -411,7 +567,7 @@ describe('gcsStore', () => {
     expect(await store.listComments('relic')).toEqual([]);
   });
 
-  test('deleting parents or intermediate replies leaves descendants and other relics untouched', async () => {
+  test('deleting parents or intermediate replies leaves descendants and other reliks untouched', async () => {
     const store = storeOn(fakeGcs());
     const rows = [
       {
@@ -598,7 +754,7 @@ describe('gcsStore', () => {
     expect(legacy?.via).toBeUndefined();
   });
 
-  test('listCommentedRelics returns relics an author commented on, ordered by most recent engagement first', async () => {
+  test('listCommentedRelics returns reliks an author commented on, ordered by most recent engagement first', async () => {
     const store = storeOn(fakeGcs());
     await store.putComment({
       id: 'c1',
@@ -1197,7 +1353,7 @@ describe('gcsStore', () => {
       expect(storedSecret?.generation).toBe(1);
     });
 
-    test('legacy relics backfill commenter index once and write completion marker', async () => {
+    test('legacy reliks backfill commenter index once and write completion marker', async () => {
       const gcs = fakeGcs();
       const store = storeOn(gcs);
 
@@ -1838,7 +1994,106 @@ describe('gcsStore', () => {
 });
 
 describe('gcsStore private-share objects', () => {
-  test("a private relic's objects carry its expiry as customTime, so the lifecycle rule can erase them", async () => {
+  async function ownerReissueFixture(expiresAt: number | undefined) {
+    const gcs = fakeGcs();
+    const store = storeOn(gcs);
+    const token = 'owner-session-token';
+    await store.createIdentity(identity());
+    await store.putRelic(privateRelic({ expiresAt }));
+    await store.putOwnedRelic(ownedRelic());
+    await store.putSession({
+      tokenHash: await sha256Hex(token),
+      email: OWNER_EMAIL,
+      createdAt: NOW,
+      expiresAt: NOW + DAY,
+      via: 'passkey',
+    });
+    const app = createApp({
+      store,
+      storage: new MemoryStorage(),
+      now: () => NOW,
+    });
+    const reissue = () =>
+      app.fetch(
+        new Request(
+          `https://relic.example/api/relics/${RELIC_ID}/versions/1/upload-grant`,
+          {
+            method: 'POST',
+            headers: {
+              cookie: `relic_session=${token}`,
+              origin: 'https://relic.example',
+              'x-forwarded-for': '198.51.100.30, 130.211.0.1',
+            },
+          }
+        )
+      );
+    return { gcs, store, reissue };
+  }
+
+  test('reissue preserves owner-index expiry when owner deletion wins the race', async () => {
+    const expiry = NOW + 30 * DAY;
+    const { gcs, store, reissue } = await ownerReissueFixture(expiry);
+    const indexName = `m/owner-relic/${OWNER_ID}/${RELIC_ID}.json`;
+    const relicName = `m/relic/${RELIC_ID}.json`;
+    expect(gcs.objects.get(indexName)?.customTime).toBe(
+      new Date(expiry).toISOString()
+    );
+
+    const writeIndex = store.putOwnedRelic.bind(store);
+    let deletionFinished = false;
+    store.putOwnedRelic = async (...args) => {
+      // The reissue already verified the row. Complete the owner delete's
+      // tombstone and final two deletions before its index repair writes.
+      await store.putTombstone({
+        kind: 'owner',
+        id: RELIC_ID,
+        deletedAt: NOW,
+      });
+      await store.deleteOwnedRelic(OWNER_ID, RELIC_ID);
+      await store.deleteRelicRow(RELIC_ID);
+      deletionFinished =
+        !gcs.objects.has(indexName) && !gcs.objects.has(relicName);
+      await writeIndex(...args);
+    };
+
+    const response = await reissue();
+    expect(response.status).toBe(200);
+    expect(deletionFinished).toBe(true);
+    expect(gcs.objects.has(relicName)).toBe(false);
+    const repaired = gcs.objects.get(indexName);
+    expect(repaired).toBeDefined();
+    expect(repaired?.customTime).toBe(new Date(expiry).toISOString());
+    expect(JSON.parse(repaired?.body ?? 'null')).toEqual(ownedRelic());
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body['relic_expires_at']).toBe(new Date(expiry).toISOString());
+  });
+
+  test('reissue preserves an undefined verified expiry when the row changes', async () => {
+    const { gcs, store, reissue } = await ownerReissueFixture(undefined);
+    const indexName = `m/owner-relic/${OWNER_ID}/${RELIC_ID}.json`;
+    const writeIndex = store.putOwnedRelic.bind(store);
+    let rowChanged = false;
+    store.putOwnedRelic = async (...args) => {
+      const updated = await store.updateRelic(RELIC_ID, (row) => ({
+        ...row,
+        expiresAt: NOW + DAY,
+      }));
+      rowChanged = updated?.expiresAt === NOW + DAY;
+      await writeIndex(...args);
+    };
+
+    const response = await reissue();
+    expect(response.status).toBe(200);
+    expect(rowChanged).toBe(true);
+    const repaired = gcs.objects.get(indexName);
+    expect(repaired).toBeDefined();
+    expect(repaired?.customTime).toBeUndefined();
+    expect(JSON.parse(repaired?.body ?? 'null')).toEqual(ownedRelic());
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body['relic_expires_at']).toBeNull();
+  });
+
+  test("a private relik's objects carry its expiry as customTime, so the lifecycle rule can erase them", async () => {
     const gcs = fakeGcs();
     const store = storeOn(gcs);
     await store.putRelic(privateRelic());
@@ -1862,7 +2117,7 @@ describe('gcsStore private-share objects', () => {
     }
   });
 
-  test('comments and decisions on a private relic carry the expiry too', async () => {
+  test('comments and decisions on a private relik carry the expiry too', async () => {
     const gcs = fakeGcs();
     const store = storeOn(gcs);
     await store.putRelic(privateRelic());
@@ -1893,7 +2148,7 @@ describe('gcsStore private-share objects', () => {
     );
   });
 
-  test('a public relic and its comments never carry a customTime', async () => {
+  test('a public relik and its comments never carry a customTime', async () => {
     const gcs = fakeGcs();
     const store = storeOn(gcs);
     await store.putRelic(relic());
@@ -1921,7 +2176,7 @@ describe('gcsStore private-share objects', () => {
     );
   });
 
-  test('a rewrite of a private relic row keeps its expiry customTime', async () => {
+  test('a rewrite of a private relik row keeps its expiry customTime', async () => {
     const gcs = fakeGcs();
     const store = storeOn(gcs);
     await store.putRelic(privateRelic());
@@ -2115,5 +2370,290 @@ describe('gcsStore private-share objects', () => {
       operator: 'jason',
       reasonClass: 'abuse',
     });
+  });
+});
+
+test('a claimed invitation receives the relik lifetime and keeps it after revocation', async () => {
+  const gcs = fakeGcs();
+  const store = gcsStore({
+    bucket: 'relics',
+    prefix: 'tenant/m',
+    getAccessToken: async () => 'token',
+    host: 'https://gcs.test',
+    fetch: gcs.fetch,
+  });
+  await store.putRelic(privateRelic());
+  const inviteId = 'a'.repeat(64);
+  await store.putInvite({
+    relicId: RELIC_ID,
+    inviteId,
+    ownerIdentityId: OWNER_ID,
+    invitedEmail: 'ada@example.com',
+    invitePublicKey: 'public',
+    versions: [1],
+    expiresAt: NOW + DAY,
+    createdAt: NOW,
+    status: 'open',
+    wraps: [],
+    attestation: attestation(),
+  });
+  const path = `tenant/m/invite/${RELIC_ID}/${inviteId}.json`;
+  await store.updateInvite(RELIC_ID, inviteId, (invite) => ({
+    ...invite,
+    status: 'claimed',
+    claimedAt: NOW,
+    claimantIdentityId: GRANTEE_ID,
+  }));
+  expect(gcs.objects.get(path)?.customTime).toBe(
+    new Date(NOW + 30 * DAY).toISOString()
+  );
+  await store.updateInvite(RELIC_ID, inviteId, (invite) => ({
+    ...invite,
+    status: 'revoked',
+    revokedAt: NOW,
+  }));
+  expect(gcs.objects.get(path)?.customTime).toBe(
+    new Date(NOW + 30 * DAY).toISOString()
+  );
+  await store.extendPrivateLifetime(RELIC_ID, NOW + 40 * DAY);
+  expect(gcs.objects.get(path)?.customTime).toBe(
+    new Date(NOW + 40 * DAY).toISOString()
+  );
+});
+
+describe('conditional wrap primitives', () => {
+  test.each(['memory', 'gcs'] as const)(
+    'replaces only an older wrap and deletes only a judged one (%s)',
+    async (backend) => {
+      const store: RelicStore =
+        backend === 'memory' ? new MemoryStore() : storeOn(fakeGcs());
+      await store.putRelic(privateRelic());
+      await store.putWrap({ ...wrap(RECIPIENT_A, 1), epoch: 1 });
+      expect(
+        await store.ensureWrap(
+          { ...wrap(RECIPIENT_A, 1), enc: 'later', epoch: 3 },
+          (current) => (current.epoch ?? 0) < 1
+        )
+      ).toBe('kept');
+      expect(
+        await store.ensureWrap(
+          { ...wrap(RECIPIENT_A, 1), enc: 'later', epoch: 3 },
+          (current) => (current.epoch ?? 0) < 3
+        )
+      ).toBe('replaced');
+      expect(
+        await store.deleteWrapIf(
+          RELIC_ID,
+          1,
+          RECIPIENT_A,
+          (current) => (current.epoch ?? 0) <= 1
+        )
+      ).toBe(false);
+      expect((await store.getWrap(RELIC_ID, 1, RECIPIENT_A))?.enc).toBe(
+        'later'
+      );
+      expect(
+        await store.deleteWrapIf(
+          RELIC_ID,
+          1,
+          RECIPIENT_A,
+          (current) => (current.epoch ?? 0) <= 3
+        )
+      ).toBe(true);
+      expect(await store.getWrap(RELIC_ID, 1, RECIPIENT_A)).toBeUndefined();
+    }
+  );
+
+  test('a delete that loses a race to a replacement judges the replacement, not the wrap it read', async () => {
+    const fake = fakeGcs();
+    const store = storeOn(fake);
+    await store.putRelic(privateRelic());
+    await store.putWrap({ ...wrap(RECIPIENT_A, 1), epoch: 1 });
+    fake.beforeNextDelete(
+      `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`,
+      async () => {
+        expect(
+          await store.ensureWrap(
+            { ...wrap(RECIPIENT_A, 1), enc: 'later', epoch: 3 },
+            (current) => (current.epoch ?? 0) < 3
+          )
+        ).toBe('replaced');
+      }
+    );
+    expect(
+      await store.deleteWrapIf(
+        RELIC_ID,
+        1,
+        RECIPIENT_A,
+        (current) => (current.epoch ?? 0) <= 1
+      )
+    ).toBe(false);
+    expect((await store.getWrap(RELIC_ID, 1, RECIPIENT_A))?.enc).toBe('later');
+  });
+
+  test('a lifetime extension during a create conflict reaches the replacement', async () => {
+    const fake = fakeGcs();
+    const store = storeOn(fake);
+    await store.putRelic(privateRelic());
+    const name = `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+    await store.putWrap({ ...wrap(RECIPIENT_A, 1), epoch: 1 });
+    const later = NOW + 60 * DAY;
+    fake.afterNextCreateConflict(name, async () => {
+      await store.extendPrivateLifetime(RELIC_ID, later);
+      await store.updateRelic(RELIC_ID, (row) => ({
+        ...row,
+        expiresAt: later,
+        privateErasureAt: later,
+      }));
+      await store.extendPrivateLifetime(RELIC_ID, later);
+    });
+
+    expect(
+      await store.ensureWrap(
+        { ...wrap(RECIPIENT_A, 1), enc: 'new', epoch: 2 },
+        (current) => (current.epoch ?? 0) < 2
+      )
+    ).toBe('replaced');
+    expect(fake.objects.get(name)?.customTime).toBe(
+      new Date(later).toISOString()
+    );
+  });
+
+  test('a retry refuses to recreate a wrap after the relik row is gone', async () => {
+    const fake = fakeGcs();
+    const store = storeOn(fake);
+    await store.putRelic(privateRelic());
+    const name = `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+    await store.putWrap({ ...wrap(RECIPIENT_A, 1), epoch: 1 });
+    let removed = false;
+    fake.afterNextCreateConflict(name, async () => {
+      await store.deleteWraps(RELIC_ID, {});
+      await store.deleteRelicRow(RELIC_ID);
+      removed = true;
+    });
+
+    await expect(
+      store.ensureWrap(
+        { ...wrap(RECIPIENT_A, 1), epoch: 2 },
+        (current) => (current.epoch ?? 0) < 2
+      )
+    ).rejects.toMatchObject({ code: 'relic_removed' });
+    expect(removed).toBe(true);
+    expect(fake.objects.has(name)).toBe(false);
+  });
+
+  test.each([
+    'after a refused create',
+    'after reading the old generation',
+  ] as const)('recreates a wrap deleted %s', async (window) => {
+    const fake = fakeGcs();
+    const store = storeOn(fake);
+    await store.putRelic(privateRelic());
+    const name = `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+    const old = { ...wrap(RECIPIENT_A, 1), epoch: 1 };
+    const next = { ...old, enc: 'new', epoch: 2 };
+    await store.putWrap(old);
+    let deleted = false;
+    const sweep = async () => {
+      deleted = await store.deleteWrapIf(
+        RELIC_ID,
+        1,
+        RECIPIENT_A,
+        (current) => (current.epoch ?? 0) <= 1
+      );
+    };
+    if (window === 'after a refused create') {
+      fake.afterNextCreateConflict(name, sweep);
+    } else {
+      fake.beforeNextReplace(name, sweep);
+    }
+
+    expect(
+      await store.ensureWrap(next, (current) => (current.epoch ?? 0) < 2)
+    ).toBe('created');
+    expect(deleted).toBe(true);
+    expect(await store.getWrap(RELIC_ID, 1, RECIPIENT_A)).toEqual(next);
+    expect(fake.objects.get(name)?.customTime).toBe(
+      new Date(NOW + 30 * DAY).toISOString()
+    );
+  });
+
+  test.each([1, 2, 3])(
+    'judges a competing create at epoch %i before writing',
+    async (epoch) => {
+      const fake = fakeGcs();
+      const store = storeOn(fake);
+      await store.putRelic(privateRelic());
+      const name = `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+      const competing = { ...wrap(RECIPIENT_A, 1), enc: 'competing', epoch };
+      const next = { ...wrap(RECIPIENT_A, 1), enc: 'new', epoch: 2 };
+      let created = false;
+      fake.beforeNextUpload(name, async () => {
+        created = await store.putWrap(competing);
+      });
+
+      expect(
+        await store.ensureWrap(next, (current) => (current.epoch ?? 0) < 2)
+      ).toBe(epoch < 2 ? 'replaced' : 'kept');
+      expect(created).toBe(true);
+      expect(await store.getWrap(RELIC_ID, 1, RECIPIENT_A)).toEqual(
+        epoch < 2 ? next : competing
+      );
+      expect(fake.objects.get(name)?.customTime).toBe(
+        new Date(NOW + 30 * DAY).toISOString()
+      );
+    }
+  );
+
+  test.each([1, 2, 3])(
+    'judges a competing replacement at epoch %i after losing its write',
+    async (epoch) => {
+      const fake = fakeGcs();
+      const store = storeOn(fake);
+      await store.putRelic(privateRelic());
+      const name = `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+      await store.putWrap({ ...wrap(RECIPIENT_A, 1), epoch: 0 });
+      const competing = { ...wrap(RECIPIENT_A, 1), enc: 'competing', epoch };
+      const next = { ...wrap(RECIPIENT_A, 1), enc: 'new', epoch: 2 };
+      let replaced = false;
+      fake.beforeNextReplace(name, async () => {
+        replaced =
+          (await store.ensureWrap(competing, () => true)) === 'replaced';
+      });
+
+      expect(
+        await store.ensureWrap(next, (current) => (current.epoch ?? 0) < 2)
+      ).toBe(epoch < 2 ? 'replaced' : 'kept');
+      expect(replaced).toBe(true);
+      expect(await store.getWrap(RELIC_ID, 1, RECIPIENT_A)).toEqual(
+        epoch < 2 ? next : competing
+      );
+      expect(fake.objects.get(name)?.customTime).toBe(
+        new Date(NOW + 30 * DAY).toISOString()
+      );
+    }
+  );
+
+  test('ensureWrap bounds retries when every write loses its race', async () => {
+    const fake = fakeGcs();
+    const store = storeOn(fake, 3);
+    await store.putRelic(privateRelic());
+    const name = `m/wrap/${RELIC_ID}/1/${RECIPIENT_A}.json`;
+    await store.putWrap({ ...wrap(RECIPIENT_A, 1), epoch: 1 });
+    fake.requests.length = 0;
+    fake.contendOn(name, -1);
+
+    await expect(
+      store.ensureWrap(
+        { ...wrap(RECIPIENT_A, 1), enc: 'new', epoch: 2 },
+        (current) => (current.epoch ?? 0) < 2
+      )
+    ).rejects.toThrow('gcs wrap lost 3 compare-and-swap races');
+    expect(
+      fake.requests.filter((request) =>
+        new URL(request.url).pathname.startsWith('/upload/')
+      )
+    ).toHaveLength(4);
+    expect((await store.getWrap(RELIC_ID, 1, RECIPIENT_A))?.epoch).toBe(1);
   });
 });

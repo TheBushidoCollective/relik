@@ -12,7 +12,7 @@
  * directly rather than driven through WebAuthn.
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -44,7 +44,13 @@ import {
   PublishError,
   publish,
 } from '../src/publish.ts';
-import { bindOwner, publishPrivate, republishPrivate } from '../src/private.ts';
+import {
+  autoBindOwner,
+  bindAllPublished,
+  bindOwner,
+  publishPrivate,
+  republishPrivate,
+} from '../src/private.ts';
 import { loadPrivatePublishState } from '../src/state.ts';
 import {
   DAY_MS,
@@ -304,6 +310,7 @@ describe('the private publish against the real service', () => {
     );
     const body = (await response.json()) as Record<string, unknown>;
     expect(body['private_shares']).toEqual({
+      browser_owner_publish: true,
       default_ttl_days: 30,
       max_ttl_days: 365,
     });
@@ -351,7 +358,40 @@ describe('the private publish against the real service', () => {
     expect(state?.version).toBe(2);
     expect(state?.version_keys['2']).toBeDefined();
     expect(state?.version_keys['2']).not.toBe(state?.version_keys['1']);
+    expect(state?.version_formats).toEqual({
+      '1': { shape: 'file', extension: 'md' },
+      '2': { shape: 'file', extension: 'md' },
+    });
     expect(encryptedSize(EDITED.length)).toBeGreaterThan(0);
+  });
+
+  test('republish preserves the outgoing format from legacy private state', async () => {
+    await seedOwnerAndDevice();
+    const first = await publishPrivate({ path: SOURCE_PATH }, depsFor());
+    const statePath = join(dir, 'publish-state.json');
+    const raw = JSON.parse(await readFile(statePath, 'utf8')) as {
+      private_relics: Record<string, Record<string, unknown>>;
+    };
+    const legacy = raw.private_relics[first.relic_id];
+    if (!legacy) throw new Error('private publish state missing');
+    delete legacy['version_formats'];
+    delete legacy['shape'];
+    await writeFile(statePath, `${JSON.stringify(raw, null, 2)}\n`);
+
+    const result = await republishPrivate(
+      {
+        relic_id: first.relic_id,
+        path: SOURCE_PATH,
+        filename: 'board.markdown',
+      },
+      depsFor(EDITED)
+    );
+    expect(result.version).toBe(2);
+    const state = await loadPrivatePublishState(first.relic_id);
+    expect(state?.version_formats).toEqual({
+      '1': { shape: 'file', extension: 'md' },
+      '2': { shape: 'file', extension: 'markdown' },
+    });
   });
 });
 
@@ -587,19 +627,73 @@ describe('recovery designations against the real service (PS-05, PS-10)', () => 
 });
 
 describe('relic_bind_owner against the real service (plan 4.7)', () => {
-  test('a public relic this machine published binds its owner', async () => {
+  test('a public relik this machine published binds its owner', async () => {
     const { owner } = await seedOwnerAndDevice();
     const published = await publish({ path: SOURCE_PATH }, depsFor());
     const bound = await bindOwner({ relic_id: published.relic_id }, depsFor());
     expect(bound.owner.email).toBe(owner.email);
   });
 
-  test('a second owner bind for the same relic answers owner_exists', async () => {
+  test('a second owner bind for the same relik answers owner_exists', async () => {
     await seedOwnerAndDevice();
     const published = await publish({ path: SOURCE_PATH }, depsFor());
     await bindOwner({ relic_id: published.relic_id }, depsFor());
     await expect(
       bindOwner({ relic_id: published.relic_id }, depsFor())
     ).rejects.toMatchObject({ code: 'owner_exists' });
+  });
+});
+
+describe('automatic owner binding (plan 4.7)', () => {
+  test('without a confirmed device nothing is bound and nothing throws', async () => {
+    const published = await publish({ path: SOURCE_PATH }, depsFor());
+    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
+      status: 'no_device',
+    });
+    expect(
+      (await app.store.getRelic(published.relic_id))?.ownerIdentityId
+    ).toBe(undefined);
+  });
+
+  test('a relik published once the device is confirmed binds, and repeating it reports already owned', async () => {
+    const { owner } = await seedOwnerAndDevice();
+    const published = await publish({ path: SOURCE_PATH }, depsFor());
+    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
+      status: 'bound',
+    });
+    expect(
+      (await app.store.getRelic(published.relic_id))?.ownerIdentityId
+    ).toBe(owner.identityId);
+    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
+      status: 'already_owned',
+    });
+  });
+
+  test('reliks published before the device was confirmed are bound in one sweep', async () => {
+    const first = await publish({ path: SOURCE_PATH }, depsFor());
+    const second = await publish(
+      { path: SOURCE_PATH, force_new: true },
+      depsFor(EDITED)
+    );
+    const { owner } = await seedOwnerAndDevice();
+
+    const swept = await bindAllPublished(depsFor());
+    expect(swept).toEqual({
+      bound: 2,
+      already_owned: 0,
+      skipped: 0,
+      failed: [],
+    });
+    for (const { relic_id } of [first, second]) {
+      expect((await app.store.getRelic(relic_id))?.ownerIdentityId).toBe(
+        owner.identityId
+      );
+    }
+    expect(await bindAllPublished(depsFor())).toEqual({
+      bound: 0,
+      already_owned: 2,
+      skipped: 0,
+      failed: [],
+    });
   });
 });

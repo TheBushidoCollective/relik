@@ -17,6 +17,9 @@ import {
   toTimestamp,
 } from '../src/gcs.ts';
 import { MemoryStorage } from '../src/storage.ts';
+import { fakeGcs } from './fake-gcs.ts';
+import { storeOn } from './fake-gcs.ts';
+import { RELIC_ID, relic } from './private-fixtures.ts';
 
 const NOW = Date.parse('2026-08-04T09:15:30.000Z');
 const EMAIL = 'relic@relic-prod.iam.gserviceaccount.com';
@@ -245,7 +248,13 @@ async function digestFixture(options: {
   const server = createServer((request, response) => {
     void (async () => {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-      const metadataRequest = url.pathname.startsWith('/storage/v1/b/');
+      const media = url.searchParams.get('alt') === 'media';
+      const metadataRequest =
+        url.pathname.startsWith('/storage/v1/b/') && !media;
+      if (media && request.headers.authorization !== 'Bearer fixture-token') {
+        response.writeHead(401).end();
+        return;
+      }
       if (metadataRequest) {
         if (request.headers.authorization !== 'Bearer fixture-token') {
           response.writeHead(401).end();
@@ -299,13 +308,16 @@ async function digestFixture(options: {
         response.writeHead(state.getStatus).end();
         return;
       }
+      const wantGeneration =
+        url.searchParams.get('ifGenerationMatch') ??
+        request.headers['x-goog-if-generation-match'];
+      const wantMetageneration =
+        url.searchParams.get('ifMetagenerationMatch') ??
+        request.headers['x-goog-if-metageneration-match'];
       if (
-        (request.headers['x-goog-if-generation-match'] &&
-          request.headers['x-goog-if-generation-match'] !==
-            state.metadata.generation) ||
-        (request.headers['x-goog-if-metageneration-match'] &&
-          request.headers['x-goog-if-metageneration-match'] !==
-            state.metadata.metageneration)
+        (wantGeneration && wantGeneration !== state.metadata.generation) ||
+        (wantMetageneration &&
+          wantMetageneration !== state.metadata.metageneration)
       ) {
         response.writeHead(412).end();
         return;
@@ -394,6 +406,38 @@ async function digestFixture(options: {
 }
 
 describe('the storage adapter', () => {
+  test('customTime preserves a later stored deadline and extends it when needed', async () => {
+    const fake = fakeGcs();
+    const prior = NOW + 30 * 86400000;
+    fake.objects.set('r/abc', {
+      body: '{}',
+      generation: 1,
+      customTime: new Date(prior).toISOString(),
+    });
+    const storage = gcsStorage({
+      bucket: 'relics',
+      prefix: 'r',
+      signer: { clientEmail: EMAIL, sign: async () => new Uint8Array([1]) },
+      getAccessToken: async () => 'test',
+      metadataFetch: fake.fetch,
+    });
+    await storage.setCustomTime('abc', NOW + 86400000);
+    expect(fake.objects.get('r/abc')?.customTime).toBe(
+      new Date(prior).toISOString()
+    );
+    expect(
+      fake.requests.some((request) => request.init.method === 'PATCH')
+    ).toBe(false);
+    const later = NOW + 40 * 86400000;
+    await storage.setCustomTime('abc', later);
+    expect(fake.objects.get('r/abc')?.customTime).toBe(
+      new Date(later).toISOString()
+    );
+    expect(
+      fake.requests.some((request) => request.init.method === 'PATCH')
+    ).toBe(true);
+  });
+
   const storage = () =>
     gcsStorage({
       bucket: 'relic-objects',
@@ -425,6 +469,26 @@ describe('the storage adapter', () => {
     expect(url.searchParams.get('X-Goog-Expires')).toBe('4500');
     expect(url.searchParams.get('X-Goog-SignedHeaders')).toBe(
       'content-length;host'
+    );
+  });
+
+  test('a client that sends only the signed content-length uploads and reads back', async () => {
+    const fake = fakeGcs();
+    const records = storeOn(fake);
+    await records.putRelic(relic());
+    const upload = await storage().signUpload(RELIC_ID, 4, 900, NOW);
+    expect(upload.headers).not.toHaveProperty('x-goog-if-generation-match');
+    const first = await fake.fetch(upload.url, {
+      method: 'PUT',
+      headers: { 'content-length': '4' },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(first.status).toBe(200);
+    const object = await fake.fetch(
+      `https://gcs.test/storage/v1/b/relic-objects/o/${encodeURIComponent(`r/${RELIC_ID}`)}?alt=media`
+    );
+    expect(new Uint8Array(await object.arrayBuffer())).toEqual(
+      new Uint8Array([1, 2, 3, 4])
     );
   });
 
@@ -460,7 +524,7 @@ describe('the storage adapter', () => {
     ).rejects.toThrow(/ceiling/);
   });
 
-  test('digest streams chunked bytes and signs both generation preconditions', async () => {
+  test('digest streams chunked bytes with bearer auth and both generation preconditions', async () => {
     const bytes = Buffer.from('hello world');
     const fixture = await digestFixture({ bytes });
     fixture.state.chunked = true;
@@ -471,11 +535,11 @@ describe('the storage adapter', () => {
       expect(fixture.state.patchCalls).toHaveLength(0);
       const get = fixture.state.getCalls[0];
       expect(get?.headers['accept-encoding']).toBe('gzip');
-      expect(get?.headers['x-goog-if-generation-match']).toBe('12345');
-      expect(get?.headers['x-goog-if-metageneration-match']).toBe('7');
-      expect(get?.query.get('X-Goog-SignedHeaders')).toBe(
-        'accept-encoding;host;x-goog-if-generation-match;x-goog-if-metageneration-match'
-      );
+      expect(get?.headers['authorization']).toBe('Bearer fixture-token');
+      expect(get?.query.get('alt')).toBe('media');
+      expect(get?.query.get('ifGenerationMatch')).toBe('12345');
+      expect(get?.query.get('ifMetagenerationMatch')).toBe('7');
+      expect(get?.query.has('X-Goog-Signature')).toBe(false);
     } finally {
       await fixture.close();
     }
@@ -515,8 +579,8 @@ describe('the storage adapter', () => {
         retained: 'unchanged',
       });
       const get = fixture.state.getCalls[1];
-      expect(get?.headers['x-goog-if-generation-match']).toBe('12345');
-      expect(get?.headers['x-goog-if-metageneration-match']).toBe('8');
+      expect(get?.query.get('ifGenerationMatch')).toBe('12345');
+      expect(get?.query.get('ifMetagenerationMatch')).toBe('8');
       expect(get?.headers['accept-encoding']).toBe('gzip');
 
       // The same HTTP response is transparently decompressed by fetch. The

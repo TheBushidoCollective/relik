@@ -1,17 +1,19 @@
 /**
  * The owner's access panel on a private relic (section 4.15, mock
- * `#access-panel`). It lists pending requests with the typed fingerprint and
- * a version picker, the current readers with revoke, the parties who can
- * read regardless, and the delete entry point.
+ * `#access-panel`). It lists pending requests with the requester's address and
+ * fingerprint and a version picker, the current readers with revoke, the
+ * parties who can read regardless, and the delete entry point.
  *
  * Every owner action that changes access goes through the passkey: grant
- * types the fingerprint, picks versions, then one tap unlocks the owner
- * identity and attests the grant. Decline needs no tap.
+ * picks versions, then one tap unlocks the owner identity and attests the
+ * grant. The owner does not type or read out a fingerprint. Decline needs no
+ * tap.
  */
 
 import {
   type AccessRequestStatement,
   decodeBase64url,
+  formatFingerprint,
   identityFingerprint,
   type IdentityStateJSON,
   parseStatement,
@@ -26,14 +28,15 @@ import {
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import { createDeleteDialog, type DeleteDialog } from './delete.ts';
+import { createShareSection } from './share-section.ts';
+import { createInvitationsSection } from './invitations-section.ts';
 import { describeVersions, formatUtcDay } from './access-log.ts';
 import {
+  fingerprintGroups,
   h,
   privateApi,
   problemMessage,
   setChildren,
-  type TypedFingerprint,
-  typedFingerprint,
   waiting,
 } from './fingerprint-input.ts';
 import { privateKeysOf } from './ops.ts';
@@ -52,6 +55,16 @@ export interface OwnerPanelContext {
   readonly deps: ViewerDeps;
   /** Called after an action changed the relic (a grant, a revoke, a delete), so the page reloads. */
   onChanged(): void;
+  /** The requester's identity ID from the mail link (`?grant=`): their card is listed first. */
+  readonly focusRequester?: string;
+  readonly prefill?: readonly string[];
+  /**
+   * `focused` is the mail link's view: one card for the requester, in the host,
+   * with no side sheet. The reader hides its own unlock card while it shows.
+   */
+  readonly mode?: 'panel' | 'focused';
+  /** Focused mode: the owner chose to go on to the relik, or has no request left to decide. */
+  onDone?(): void;
 }
 
 interface PendingRequest {
@@ -68,6 +81,7 @@ interface PanelData {
   readonly grants: readonly GrantJSON[];
   /** The grantee identities this browser's floor admits: a grant the owner revoked is not one. */
   readonly admitted: ReadonlySet<string>;
+  readonly ownerId: string | undefined;
   readonly devices: readonly {
     readonly label: string;
     readonly revoked_at: string | null;
@@ -161,10 +175,29 @@ export function openAccessPanel(
   const requestsHost = h('div', { id: 'requests', class: 'dash-grid' });
   const grantList = h('ul', { class: 'row-list', id: 'grants' });
   const alsoList = h('ul', { class: 'row-list' });
+  const share = createShareSection({
+    relicId: ctx.relicId,
+    deps: ctx.deps,
+    ...(ctx.prefill === undefined ? {} : { prefill: ctx.prefill }),
+    onChanged: (message) => {
+      ctx.onChanged();
+      void refresh(message, true);
+    },
+  });
+  const invitations = createInvitationsSection({
+    relicId: ctx.relicId,
+    deps: ctx.deps,
+    // A confirmed claimant moves to Readers, so the whole panel reloads.
+    onChanged: () => {
+      ctx.onChanged();
+      void refresh('', true);
+    },
+    inviteAgain: (email) => share.fill([email]),
+  });
   const deleteOpen = h(
     'button',
     { type: 'button', class: 'btn is-danger', 'data-action': 'delete-relic' },
-    'Delete versions or the relic'
+    'Delete versions or the relik'
   );
 
   const revoke: RevokeDialog = createRevokeDialog({
@@ -217,6 +250,9 @@ export function openAccessPanel(
       { class: 'panel-body' },
       lead,
       notice,
+      share.element,
+      share.links,
+      invitations.element,
       h(
         'section',
         { class: 'panel-section', 'aria-labelledby': 'requests-title' },
@@ -242,7 +278,7 @@ export function openAccessPanel(
         h(
           'p',
           { class: 'panel-empty' },
-          'Remove chosen versions or the whole relic, with every reader\u2019s keys for them. It can\u2019t be undone.'
+          'Remove chosen versions or the whole relik, with every reader\u2019s keys for them. It can\u2019t be undone.'
         ),
         h('div', {}, deleteOpen)
       ),
@@ -257,7 +293,18 @@ export function openAccessPanel(
     revoke.element,
     remove.element
   );
-  host.replaceChildren(panel);
+  const focusedView = ctx.mode === 'focused';
+  const skip = h(
+    'button',
+    { type: 'button', class: 'btn', 'data-action': 'grant-skip' },
+    'Open the relik instead'
+  );
+  skip.addEventListener('click', () => ctx.onDone?.());
+  host.replaceChildren(
+    ...(focusedView
+      ? [notice, requestsHost, h('p', { class: 'card-note' }, skip)]
+      : [panel])
+  );
 
   function showNotice(text: string, oxide = false): void {
     notice.hidden = text === '';
@@ -285,6 +332,7 @@ export function openAccessPanel(
     const state = await privateKeysOf(ctx.deps).loadIdentityState(ctx.deps);
     return {
       access,
+      ownerId: state.identity?.identity_id,
       requests: requests.requests.filter(
         (request) => request.status === 'pending'
       ),
@@ -302,7 +350,8 @@ export function openAccessPanel(
   function requestTicket(
     request: PendingRequest,
     verified: boolean,
-    access: PrivateAccessJSON
+    access: PrivateAccessJSON,
+    focused: boolean
   ): HTMLElement {
     const requester = request.requester;
     const decline = declineButton(request);
@@ -362,11 +411,14 @@ export function openAccessPanel(
       },
       'Grant with passkey'
     );
-    const fingerprintSlot = h('div', { class: 'step-fingerprint' });
+    const fingerprint = h('div', {
+      class: 'fingerprint',
+      'data-fingerprint': 'requester',
+    });
     const article = h(
       'article',
       {
-        class: 'request',
+        class: focused ? 'request is-focused' : 'request',
         'data-request-identity': requester.identity.identity_id,
         'aria-label': `Request from ${requester.email}`,
       },
@@ -381,62 +433,38 @@ export function openAccessPanel(
         )
       ),
       h(
-        'ol',
-        { class: 'request-steps' },
-        h(
-          'li',
-          {},
-          h(
-            'p',
-            { class: 'step-text' },
-            `Call ${requester.email} on the phone or a video call and ask them to read you their fingerprint. Don\u2019t accept it by email or chat.`
-          ),
-          fingerprintSlot
-        ),
-        h(
-          'li',
-          {},
-          h(
-            'fieldset',
-            { class: 'versions' },
-            h('legend', {}, 'Versions they can read'),
-            picks,
-            h(
-              'p',
-              { class: 'pick-note' },
-              'Later versions are always included.'
-            )
-          )
-        ),
-        h(
-          'li',
-          {},
-          h('div', { class: 'card-actions', style: 'margin:0' }, grant, decline)
-        )
-      )
+        'div',
+        { class: 'step-fingerprint' },
+        h('p', { class: 'step-text' }, 'Their fingerprint'),
+        fingerprint
+      ),
+      h(
+        'fieldset',
+        { class: 'versions' },
+        h('legend', {}, 'Versions they can read'),
+        picks,
+        h('p', { class: 'pick-note' }, 'Later versions are always included.')
+      ),
+      h('div', { class: 'card-actions', style: 'margin:0' }, grant, decline)
     );
 
-    let field: TypedFingerprint | undefined;
+    // The fingerprint is computed here from the identity ID and address the
+    // request just verified against, and it is what the grant signs.
+    let expected: string | undefined;
     void identityFingerprint(
       requester.identity.identity_id,
       requester.email
-    ).then((expected) => {
-      field = typedFingerprint({
-        id: fieldId,
-        label: `Fingerprint ${requester.email} read to you`,
-        inputHook: 'data-fingerprint-input',
-        placeholder: 'Type what you heard',
-        expected,
-        who: requester.email,
-      });
-      field.onChange((state) => {
-        grant.disabled = state !== 'match';
-      });
-      fingerprintSlot.replaceChildren(field.element);
+    ).then((value) => {
+      expected = value;
+      fingerprint.replaceChildren(
+        ...fingerprintGroups(formatFingerprint(value))
+      );
+      grant.disabled = false;
+      if (focused) article.scrollIntoView?.({ block: 'center' });
     });
     grant.addEventListener('click', () => {
-      if (!field?.matched()) return;
-      void grantAccess(request, article, field.matched() ?? '', grant);
+      if (expected === undefined) return;
+      void grantAccess(request, article, expected, grant);
     });
     return article;
   }
@@ -466,7 +494,7 @@ export function openAccessPanel(
         {}
       );
       await refresh(
-        `Declined ${request.requester.email}. They see that when they next open the link; Relic doesn\u2019t email them.`,
+        `Declined ${request.requester.email}. They see that when they next open the link; Relik doesn\u2019t email them.`,
         true
       );
     } catch (error) {
@@ -528,7 +556,7 @@ export function openAccessPanel(
           tapped.identity.identityId
         ) {
           throw new VerificationRefusedError(
-            'a version of this relic belongs to another owner, so nothing was granted. Nothing was sent.'
+            'a version of this relik belongs to another owner, so nothing was granted. Nothing was sent.'
           );
         }
         const wrap = await wrapVersionKey({
@@ -550,7 +578,7 @@ export function openAccessPanel(
       });
       ctx.onChanged();
       await refresh(
-        `${requester.email} can open ${describeVersions(versions)} and every later version. Relic emailed them.`,
+        `${requester.email} can open ${describeVersions(versions)} and every later version. Relik emailed them.`,
         true
       );
     } catch (error) {
@@ -684,6 +712,16 @@ export function openAccessPanel(
   async function refresh(message: string, keepNotice = false): Promise<void> {
     try {
       const data = await load();
+      share.update({
+        access: data.access,
+        admitted: data.admitted,
+        ownerId: data.ownerId,
+      });
+      if (ctx.mode !== 'focused') {
+        void invitations
+          .update(data.access)
+          .catch((error: unknown) => showNotice(problemMessage(error), true));
+      }
       const count = data.admitted.size;
       const readers =
         count === 0
@@ -698,14 +736,46 @@ export function openAccessPanel(
       requestCount.textContent =
         data.requests.length > 0 ? String(data.requests.length) : '';
       setChildren(requestsHost);
-      if (data.requests.length === 0) {
+      const focus = ctx.focusRequester;
+      // The mail link's card is for one requester; the rest wait in the Access panel.
+      const listed =
+        focusedView && focus !== undefined
+          ? data.requests.filter(
+              (request) => request.requester.identity.identity_id === focus
+            )
+          : data.requests;
+      if (listed.length === 0) {
         requestsHost.append(
           h('p', { class: 'panel-empty' }, 'No one is waiting.')
         );
       }
-      for (const request of data.requests) {
+      const ordered =
+        focus === undefined
+          ? listed
+          : [
+              ...listed.filter(
+                (request) => request.requester.identity.identity_id === focus
+              ),
+              ...listed.filter(
+                (request) => request.requester.identity.identity_id !== focus
+              ),
+            ];
+      for (const request of ordered) {
         const verified = await requestVerifies(request, ctx.relicId);
-        requestsHost.append(requestTicket(request, verified, data.access));
+        requestsHost.append(
+          requestTicket(
+            request,
+            verified,
+            data.access,
+            request.requester.identity.identity_id === focus
+          )
+        );
+      }
+      if (focusedView) {
+        // With the request decided, going on to the relik is the next step.
+        skip.className = listed.length === 0 ? 'action primary' : 'btn';
+        skip.textContent =
+          listed.length === 0 ? 'Open the relik' : 'Open the relik instead';
       }
       renderReaders(data);
       if (message || !keepNotice) showNotice(message);

@@ -9,7 +9,7 @@
  *
  * What it never carries: the contents, the envelope header's authoritative
  * filename and declared mimetype, which stay inside the AEAD, and anything
- * finer than the ten-value class.
+ * finer than the renderer class.
  * Why the class is allowed here at all. It is the coarse category the frame
  * already concedes to the operator on the grant, so the card is a new
  * audience for a field the service has always held rather than a new field.
@@ -50,23 +50,27 @@ export const CLASS_PHRASES: Record<RendererClass, string> = {
   binary: 'A binary file.',
   otio: 'An OpenTimelineIO timeline.',
   notebook: 'A Jupyter notebook.',
+  document: 'A document.',
+  spreadsheet: 'A spreadsheet.',
   folder: 'A folder of files.',
 };
 
 export const CLASS_TITLES: Record<RendererClass, string> = {
-  markdown: 'A Markdown relic',
-  code: 'A code relic',
-  html: 'An HTML relic',
-  jsx: 'A JSX relic',
-  image: 'An image relic',
-  pdf: 'A PDF relic',
-  model: 'A 3D model relic',
-  media: 'A media relic',
-  archive: 'An archive relic',
-  notebook: 'A notebook relic',
-  binary: 'A binary relic',
-  otio: 'An OpenTimelineIO relic',
-  folder: 'A folder relic',
+  markdown: 'A Markdown relik',
+  code: 'A code relik',
+  html: 'An HTML relik',
+  jsx: 'A JSX relik',
+  image: 'An image relik',
+  pdf: 'A PDF relik',
+  model: 'A 3D model relik',
+  media: 'A media relik',
+  archive: 'An archive relik',
+  notebook: 'A notebook relik',
+  document: 'A document relik',
+  spreadsheet: 'A spreadsheet relik',
+  binary: 'A binary relik',
+  otio: 'An OpenTimelineIO relik',
+  folder: 'A folder relik',
 };
 
 export const BEHAVIOUR_TAILS: Record<ClassBehaviour, string> = {
@@ -77,7 +81,7 @@ export const BEHAVIOUR_TAILS: Record<ClassBehaviour, string> = {
   downloads:
     'It downloads to your device, and only someone holding the whole link, including the part after the #, can open it.',
 };
-export const FALLBACK_TITLE = 'A relic';
+export const FALLBACK_TITLE = 'A relik';
 
 export const CARD_DESCRIPTION =
   'An encrypted file. It opens in your browser, and only someone holding the whole link, including the part after the #, can read it.';
@@ -116,8 +120,8 @@ export function cardCopy(rendererClass: RendererClass | undefined): CardCopy {
  * something this service may describe (plan 4.13).
  */
 export const PRIVATE_CARD: CardCopy = {
-  title: 'Relic',
-  description: 'A private relic. Sign in to open it.',
+  title: 'Relik',
+  description: 'A private relik. Sign in to open it.',
 };
 
 export const COVER_ALT: Readonly<Record<CoverKind, string>> = {

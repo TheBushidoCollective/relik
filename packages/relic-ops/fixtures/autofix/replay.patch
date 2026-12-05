@@ -1,0 +1,23 @@
+diff --git a/packages/relic-format/src/autofix-canary.ts b/packages/relic-format/src/autofix-canary.ts
+index d0dcd34d..68fc5086 100644
+--- a/packages/relic-format/src/autofix-canary.ts
++++ b/packages/relic-format/src/autofix-canary.ts
+@@ -1,3 +1,3 @@
+ export function autofixCanary(value: number): number {
+-  return value + 1;
++  return value;
+ }
+diff --git a/packages/relic-format/test/autofix-canary.test.ts b/packages/relic-format/test/autofix-canary.test.ts
+new file mode 100644
+index 00000000..51100c7a
+--- /dev/null
++++ b/packages/relic-format/test/autofix-canary.test.ts
+@@ -0,0 +1,8 @@
++import { expect, test } from 'bun:test';
++import { autofixCanary } from '../src/autofix-canary.ts';
++
++test('autofixCanary returns its input unchanged', () => {
++  expect(autofixCanary(0)).toBe(0);
++  expect(autofixCanary(41)).toBe(41);
++  expect(autofixCanary(-3.5)).toBe(-3.5);
++});

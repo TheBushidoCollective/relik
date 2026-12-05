@@ -3,6 +3,13 @@ name: verify
 on:
   pull_request:
   workflow_call:
+  # Lets a workflow dispatch this on a branch whose pull request was opened by
+  # GITHUB_TOKEN, which GitHub does not start pull_request runs for.
+  workflow_dispatch:
+
+# Read-only. Every job here only reads the repository; nothing needs to write.
+permissions:
+  contents: read
 
 # Deliberately not `push: branches: [main]`.
 #
@@ -12,7 +19,9 @@ on:
 # the race could just as easily have killed the run that gates the deploy
 # rather than the redundant standalone one. On main, deploy owns verification.
 concurrency:
-  group: verify-${{ github.ref }}-${{ github.event_name }}
+  # github.workflow is the caller's name inside a reusable call, so a direct
+  # run, a deploy's gate and a release's gate never cancel one another.
+  group: verify-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -25,6 +34,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: jdx/mise-action@v2
         with:
@@ -75,6 +86,33 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Verify autofix gateway protocol in sandbox
+        run: |
+          set -euo pipefail
+          bash .github/scripts/install-autofix-omp.sh
+          mkdir -m 700 "$RUNNER_TEMP/autofix-stub-build"
+          docker build -q -t relik-autofix-stub -f packages/relic-ops/bin/autofix-container.Dockerfile "$RUNNER_TEMP/autofix-stub-build" >/dev/null
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" --pids-limit 256 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m --tmpfs /home/agent:rw,nosuid,nodev,size=128m \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/.github/omp,dst=/policy,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/packages/relic-ops/test/autofix-gateway-stub.py,dst=/stub.py,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/omp-native,dst=/native,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/omp-19.2.1/omp,dst=/usr/local/bin/omp,readonly" \
+            --workdir /tmp --env HOME=/home/agent --env PI_NATIVES_DIR=/native \
+            relik-autofix-stub python3 /stub.py /usr/local/bin/omp /policy
+          python3 packages/relic-ops/test/autofix-network-probe.py \
+            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/omp-19.2.1/omp" "$RUNNER_TEMP/omp-native"
+          python3 packages/relic-ops/test/autofix-launcher-probe.py \
+            "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+      - name: Verify autofix replay against real container
+        run: |
+          set -euo pipefail
+          docker build -q -t relik-autofix-sandbox -f packages/relic-ops/bin/autofix-container.Dockerfile "$RUNNER_TEMP/autofix-stub-build" >/dev/null
+          mkdir -m 700 "$RUNNER_TEMP/autofix-replay-proof"
+          bun packages/relic-ops/bin/autofix-repro.ts "$GITHUB_WORKSPACE/packages/relic-ops/fixtures/autofix/replay.patch" "$RUNNER_TEMP/autofix-replay-proof/result.json" --fixture
+
       # The program oracle runs in the unit suite and needs the pinned OTIO runner.
       - name: Install pinned uv
         uses: astral-sh/setup-uv@v5
@@ -98,6 +136,9 @@ jobs:
       - name: Build MCP bundle
         run: bun run --cwd packages/relic-mcp build
 
+      - name: Error report path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun run packages/relic-ops/bin/error-report-path.ts --leg all
+
       - name: Cover path
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/cover-path.ts
       - name: Notify path
@@ -112,8 +153,32 @@ jobs:
         run: env -u RELIC_SUGGEST_MAIN_DIST -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/suggested-edits-path.ts
       - name: Structured formats path
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/structured-formats-path.ts
+      - name: Spreadsheet path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/spreadsheet-path.ts
+      - name: EPUB viewer desktop and mobile path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/epub-viewer-path.ts
+      - name: Documents path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/documents-path.ts
+      - name: Version comparison path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_COMPARE_PATH_SHOTS=version-compare-path-shots RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/version-compare-path.ts
+      - name: Upload version comparison shots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-compare-path-shots
+          path: version-compare-path-shots/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: EPUB sanitizer browser regressions
+        run: |
+          test -x "$(command -v google-chrome)"
+          env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun test packages/relic-viewer/test/epub-sanitize.test.ts
       - name: Multi-file path
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_REQUIRE_CHROME=1 RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/multi-file-path.ts
+      - name: Browser publisher options path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/browser-publish-path.ts
+      - name: Browser private publisher path
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/browser-private-publish-path.ts
       - name: Suggestion surface browser tests
         run: |
           RELIC_REQUIRE_CHROME=1 RELIC_CHROME_PATH="$(command -v google-chrome)" env -u DISPLAY -u WAYLAND_DISPLAY bun test \
@@ -138,6 +203,12 @@ jobs:
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/email-code-sign-in-path.ts
       - name: Private shares path
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/private-shares-path.ts
+      - name: Settings path
+        run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/settings-path.ts
+      - name: Signing path
+        run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/signing-path.ts
+      - name: Direct share path
+        run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/direct-share-path.ts
       - name: SVG sandbox browser path
         run: RELIC_SVG_PATH_SHOTS=svg-path-shots RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/svg-path.ts
       - name: Upload SVG path shots
@@ -259,6 +330,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Prepare large relic proof receipt
         run: |
@@ -343,6 +416,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: jdx/mise-action@v2
         with:
@@ -432,6 +507,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Prepare image smoke receipt
         run: |
@@ -442,7 +519,7 @@ jobs:
       - name: Build the deploy image without pushing it
         run: |
           set -euo pipefail
-          docker build -f deploy/docker/server/Dockerfile -t "$IMAGE" .
+          docker build --build-arg RELIC_REVISION=${{ github.sha }} -f deploy/docker/server/Dockerfile -t "$IMAGE" .
 
       - name: Boot the image and smoke its served assets
         run: |

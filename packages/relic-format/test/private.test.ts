@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { RelicFormatError } from '../src/errors.ts';
 import { hpkeOpen } from '../src/hpke.ts';
+import type { AttestPurpose } from '../src/private-wire.ts';
 import {
   attestationChallenge,
   canonicalJson,
@@ -26,6 +27,7 @@ import {
   PRF_SALT,
   parseStatement,
   parseTypedFingerprint,
+  SIGN_CONSENT_ID,
   signStatement,
   STATEMENT_KINDS,
   type StatementKind,
@@ -85,6 +87,9 @@ const STATEMENT_SHA256: { readonly [K in StatementKind]: string } = {
   access_request:
     '336c1a39f01ec70b323fa4b5c9c2e3da76f5fb38d4e8e4629a363e4bad998a56',
   grant: '34562fdb5e1fdfd87a55f6ec02a757411dba9d86348fbb435d41d2dcf6990c6b',
+  invite: 'feb312a2c1edade238f1098701108ca27abc7b78b54682d89ee43d0680bbe14d',
+  invite_claim:
+    'ad2a84c13245f304e12b88b25377647c67d2fc16de7edc98153b220c214a6384',
   revocation:
     '738a07dab901939870b67ee6f0ecaa5469176c943bf8550bdaa26a81e78a8ec6',
   republish: '8fd76c5a6a3a4e6f1cead1c7a24cc032d74a5decbecd6343ea438b0dcf974af3',
@@ -104,6 +109,19 @@ const STATEMENT_SHA256: { readonly [K in StatementKind]: string } = {
     '1ad3d9327bb97b46beeaa3554045fe7fef66e115b79149ab6bfed4dcb2c7df63',
   private_publish:
     '8b28eacc8c614029e6c3d3d4f496a3a2453a4655f598e4c527ae591fee743f5e',
+  owner_publish:
+    '9783c6c37e58b0e2cbc853716b9644cb35d7a26d25a38aee1c382013b5cea508',
+  // Computed in Python (hashlib over sorted-key compact JSON), separately from statementBytes.
+  relic_settings:
+    '2d9e8e4ffc1af00a58b164cd44b11a56157e552add916a82b9bd264bb8b2a783',
+  // Python hashlib over canonical JSON, the same run as the samples in test/signing.test.ts.
+  signing_request:
+    '3205f8c9486b52cc748f0f14ca27cb530f472e0bc316e2b3c7e3d7c8a693d53b',
+  signing_cancel:
+    '2b36d531f7a73a5c3bf12cb7b509fa061673eda2bf1e4cfe3671d48dfeefe8f2',
+  signature: '24f9a82a12dcf3dbe9e3660a0d954aa945bc16407f4d199693ce8f3e4b5d0955',
+  open_receipt:
+    'dc60cc9d6bcfad6f1b76a9805c3de49b129a4a59ac60212f743e62e84b5ffa06',
 };
 
 const H = KAT.identityId;
@@ -112,6 +130,9 @@ const PK_KEM = Buffer.from(KEM_PUB).toString('base64url');
 const PK_SIG = Buffer.from(SIG_PUB).toString('base64url');
 const NONCE_B64 = Buffer.from(NONCE).toString('base64url');
 const CRED_B64 = Buffer.from(CRED).toString('base64url');
+const REQUEST_ID = Buffer.from(
+  Array.from({ length: 16 }, (_, i) => 0xa0 + i)
+).toString('base64url');
 
 /** One valid sample per kind. The same values the Python run hashed. */
 const SAMPLES: { readonly [K in StatementKind]: StatementMap[K] } = {
@@ -140,6 +161,22 @@ const SAMPLES: { readonly [K in StatementKind]: StatementMap[K] } = {
     grantee_email: 'ada@example.com',
     grantee_identity_id: H,
     owner_identity_id: H,
+    relic_id: RELIC,
+    versions: [1, 2, 5],
+  },
+  invite: {
+    at: 1767225600004,
+    expires_at: 1767312000004,
+    invite_public_key: PK_KEM,
+    invited_email: 'ada@example.com',
+    owner_identity_id: H,
+    relic_id: RELIC,
+    versions: [1, 2, 5],
+  },
+  invite_claim: {
+    at: 1767225600005,
+    claimant_identity_id: H,
+    invite_id: KAT.kemKeyId,
     relic_id: RELIC,
     versions: [1, 2, 5],
   },
@@ -223,6 +260,73 @@ const SAMPLES: { readonly [K in StatementKind]: StatementMap[K] } = {
     relic_id: RELIC,
     ttl_days: 30,
   },
+  owner_publish: {
+    at: 1767225600016,
+    body_sha256:
+      '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
+    challenge_nonce: NONCE_B64,
+    owner_identity_id: H,
+    relic_id: RELIC,
+  },
+  relic_settings: {
+    at: 1767225600017,
+    comments: false,
+    decisions: true,
+    lifetime: 30,
+    notifications: false,
+    owner_identity_id: H,
+    relic_id: RELIC,
+    signing: true,
+    suggestions: false,
+  },
+  signing_request: {
+    at: 1767225600018,
+    ciphertext_sha256: KAT.kemKeyId,
+    consent: SIGN_CONSENT_ID,
+    content_mac: KAT.attestationChallenge,
+    layout_sha256: KAT.sealKeyCommitment,
+    order: 'sequential',
+    owner_identity_id: H,
+    relic_id: RELIC,
+    request_id: REQUEST_ID,
+    require_opened: false,
+    signer_id: H,
+    signers: [
+      { email: 'ana@harbor.studio', identity_id: null },
+      { email: 'ben@harbor.studio', identity_id: null },
+    ],
+    version: 3,
+  },
+  signing_cancel: {
+    at: 1767225600019,
+    owner_identity_id: H,
+    relic_id: RELIC,
+    request_id: REQUEST_ID,
+    signer_id: H,
+  },
+  signature: {
+    at: 1767225600020,
+    ciphertext_sha256: KAT.kemKeyId,
+    consent: SIGN_CONSENT_ID,
+    content_mac: KAT.attestationChallenge,
+    mark_sha256: KAT.deviceId,
+    opened_receipt_sha256: null,
+    relic_id: RELIC,
+    request_id: REQUEST_ID,
+    request_sha256: KAT.identityId,
+    signer_email: 'ana@harbor.studio',
+    signer_identity_id: null,
+    signer_index: 0,
+    version: 3,
+  },
+  open_receipt: {
+    at: 1767225600021,
+    ciphertext_sha256: KAT.kemKeyId,
+    key_commitment: KAT.sealKeyCommitment,
+    reader_identity_id: H,
+    relic_id: RELIC,
+    version: 3,
+  },
 };
 
 const sha256Hex = async (bytes: Uint8Array): Promise<string> =>
@@ -287,6 +391,25 @@ describe('canonicalJson', () => {
   });
 });
 
+test('signing attestation purposes identify existing statement kinds', () => {
+  const kinds = {
+    relic_settings: 'relic_settings',
+    signing_request: 'signing_request',
+    signing_cancel: 'signing_cancel',
+    sign: 'signature',
+  } satisfies Record<
+    Extract<
+      AttestPurpose,
+      'relic_settings' | 'signing_request' | 'signing_cancel' | 'sign'
+    >,
+    StatementKind
+  >;
+  for (const kind of Object.values(kinds)) {
+    expect(STATEMENT_KINDS).toContain(kind);
+    expect(parseStatement(kind, SAMPLES[kind])).toEqual(SAMPLES[kind]);
+  }
+});
+
 describe('statementBytes', () => {
   test('is the prefix, the kind, and canonical JSON, exactly', () => {
     const text = new TextDecoder().decode(
@@ -308,7 +431,7 @@ describe('statementBytes', () => {
   test('covers every statement kind in the contract', () => {
     const expected: string[] = Object.keys(STATEMENT_SHA256).sort();
     expect([...STATEMENT_KINDS].map(String).sort()).toEqual(expected);
-    expect(STATEMENT_KINDS.length).toBe(16);
+    expect(STATEMENT_KINDS.length).toBe(24);
   });
 });
 
@@ -509,6 +632,26 @@ describe('parseStatement', () => {
         challenge_nonce: NONCE_B64,
       })
     ).not.toThrow();
+  });
+
+  test('relic_settings takes booleans for the switches and keep, never or a day count for the lifetime', () => {
+    const ok = (patch: Record<string, unknown>) =>
+      expect(() =>
+        parseStatement('relic_settings', {
+          ...sampleOf('relic_settings'),
+          ...patch,
+        })
+      ).not.toThrow();
+    ok({ lifetime: 'keep' });
+    ok({ lifetime: 'never' });
+    ok({ lifetime: 365 });
+    const refused = (patch: Record<string, unknown>) =>
+      refusal('relic_settings', { ...sampleOf('relic_settings'), ...patch });
+    expect(refused({ comments: 'yes' })).toBe('type');
+    expect(refused({ suggestions: 1 })).toBe('type');
+    expect(refused({ lifetime: 0 })).toBe('range');
+    expect(refused({ lifetime: 1.5 })).toBe('type');
+    expect(refused({ lifetime: 'forever' })).toBe('type');
   });
 
   test('private_publish refuses an empty, over-long, padded, or non-alphabet challenge', () => {
@@ -748,7 +891,7 @@ describe('version key wraps', () => {
     expect(wrap.recipientKeyId).toBe(Buffer.from(digest).toString('hex'));
   });
 
-  test('the wrap is bound to "relic/wrap/v1", the relic ID, the version, and the key ID as AAD', async () => {
+  test('the wrap is bound to "relic/wrap/v1", the relik ID, the version, and the key ID as AAD', async () => {
     const keys = await generateIdentityKeys();
     const key = crypto.getRandomValues(new Uint8Array(16));
     const wrap = await wrapVersionKey({
@@ -776,7 +919,7 @@ describe('version key wraps', () => {
     expect(opened).toEqual(key);
   });
 
-  test('refuses a wrong relic ID, a wrong version, a different recipient, and a tampered wrap', async () => {
+  test('refuses a wrong relik ID, a wrong version, a different recipient, and a tampered wrap', async () => {
     const keys = await generateIdentityKeys();
     const other = await generateIdentityKeys();
     const key = crypto.getRandomValues(new Uint8Array(16));
@@ -1096,7 +1239,7 @@ describe('keyCommitment', () => {
     );
   });
 
-  test('binds the relic, the version and the key: each change gives another commitment', async () => {
+  test('binds the relik, the version and the key: each change gives another commitment', async () => {
     const base = await keyCommitment({ relicId: RELIC, version: 5, key: KEY });
     const otherRelic = await keyCommitment({
       relicId: '0'.repeat(26),

@@ -98,6 +98,19 @@ export interface RelicRow {
    * verdict. Absent on legacy rows, which stay closed until republished.
    */
   readonly decisionsOpen?: boolean | undefined;
+  readonly settings?: {
+    readonly suggestions: boolean;
+    readonly comments: boolean;
+    readonly signing: boolean;
+    readonly notifications: boolean;
+  };
+  readonly settingsChangedAt?: number;
+  readonly settingsChangedBy?: 'publisher' | 'owner';
+  readonly signingOpen?: {
+    readonly requestId: string;
+    readonly version: number;
+  };
+  readonly lockedVersions?: readonly number[];
   /**
    * Number of enrolled share addresses reserved against the per-relic cap.
    * Advanced atomically via compare-and-swap when reserving share capacity.
@@ -107,12 +120,112 @@ export interface RelicRow {
   /** Private relics only: the access mode the server declares. Absent on public relics. */
   readonly access?: 'private' | undefined;
   readonly ownerIdentityId?: string | undefined;
+  /** Latest private lifecycle deadline, which cannot move earlier on shortening. */
+  readonly privateErasureAt?: number;
   /** Bumped by every grant and revocation. A seal or grant that read an older value loses. */
   readonly accessEpoch?: number | undefined;
-  /** The highest version whose seal the server accepted. */
+  /**
+   * Per normalized grantee address: the latest revocation or regrant that
+   * fenced the address's invitations, the access epoch it committed at, and the
+   * nonce of its attestation. Written in the same compare-and-swap as the
+   * epoch, so the fence and the epoch never disagree.
+   */
+  readonly accessFence?:
+    | Readonly<
+        Record<string, { readonly epoch: number; readonly nonce: string }>
+      >
+    | undefined;
+  /** The highest version whose seal the server recorded. It is provisional until the owner-epoch recheck passes. */
   readonly sealedVersion?: number | undefined;
   /** Versions the owner deleted. The row keeps the number so it is never reused. */
   readonly deletedVersions?: readonly number[] | undefined;
+}
+
+export interface SettingsChangeRow {
+  readonly at: number;
+  readonly by: 'publisher' | 'owner';
+  readonly settings: NonNullable<RelicRow['settings']> & {
+    readonly decisions: boolean;
+  };
+  readonly expiresAt: number | undefined;
+  readonly attestation?: StoredAttestation;
+}
+
+export interface SigningRequestRow {
+  readonly statement: Record<string, unknown>;
+  readonly signature: string;
+  readonly signerKind: 'identity' | 'device';
+  readonly signerId: string;
+  readonly attestation?: StoredAttestation;
+  readonly layoutCiphertext: string;
+  readonly status: 'open' | 'complete' | 'cancelled';
+  readonly createdAt: number;
+  readonly completedAt?: number;
+  readonly cancelledAt?: number;
+  readonly cancellation?: {
+    readonly statement: Record<string, unknown>;
+    readonly signature: string;
+    readonly signerKind: 'identity' | 'device';
+    readonly attestation?: StoredAttestation;
+  };
+  readonly completionMailedAt?: number;
+  /** Signatures admitted by the request CAS; unlisted signature objects are orphans. */
+  readonly signedBy?: readonly number[];
+}
+
+export interface ReceiptRow {
+  readonly version: number;
+  readonly identityId: string;
+  readonly kind: 'served' | 'opened';
+  readonly at: number;
+  readonly statement?: Record<string, unknown>;
+  readonly identitySignature?: string;
+}
+
+export interface SignatureRow {
+  readonly signerIndex: number;
+  readonly email: string;
+  readonly attestation: StoredAttestation;
+  readonly markCiphertext: string;
+  readonly recordedAt: number;
+  readonly openedReceipt?: ReceiptRow;
+}
+
+export function assertVersionUnlocked(row: RelicRow, version: number): void {
+  if (row.signingOpen?.version === version)
+    throw new ProblemError('signing_in_progress', { locked_version: version });
+  if (row.lockedVersions?.includes(version))
+    throw new ProblemError('version_locked', { locked_version: version });
+}
+
+export function assertPublicRepublishUnlocked(row: RelicRow): void {
+  if (row.access === 'private') return;
+  if (row.signingOpen !== undefined)
+    throw new ProblemError('signing_in_progress', {
+      locked_version: row.signingOpen.version,
+    });
+  if (row.lockedVersions?.includes(row.version))
+    throw new ProblemError('version_locked', { locked_version: row.version });
+}
+
+export function updateSigningStatus(
+  current: SigningRequestRow,
+  change: (row: SigningRequestRow) => SigningRequestRow
+): SigningRequestRow {
+  const next = change(structuredClone(current));
+  for (const key of [
+    'statement',
+    'signature',
+    'signerKind',
+    'signerId',
+    'attestation',
+    'layoutCiphertext',
+    'createdAt',
+  ] as const) {
+    if (JSON.stringify(next[key]) !== JSON.stringify(current[key]))
+      throw new Error(`signing request ${key} is immutable`);
+  }
+  return next;
 }
 
 export interface DecisionRow {
@@ -155,6 +268,7 @@ export interface WebauthnChallengeRow {
   readonly userHandle?: string;
   readonly assertedBy?: string;
   readonly relicId?: string;
+  readonly signingRequestId?: string;
   readonly version?: number;
   readonly verdict?: DecisionVerdict;
   /** Set when `purpose` is `attest`: the statement family the challenge answers. */
@@ -272,6 +386,8 @@ export interface WrapRow {
   readonly ct: string;
   readonly createdAt: number;
   readonly source: 'seal' | 'grant' | 'backfill';
+  /** The access epoch the write committed at. Absent reads as 0. */
+  readonly epoch?: number | undefined;
 }
 export interface SealRow {
   readonly relicId: string;
@@ -289,8 +405,66 @@ export interface GrantRow {
   readonly versions: readonly number[];
   readonly grantedAt: number;
   readonly attestation: StoredAttestation;
+  readonly grantStatement?: {
+    readonly statement: Record<string, unknown>;
+    readonly identitySignature: string;
+  };
   readonly revokedAt?: number | undefined;
   readonly revocation?: StoredAttestation | undefined;
+}
+/**
+ * An invitation for an address with no private-share key yet (plan 3.2). Its
+ * temporary and claimant wraps live inside the row, not in `m/wrap/`. The
+ * row's `customTime` follows invitation expiry until claim, then relik expiry.
+ */
+export interface InviteRow {
+  readonly relicId: string;
+  /** Lowercase hex of the invitation's KEM key id. */
+  readonly inviteId: string;
+  readonly ownerIdentityId: string;
+  /** Normalized address the invitation is bound to. */
+  readonly invitedEmail: string;
+  /** Base64url SEC1 public key the owner signed in the invitation statement. */
+  readonly invitePublicKey: string;
+  /** Versions listed, minus any deleted since. */
+  readonly versions: readonly number[];
+  readonly expiresAt: number;
+  readonly createdAt: number;
+  /** The relik access epoch observed when this invitation was created. */
+  readonly createdAccessEpoch?: number | undefined;
+  readonly status: 'open' | 'claimed' | 'revoked';
+  /** Wraps of the listed versions to the invite key. Empty once claimed or revoked. */
+  readonly wraps: readonly {
+    readonly version: number;
+    readonly enc: string;
+    readonly ct: string;
+  }[];
+  /** Wraps to the claimant's identity, committed atomically with the claim. */
+  readonly claimWraps?:
+    | readonly {
+        readonly version: number;
+        readonly enc: string;
+        readonly ct: string;
+      }[]
+    | undefined;
+  readonly claim?:
+    | {
+        readonly statement: Record<string, unknown>;
+        readonly identitySignature: string;
+      }
+    | undefined;
+  /** The owner's attested grant tap. Its single statement is the `invite` statement. */
+  readonly attestation: StoredAttestation;
+  readonly claimedAt?: number | undefined;
+  readonly claimantIdentityId?: string | undefined;
+  readonly revokedAt?: number | undefined;
+}
+
+/** Lookup index only. Invitation rows themselves decide claim authority. */
+export interface InviteClaimIndex {
+  readonly relicId: string;
+  readonly identityId: string;
+  readonly inviteIds: readonly string[];
 }
 export interface AccessRequestRow {
   readonly relicId: string;
@@ -312,12 +486,22 @@ export interface AccessEvent {
   readonly ownerIdentityId: string;
   readonly relicId: string;
   readonly at: number;
-  readonly kind: 'request' | 'grant' | 'revoke' | 'wrap_fetch' | 'delete';
+  readonly kind:
+    | 'request'
+    | 'grant'
+    | 'share'
+    | 'invite'
+    | 'claim'
+    | 'revoke'
+    | 'wrap_fetch'
+    | 'delete'
+    | 'settings';
   readonly version?: number | undefined;
   readonly actorIdentityId?: string | undefined;
   readonly actorDeviceId?: string | undefined;
   readonly actorEmail?: string | undefined;
   readonly subjectIdentityId?: string | undefined;
+  readonly subjectEmail?: string | undefined;
   readonly retainUntil: number;
 }
 /**
@@ -590,7 +774,53 @@ export interface DedupEntry {
  */
 export interface RelicStore {
   getRelic(id: string): Promise<RelicRow | undefined>;
+  putSigningRequest(
+    id: string,
+    requestId: string,
+    row: SigningRequestRow
+  ): Promise<boolean>;
+  getSigningRequest(
+    id: string,
+    requestId: string
+  ): Promise<SigningRequestRow | undefined>;
+  listSigningRequests(id: string): Promise<readonly SigningRequestRow[]>;
+  updateSigningRequest(
+    id: string,
+    requestId: string,
+    change: (row: SigningRequestRow) => SigningRequestRow
+  ): Promise<SigningRequestRow | undefined>;
+  putSignature(
+    id: string,
+    requestId: string,
+    row: SignatureRow
+  ): Promise<boolean>;
+  listSignatures(
+    id: string,
+    requestId: string
+  ): Promise<readonly SignatureRow[]>;
+  putCertificate(
+    id: string,
+    requestId: string,
+    certificate: Record<string, unknown>
+  ): Promise<boolean>;
+  getCertificate(
+    id: string,
+    requestId: string
+  ): Promise<Record<string, unknown> | undefined>;
+  putReceipt(id: string, row: ReceiptRow): Promise<boolean>;
+  listReceipts(id: string, version?: number): Promise<readonly ReceiptRow[]>;
+  deleteSigningForRelic(id: string): Promise<number>;
+  /** Reconcile public signing record erasure with a requested expiry, or clear it for never. */
+  syncPublicSigningLifetime(
+    id: string,
+    expiresAt: number | undefined
+  ): Promise<void>;
+  appendSettingsChange(id: string, row: SettingsChangeRow): Promise<void>;
+  deleteSettingsChanges(id: string): Promise<void>;
+  extendPrivateLifetime(id: string, expiresAt: number): Promise<void>;
   putRelic(row: RelicRow): Promise<void>;
+  /** Atomically reserve a relic ID without replacing an existing row. */
+  createRelic(row: RelicRow): Promise<boolean>;
   markPublished(
     id: string,
     at: number,
@@ -749,6 +979,7 @@ export interface RelicStore {
    * Compare-and-swap on one relic row. `change` may throw a ProblemError to
    * abort: the row is left as it was and the error propagates.
    */
+  /** A signing request must check deletedVersions while setting signingOpen in this CAS. */
   updateRelic(
     id: string,
     change: (row: RelicRow) => RelicRow
@@ -822,6 +1053,27 @@ export interface RelicStore {
     relicId: string,
     filter: { readonly version?: number; readonly recipientKeyId?: string }
   ): Promise<number>;
+  /**
+   * Creates the wrap if absent, replaces it when `replaceIf` holds, and keeps
+   * it otherwise. A concurrent write or delete is judged again. GCS reads the
+   * relik's erasure time for each write. A missing relik row is refused.
+   * Create-only writes use `putWrap`.
+   */
+  ensureWrap(
+    row: WrapRow,
+    replaceIf: (current: WrapRow) => boolean
+  ): Promise<'created' | 'replaced' | 'kept'>;
+  /**
+   * Deletes the wrap at this name when `matches` holds for it. A concurrent
+   * write makes the delete judge the wrap again, so a wrap is removed only
+   * after it was judged.
+   */
+  deleteWrapIf(
+    relicId: string,
+    version: number,
+    recipientKeyId: string,
+    matches: (current: WrapRow) => boolean
+  ): Promise<boolean>;
   /** Create-only. */
   putSeal(row: SealRow): Promise<boolean>;
   getSeal(relicId: string, version: number): Promise<SealRow | undefined>;
@@ -840,8 +1092,36 @@ export interface RelicStore {
   ): Promise<GrantRow | undefined>;
   /** Removes the grant, then its grantee index entry. */
   deleteGrant(relicId: string, granteeIdentityId: string): Promise<void>;
+  /** Deletes only the matching grant, leaving its grantee index entry. */
+  deleteGrantIf(
+    relicId: string,
+    granteeIdentityId: string,
+    matches: (r: GrantRow) => boolean
+  ): Promise<boolean>;
   deleteGrantsForRelic(relicId: string): Promise<number>;
   listGrantsForGrantee(granteeIdentityId: string): Promise<readonly GrantRow[]>;
+  /** Create-only. Invitation wraps are embedded in the row. */
+  putInvite(row: InviteRow): Promise<boolean>;
+  getInvite(relicId: string, inviteId: string): Promise<InviteRow | undefined>;
+  listInvites(relicId: string): Promise<readonly InviteRow[]>;
+  updateInvite(
+    relicId: string,
+    inviteId: string,
+    change: (r: InviteRow) => InviteRow
+  ): Promise<InviteRow | undefined>;
+  deleteInvite(relicId: string, inviteId: string): Promise<void>;
+  deleteInvitesForRelic(relicId: string): Promise<number>;
+  /** Adds an invitation id idempotently, before the invitation is claimed. */
+  addInviteClaimIndex(
+    relicId: string,
+    identityId: string,
+    inviteId: string
+  ): Promise<void>;
+  getInviteClaimIndex(
+    relicId: string,
+    identityId: string
+  ): Promise<InviteClaimIndex | undefined>;
+  deleteInviteClaimsForRelic(relicId: string): Promise<number>;
   /** Create-only. */
   putAccessRequest(row: AccessRequestRow): Promise<boolean>;
   getAccessRequest(
@@ -855,7 +1135,11 @@ export interface RelicStore {
     change: (r: AccessRequestRow) => AccessRequestRow
   ): Promise<AccessRequestRow | undefined>;
   deleteAccessRequestsForRelic(relicId: string): Promise<number>;
-  putOwnedRelic(row: OwnedRelicRow): Promise<void>;
+  /** Supplying options pins the private index expiry, including its absence. */
+  putOwnedRelic(
+    row: OwnedRelicRow,
+    options?: { readonly expiresAt: number | undefined }
+  ): Promise<void>;
   listOwnedRelics(ownerIdentityId: string): Promise<readonly OwnedRelicRow[]>;
   deleteOwnedRelic(ownerIdentityId: string, relicId: string): Promise<void>;
   appendAccessEvent(event: AccessEvent): Promise<void>;
@@ -868,7 +1152,150 @@ export interface RelicStore {
 }
 
 export class MemoryStore implements RelicStore {
+  private readonly signingRequests = new Map<string, SigningRequestRow>();
+  private readonly signatures = new Map<string, SignatureRow>();
+  private readonly certificates = new Map<string, Record<string, unknown>>();
+  private readonly receipts = new Map<string, ReceiptRow>();
+  private signingKey(id: string, ...parts: (string | number)[]): string {
+    return [id, ...parts].join('/');
+  }
+  private requireLiveSigningRelic(id: string): void {
+    if (this.tombstones.has(id) || !this.relics.has(id))
+      throw new ProblemError('relic_removed');
+  }
+  async putSigningRequest(
+    id: string,
+    requestId: string,
+    row: SigningRequestRow
+  ): Promise<boolean> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, requestId);
+    if (this.signingRequests.has(key)) return false;
+    this.signingRequests.set(key, structuredClone(row));
+    return true;
+  }
+  async getSigningRequest(
+    id: string,
+    requestId: string
+  ): Promise<SigningRequestRow | undefined> {
+    const row = this.signingRequests.get(this.signingKey(id, requestId));
+    return row === undefined ? undefined : structuredClone(row);
+  }
+  async listSigningRequests(id: string): Promise<readonly SigningRequestRow[]> {
+    return [...this.signingRequests]
+      .filter(([key]) => key.startsWith(`${id}/`))
+      .map(([, row]) => structuredClone(row))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+  async updateSigningRequest(
+    id: string,
+    requestId: string,
+    change: (row: SigningRequestRow) => SigningRequestRow
+  ): Promise<SigningRequestRow | undefined> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, requestId);
+    const row = this.signingRequests.get(key);
+    if (row === undefined) return undefined;
+    const next = updateSigningStatus(row, change);
+    this.signingRequests.set(key, structuredClone(next));
+    return structuredClone(next);
+  }
+  async putSignature(
+    id: string,
+    requestId: string,
+    row: SignatureRow
+  ): Promise<boolean> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, requestId, row.signerIndex);
+    if (this.signatures.has(key)) return false;
+    this.signatures.set(key, structuredClone(row));
+    return true;
+  }
+  async listSignatures(
+    id: string,
+    requestId: string
+  ): Promise<readonly SignatureRow[]> {
+    const prefix = `${this.signingKey(id, requestId)}/`;
+    return [...this.signatures]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, row]) => structuredClone(row))
+      .sort((a, b) => a.signerIndex - b.signerIndex);
+  }
+  async putCertificate(
+    id: string,
+    requestId: string,
+    certificate: Record<string, unknown>
+  ): Promise<boolean> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, requestId);
+    if (this.certificates.has(key)) return false;
+    this.certificates.set(key, structuredClone(certificate));
+    return true;
+  }
+  async getCertificate(
+    id: string,
+    requestId: string
+  ): Promise<Record<string, unknown> | undefined> {
+    const row = this.certificates.get(this.signingKey(id, requestId));
+    return row === undefined ? undefined : structuredClone(row);
+  }
+  async putReceipt(id: string, row: ReceiptRow): Promise<boolean> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, row.version, row.identityId, row.kind);
+    if (this.receipts.has(key)) return false;
+    this.receipts.set(key, structuredClone(row));
+    return true;
+  }
+  async listReceipts(
+    id: string,
+    version?: number
+  ): Promise<readonly ReceiptRow[]> {
+    const prefix =
+      version === undefined ? `${id}/` : `${this.signingKey(id, version)}/`;
+    return [...this.receipts]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, row]) => structuredClone(row));
+  }
+  async deleteSigningForRelic(id: string): Promise<number> {
+    let count = 0;
+    for (const map of [
+      this.signingRequests,
+      this.signatures,
+      this.certificates,
+      this.receipts,
+    ]) {
+      for (const key of map.keys()) {
+        if (key.startsWith(`${id}/`)) {
+          map.delete(key);
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+  async syncPublicSigningLifetime(
+    _id: string,
+    _expiresAt: number | undefined
+  ): Promise<void> {
+    // Memory objects do not have lifecycle metadata.
+  }
+  async appendSettingsChange(
+    id: string,
+    row: SettingsChangeRow
+  ): Promise<void> {
+    const changes = this.settingsChanges.get(id) ?? [];
+    changes.push(row);
+    this.settingsChanges.set(id, changes);
+  }
+  async deleteSettingsChanges(id: string): Promise<void> {
+    this.settingsChanges.delete(id);
+  }
+
+  async extendPrivateLifetime(_id: string, _expiresAt: number): Promise<void> {
+    // The in-memory store does not attach lifecycle metadata to objects.
+  }
   private readonly relics = new Map<string, RelicRow>();
+  private readonly settingsChanges = new Map<string, SettingsChangeRow[]>();
   private readonly tombstones = new Map<string, Tombstone>();
   private readonly challenges = new Map<string, Challenge>();
   private readonly mintLog: MintLogEntry[] = [];
@@ -904,6 +1331,8 @@ export class MemoryStore implements RelicStore {
   private readonly wraps = new Map<string, WrapRow>();
   private readonly seals = new Map<string, SealRow>();
   private readonly grants = new Map<string, GrantRow>();
+  private readonly invites = new Map<string, InviteRow>();
+  private readonly inviteClaims = new Map<string, InviteClaimIndex>();
   private readonly accessRequests = new Map<string, AccessRequestRow>();
   private readonly ownedRelics = new Map<string, OwnedRelicRow>();
   private readonly accessEvents: AccessEvent[] = [];
@@ -922,6 +1351,7 @@ export class MemoryStore implements RelicStore {
   ): Promise<RelicRow | undefined> {
     const row = this.relics.get(id);
     if (row === undefined) return undefined;
+    assertPublicRepublishUnlocked(row);
     const nextTitle = titleUpdate !== undefined ? titleUpdate.title : row.title;
     const nextOwnerEmail =
       ownerUpdate !== undefined ? ownerUpdate.ownerEmail : row.ownerEmail;
@@ -1069,6 +1499,12 @@ export class MemoryStore implements RelicStore {
 
   async putRelic(row: RelicRow): Promise<void> {
     this.relics.set(row.id, row);
+  }
+
+  async createRelic(row: RelicRow): Promise<boolean> {
+    if (this.relics.has(row.id) || this.tombstones.has(row.id)) return false;
+    this.relics.set(row.id, row);
+    return true;
   }
 
   async markPublished(
@@ -1766,6 +2202,37 @@ export class MemoryStore implements RelicStore {
     return removed;
   }
 
+  async ensureWrap(
+    row: WrapRow,
+    replaceIf: (current: WrapRow) => boolean
+  ): Promise<'created' | 'replaced' | 'kept'> {
+    if (!this.relics.has(row.relicId)) {
+      throw new ProblemError('relic_removed', { relic_id: row.relicId });
+    }
+    const k = compositeKey(
+      row.relicId,
+      String(row.version),
+      row.recipientKeyId
+    );
+    const current = this.wraps.get(k);
+    if (current !== undefined && !replaceIf(current)) return 'kept';
+    this.wraps.set(k, row);
+    return current === undefined ? 'created' : 'replaced';
+  }
+
+  async deleteWrapIf(
+    relicId: string,
+    version: number,
+    recipientKeyId: string,
+    matches: (current: WrapRow) => boolean
+  ): Promise<boolean> {
+    const k = compositeKey(relicId, String(version), recipientKeyId);
+    const current = this.wraps.get(k);
+    if (current === undefined || !matches(current)) return false;
+    this.wraps.delete(k);
+    return true;
+  }
+
   async putSeal(row: SealRow): Promise<boolean> {
     const k = compositeKey(row.relicId, String(row.version));
     if (this.seals.has(k)) return false;
@@ -1831,11 +2298,98 @@ export class MemoryStore implements RelicStore {
     this.grants.delete(compositeKey(relicId, granteeIdentityId));
   }
 
+  async deleteGrantIf(
+    relicId: string,
+    granteeIdentityId: string,
+    matches: (r: GrantRow) => boolean
+  ): Promise<boolean> {
+    const key = compositeKey(relicId, granteeIdentityId);
+    const current = this.grants.get(key);
+    return current !== undefined && matches(current) && this.grants.delete(key);
+  }
+
   async deleteGrantsForRelic(relicId: string): Promise<number> {
     let removed = 0;
     for (const [k, g] of this.grants) {
       if (g.relicId !== relicId) continue;
       this.grants.delete(k);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  async putInvite(row: InviteRow): Promise<boolean> {
+    const k = compositeKey(row.relicId, row.inviteId);
+    if (this.invites.has(k)) return false;
+    this.invites.set(k, row);
+    return true;
+  }
+
+  async getInvite(
+    relicId: string,
+    inviteId: string
+  ): Promise<InviteRow | undefined> {
+    return this.invites.get(compositeKey(relicId, inviteId));
+  }
+
+  async listInvites(relicId: string): Promise<readonly InviteRow[]> {
+    return [...this.invites.values()]
+      .filter((r) => r.relicId === relicId)
+      .sort(
+        (a, b) =>
+          a.createdAt - b.createdAt || (a.inviteId < b.inviteId ? -1 : 1)
+      );
+  }
+
+  async updateInvite(
+    relicId: string,
+    inviteId: string,
+    change: (r: InviteRow) => InviteRow
+  ): Promise<InviteRow | undefined> {
+    return updateEntry(this.invites, compositeKey(relicId, inviteId), change);
+  }
+
+  async deleteInvite(relicId: string, inviteId: string): Promise<void> {
+    this.invites.delete(compositeKey(relicId, inviteId));
+  }
+
+  async deleteInvitesForRelic(relicId: string): Promise<number> {
+    let removed = 0;
+    for (const [k, r] of this.invites) {
+      if (r.relicId !== relicId) continue;
+      this.invites.delete(k);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  async addInviteClaimIndex(
+    relicId: string,
+    identityId: string,
+    inviteId: string
+  ): Promise<void> {
+    const key = compositeKey(relicId, identityId);
+    const current = this.inviteClaims.get(key);
+    if (current?.inviteIds.includes(inviteId)) return;
+    this.inviteClaims.set(key, {
+      relicId,
+      identityId,
+      inviteIds: [...(current?.inviteIds ?? []), inviteId],
+    });
+  }
+
+  async getInviteClaimIndex(
+    relicId: string,
+    identityId: string
+  ): Promise<InviteClaimIndex | undefined> {
+    return this.inviteClaims.get(compositeKey(relicId, identityId));
+  }
+
+  async deleteInviteClaimsForRelic(relicId: string): Promise<number> {
+    let removed = 0;
+    for (const [k, r] of this.inviteClaims) {
+      if (r.relicId !== relicId) continue;
+      this.inviteClaims.delete(k);
       removed += 1;
     }
     return removed;
@@ -1899,7 +2453,10 @@ export class MemoryStore implements RelicStore {
     return removed;
   }
 
-  async putOwnedRelic(row: OwnedRelicRow): Promise<void> {
+  async putOwnedRelic(
+    row: OwnedRelicRow,
+    _options?: { readonly expiresAt: number | undefined }
+  ): Promise<void> {
     this.ownedRelics.set(compositeKey(row.ownerIdentityId, row.relicId), row);
   }
 

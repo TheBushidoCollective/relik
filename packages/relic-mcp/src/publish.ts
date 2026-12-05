@@ -60,6 +60,12 @@ import {
   type SourceIdentity,
   savePublishState,
 } from './state.ts';
+import {
+  buildCachedFormat,
+  saveCachedVersionFormat,
+  versionFormatFor,
+  withVersionFormat,
+} from './suggestion-format.ts';
 import type { ObjectUploader } from './upload.ts';
 import type { SecureEnclaveSeam } from './device.ts';
 
@@ -157,6 +163,8 @@ export type ClientCode =
   | 'local_comment_not_found'
   | 'local_comment_unreadable'
   | 'app_response_unusable'
+  | 'signing_request_not_found'
+  | 'certificate_not_ready'
   | 'otio_bundle_invalid'
   | 'version_digest_mismatch'
   | 'program_refused'
@@ -430,7 +438,7 @@ export function challengeSizeLimit(
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new PublishError(
       'app_response_unusable',
-      'The Relic service returned a challenge with no usable size limit.',
+      'The Relik service returned a challenge with no usable size limit.',
       { leg: 'challenge' }
     );
   }
@@ -495,9 +503,9 @@ export async function publish(
     throw new PublishError(
       'source_already_published',
       `${match.source.description} is already version ${match.version} of ` +
-        `relic ${match.relic_id}. Publishing it as new would cost ${cost}. ` +
+        `relik ${match.relic_id}. Publishing it as new would cost ${cost}. ` +
         `Call relic_republish(${JSON.stringify(republishCall.arguments)}) ` +
-        'instead. Set force_new to true only when you intend a separate relic.',
+        'instead. Set force_new to true only when you intend a separate relik.',
       {
         relic_id: match.relic_id,
         version: match.version,
@@ -707,7 +715,7 @@ export async function publish(
     if (typeof publishToken !== 'string' || publishToken.length === 0) {
       throw new PublishError(
         'grant_missing_publish_token',
-        'the grant carried no publish_token, so the relic would never be ' +
+        'the grant carried no publish_token, so the relik would never be ' +
           'republishable from this machine',
         { relic_id: relicId }
       );
@@ -768,6 +776,11 @@ export async function publish(
         publish_token: publishToken,
         version: 1,
         shape: folderSource ? 'folder' : 'file',
+        version_formats: withVersionFormat(
+          {},
+          1,
+          versionFormatFor(folderSource ? 'folder' : 'file', filename)
+        ),
         source: sourceLookup.source,
         filename,
         content_sha256: digest,
@@ -782,11 +795,35 @@ export async function publish(
       // machine, so it is reported as a failure.
       throw new PublishError(
         'local_state_write_failed',
-        'the relic is published and the link works, but recording it for ' +
+        'the relik is published and the link works, but recording it for ' +
           `later republishing failed, so it cannot be republished from this ` +
           `machine: ${(error as Error).message}`,
         { relic_id: relicId, url }
       );
+    }
+
+    if (folderSource) {
+      try {
+        await saveCachedVersionFormat(
+          relicId,
+          1,
+          key,
+          buildCachedFormat(
+            { shape: 'folder' },
+            folderSource.folder.entries.map((entry) => entry.path),
+            key,
+            relicId,
+            1
+          )
+        );
+      } catch (error) {
+        throw new PublishError(
+          'local_state_write_failed',
+          'the relik is published, but its encrypted folder format cache could not be recorded: ' +
+            (error as Error).message,
+          { relic_id: relicId, url, version: 1 }
+        );
+      }
     }
 
     let coverReport: CoverReport;
@@ -814,6 +851,11 @@ export async function publish(
             publish_token: publishToken,
             version: 1,
             shape: folderSource ? 'folder' : 'file',
+            version_formats: withVersionFormat(
+              {},
+              1,
+              versionFormatFor(folderSource ? 'folder' : 'file', filename)
+            ),
             source: sourceLookup.source,
             filename,
             content_sha256: digest,

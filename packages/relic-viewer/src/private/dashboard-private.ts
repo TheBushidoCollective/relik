@@ -11,7 +11,11 @@ import {
   identityFingerprint,
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
-import { accessLogSection, formatUtcDay } from './access-log.ts';
+import {
+  accessLogSection,
+  formatUtcDay,
+  versionsPhrase,
+} from './access-log.ts';
 import { deviceApprovalSection, devicesSection } from './devices.ts';
 import {
   h,
@@ -31,15 +35,15 @@ export interface PrivateDashboardContext {
   readonly approveDeviceEnrollmentId?: string;
 }
 
-const DISCLOSURE_LEAD = 'Private relics.';
 const DISCLOSURE_BODY =
-  ' A private relic\u2019s link carries no key. Each reader who is let in has their own copy of each version\u2019s key, encrypted to a key only their passkey can unlock; the service stores those encrypted copies and never the keys. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. It also stores each person\u2019s private-share key encrypted under a secret held by their passkey. Private relics carry no title or cover, always expire, and their notification emails say only that there is activity on a relic. The JavaScript that decrypts them comes from this service, the same as for every relic.';
+  'Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your key is stored only encrypted under your passkey. ';
 
 interface OwnedRelic {
   readonly relic_id: string;
   readonly current_version: number;
   readonly sealed_version: number | null;
-  readonly expires_at: string;
+  /** Null for a relik with no lifetime. */
+  readonly expires_at: string | null;
   readonly pending_requests: number;
   readonly coverage_gaps?: readonly number[];
 }
@@ -47,7 +51,7 @@ interface OwnedRelic {
 interface SharedRelic {
   readonly relic_id: string;
   readonly readable_versions: readonly number[];
-  readonly expires_at: string;
+  readonly expires_at: string | null;
   readonly owner: { readonly email: string };
 }
 
@@ -99,7 +103,7 @@ async function render(
           h(
             'p',
             { class: 'dashboard-section-note' },
-            'You have no private-share key yet. Open a private relic shared with you to set one up.'
+            'You have no private-share key yet. Open a private relik shared with you to set one up.'
           )
         )
       );
@@ -133,8 +137,17 @@ function disclosure(): HTMLElement {
   return h(
     'details',
     { class: 'disclosure' },
-    h('summary', {}, 'What Relic records about private relics'),
-    h('blockquote', {}, h('strong', {}, DISCLOSURE_LEAD), DISCLOSURE_BODY)
+    h('summary', {}, 'What Relik records about private reliks'),
+    h(
+      'blockquote',
+      {},
+      DISCLOSURE_BODY,
+      h(
+        'a',
+        { href: '/policy', target: '_blank', rel: 'noopener' },
+        'Read the full statement.'
+      )
+    )
   );
 }
 
@@ -321,7 +334,7 @@ async function relicSections(
           repairOutcome.className = 'dash-outcome is-ok';
           setChildren(
             repairOutcome,
-            `Repaired ${result.stored} wrap${result.stored === 1 ? '' : 's'} for ${holder.email}.${result.refused.length === 0 ? '' : ` Skipped ${result.refused.length} relic${result.refused.length === 1 ? '' : 's'} whose versions belong to another owner.`}`
+            `Repaired ${result.stored} wrap${result.stored === 1 ? '' : 's'} for ${holder.email}.${result.refused.length === 0 ? '' : ` Skipped ${result.refused.length} relik${result.refused.length === 1 ? '' : 's'} whose versions belong to another owner.`}`
           );
           again();
         })
@@ -335,8 +348,8 @@ async function relicSections(
   const holderName = holder?.email ?? 'your recovery key holder';
   const gapText =
     missing === 1
-      ? `1 version of 1 relic can\u2019t be read by ${holderName} yet.`
-      : `${missing} versions of ${gaps.length} relic${gaps.length === 1 ? '' : 's'} can\u2019t be read by ${holderName} yet.`;
+      ? `1 version of 1 relik can\u2019t be read by ${holderName} yet.`
+      : `${missing} versions of ${gaps.length} relik${gaps.length === 1 ? '' : 's'} can\u2019t be read by ${holderName} yet.`;
   return [
     h(
       'section',
@@ -344,12 +357,12 @@ async function relicSections(
       h(
         'h2',
         { class: 'dashboard-section-title', id: 'owned-title' },
-        'Private relics you own'
+        'Reliks you own'
       ),
       h(
         'p',
         { class: 'dashboard-section-note' },
-        'Private relics have no title, so they\u2019re listed by catalog number. Open one to see what it is.'
+        'Owned reliks are listed by catalog number. Open one to see what it is. A public relik you own has its delete and lifetime settings in its own Settings.'
       ),
       gaps.length > 0 && holder
         ? h(
@@ -372,7 +385,7 @@ async function relicSections(
       h(
         'h2',
         { class: 'dashboard-section-title', id: 'shared-title' },
-        'Private relics shared with you'
+        'Private reliks shared with you'
       ),
       h(
         'ul',
@@ -406,7 +419,7 @@ function ownedRow(relic: OwnedRelic): HTMLElement {
       h(
         'span',
         { class: 'row-meta' },
-        `v${relic.current_version}${waiting} \u00b7 expires ${formatUtcDay(relic.expires_at)}`
+        `v${relic.current_version}${waiting} \u00b7 ${expiryText(relic.expires_at)}`
       )
     )
   );
@@ -431,8 +444,15 @@ function sharedRow(relic: SharedRelic): HTMLElement {
       h(
         'span',
         { class: 'row-meta' },
-        `From ${relic.owner.email} \u00b7 versions ${relic.readable_versions.join(', ')} \u00b7 expires ${formatUtcDay(relic.expires_at)}`
+        `From ${relic.owner.email} \u00b7 ${versionsPhrase(relic.readable_versions)} \u00b7 ${expiryText(relic.expires_at)}`
       )
     )
   );
+}
+
+/** "expires 11 Nov 2026", or "never expires" for a relik with no lifetime. */
+function expiryText(expiresAt: string | null): string {
+  return expiresAt === null
+    ? 'never expires'
+    : `expires ${formatUtcDay(expiresAt)}`;
 }

@@ -14,6 +14,8 @@ import type { CoverValidationFailure } from '@relic/format/cover';
 
 /** Every code the app server can emit. */
 export type ProblemCode =
+  | 'invalid_error_report'
+  | 'error_report_rate_limited'
   // The twelve cases (`spec/service.md` 1.1)
   | 'relic_not_found'
   | 'relic_expired'
@@ -43,6 +45,29 @@ export type ProblemCode =
   // encryption, so re-checking a plaintext length here is impossible by
   // construction rather than merely redundant.
   | 'invalid_comment'
+  | 'comments_closed'
+  | 'invalid_settings'
+  | 'settings_rate_limited'
+  | 'signing_closed'
+  | 'signing_rate_limited'
+  | 'invalid_signing_request'
+  | 'signing_request_not_found'
+  | 'signing_request_closed'
+  | 'signing_in_progress'
+  | 'version_locked'
+  | 'signing_digest_mismatch'
+  | 'signing_content_mismatch'
+  | 'signing_requires_reader'
+  | 'not_a_signer'
+  | 'already_signed'
+  | 'signing_not_your_turn'
+  | 'signer_without_access'
+  | 'signer_identity_changed'
+  | 'signing_open_required'
+  | 'receipt_not_served'
+  | 'invalid_receipt'
+  | 'invalid_signature'
+  | 'certificate_not_ready'
   | 'comment_not_found'
   // A commenter may delete their own comment and no one else's. The operator
   // path is the abuse surface, not this one.
@@ -84,6 +109,7 @@ export type ProblemCode =
   | 'private_access_denied'
   | 'private_policy_violation'
   | 'identity_required'
+  | 'identity_changed'
   | 'identity_exists'
   | 'invalid_identity'
   | 'invalid_statement'
@@ -92,6 +118,12 @@ export type ProblemCode =
   | 'owner_exists'
   | 'fingerprint_mismatch'
   | 'grant_stale_version'
+  | 'grant_exists'
+  | 'invite_not_found'
+  | 'invite_claimed'
+  | 'invite_expired'
+  | 'invite_revoked'
+  | 'invite_limit_reached'
   | 'recipients_changed'
   | 'version_conflict'
   | 'private_seal_required'
@@ -109,6 +141,8 @@ export type ProblemCode =
   | 'grant_not_found';
 
 const STATUS: Readonly<Record<ProblemCode, number>> = {
+  invalid_error_report: 400,
+  error_report_rate_limited: 429,
   relic_not_found: 404,
   relic_expired: 410,
   relic_removed: 410,
@@ -126,6 +160,29 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_relic_version: 400,
   invalid_publish_token: 403,
   invalid_comment: 400,
+  comments_closed: 409,
+  invalid_settings: 400,
+  settings_rate_limited: 429,
+  signing_closed: 409,
+  signing_rate_limited: 429,
+  invalid_signing_request: 400,
+  signing_request_not_found: 404,
+  signing_request_closed: 409,
+  signing_in_progress: 409,
+  version_locked: 409,
+  signing_digest_mismatch: 409,
+  signing_content_mismatch: 409,
+  signing_requires_reader: 403,
+  not_a_signer: 403,
+  already_signed: 409,
+  signing_not_your_turn: 409,
+  signer_without_access: 409,
+  signer_identity_changed: 409,
+  signing_open_required: 409,
+  receipt_not_served: 409,
+  invalid_receipt: 400,
+  invalid_signature: 400,
+  certificate_not_ready: 409,
   comment_not_found: 404,
   comment_forbidden: 403,
   nothing_to_change: 400,
@@ -156,6 +213,7 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   private_access_denied: 403,
   private_policy_violation: 400,
   identity_required: 409,
+  identity_changed: 409,
   identity_exists: 409,
   invalid_identity: 400,
   invalid_statement: 400,
@@ -164,6 +222,12 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   owner_exists: 409,
   fingerprint_mismatch: 409,
   grant_stale_version: 409,
+  grant_exists: 409,
+  invite_not_found: 404,
+  invite_claimed: 409,
+  invite_expired: 410,
+  invite_revoked: 410,
+  invite_limit_reached: 409,
   recipients_changed: 409,
   version_conflict: 409,
   private_seal_required: 409,
@@ -183,23 +247,48 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
 
 /** `title` SHOULD NOT change from occurrence to occurrence, per RFC 9457. */
 const TITLE: Readonly<Record<ProblemCode, string>> = {
-  relic_not_found: 'No such relic',
-  relic_expired: 'Relic expired',
-  relic_removed: 'Relic removed',
-  relic_never_published: 'Relic was never published',
+  invalid_error_report: 'Invalid error report',
+  error_report_rate_limited: 'Too many error reports',
+  relic_not_found: 'No such relik',
+  relic_expired: 'Relik expired',
+  relic_removed: 'Relik removed',
+  relic_never_published: 'Relik was never published',
   size_over_cap: 'Declared size is over the cap',
   publish_rate_limited: 'Too many publishes',
   mint_rate_limited: 'Too many requests',
   download_cap_exhausted: 'Download cap exhausted',
   service_paused: 'Service paused',
   invalid_publish_metadata: 'Invalid publish metadata',
-  invalid_relic_id: 'Invalid relic id',
-  relic_id_collision: 'Relic id already exists',
-  relic_not_yet_published: 'Relic is still uploading',
+  invalid_relic_id: 'Invalid relik id',
+  relic_id_collision: 'Relik id already exists',
+  relic_not_yet_published: 'Relik is still uploading',
   invalid_challenge_nonce: 'Challenge nonce is dead',
-  invalid_relic_version: 'Invalid relic version',
+  invalid_relic_version: 'Invalid relik version',
   invalid_publish_token: 'Publish token is missing or wrong',
   invalid_comment: 'Invalid comment',
+  comments_closed: 'Comments are closed',
+  invalid_settings: 'Invalid settings',
+  settings_rate_limited: 'Too many settings requests',
+  signing_closed: 'Signing is closed',
+  signing_rate_limited: 'Too many signing requests',
+  invalid_signing_request: 'Invalid signing request',
+  signing_request_not_found: 'No such signing request',
+  signing_request_closed: 'Signing request is closed',
+  signing_in_progress: 'Signing is in progress',
+  version_locked: 'This version is locked',
+  signing_digest_mismatch: 'The stored version does not match',
+  signing_content_mismatch: 'The content does not match',
+  signing_requires_reader: 'Signing requires a reader',
+  not_a_signer: 'Not a signer',
+  already_signed: 'Already signed',
+  signing_not_your_turn: 'Not your turn to sign',
+  signer_without_access: 'Signer does not have access',
+  signer_identity_changed: 'Signer identity changed',
+  signing_open_required: 'Open this version before signing',
+  receipt_not_served: 'The key was not served',
+  invalid_receipt: 'Invalid receipt',
+  invalid_signature: 'Invalid signature',
+  certificate_not_ready: 'Certificate is not ready',
   comment_not_found: 'No such comment',
   comment_forbidden: 'Not your comment',
   nothing_to_change: 'Nothing to change',
@@ -216,7 +305,7 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   decision_requires_reader:
     'A decision needs a signed-in reader, never the publish token',
   invalid_decision: 'Invalid decision request',
-  decision_unavailable: 'Decisions are not open on this relic',
+  decision_unavailable: 'Decisions are not open on this relik',
   decision_digest_mismatch:
     'The stored version is not the version this page shows',
   decision_rate_limited: 'Too many decision requests',
@@ -230,19 +319,26 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
     'Adding a first passkey needs a fresh sign-in from an email',
   invalid_sign_in_code: 'Invalid sign-in code payload',
   sign_in_code_failed: 'Sign-in code did not work',
-  private_access_denied: 'You do not have access to this relic',
-  private_policy_violation: 'Private relics do not allow that',
+  private_access_denied: 'You do not have access to this relik',
+  private_policy_violation: 'Private reliks do not allow that',
   identity_required: 'Set up a private-share key first',
+  identity_changed: 'The private-share identity changed',
   identity_exists: 'This address already has a private-share key',
   invalid_identity: 'Invalid private-share key payload',
   invalid_statement: 'Invalid signed statement',
   private_rate_limited: 'Too many private-share requests',
-  owner_required: "Only the relic's owner can do that",
-  owner_exists: 'This relic already has an owner',
+  owner_required: "Only the relik's owner can do that",
+  owner_exists: 'This relik already has an owner',
   fingerprint_mismatch: 'The fingerprint does not match',
   grant_stale_version: 'A newer version exists',
-  recipients_changed: 'Who can read this relic changed',
-  version_conflict: 'The relic changed while this was in progress',
+  grant_exists: 'This person can already read this relik',
+  invite_not_found: 'No such invitation',
+  invite_claimed: 'This invitation was already used',
+  invite_expired: 'This invitation expired',
+  invite_revoked: 'This invitation was withdrawn',
+  invite_limit_reached: 'This relik has too many open invitations',
+  recipients_changed: 'Who can read this relik changed',
+  version_conflict: 'The relik changed while this was in progress',
   private_seal_required: 'This version needs its seal',
   invalid_seal: 'Invalid seal',
   seal_digest_mismatch: 'The seal does not match the stored version',
@@ -253,13 +349,25 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   device_enrollment_expired: 'Device enrollment expired',
   version_deleted: 'This version was deleted',
   cannot_delete_current_version:
-    'Delete the whole relic to remove its current version',
+    'Delete the whole relik to remove its current version',
   request_not_found: 'No such access request',
   grant_not_found: 'No such grant',
-  request_limit_reached: 'This relic has too many pending requests',
+  request_limit_reached: 'This relik has too many pending requests',
 };
 
 export interface ProblemExtensions {
+  readonly settings_check?:
+    | 'shape'
+    | 'unknown_key'
+    | 'type'
+    | 'lifetime'
+    | 'private_lifetime';
+  readonly signing_check?: string;
+  readonly receipt_check?: string;
+  readonly request_id?: string;
+  readonly signer_email?: string;
+  readonly signer_index?: number;
+  readonly locked_version?: number;
   readonly relic_id?: string;
   readonly id_validation_failure?: 'alphabet' | 'length' | 'reserved';
   readonly retry_after_seconds?: number;
@@ -271,6 +379,11 @@ export interface ProblemExtensions {
   readonly comment_id?: string;
   readonly cover_validation_failure?: CoverValidationFailure;
   readonly current_version?: number;
+  readonly grantee_identity_id?: string;
+  readonly reason?: string;
+  readonly email?: string;
+  /** Grantee identities whose grants this call already applied before it was refused. */
+  readonly granted?: readonly string[];
   readonly share_limit?: number;
   readonly shared_count?: number;
   readonly share_max_per_call?: number;
@@ -286,6 +399,7 @@ export interface ProblemExtensions {
     | 'share_proof'
     | 'version';
   readonly identity_check?: string;
+  readonly index?: number;
   readonly statement_check?: string;
   readonly seal_check?: string;
   readonly device_check?: string;

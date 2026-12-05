@@ -7,6 +7,12 @@
 
 import { ciphertextCapBytes, PLAINTEXT_CAP_BYTES } from '@relic/format';
 import { COVER_CAP_BYTES } from '@relic/format/cover';
+import {
+  SIGNING_MAX_SIGNERS,
+  SIGNING_MAX_BOXES_PER_SIGNER,
+  SIGNING_LAYOUT_MAX_BYTES,
+  SIGNING_MARK_MAX_BYTES,
+} from '@relic/format/signing';
 
 export interface RelicConfig {
   /** The service origin: the API and the PWA shell. */
@@ -17,6 +23,8 @@ export interface RelicConfig {
    * section 2).
    */
   readonly usercontentOrigin: string;
+  /** Source revision embedded by the image build; absent only in development. */
+  readonly revision: string | undefined;
 
   /** Published cap, on plaintext, verifiable with `ls`. */
   readonly plaintextCapBytes: number;
@@ -53,6 +61,8 @@ export interface RelicConfig {
   readonly abuseSlaHours: number;
 
   readonly publishRateLimit: RateLimitConfig;
+  readonly errorReportRateLimit: RateLimitConfig;
+  readonly errorReportGlobalRateLimit: RateLimitConfig;
   readonly mintRateLimit: RateLimitConfig;
   /** Sign-in requests per IP. Each one can send mail, so it is the tightest. */
   readonly authRateLimit: RateLimitConfig;
@@ -110,6 +120,16 @@ export interface RelicConfig {
   readonly passkeyChallengeTtlSeconds: number;
   /** Decision mutations per IP. */
   readonly decisionRateLimit: RateLimitConfig;
+  readonly settingsRateLimit: RateLimitConfig;
+  readonly settingsReadRateLimit: RateLimitConfig;
+  readonly settingsMinLifetimeSeconds: number;
+  readonly signingMaxSigners: number;
+  readonly signingMaxBoxesPerSigner: number;
+  readonly signingLayoutMaxChars: number;
+  readonly signingMarkMaxChars: number;
+  readonly signingRateLimit: RateLimitConfig;
+  readonly signingReadRateLimit: RateLimitConfig;
+  readonly signingMailRateLimit: RateLimitConfig;
   /** Decision read queries per IP. */
   readonly decisionReadRateLimit: RateLimitConfig;
   /** Passkey operations per IP. */
@@ -153,9 +173,23 @@ export interface RelicConfig {
   readonly privatePendingRequestsMax: number;
   /** Wraps one backfill call may carry. */
   readonly privateBackfillMaxWraps: number;
+  /** Recipients one grant batch may carry at once (plan 3.5). */
+  readonly privateShareMaxPerCall: number;
   readonly privateRateLimit: RateLimitConfig;
   readonly deviceEnrollmentRateLimit: RateLimitConfig;
   readonly identityLookupRateLimit: RateLimitConfig;
+  /** Lookups per client IP, counting addresses (plan 3.5). */
+  readonly identityLookupIpRateLimit: RateLimitConfig;
+  /** Direct grants per owner, counting grants with no pending request. */
+  readonly directShareRateLimit: RateLimitConfig;
+  /** Invitation creation, opening, key fetch, mint and claim per client IP. */
+  readonly inviteRateLimit: RateLimitConfig;
+  /** Lifetime of an invitation in days, the default and the bounds. */
+  readonly inviteDefaultDays: number;
+  readonly inviteMinDays: number;
+  readonly inviteMaxDays: number;
+  /** Open invitations one relik may hold at once. */
+  readonly privateInvitesMaxOpen: number;
   /**
    * Number of trusted proxy hops from the right in X-Forwarded-For.
    *
@@ -213,6 +247,7 @@ const DAY = 86_400;
 export const DEFAULT_CONFIG: RelicConfig = {
   serviceOrigin: 'https://relic.example',
   usercontentOrigin: 'https://relic-usercontent.example',
+  revision: undefined,
 
   plaintextCapBytes: PLAINTEXT_CAP_BYTES,
   ciphertextCapBytes: ciphertextCapBytes(),
@@ -230,6 +265,8 @@ export const DEFAULT_CONFIG: RelicConfig = {
   abuseSlaHours: 24,
 
   publishRateLimit: { limit: 60, windowSeconds: 3600 },
+  errorReportRateLimit: { limit: 30, windowSeconds: 3600 },
+  errorReportGlobalRateLimit: { limit: 600, windowSeconds: 3600 },
   mintRateLimit: { limit: 240, windowSeconds: 3600 },
   authRateLimit: { limit: 10, windowSeconds: 3600 },
   notificationRateLimit: { limit: 1, windowSeconds: 10 * 60 },
@@ -247,6 +284,16 @@ export const DEFAULT_CONFIG: RelicConfig = {
   sessionTtlSeconds: 30 * 24 * 3600,
   passkeyChallengeTtlSeconds: 300,
   decisionRateLimit: { limit: 30, windowSeconds: 3600 },
+  settingsRateLimit: { limit: 60, windowSeconds: 3600 },
+  settingsReadRateLimit: { limit: 600, windowSeconds: 3600 },
+  settingsMinLifetimeSeconds: 3600,
+  signingMaxSigners: 20,
+  signingMaxBoxesPerSigner: 20,
+  signingLayoutMaxChars: Math.ceil(((16 * 1024 + 28) * 4) / 3),
+  signingMarkMaxChars: Math.ceil(((32 * 1024 + 28) * 4) / 3),
+  signingRateLimit: { limit: 60, windowSeconds: 3600 },
+  signingReadRateLimit: { limit: 600, windowSeconds: 3600 },
+  signingMailRateLimit: { limit: 10, windowSeconds: 3600 },
   decisionReadRateLimit: { limit: 600, windowSeconds: 3600 },
   passkeyRateLimit: { limit: 20, windowSeconds: 3600 },
   passkeySignInOptionsRateLimit: { limit: 240, windowSeconds: 3600 },
@@ -272,9 +319,17 @@ export const DEFAULT_CONFIG: RelicConfig = {
   deviceEnrollmentTtlSeconds: 900,
   privatePendingRequestsMax: 50,
   privateBackfillMaxWraps: 2000,
+  privateShareMaxPerCall: 20,
   privateRateLimit: { limit: 60, windowSeconds: 3600 },
   deviceEnrollmentRateLimit: { limit: 10, windowSeconds: 3600 },
   identityLookupRateLimit: { limit: 30, windowSeconds: 3600 },
+  identityLookupIpRateLimit: { limit: 120, windowSeconds: 3600 },
+  directShareRateLimit: { limit: 60, windowSeconds: 3600 },
+  inviteRateLimit: { limit: 240, windowSeconds: 3600 },
+  inviteDefaultDays: 7,
+  inviteMinDays: 1,
+  inviteMaxDays: 30,
+  privateInvitesMaxOpen: 50,
   trustedProxyHops: 2,
   limiterMaxEntries: 100_000,
   limiterSweepInterval: 100,
@@ -287,6 +342,51 @@ export const DEFAULT_CONFIG: RelicConfig = {
 export const GCS_MAX_SIGNED_URL_SECONDS = 604_800;
 
 export function assertConfig(config: RelicConfig): void {
+  if (config.revision === undefined) {
+    if (process.env['NODE_ENV'] === 'production') {
+      throw new Error('RELIC_REVISION is required in production');
+    }
+  } else if (!/^[0-9a-f]{40}$(?![\s\S])/.test(config.revision)) {
+    throw new Error('RELIC_REVISION must be a 40-character lowercase git SHA');
+  }
+  for (const [name, budget] of [
+    ['errorReportRateLimit', config.errorReportRateLimit],
+    ['errorReportGlobalRateLimit', config.errorReportGlobalRateLimit],
+    ['signingRateLimit', config.signingRateLimit],
+    ['signingReadRateLimit', config.signingReadRateLimit],
+    ['signingMailRateLimit', config.signingMailRateLimit],
+  ] as const) {
+    if (
+      !Number.isSafeInteger(budget?.limit) ||
+      budget.limit < 1 ||
+      !Number.isSafeInteger(budget?.windowSeconds) ||
+      budget.windowSeconds < 1
+    )
+      throw new Error(
+        `${name} must have positive integer limit and windowSeconds`
+      );
+  }
+  for (const [name, value, maximum] of [
+    ['signingMaxSigners', config.signingMaxSigners, SIGNING_MAX_SIGNERS],
+    [
+      'signingMaxBoxesPerSigner',
+      config.signingMaxBoxesPerSigner,
+      SIGNING_MAX_BOXES_PER_SIGNER,
+    ],
+    [
+      'signingLayoutMaxChars',
+      config.signingLayoutMaxChars,
+      Math.ceil(((SIGNING_LAYOUT_MAX_BYTES + 28) * 4) / 3),
+    ],
+    [
+      'signingMarkMaxChars',
+      config.signingMarkMaxChars,
+      Math.ceil(((SIGNING_MARK_MAX_BYTES + 28) * 4) / 3),
+    ],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > maximum)
+      throw new Error(`${name} must be a positive integer at most ${maximum}`);
+  }
   if (config.urlValiditySeconds > GCS_MAX_SIGNED_URL_SECONDS) {
     throw new Error(
       `url validity ${config.urlValiditySeconds}s exceeds the GCS ceiling`
@@ -305,6 +405,15 @@ export function assertConfig(config: RelicConfig): void {
   if (config.uploadUrlValiditySeconds * 250_000 < config.ciphertextCapBytes) {
     throw new Error(
       'upload URL validity cannot carry the ciphertext cap at 2 Mbit/s'
+    );
+  }
+  if (
+    !Number.isSafeInteger(config.settingsMinLifetimeSeconds) ||
+    config.settingsMinLifetimeSeconds < 1 ||
+    config.settingsMinLifetimeSeconds >= config.privateMaxTtlDays * 86400
+  ) {
+    throw new Error(
+      'settingsMinLifetimeSeconds must be positive and below the private maximum lifetime'
     );
   }
   if (config.minViableValiditySeconds > config.urlValiditySeconds) {
@@ -510,5 +619,21 @@ export function assertConfig(config: RelicConfig): void {
     config.privateBackfillMaxWraps < 1
   ) {
     throw new Error('private share limits must be positive integers');
+  }
+  if (
+    !Number.isInteger(config.privateShareMaxPerCall) ||
+    config.privateShareMaxPerCall < 1 ||
+    config.privateShareMaxPerCall > 20 ||
+    !Number.isInteger(config.privateInvitesMaxOpen) ||
+    config.privateInvitesMaxOpen < 1 ||
+    !Number.isInteger(config.inviteMinDays) ||
+    !Number.isInteger(config.inviteDefaultDays) ||
+    !Number.isInteger(config.inviteMaxDays) ||
+    config.inviteMinDays < 1 ||
+    config.inviteMinDays > config.inviteDefaultDays ||
+    config.inviteDefaultDays > config.inviteMaxDays ||
+    config.inviteMaxDays > 30
+  ) {
+    throw new Error('private share and invitation limits are out of range');
   }
 }

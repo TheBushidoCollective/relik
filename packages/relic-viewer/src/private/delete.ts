@@ -26,7 +26,12 @@ export interface DeleteContext {
 
 export interface DeleteDialog {
   readonly element: HTMLDialogElement;
-  open(access: PrivateAccessJSON): void;
+  /**
+   * Opens the dialog. With the relik's access record the owner may choose
+   * versions; without one only the whole relik can go, which is all a public
+   * relik offers.
+   */
+  open(access?: PrivateAccessJSON): void;
 }
 
 export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
@@ -68,6 +73,24 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
     { type: 'button', class: 'btn', id: 'delete-cancel' },
     'Cancel'
   );
+  const choice = h(
+    'fieldset',
+    { class: 'delete-choice' },
+    h('legend', {}, 'What to delete'),
+    h(
+      'label',
+      { class: 'radio' },
+      versionsRadio,
+      h('span', {}, 'Chosen versions')
+    ),
+    picks,
+    h(
+      'label',
+      { class: 'radio' },
+      allRadio,
+      h('span', {}, 'The whole relik, every version')
+    )
+  );
   const dialog = h(
     'dialog',
     {
@@ -79,28 +102,11 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       'div',
       { class: 'sheet-body' },
       h('h2', { id: 'delete-dialog-title', tabindex: '-1' }, 'Delete'),
-      h(
-        'fieldset',
-        { class: 'delete-choice' },
-        h('legend', {}, 'What to delete'),
-        h(
-          'label',
-          { class: 'radio' },
-          versionsRadio,
-          h('span', {}, 'Chosen versions')
-        ),
-        picks,
-        h(
-          'label',
-          { class: 'radio' },
-          allRadio,
-          h('span', {}, 'The whole relic, every version')
-        )
-      ),
+      choice,
       h(
         'p',
         { class: 'sheet-warning', id: 'delete-warning' },
-        'Deleting removes the encrypted content and every key, seal and comment for what you choose. Deleting the whole relic also removes its grants and requests. It can\u2019t be undone.'
+        'Deleting removes the encrypted file from storage at once, with every key, seal and comment for what you choose. Deleting the whole relik also removes its grants and requests. The storage provider keeps a deleted copy, unreadable without the key, for its short retention window before erasing it. It can\u2019t be undone.'
       ),
       h(
         'p',
@@ -118,6 +124,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
   );
 
   let access: PrivateAccessJSON | undefined;
+  let wholeOnly = false;
 
   function selectedVersions(): number[] {
     return [
@@ -132,7 +139,10 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
   }
 
   function render(): void {
-    if (!access) return;
+    if (!access) {
+      sync();
+      return;
+    }
     const whole = allRadio.checked;
     const deleted = new Set(access.me.deleted_versions);
     picks.replaceChildren();
@@ -157,7 +167,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
             ? h(
                 'span',
                 { class: 'lock-note', id: 'delete-current-note' },
-                'current, goes only with the whole relic'
+                'current, goes only with the whole relik'
               )
             : null
         )
@@ -174,9 +184,9 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
   });
 
   confirm.addEventListener('click', () => {
-    const whole = allRadio.checked;
+    const whole = wholeOnly || allRadio.checked;
     const chosen = selectedVersions();
-    if (!access || (!whole && chosen.length === 0)) return;
+    if ((!access && !wholeOnly) || (!whole && chosen.length === 0)) return;
     void run(whole, chosen);
   });
 
@@ -208,7 +218,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       restore();
       dialog.close();
       const message = answer.relic_deleted
-        ? 'Deleted. The relic, its keys, seals, grants, requests and comments are gone. Its link now says it was removed.'
+        ? 'Deleted. The relik, its keys, seals, grants, requests and comments are gone. Its link now says it was removed.'
         : `Deleted ${describeVersions(answer.deleted_versions)}. Readers can no longer fetch it.`;
       ctx.onSettled(message, answer.relic_deleted);
     } catch (error) {
@@ -222,8 +232,10 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
     element: dialog,
     open(next) {
       access = next;
-      versionsRadio.checked = true;
-      allRadio.checked = false;
+      wholeOnly = next === undefined;
+      choice.hidden = wholeOnly;
+      versionsRadio.checked = !wholeOnly;
+      allRadio.checked = wholeOnly;
       setChildren(outcome, '');
       outcome.className = 'dash-outcome';
       render();

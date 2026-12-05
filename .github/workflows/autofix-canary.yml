@@ -1,0 +1,19 @@
+name: autofix sandbox canary
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  canary:
+    if: github.ref == 'refs/heads/main' && github.repository == 'TheBushidoCollective/relik'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/autofix-sandbox.yml
+    secrets:
+      OMP_GATEWAY_TOKEN: ${{ secrets.OMP_GATEWAY_TOKEN }}
+    with:
+      issue: 0
+      fingerprint: '0000000000000000'
+      fixture: regression

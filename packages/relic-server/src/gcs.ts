@@ -491,6 +491,15 @@ async function tokenForSigner(
   };
 }
 
+/** Object name shared by the ciphertext store and metadata sweeps. */
+export function gcsObjectName(
+  prefix: string | undefined,
+  name: string
+): string {
+  const normalized = (prefix ?? '').replace(/^\/+|\/+$/g, '');
+  return normalized.length > 0 ? `${normalized}/${name}` : name;
+}
+
 export function gcsStorage(options: GcsOptions): ObjectStorage {
   const host = options.host ?? DEFAULT_HOST;
   const prefix = (options.prefix ?? '').replace(/^\/+|\/+$/g, '');
@@ -513,8 +522,7 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
     return signerToken.value;
   };
 
-  const objectFor = (relicId: string): string =>
-    prefix.length > 0 ? `${prefix}/${relicId}` : relicId;
+  const objectFor = (relicId: string): string => gcsObjectName(prefix, relicId);
 
   const pathFor = (relicId: string): string =>
     `/${encodeObjectPath(options.bucket)}/${encodeObjectPath(objectFor(relicId))}`;
@@ -544,16 +552,29 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
       relicId: string,
       contentLength: number,
       validitySeconds: number,
-      now: number
+      now: number,
+      customTime?: number
     ): Promise<SignedUpload> {
       // `Content-Length` is signed, so the upload must be exactly this many
       // bytes or the signature fails. That is stronger than a cap: it pins
       // the object's size rather than bounding it, and a signed PUT would
       // otherwise ignore the declared length entirely.
       //
+      // Only `content-length` is signed. A create-only precondition
+      // (`x-goog-if-generation-match: 0`) was signed here until this hotfix,
+      // and GCS refused every upload from clients that send only
+      // `content-length`. Without it a still-valid grant can replace an object
+      // written under the same key; that protection needs a server-side
+      // replacement given a decision, not a signed header.
+      //
       // No `x-goog-meta-*` is signed, because nothing needs custom object
       // metadata and anything content-descriptive is barred from living there.
-      const headers = { 'content-length': String(contentLength) };
+      const headers = {
+        'content-length': String(contentLength),
+        ...(customTime === undefined
+          ? {}
+          : { 'x-goog-custom-time': new Date(customTime).toISOString() }),
+      };
       const url = await sign('PUT', relicId, validitySeconds, now, headers);
 
       return {
@@ -614,19 +635,37 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
       const url =
         `https://${host}/storage/v1/b/${rfc3986(options.bucket)}` +
         `/o/${rfc3986(objectFor(relicId))}`;
-      const response = await doFetch(url, {
-        method: 'PATCH',
-        headers: {
-          authorization: `Bearer ${await accessToken()}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          customTime: new Date(customTime).toISOString(),
-        }),
-      });
-      if (!response.ok) {
-        throw new Error(`customTime update failed with ${response.status}`);
+      const authorization = `Bearer ${await accessToken()}`;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const metadataResponse = await doFetch(url, {
+          headers: { authorization },
+        });
+        if (!metadataResponse.ok)
+          throw new Error(
+            `customTime metadata read failed with ${metadataResponse.status}`
+          );
+        const metadata = (await metadataResponse.json()) as {
+          customTime?: string;
+          metageneration?: string;
+        };
+        const target = new Date(customTime).toISOString();
+        if (metadata.customTime !== undefined && metadata.customTime >= target)
+          return;
+        const query =
+          metadata.metageneration === undefined
+            ? ''
+            : `?ifMetagenerationMatch=${encodeURIComponent(metadata.metageneration)}`;
+        const response = await doFetch(`${url}${query}`, {
+          method: 'PATCH',
+          headers: { authorization, 'content-type': 'application/json' },
+          body: JSON.stringify({ customTime: target }),
+        });
+        if (response.status === 412) continue;
+        if (!response.ok)
+          throw new Error(`customTime update failed with ${response.status}`);
+        return;
       }
+      throw new Error('customTime update lost repeated metadata races');
     },
 
     async digest(relicId: string): Promise<string | undefined> {
@@ -681,13 +720,21 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
         object = updated;
       }
 
-      const headers = {
-        'accept-encoding': 'gzip',
-        'x-goog-if-generation-match': object.generation,
-        'x-goog-if-metageneration-match': object.metageneration,
-      };
-      const url = await sign('GET', relicId, 60, Date.now(), headers);
-      const response = await rawGet(url, headers, request);
+      // The bytes are read with the same bearer token as the metadata above,
+      // pinned to the generation and metageneration just read. The signed GET
+      // this replaced answered 403 in production ("digest failed with 403"),
+      // which failed every private seal. The JSON API takes the same
+      // preconditions as query parameters.
+      const mediaParams = new URLSearchParams({
+        alt: 'media',
+        ifGenerationMatch: object.generation,
+        ifMetagenerationMatch: object.metageneration,
+      });
+      const response = await rawGet(
+        `${metadataUrl}?${mediaParams}`,
+        { authorization, 'accept-encoding': 'gzip' },
+        request
+      );
       if (response.statusCode !== 200) {
         response.destroy();
         throw new Error(

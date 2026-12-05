@@ -11,7 +11,12 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 
-import { encryptFolder, encryptRelic } from '@relic/format';
+import {
+  crc32,
+  encryptFolder,
+  encryptRelic,
+  planStoredZip,
+} from '@relic/format';
 import { openFolderRelic } from '../src/folder-relic.ts';
 import {
   decodeBase64url,
@@ -25,13 +30,19 @@ import {
   generateIdentityKeys,
   identityFingerprint,
   identityIdOf,
+  generateInviteKeyPair,
+  inviteFragment,
+  inviteIdOf,
   type IdentityKeys,
   kemKeyIdOf,
   keyCommitment,
+  parseStatement,
   signStatement,
   statementBytes,
+  verifyStatement,
   wrapVersionKey,
 } from '@relic/format/private';
+import { comparisonAvailability } from '../src/diff.ts';
 import { setUpIdentity } from '../src/private/identity.ts';
 import {
   fetchAndDecryptVersion,
@@ -45,6 +56,7 @@ import {
   mountPrivateReader,
 } from '../src/private/reader.ts';
 import { loadIdentityState, unlock } from '../src/private/keys.ts';
+import { openSettingsPanel } from '../src/private/settings-panel.ts';
 import { requestAccess } from '../src/private/request.ts';
 import type { CredentialsLike } from '../src/passkey-common.ts';
 import type { DeadView, ReadyView, ViewerDeps } from '../src/viewer.ts';
@@ -73,6 +85,32 @@ function json(value: unknown, status = 200): Response {
 
 function bytesOf(text: string): Uint8Array {
   return new TextEncoder().encode(text);
+}
+
+function storedZip(
+  entries: readonly (readonly [string, string])[]
+): Uint8Array {
+  const files = entries.map(([name, text]) => ({ name, bytes: bytesOf(text) }));
+  const layout = planStoredZip(
+    files.map(({ name, bytes }) => ({
+      name,
+      size: bytes.length,
+      crc32: crc32(bytes),
+    }))
+  );
+  const output = new Uint8Array(layout.totalBytes);
+  let offset = 0;
+  for (let i = 0; i < files.length; i++) {
+    const header = layout.localHeaders[i]!;
+    output.set(header, offset);
+    offset += header.length;
+    output.set(files[i]!.bytes, offset);
+    offset += files[i]!.bytes.length;
+  }
+  output.set(layout.centralDirectory, offset);
+  offset += layout.centralDirectory.length;
+  output.set(layout.end, offset);
+  return output;
 }
 
 function buffer(bytes: Uint8Array): ArrayBuffer {
@@ -206,6 +244,11 @@ interface Sealed {
 }
 
 interface WorldOptions {
+  readonly file?: {
+    readonly bytes: Uint8Array;
+    readonly filename: string;
+    readonly mimetype: string;
+  };
   readonly owner?: IdentityKeys;
   /** The seal predates the grant: it lists the owner, and the wrap is still the reader's. */
   readonly sealPredatesGrant?: boolean;
@@ -220,6 +263,8 @@ interface WorldOptions {
   readonly tamperCiphertext?: boolean;
   /** The wrap carries a key the service chose, not the one the owner sealed. */
   readonly substituteKey?: boolean;
+  /** The wrap is addressed to an invitation's key, not the reader's. */
+  readonly invite?: { readonly publicKey: Uint8Array };
   readonly role?: string;
   /** The seal is signed by a device the owner certified, not by the owner. */
   readonly device?: {
@@ -299,7 +344,8 @@ async function sealedWorld(
   const ownerKeyId = hex(await kemKeyIdOf(owner.kemPublicKey));
   const readerPasskey = { rawId: randomBytes(32), prf: randomBytes(32) };
 
-  const plaintext = bytesOf('Intake form changes for January.');
+  const plaintext =
+    options.file?.bytes ?? bytesOf('Intake form changes for January.');
   const key = randomBytes(KEY_BYTES);
   const ciphertext = options.folder
     ? await encryptFolder({
@@ -321,8 +367,8 @@ async function sealedWorld(
       })
     : await encryptRelic({
         content: plaintext,
-        filename: 'intake.md',
-        mimetype: 'text/markdown',
+        filename: options.file?.filename ?? 'intake.md',
+        mimetype: options.file?.mimetype ?? 'text/markdown',
         key,
       });
   const served = options.tamperCiphertext
@@ -372,9 +418,12 @@ async function sealedWorld(
     : signed;
 
   const wrappedKey = options.substituteKey ? randomBytes(KEY_BYTES) : key;
-  const wrapRecipient = options.wrapToOtherKey
-    ? (await generateIdentityKeys()).kemPublicKey
-    : reader.kemPublicKey;
+  const wrapRecipient =
+    options.invite !== undefined
+      ? options.invite.publicKey
+      : options.wrapToOtherKey
+        ? (await generateIdentityKeys()).kemPublicKey
+        : reader.kemPublicKey;
   const wrap = await wrapVersionKey({
     recipientPublicKey: wrapRecipient,
     relicId,
@@ -544,7 +593,7 @@ function creationOptions() {
   return {
     public_key: {
       challenge: encodeBase64url(randomBytes(32)),
-      rp: { id: 'relik.test', name: 'Relic' },
+      rp: { id: 'relik.test', name: 'Relik' },
       user: {
         id: encodeBase64url(randomBytes(16)),
         name: READER_EMAIL,
@@ -1071,6 +1120,128 @@ beforeEach(() => {
 afterEach(() => {
   Reflect.deleteProperty(globalThis, 'document');
 });
+describe('settings use the identity attestation ceremony', () => {
+  test('private access grants settings management only to the owner', async () => {
+    const settings = {
+      suggestions: true,
+      comments: true,
+      decisions: false,
+      signing: true,
+      notifications: true,
+      changed_at: null,
+      changed_by: null,
+      expires_at: null,
+    } as const;
+    for (const role of ['owner', 'grantee'] as const) {
+      const relicId = freshRelicId();
+      const world = await sealedWorld(relicId, { role });
+      const { fetch } = service({
+        ...world.routes,
+        [`GET /api/relics/${relicId}/access`]: () =>
+          json({ ...accessBody(relicId, role, '', 1), settings }),
+      });
+      const deps = depsFor(
+        fetch,
+        authenticator(() =>
+          assertion(world.readerPasskey.rawId, world.readerPasskey.prf)
+        )
+      );
+      const { root, views } = await mountReader(deps, relicId);
+      press(root, '[data-action="private-unlock"]');
+      await until(() => views.length === 1, 'private settings view');
+      expect(views[0]?.manage).toBe(role === 'owner');
+      expect(views[0]?.settings).toEqual(settings);
+    }
+  });
+
+  for (const lifetime of ['keep', 'never', 'days'] as const) {
+    test(`one passkey assertion commits the ${lifetime} snapshot`, async () => {
+      const relicId = freshRelicId();
+      const world = await sealedWorld(relicId);
+      const settings = {
+        suggestions: true,
+        comments: false,
+        decisions: true,
+        signing: false,
+        notifications: true,
+        changed_at: null,
+        changed_by: null,
+        expires_at: null,
+      } as const;
+      const { fetch, seen } = service({
+        ...world.routes,
+        [`POST /api/relics/${relicId}/settings`]: () => json({ settings }),
+      });
+      let taps = 0;
+      const deps = depsFor(
+        fetch,
+        authenticator(() => {
+          taps++;
+          return assertion(world.readerPasskey.rawId, world.readerPasskey.prf);
+        })
+      );
+      let saved = false;
+      const panel = openSettingsPanel({
+        relicId,
+        private: false,
+        settings,
+        deps,
+        onSaved: () => {
+          saved = true;
+        },
+        onDeleted: () => {},
+      }) as unknown as El;
+      const mode = panel.querySelector('[aria-label="Lifetime"]');
+      const days = panel.querySelector('input[type="number"]');
+      const form = panel.querySelector('form');
+      if (!mode || !days || !form) throw new Error('missing settings controls');
+      mode.value = lifetime;
+      days.value = '42';
+      form.dispatch('submit');
+      await until(() => saved, 'settings save');
+      expect(taps).toBe(1);
+      const nonce = seen.filter(
+        (item) => item.route === 'POST /api/attest/nonce'
+      );
+      expect(nonce).toHaveLength(1);
+      expect(JSON.parse(nonce[0]!.text)).toEqual({
+        purpose: 'relic_settings',
+        relic_id: relicId,
+      });
+      const posts = seen.filter(
+        (item) => item.route === `POST /api/relics/${relicId}/settings`
+      );
+      expect(posts).toHaveLength(1);
+      const body = JSON.parse(posts[0]!.text) as {
+        attestation: {
+          statements: {
+            kind: string;
+            statement: unknown;
+            identity_signature: string;
+          }[];
+        };
+      };
+      expect(body.attestation.statements).toHaveLength(1);
+      expect(body.attestation.statements[0]).toMatchObject({
+        kind: 'relic_settings',
+        statement: {
+          at: NOW,
+          relic_id: relicId,
+          owner_identity_id: world.readerId,
+          suggestions: true,
+          comments: false,
+          decisions: true,
+          signing: false,
+          notifications: true,
+          lifetime: lifetime === 'days' ? 42 : lifetime,
+        },
+      });
+      expect(
+        body.attestation.statements[0]!.identity_signature.length
+      ).toBeGreaterThan(0);
+    });
+  }
+});
 
 describe('the private reader opens a sealed version', () => {
   test('unlocks with one passkey tap and decrypts the exact content', async () => {
@@ -1084,10 +1255,75 @@ describe('the private reader opens a sealed version', () => {
       1,
       identity
     );
-    if (!('content' in opened)) throw new Error('expected a single-file relic');
+    if (!('content' in opened)) throw new Error('expected a single-file relik');
 
     expect(Array.from(opened.content)).toEqual(Array.from(world.plaintext));
     expect(opened.digest).toBe(world.digest);
+  });
+
+  test('private current and historical document views retain their sniffed kind', async () => {
+    const cases = [
+      {
+        filename: 'named.epub',
+        kind: 'docx',
+        bytes: storedZip([
+          ['[Content_Types].xml', ''],
+          ['word/document.xml', ''],
+        ]),
+      },
+      {
+        filename: 'book.epub',
+        kind: 'epub',
+        bytes: storedZip([
+          ['mimetype', 'application/epub+zip'],
+          ['META-INF/container.xml', ''],
+        ]),
+      },
+    ] as const;
+    for (const item of cases) {
+      const relicId = freshRelicId();
+      const world = await sealedWorld(relicId, {
+        file: {
+          bytes: item.bytes,
+          filename: item.filename,
+          mimetype: 'application/octet-stream',
+        },
+      });
+      const mounted = await mountReader(readerDeps(world).deps, relicId);
+      press(mounted.root, '[data-action="private-unlock"]');
+      await until(() => mounted.views.length === 1, 'private document');
+      const current = mounted.views[0]!;
+      expect(current.route).toBe('sandboxed-document');
+      expect(current.documentKind).toBe(item.kind);
+      world.routes[`GET /api/relics/${relicId}/access`] = () =>
+        json({
+          ...accessBody(relicId, 'grantee', ownerDigest(world.owner), 1),
+          current_version: 2,
+        });
+      const reopened = await mountReader(readerDeps(world).deps, relicId);
+      press(reopened.root, '[data-action="private-unlock"]');
+      await until(
+        () => reopened.views.length === 1,
+        'private historical document'
+      );
+      const prior = reopened.views[0]!;
+      expect(prior.currentVersion).toBe(2);
+      expect(comparisonAvailability(prior)).toEqual({
+        kind: 'available',
+        mode: item.kind,
+      });
+      expect(prior.openVersion).toBeDefined();
+      const historical = await prior.openVersion!(1);
+      expect(historical.kind).toBe('ready');
+      if (historical.kind === 'ready') {
+        expect(historical.view.version).toBe(1);
+        expect(historical.view.documentKind).toBe(item.kind);
+        expect(comparisonAvailability(historical.view)).toEqual({
+          kind: 'available',
+          mode: item.kind,
+        });
+      }
+    }
   });
 
   test('opens a sealed private folder and preserves every file', async () => {
@@ -1232,7 +1468,7 @@ describe('a version that does not verify is refused', () => {
     const identity = await unlock(deps, await loadIdentityState(deps));
 
     const opened = await fetchAndDecryptVersion(deps, relicId, 2, identity);
-    if (!('content' in opened)) throw new Error('expected a single-file relic');
+    if (!('content' in opened)) throw new Error('expected a single-file relik');
     expect(opened.content).toEqual(world.plaintext);
   });
 
@@ -1409,7 +1645,7 @@ describe('the reader drives every state of plan 4.15', () => {
     expect(stateOf(root)).toBe('signin');
     expect(visibleStages(root)).toEqual(['signin']);
     expect(stageOf(root, 'signin').querySelector('h1')?.textContent).toBe(
-      'This relic is private'
+      'This relik is private'
     );
   });
 
@@ -1539,7 +1775,7 @@ describe('the reader drives every state of plan 4.15', () => {
     expect(
       stageOf(root, 'setup-refused').querySelector('.load-bearing')?.textContent
     ).toBe(
-      "Your passkey provider can't hold a private-share key. Private relics need a provider or security key that supports the WebAuthn PRF extension."
+      "Your passkey provider can't hold a private-share key. Private reliks need a provider or security key that supports the WebAuthn PRF extension."
     );
     expect(seen).toEqual(['passkeys']);
   });
@@ -1563,6 +1799,136 @@ describe('the reader drives every state of plan 4.15', () => {
     await until(() => stateOf(root) === 'replace-offer', 'the replace offer');
     press(root, '#replace-not-now');
     expect(stateOf(root)).toBe('setup-refused');
+  });
+
+  test('setup with no passkey on the address makes one, then sets up, instead of failing as a service error', async () => {
+    const relicId = freshRelicId();
+    const seen: string[] = [];
+    let passkeyMade = false;
+    const { fetch } = service({
+      'GET /api/auth/session': () => json({ email: READER_EMAIL }),
+      'GET /api/identity': () => json({ identity: null, passkeys: [] }),
+      'POST /api/attest/nonce': () =>
+        passkeyMade
+          ? json(nonceResponse(randomBytes(32)))
+          : json({ code: 'passkey_required' }, 409),
+      'POST /api/auth/passkeys/options': () => {
+        seen.push('options');
+        return json(creationOptions());
+      },
+      'POST /api/auth/passkeys': () => {
+        seen.push('passkeys');
+        passkeyMade = true;
+        return json({ credential_id: 'created' }, 201);
+      },
+    });
+    const { root } = await mountReader(
+      depsFor(
+        fetch,
+        authenticator(() => assertion(randomBytes(32), undefined))
+      ),
+      relicId
+    );
+
+    press(root, '[data-action="private-setup"]');
+    // The new passkey has no PRF in this stand-in, so the retry ends at the
+    // refusal. What matters is that the passkey was made and setup went on.
+    await until(
+      () => stateOf(root) === 'setup-refused',
+      'setup after the passkey'
+    );
+    expect(seen).toEqual(['options', 'passkeys']);
+  });
+
+  test('a first passkey refused for want of a fresh sign-in sends the reader back to sign in, with the reason', async () => {
+    const relicId = freshRelicId();
+    const { fetch } = service({
+      'GET /api/auth/session': () => json({ email: READER_EMAIL }),
+      'GET /api/identity': () => json({ identity: null, passkeys: [] }),
+      'POST /api/attest/nonce': () => json({ code: 'passkey_required' }, 409),
+      'POST /api/auth/passkeys/options': () =>
+        json({ code: 'passkey_fresh_link_required' }, 401),
+    });
+    const { root } = await mountReader(
+      depsFor(
+        fetch,
+        authenticator(() => assertion(randomBytes(32), undefined))
+      ),
+      relicId
+    );
+
+    press(root, '[data-action="private-setup"]');
+    await until(() => stateOf(root) === 'signin', 'the sign-in stage');
+    expect(root.querySelector('#signin-note')?.textContent).toBe(
+      'To add a passkey, sign in again with a new code from your email.'
+    );
+  });
+
+  test('a browser refusal of the passkey step is worded on the setup card, not shown as the service being down', async () => {
+    const relicId = freshRelicId();
+    const { fetch } = service({
+      'GET /api/auth/session': () => json({ email: READER_EMAIL }),
+      'GET /api/identity': () => json({ identity: null, passkeys: [] }),
+      'POST /api/attest/nonce': () => json({ code: 'passkey_required' }, 409),
+      'POST /api/auth/passkeys/options': () => json(creationOptions()),
+    });
+    const refuse = (name: string) => () => {
+      throw new DOMException('refused', name);
+    };
+    const { root } = await mountReader(
+      depsFor(
+        fetch,
+        authenticator(
+          () => assertion(randomBytes(32), undefined),
+          refuse('SecurityError')
+        )
+      ),
+      relicId
+    );
+
+    press(root, '[data-action="private-setup"]');
+    await until(
+      () => root.querySelector('.ceremony-note') !== null,
+      'the note on the setup card'
+    );
+    expect(stateOf(root)).toBe('setup');
+    expect(root.querySelector('.ceremony-note')?.textContent).toBe(
+      'Your browser blocked the passkey step on this page. (SecurityError)'
+    );
+    expect(root.querySelector('main.stage-dead')).toBeNull();
+  });
+
+  test('cancelling the passkey prompt leaves the setup card as it was', async () => {
+    const relicId = freshRelicId();
+    const { fetch } = service({
+      'GET /api/auth/session': () => json({ email: READER_EMAIL }),
+      'GET /api/identity': () => json({ identity: null, passkeys: [] }),
+      'POST /api/attest/nonce': () => json({ code: 'passkey_required' }, 409),
+      'POST /api/auth/passkeys/options': () => json(creationOptions()),
+    });
+    let prompted = false;
+    const { root } = await mountReader(
+      depsFor(
+        fetch,
+        authenticator(
+          () => assertion(randomBytes(32), undefined),
+          () => {
+            prompted = true;
+            throw new DOMException('cancelled', 'NotAllowedError');
+          }
+        )
+      ),
+      relicId
+    );
+
+    press(root, '[data-action="private-setup"]');
+    await until(() => prompted, 'the passkey prompt');
+    // Two more turns of the loop let the refusal travel back to the reader.
+    let turns = 0;
+    await until(() => ++turns > 2, 'the refusal to settle');
+    expect(stateOf(root)).toBe('setup');
+    expect(root.querySelector('.ceremony-note')).toBeNull();
+    expect(root.querySelector('main.stage-dead')).toBeNull();
   });
 
   test('request: a signed-in reader with no request yet is offered the request', async () => {
@@ -1599,7 +1965,7 @@ describe('the reader drives every state of plan 4.15', () => {
       stageOf(root, 'requested').querySelector('[data-request-note]')
         ?.textContent
     ).toBe(
-      `When the owner lets you in, Relic emails ${READER_EMAIL}. Open that link and confirm with your passkey.`
+      `When the owner lets you in, Relik emails ${READER_EMAIL}. Open that link and confirm with your passkey.`
     );
     expect(seen.map((entry) => entry.route)).toContain(
       `POST /api/relics/${relicId}/requests`
@@ -1693,7 +2059,7 @@ describe('the reader drives every state of plan 4.15', () => {
     );
   });
 
-  test('unlock to ready: unlocking opens the sealed version, mounts the relic, and pins the strip', async () => {
+  test('unlock to ready: unlocking opens the sealed version, mounts the relik, and pins the strip', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId);
     const { deps } = readerDeps(world);
@@ -1725,6 +2091,55 @@ describe('the reader drives every state of plan 4.15', () => {
     );
   });
 
+  test('opened receipts follow verified opens and carry the reader signature', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId);
+    const route = `POST /api/relics/${relicId}/receipts/opened`;
+    world.routes[route] = () => json({ relic_id: relicId, version: 1 }, 201);
+    const { deps, seen } = readerDeps(world);
+    const { root, views } = await mountReader(deps, relicId);
+    press(root, '[data-action="private-unlock"]');
+    await until(() => views.length === 1, 'the ready view');
+    await until(() => seen.some((entry) => entry.route === route), 'receipt');
+    const receipt = JSON.parse(
+      seen.find((entry) => entry.route === route)!.text
+    );
+    expect(receipt.statement).toEqual({
+      at: NOW,
+      ciphertext_sha256: world.digest,
+      key_commitment: await keyCommitment({
+        relicId,
+        version: 1,
+        key: world.key,
+      }),
+      reader_identity_id: world.readerId,
+      relic_id: relicId,
+      version: 1,
+    });
+    expect(
+      await verifyStatement(
+        world.reader.sigPublicKey,
+        statementBytes(
+          'open_receipt',
+          parseStatement('open_receipt', receipt.statement)
+        ),
+        receipt.identity_signature
+      )
+    ).toBe(true);
+  });
+
+  test('a failed seal never produces an opened receipt', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId, { tamperSeal: true });
+    const { deps, seen } = readerDeps(world);
+    const { root } = await mountReader(deps, relicId);
+    press(root, '[data-action="private-unlock"]');
+    await until(() => stateOf(root) === 'seal-mismatch', 'seal-mismatch');
+    expect(seen.some((entry) => entry.route.endsWith('/receipts/opened'))).toBe(
+      false
+    );
+  });
+
   test('unlock to denied: a wrap addressed to another key is refused, and the switch returns to sign-in', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId, { wrapToOtherKey: true });
@@ -1734,14 +2149,14 @@ describe('the reader drives every state of plan 4.15', () => {
     await until(() => stateOf(root) === 'denied', 'the denied state');
     expect(views).toHaveLength(0);
     expect(stageOf(root, 'denied').querySelector('h1')?.textContent).toBe(
-      "You don't have access to this relic"
+      "You don't have access to this relik"
     );
 
     press(root, '#denied-switch');
     expect(stateOf(root)).toBe('signin');
   });
 
-  test('unlock to seal-mismatch: a tampered seal shows the mismatch copy and no relic', async () => {
+  test('unlock to seal-mismatch: a tampered seal shows the mismatch copy and no relik', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId, { tamperSeal: true });
     const { root, views } = await mountReader(readerDeps(world).deps, relicId);
@@ -1756,11 +2171,11 @@ describe('the reader drives every state of plan 4.15', () => {
     expect(
       stageOf(root, 'seal-mismatch').querySelector('.load-bearing')?.textContent
     ).toBe(
-      "This version doesn't match the owner's signature. Relic won't show it."
+      "This version doesn't match the owner's signature. Relik won't show it."
     );
   });
 
-  test('unlock to owner-changed: a different owner key for a pinned relic shows both fingerprints', async () => {
+  test('unlock to owner-changed: a different owner key for a pinned relik shows both fingerprints', async () => {
     const relicId = freshRelicId();
     const first = await sealedWorld(relicId);
     const opened = await mountReader(readerDeps(first).deps, relicId);
@@ -1792,7 +2207,7 @@ describe('the reader drives every state of plan 4.15', () => {
       ).split(' ')
     );
     expect(stage.querySelector('.load-bearing')?.textContent).toBe(
-      "The owner's key for this relic isn't the one you saw when you first opened it. Relic won't open it. Contact the person who shared it."
+      "The owner's key for this relik isn't the one you saw when you first opened it. Relik won't open it. Contact the person who shared it."
     );
   });
 });
@@ -2009,6 +2424,94 @@ describe('the owner surfaces are mounted from the reader, lazily', () => {
     expect(views).toHaveLength(0);
   });
 
+  /** Two pending requests with identities the panel can name, for the mail link's card. */
+  function identifiedRequests(ids: readonly string[]) {
+    return {
+      requests: ids.map((id, index) => ({
+        requester: {
+          email: `reader${index}@example.com`,
+          identity: { identity_id: id },
+        },
+        requested_at: '2026-11-11T00:00:00Z',
+        status: 'pending',
+        statement: {},
+        identity_signature: 'sig',
+      })),
+    };
+  }
+
+  test('the request mail link with a requester opens one card for that request in place of the unlock card', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId, { role: 'owner' });
+    const wanted = 'b'.repeat(32);
+    const other = 'c'.repeat(32);
+    const { fetch } = service({
+      ...world.routes,
+      [`GET /api/relics/${relicId}/requests`]: () =>
+        json(identifiedRequests([other, wanted])),
+      [`POST /api/relics/${relicId}/recipients`]: () =>
+        json({ devices: [], grants: [], recovery: null }),
+    });
+    const deps = {
+      ...depsFor(
+        fetch,
+        authenticator(() =>
+          assertion(world.readerPasskey.rawId, world.readerPasskey.prf)
+        )
+      ),
+      locationHref: `${ORIGIN}/r/${relicId}?access=requests&grant=${wanted}`,
+    };
+    const { root, views } = await mountReader(deps, relicId);
+
+    await until(() => stateOf(root) === 'grant', 'the grant card');
+    await until(
+      () => root.querySelector('article[data-request-identity]') !== null,
+      'the request card'
+    );
+    const cards = root.querySelectorAll('article[data-request-identity]');
+    expect(
+      cards.map((card) => card.attrs.get('data-request-identity'))
+    ).toEqual([wanted]);
+    expect(root.querySelector('#access-panel')).toBeNull();
+    expect(views).toHaveLength(0);
+
+    press(root, '[data-action="grant-skip"]');
+    expect(stateOf(root)).toBe('unlock');
+  });
+
+  test('the mail link card offers the relik itself once its request is no longer waiting', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId, { role: 'owner' });
+    const { fetch } = service({
+      ...world.routes,
+      [`GET /api/relics/${relicId}/requests`]: () =>
+        json(identifiedRequests(['c'.repeat(32)])),
+      [`POST /api/relics/${relicId}/recipients`]: () =>
+        json({ devices: [], grants: [], recovery: null }),
+    });
+    const deps = {
+      ...depsFor(
+        fetch,
+        authenticator(() =>
+          assertion(world.readerPasskey.rawId, world.readerPasskey.prf)
+        )
+      ),
+      locationHref: `${ORIGIN}/r/${relicId}?access=requests&grant=${'b'.repeat(32)}`,
+    };
+    const { root } = await mountReader(deps, relicId);
+
+    await until(() => stateOf(root) === 'grant', 'the grant card');
+    await until(
+      () =>
+        root.querySelector('.panel-empty')?.textContent ===
+        'No one is waiting.',
+      'nothing waiting'
+    );
+    const skip = root.querySelector('[data-action="grant-skip"]');
+    expect(skip?.textContent).toBe('Open the relik');
+    expect(skip?.attrs.get('class')).toBe('action primary');
+  });
+
   test('a signed-in visitor gets the private dashboard sections', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId);
@@ -2030,6 +2533,32 @@ describe('the owner surfaces are mounted from the reader, lazily', () => {
       'the private dashboard'
     );
     expect(seen.map((entry) => entry.route)).toContain('GET /api/identity');
+  });
+
+  test('the private sections mount inside the dashboard column, not beside it on the body', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId);
+    const { fetch } = service(world.routes);
+    const deps = depsFor(
+      fetch,
+      authenticator(() =>
+        assertion(world.readerPasskey.rawId, world.readerPasskey.prf)
+      )
+    );
+    const root = shellRootInPage();
+    const column = new El('div');
+    column.className = 'dashboard-container';
+    root.append(column);
+
+    await mountPrivateDashboard(deps);
+
+    await until(
+      () =>
+        column.querySelector('#private-dashboard [data-private-dashboard]') !==
+        null,
+      'the private dashboard inside the column'
+    );
+    expect(root.children.filter((child) => child !== column)).toHaveLength(0);
   });
 
   test('a signed-out visitor gets no private dashboard and no identity request', async () => {
@@ -2125,7 +2654,7 @@ describe('a version key the seal does not commit to is refused before use', () =
     ).rejects.toBeInstanceOf(SealMismatchError);
   });
 
-  test('a reader shows the mismatch copy and no relic when the service substitutes the key', async () => {
+  test('a reader shows the mismatch copy and no relik when the service substitutes the key', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId, { substituteKey: true });
     const { root, views } = await mountReader(readerDeps(world).deps, relicId);
@@ -2144,4 +2673,470 @@ describe('a version key the seal does not commit to is refused before use', () =
     const { key } = await fetchVersionKey(deps, relicId, 1, identity);
     expect(Array.from(key)).toEqual(Array.from(world.key));
   });
+});
+
+// ---------------------------------------------------------------------------
+// The invitee: an address-bound invitation, read and kept (plan 5.2).
+// ---------------------------------------------------------------------------
+
+interface Invitation {
+  readonly world: Sealed;
+  readonly inviteId: string;
+  readonly d: Uint8Array;
+  readonly open: Record<string, unknown>;
+}
+
+/** The owner's signed invitation to the reader's address, over the sealed world's version 1. */
+async function invitationFor(
+  relicId: string,
+  status = 'open',
+  signedVersions: number[] = [1]
+): Promise<Invitation> {
+  const pair = await generateInviteKeyPair();
+  const inviteId = await inviteIdOf(pair.publicKey);
+  const world = await sealedWorld(relicId, {
+    invite: { publicKey: pair.publicKey },
+  });
+  const expiresAt = NOW + 7 * 86_400_000;
+  const statement = {
+    at: NOW,
+    expires_at: expiresAt,
+    invite_public_key: encodeBase64url(pair.publicKey),
+    invited_email: READER_EMAIL,
+    owner_identity_id: world.ownerId,
+    relic_id: relicId,
+    versions: signedVersions,
+  };
+  const identity_signature = await signStatement(
+    async (message) =>
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          world.owner.sig.privateKey,
+          new Uint8Array(message)
+        )
+      ),
+    statementBytes('invite', parseStatement('invite', statement))
+  );
+  return {
+    world,
+    inviteId,
+    d: pair.d,
+    open: {
+      relic_id: relicId,
+      invite_id: inviteId,
+      status,
+      expires_at: new Date(expiresAt).toISOString(),
+      versions: [1],
+      sealed_version: 1,
+      owner: {
+        email: 'sam@example.com',
+        identity: {
+          identity_id: world.ownerId,
+          email: 'sam@example.com',
+          kem_public_key: encodeBase64url(world.owner.kemPublicKey),
+          sig_public_key: encodeBase64url(world.owner.sigPublicKey),
+          created_at: '2026-11-01T00:00:00Z',
+          retired_at: null,
+        },
+      },
+      invite: { statement, identity_signature },
+      claimed_by_identity_id: null,
+    },
+  };
+}
+
+/** The invitee's service: the invitation routes, and a session that a code sign-in turns on. */
+function inviteeService(
+  inv: Invitation,
+  relicId: string,
+  options: { readonly signedIn: boolean; readonly openStatus?: number }
+): { readonly fetch: typeof globalThis.fetch; readonly seen: Recorded[] } {
+  let session = options.signedIn;
+  const route = `/api/relics/${relicId}/invites/${inv.inviteId}`;
+  return service({
+    ...inv.world.routes,
+    'GET /api/auth/session': () =>
+      json(session ? { email: READER_EMAIL } : { email: null }),
+    'POST /api/auth/request': () => new Response(null, { status: 202 }),
+    'POST /api/auth/code': () => {
+      session = true;
+      return json({ email: READER_EMAIL });
+    },
+    [`POST ${route}/open`]: () =>
+      options.openStatus === undefined
+        ? json(inv.open)
+        : json({ code: 'invite_not_found' }, options.openStatus),
+    [`POST ${route}/claim`]: () => json({ status: 'claimed' }, 201),
+  });
+}
+
+function inviteeDeps(
+  inv: Invitation,
+  relicId: string,
+  fetch: typeof globalThis.fetch,
+  fragment: string,
+  onStrip: () => void
+): ViewerDeps {
+  const credentials = authenticator(() =>
+    assertion(inv.world.readerPasskey.rawId, inv.world.readerPasskey.prf)
+  );
+  return {
+    ...depsFor(fetch, credentials),
+    locationHref: `${ORIGIN}/${relicId}?invite=${inv.inviteId}${fragment}`,
+    stripFragment: onStrip,
+  };
+}
+
+/** Asks for a code and submits it through the reader's own form, as a visitor would. */
+async function signInByCode(root: El): Promise<void> {
+  const emailInput = root.querySelector('#signin-email');
+  const codeForm = root.querySelector('#signin-code-form');
+  if (emailInput === null || codeForm === null)
+    throw new Error('no sign-in form');
+  emailInput.value = READER_EMAIL;
+  root.querySelector('#signin-email-form')?.dispatch('submit');
+  await until(() => codeForm.hidden === false, 'the code form');
+  const codeInput = root.querySelector('#signin-code');
+  if (codeInput === null) throw new Error('no code input');
+  codeInput.value = '402817';
+  root.querySelector('#signin-code-form')?.dispatch('submit');
+}
+
+describe('the invitee reads an address-bound invitation', () => {
+  test('signs in by code, reads the listed version view-only, and no request carries the key', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    const { fetch, seen } = inviteeService(inv, relicId, { signedIn: false });
+    let stripped = 0;
+    const deps = inviteeDeps(
+      inv,
+      relicId,
+      fetch,
+      `#${inviteFragment(inv.d)}`,
+      () => {
+        stripped += 1;
+      }
+    );
+    const { root, views } = await mountReader(deps, relicId);
+
+    expect(stateOf(root)).toBe('invite-signin');
+    expect(
+      stageOf(root, 'signin').querySelector('.card-title')?.textContent
+    ).toBe("You're invited to a private relik");
+    expect(stripped).toBe(1);
+    expect(seen[0]?.route).toBe('GET /api/auth/session');
+
+    await signInByCode(root);
+    await until(() => views.length === 1, 'the invitation ready view');
+    const view = views[0];
+    if (view === undefined) throw new Error('no view');
+    expect(view.viewOnly).toBe(true);
+    expect(view.manage).toBe(false);
+    expect(view.signingIdentity).toBeUndefined();
+    expect(view.settings).toBeUndefined();
+    expect(Array.from((await view.keyFor?.(1)) ?? [])).toEqual(
+      Array.from(inv.world.key)
+    );
+    expect(root.querySelector('[data-invite-banner]')).not.toBeNull();
+    expect(
+      seen.some(
+        (request) =>
+          request.route ===
+          `POST /api/relics/${relicId}/invites/${inv.inviteId}/open`
+      )
+    ).toBe(true);
+    const keyText = encodeBase64url(inv.d);
+    for (const request of seen)
+      expect(request.text.includes(keyText)).toBe(false);
+  });
+
+  test('opens surviving versions within the owner-signed scope', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId, 'open', [1, 2]);
+    const { fetch } = inviteeService(inv, relicId, { signedIn: true });
+    const { views } = await mountReader(
+      inviteeDeps(inv, relicId, fetch, `#${inviteFragment(inv.d)}`, () => {}),
+      relicId
+    );
+    expect(views).toHaveLength(1);
+    expect(views[0]?.version).toBe(1);
+  });
+
+  test('refuses an unsigned change to the displayed invitation expiry', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    inv.open['expires_at'] = new Date(NOW + 60 * 86_400_000).toISOString();
+    const { fetch } = inviteeService(inv, relicId, { signedIn: true });
+    const { root, views } = await mountReader(
+      inviteeDeps(inv, relicId, fetch, `#${inviteFragment(inv.d)}`, () => {}),
+      relicId
+    );
+    expect(views).toHaveLength(0);
+    expect(stateOf(root)).toBe('invite-damaged');
+  });
+
+  test('Keep access creates the first passkey then claims without another assertion', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    let signedIn = false;
+    let created = false;
+    let assertions = 0;
+    let registeredKey = '';
+    const route = `/api/relics/${relicId}/invites/${inv.inviteId}`;
+    const { fetch, seen } = service({
+      ...inv.world.routes,
+      'GET /api/auth/session': () =>
+        json({ email: signedIn ? READER_EMAIL : null }),
+      'POST /api/auth/request': () => new Response(null, { status: 202 }),
+      'POST /api/auth/code': () => {
+        signedIn = true;
+        return json({ email: READER_EMAIL });
+      },
+      'GET /api/identity': () => json({ identity: null, passkeys: [] }),
+      'POST /api/attest/nonce': () =>
+        created
+          ? json(nonceResponse(inv.world.readerPasskey.rawId))
+          : json({ code: 'passkey_required' }, 409),
+      'POST /api/auth/passkeys/options': () => json(creationOptions()),
+      'POST /api/auth/passkeys': () => {
+        created = true;
+        return json({ credential_id: 'created' }, 201);
+      },
+      'POST /api/identity': (body) => {
+        const registration = body as {
+          attestation: {
+            statements: { statement: { sig_public_key: string } }[];
+          };
+        };
+        registeredKey =
+          registration.attestation.statements[0]!.statement.sig_public_key;
+        return json({ identity: {} }, 201);
+      },
+      [`POST ${route}/open`]: () => json(inv.open),
+      [`POST ${route}/claim`]: () => json({ status: 'claimed' }, 201),
+    });
+    const deps = {
+      ...inviteeDeps(
+        inv,
+        relicId,
+        fetch,
+        `#${inviteFragment(inv.d)}`,
+        () => {}
+      ),
+      credentials: authenticator(() => {
+        assertions++;
+        return assertion(
+          inv.world.readerPasskey.rawId,
+          inv.world.readerPasskey.prf
+        );
+      }),
+    };
+    const { root, views } = await mountReader(deps, relicId);
+    await signInByCode(root);
+    await until(() => views.length === 1, 'invitation ready');
+    press(root, '[data-action="invite-keep"]');
+    await until(
+      () => stateOf(root) === 'invite-claimed',
+      'claim after first passkey'
+    );
+    const claim = seen.find((item) => item.route === `POST ${route}/claim`);
+    if (!claim) throw new Error('missing claim');
+    const body = JSON.parse(claim.text) as {
+      statement: Record<string, unknown>;
+      identity_signature: string;
+      wraps: unknown[];
+    };
+    expect(
+      await verifyStatement(
+        decodeBase64url(registeredKey),
+        statementBytes(
+          'invite_claim',
+          parseStatement('invite_claim', body.statement)
+        ),
+        body.identity_signature
+      )
+    ).toBe(true);
+    expect(body.wraps).toHaveLength(1);
+    expect(assertions).toBe(1);
+  });
+
+  test('reopening a claimed invitation as the same identity resumes normal access', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId, 'claimed');
+    inv.open['claimed_by_identity_id'] = inv.world.readerId;
+    const { fetch } = inviteeService(inv, relicId, { signedIn: true });
+    const { root } = await mountReader(
+      inviteeDeps(inv, relicId, fetch, `#${inviteFragment(inv.d)}`, () => {}),
+      relicId
+    );
+    expect(stateOf(root)).toBe('unlock');
+  });
+  test('Keep access claims the listed version with a signed invite_claim re-wrapped to the reader', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    const { fetch, seen } = inviteeService(inv, relicId, { signedIn: false });
+    const deps = inviteeDeps(
+      inv,
+      relicId,
+      fetch,
+      `#${inviteFragment(inv.d)}`,
+      () => {}
+    );
+    const { root, views } = await mountReader(deps, relicId);
+    await signInByCode(root);
+    await until(() => views.length === 1, 'the invitation ready view');
+
+    press(root, '[data-action="invite-keep"]');
+    await until(() => stateOf(root) === 'invite-claimed', 'the claimed stage');
+
+    const claim = seen.find(
+      (request) =>
+        request.route ===
+        `POST /api/relics/${relicId}/invites/${inv.inviteId}/claim`
+    );
+    if (claim === undefined) throw new Error('no claim request');
+    const body = JSON.parse(claim.text) as {
+      statement: Record<string, unknown>;
+      identity_signature: string;
+      wraps: { recipient_key_id: string; version: number }[];
+    };
+    expect(body.statement['claimant_identity_id']).toBe(inv.world.readerId);
+    expect(body.statement['versions']).toEqual([1]);
+    const bytes = statementBytes(
+      'invite_claim',
+      parseStatement('invite_claim', body.statement)
+    );
+    expect(
+      await verifyStatement(
+        inv.world.reader.sigPublicKey,
+        bytes,
+        body.identity_signature
+      )
+    ).toBe(true);
+    expect(body.wraps.map((wrap) => wrap.version)).toEqual([1]);
+    expect(body.wraps[0]?.recipient_key_id).toBe(
+      hex(await kemKeyIdOf(inv.world.reader.kemPublicKey))
+    );
+    expect(
+      stageOf(root, 'invite-claimed').querySelector('[data-invite-versions]')
+        ?.textContent
+    ).toBe('1');
+  });
+
+  test('Keep access remains single-flight after a reader redraw', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    const service = inviteeService(inv, relicId, { signedIn: false });
+    const held = Promise.withResolvers<Response>();
+    let claims = 0;
+    const fetch = Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).endsWith('/claim')) {
+          claims++;
+          return held.promise;
+        }
+        return service.fetch(input, init);
+      },
+      { preconnect: () => {} }
+    ) as typeof globalThis.fetch;
+    const mounted = await mountReader(
+      inviteeDeps(inv, relicId, fetch, `#${inviteFragment(inv.d)}`, () => {}),
+      relicId
+    );
+    await signInByCode(mounted.root);
+    await until(() => mounted.views.length === 1, 'invite ready');
+    press(mounted.root, '[data-action="invite-keep"]');
+    await until(() => claims === 1, 'first claim');
+    mounted.reRender();
+    expect(
+      mounted.root.querySelector('[data-action="invite-keep"]')?.disabled
+    ).toBe(true);
+    press(mounted.root, '[data-action="invite-keep"]');
+    held.resolve(json({ status: 'claimed' }, 201));
+    await until(
+      () => stateOf(mounted.root) === 'invite-claimed',
+      'claim complete'
+    );
+    expect(claims).toBe(1);
+  });
+
+  test('a sign-in older than fifteen minutes is asked again before Keep access, and nothing is claimed', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    const { fetch, seen } = inviteeService(inv, relicId, { signedIn: true });
+    const deps = inviteeDeps(
+      inv,
+      relicId,
+      fetch,
+      `#${inviteFragment(inv.d)}`,
+      () => {}
+    );
+    const { root, views } = await mountReader(deps, relicId);
+    await until(() => views.length === 1, 'the invitation ready view');
+
+    press(root, '[data-action="invite-keep"]');
+    await until(() => stateOf(root) === 'invite-signin', 'a new sign-in');
+    // The passkey sign-in mounted here writes its own outcome to the same note,
+    // so the copy is asserted in the copy tests, not here.
+    expect(seen.some((request) => request.route.endsWith('/claim'))).toBe(
+      false
+    );
+  });
+
+  test('a link without its key opens the key-missing stage and makes no request', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    const { fetch, seen } = inviteeService(inv, relicId, { signedIn: true });
+    const deps = inviteeDeps(inv, relicId, fetch, '', () => {});
+    const { root } = await mountReader(deps, relicId);
+    expect(stateOf(root)).toBe('invite-key-missing');
+    expect(seen).toEqual([]);
+  });
+
+  test('an address that is not invited, and a bogus id, get the same refusal', async () => {
+    const relicId = freshRelicId();
+    const inv = await invitationFor(relicId);
+    const { fetch } = inviteeService(inv, relicId, {
+      signedIn: true,
+      openStatus: 404,
+    });
+    const deps = inviteeDeps(
+      inv,
+      relicId,
+      fetch,
+      `#${inviteFragment(inv.d)}`,
+      () => {}
+    );
+    const { root } = await mountReader(deps, relicId);
+    expect(stateOf(root)).toBe('invite-wrong-address');
+    expect(
+      stageOf(root, 'invite-wrong-address').querySelector(
+        '[data-invite-address]'
+      )?.textContent
+    ).toBe(READER_EMAIL);
+  });
+
+  const states: readonly (readonly [string, string])[] = [
+    ['expired', 'invite-expired'],
+    ['revoked', 'invite-withdrawn'],
+    ['claimed', 'invite-used'],
+  ];
+  for (const [status, stage] of states) {
+    test(`an invitation that is ${status} shows ${stage}`, async () => {
+      const relicId = freshRelicId();
+      const inv = await invitationFor(relicId, status);
+      const { fetch } = inviteeService(inv, relicId, { signedIn: true });
+      const deps = inviteeDeps(
+        inv,
+        relicId,
+        fetch,
+        `#${inviteFragment(inv.d)}`,
+        () => {}
+      );
+      const { root, views } = await mountReader(deps, relicId);
+      expect(views).toEqual([]);
+      expect(stateOf(root)).toBe(stage);
+    });
+  }
 });

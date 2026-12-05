@@ -129,6 +129,11 @@ function safeName(raw: string, legacyNames: boolean): string {
   if (!name) return fail('unsafe-name', `Invalid ZIP entry path: ${raw}`);
   return name;
 }
+/** Normalize a ZIP member name or throw when it cannot be used safely. */
+export function assertSafeZipPath(raw: string): string {
+  return safeName(raw, false);
+}
+
 function checkExtra(bytes: Uint8Array, label: string): void {
   let pos = 0;
   while (pos < bytes.length) {
@@ -146,50 +151,84 @@ function checkExtra(bytes: Uint8Array, label: string): void {
 async function inflate(
   data: Uint8Array,
   expected: number,
-  max: number
+  max: number,
+  signal?: AbortSignal
 ): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined')
     return fail('unsupported-method', 'No deflate inflater is available');
+  if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
   const stream = new DecompressionStream('deflate-raw');
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
-  const copy = new Uint8Array(data.length);
-  copy.set(data);
-  const writing = writer
-    .write(copy)
-    .then(() => writer.close())
-    .catch(() => undefined);
-  const chunks: Uint8Array[] = [];
+  const out = new Uint8Array(Math.min(expected, max));
   let total = 0;
+  let stopped = false;
+  let writeFailed = false;
+  let writeError: unknown;
+
+  const stop = (reason?: unknown) => {
+    stopped = true;
+    void reader.cancel(reason).catch(() => undefined);
+    void writer.abort(reason).catch(() => undefined);
+  };
+  const onAbort = () => stop(signal?.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  // Limit each input write as well as the output retained below. A compressed
+  // slice can expand inside the browser before its readable stream yields.
+  const writing = (async () => {
+    let sinceYield = 0;
+    for (let offset = 0; offset < data.length; ) {
+      if (stopped) return;
+      await writer.ready;
+      if (stopped) return;
+      const size = Math.min(16 * 1024, data.length - offset);
+      const slice = data.subarray(offset, offset + size);
+      const chunk =
+        slice.buffer instanceof ArrayBuffer
+          ? (slice as Uint8Array<ArrayBuffer>)
+          : new Uint8Array(slice);
+      await writer.write(chunk);
+      offset += size;
+      sinceYield += size;
+      if (sinceYield >= 256 * 1024 && offset < data.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        sinceYield = 0;
+      }
+    }
+    if (!stopped) await writer.close();
+  })().catch((error: unknown) => {
+    writeFailed = true;
+    writeError = error;
+    stop(error);
+  });
+
   try {
     for (;;) {
+      if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
       const result = await reader.read();
+      if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
       if (result.done) break;
-      if (total > max - result.value.length) {
-        await reader.cancel();
-        await writer.abort().catch(() => undefined);
+      if (result.value.length > out.length - total)
         return fail('entry-too-large', 'Inflated entry exceeds its bound');
-      }
-      chunks.push(result.value);
+      out.set(result.value, total);
       total += result.value.length;
     }
     await writing;
+    if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
+    if (writeFailed) throw writeError;
     if (total !== expected)
       return fail(
         'size-mismatch',
         'Inflated entry length differs from the directory'
       );
-    const out = new Uint8Array(total);
-    let at = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, at);
-      at += chunk.length;
-    }
     return out;
   } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    await writer.abort().catch(() => undefined);
+    stop(error);
+    if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 export interface OtioIndexedEntry extends ZipEntryInfo {
@@ -214,9 +253,10 @@ export interface OtioCompatibleZipIndex extends ZipIndex {
 export async function indexZip(
   archive: Uint8Array | ZipSource,
   limits: ZipLimits,
-  inflater?: InflaterFn
+  inflater?: InflaterFn,
+  signal?: AbortSignal
 ): Promise<ZipIndexResult> {
-  return indexZipInternal(archive, limits, inflater, false);
+  return indexZipInternal(archive, limits, inflater, false, undefined, signal);
 }
 
 export async function indexZipForOtio(
@@ -243,7 +283,8 @@ async function indexZipInternal(
     name: string,
     method: number,
     size: number
-  ) => ZipRefusal | undefined
+  ) => ZipRefusal | undefined,
+  signal?: AbortSignal
 ): Promise<
   { readonly ok: true; readonly index: OtioCompatibleZipIndex } | ZipRefusal
 > {
@@ -265,7 +306,11 @@ async function indexZipInternal(
           },
         }
       : archive;
+  function checkAborted(): void {
+    if (signal?.aborted) fail('corrupt', 'ZIP operation aborted');
+  }
   async function range(start: number, end: number): Promise<Uint8Array> {
+    checkAborted();
     if (
       !Number.isSafeInteger(start) ||
       !Number.isSafeInteger(end) ||
@@ -275,11 +320,13 @@ async function indexZipInternal(
     )
       return fail('corrupt', 'ZIP range is outside the archive');
     const bytes = await source.read(start, end);
+    checkAborted();
     if (!(bytes instanceof Uint8Array) || bytes.length !== end - start)
       return fail('corrupt', 'ZIP source returned an incomplete range');
     return bytes;
   }
   try {
+    checkAborted();
     if (!Number.isSafeInteger(source.size) || source.size < 0)
       return fail('corrupt', 'Invalid archive size');
     if (source.size > limits.maxArchiveBytes)
@@ -364,6 +411,7 @@ async function indexZipInternal(
     let cursor = 0,
       total = 0;
     for (let i = 0; i < count; i++) {
+      checkAborted();
       if (cursor + 46 > cdSize)
         return fail('corrupt', 'Truncated central directory entry');
       if (view.getUint32(cursor, true) !== 0x02014b50)
@@ -423,7 +471,7 @@ async function indexZipInternal(
       const mode = attrs >>> 16,
         fileType = mode & 0o170000;
       if (
-        mode &&
+        fileType !== 0 &&
         fileType !== 0o100000 &&
         fileType !== 0o040000 &&
         fileType !== 0o120000
@@ -435,7 +483,9 @@ async function indexZipInternal(
       const kind =
         fileType === 0o120000
           ? 'symlink'
-          : rawName.endsWith('/') || fileType === 0o040000
+          : rawName.endsWith('/') ||
+              fileType === 0o040000 ||
+              (fileType === 0 && (attrs & 0x10) !== 0)
             ? 'directory'
             : 'file';
       if (legacyNames && kind === 'symlink')
@@ -540,7 +590,7 @@ async function indexZipInternal(
       entries.set(name, {
         name,
         rawName,
-        isDirectory: rawName.endsWith('/') || rawName.endsWith('\\'),
+        isDirectory: kind === 'directory' || rawName.endsWith('\\'),
         kind,
         method,
         compressedSize,
@@ -557,9 +607,11 @@ async function indexZipInternal(
         'Central directory census did not consume the declared extent'
       );
     extents.sort((a, b) => a.start - b.start || a.end - b.end);
-    for (let i = 1; i < extents.length; i++)
+    for (let i = 1; i < extents.length; i++) {
+      checkAborted();
       if (extents[i]!.start < extents[i - 1]!.end)
         return fail('corrupt', `ZIP entries overlap: ${extents[i]!.name}`);
+    }
     async function load(
       name: string,
       customInflater?: InflaterFn
@@ -587,14 +639,14 @@ async function indexZipInternal(
           );
         }
       }
+      const activeInflater = customInflater ?? inflater;
       const bytes =
         entry.method === 0
           ? data
-          : await (customInflater ?? inflater ?? inflate)(
-              data,
-              entry.size,
-              entry.size
-            );
+          : activeInflater
+            ? await activeInflater(data, entry.size, entry.size)
+            : await inflate(data, entry.size, entry.size, signal);
+      checkAborted();
       if (!(bytes instanceof Uint8Array) || bytes.length !== entry.size)
         return fail(
           'size-mismatch',
@@ -628,6 +680,7 @@ async function indexZipInternal(
         }
       },
     };
+    checkAborted();
     return { ok: true, index };
   } catch (error) {
     return failure(error);

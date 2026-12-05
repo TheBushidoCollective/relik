@@ -1,6 +1,10 @@
 import { PRIVATE_CARD } from './card.ts';
 import { privateActivityMail } from './mail.ts';
-import { readableVersions, standingOf } from './private/access.ts';
+import {
+  invitationRevokedByEpoch,
+  readableVersions,
+  standingOf,
+} from './private/access.ts';
 /**
  * The app server.
  *
@@ -17,6 +21,7 @@ import { readableVersions, standingOf } from './private/access.ts';
  *    launch-blocking, since the abuse intake is a go/no-go obligation.
  */
 
+import { isIP } from 'node:net';
 import { inflateSync } from 'node:zlib';
 import {
   COMMENT_ADDRESSES_LIMIT_BYTES,
@@ -48,6 +53,16 @@ import {
   isCoverKind,
   validateCoverRaster,
 } from '@relic/format/cover';
+import {
+  ERROR_REPORT_DISCLOSED_FIELDS,
+  ERROR_REPORT_LOG_RETENTION_DAYS,
+  parseClientReport,
+} from '@relic/format/error-report';
+import {
+  createErrorReporter,
+  type ErrorReporter,
+  serverErrorResponse,
+} from './error-report.ts';
 import { type AssetSource, memoryAssets, REGISTER_SW_JS } from './assets.ts';
 import { COVER_ALT, cardCopy } from './card.ts';
 import { assertConfig, DEFAULT_CONFIG, type RelicConfig } from './config.ts';
@@ -62,6 +77,16 @@ import {
   replyNotificationMail,
 } from './mail.ts';
 import { newOccurrenceId, ProblemError, problemResponse } from './problems.ts';
+import { settingsView } from './settings.ts';
+import {
+  cancelSigningRequest,
+  createSigningRequest,
+  readSigningState,
+  readSigningCertificate,
+  postOpenedReceipt,
+  recordSignature,
+  signingOptions,
+} from './signing.ts';
 import { RateLimiter, rateLimitKey } from './ratelimit.ts';
 import { MemoryStorage, type ObjectStorage } from './storage.ts';
 import {
@@ -77,6 +102,7 @@ import {
   type RelicRow,
   type RelicStore,
   type SessionRow,
+  type StoredAttestation,
   type Tombstone,
 } from './store.ts';
 import {
@@ -85,11 +111,16 @@ import {
   verifyRegistration,
   WebauthnError,
 } from './webauthn.ts';
-import { PURPOSE_KINDS, issueAttestNonce } from './private/attest.ts';
+import {
+  PURPOSE_KINDS,
+  issueAttestNonce,
+  verifyAttestation,
+} from './private/attest.ts';
 import {
   accessEventsFor,
   backfillWraps,
   bindCredential,
+  identitySigner,
   currentIdentity,
   designateRecovery,
   identityState,
@@ -113,29 +144,38 @@ import {
   requireRead,
 } from './private/access.ts';
 import {
+  checkOwnerPublish,
   checkPrivatePublish,
   refusePrivatePolicy,
   refusePrivateTtl,
 } from './private/publish.ts';
 import {
   completeSeal,
+  claimInvitation,
   bindOwner,
   deleteRelic,
   declineRequest,
   deliverKey,
   grantAccess,
+  deliverInviteKey,
   listGrants,
+  listInvitations,
+  revokeInvitation,
   listRequests,
+  ownedPrivate,
   privateAccessView,
   recipientsState,
   requestAccess,
   reissueUpload,
   revokeAccess,
+  invitedWrap,
+  openInvitation,
+  type HeldInvitation,
 } from './private/relic.ts';
 import {
   identityPublicJson,
   liveRelic,
-  privateRow,
+  partyJson,
   type PrivateEnv,
 } from './private/context.ts';
 import type { AttestPurpose } from '@relic/format/private';
@@ -194,6 +234,9 @@ export interface AppOptions {
   readonly mailer?: Mailer | undefined;
   readonly limiter?: RateLimiter | undefined;
   readonly addressLimiter?: RateLimiter | undefined;
+  readonly errorReporter?: ErrorReporter | undefined;
+  /** Disable report ingestion on a separately deployed usercontent service. */
+  readonly acceptErrorReports?: boolean;
 }
 
 export interface RelicApp {
@@ -215,6 +258,21 @@ export function createApp(options: AppOptions = {}): RelicApp {
   const operators = options.operatorTokens ?? new Map<string, string>();
   const assets = options.assets ?? memoryAssets({});
   const mailer = options.mailer;
+  const reporter =
+    options.errorReporter ??
+    createErrorReporter({
+      revision: config.revision,
+      now: clock,
+    });
+  // The instance budget is not in the evictable per-IP table.
+  const errorReportLimiter = new RateLimiter({
+    maxEntries: config.errorReportGlobalRateLimit.limit + 2,
+  });
+  let errorReportGlobalWindow: { count: number; resetAt: number } | undefined;
+  const viewerBounds = new Map<
+    string,
+    Promise<readonly number[] | undefined>
+  >();
   const limiter =
     options.limiter ??
     new RateLimiter({
@@ -229,6 +287,24 @@ export function createApp(options: AppOptions = {}): RelicApp {
     });
 
   async function handle(request: Request): Promise<Response> {
+    try {
+      return await routeRequest(request);
+    } catch (error) {
+      let pathname = '';
+      try {
+        pathname = new URL(request.url).pathname;
+      } catch {}
+      return serverErrorResponse(
+        error,
+        request.method,
+        pathname,
+        config.revision,
+        reporter
+      );
+    }
+  }
+
+  async function routeRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const segments = url.pathname.split('/').filter((s) => s.length > 0);
     const head = segments[0];
@@ -304,7 +380,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
             path: '/policy',
             title: DISCLOSURE_TITLE,
             description:
-              'What Relic stores, what it can see, and what it never receives.',
+              'What Relik stores, what it can see, and what it never receives.',
           },
           store,
           now,
@@ -405,6 +481,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
   }
 
   async function serveAsset(name: string, request: Request): Promise<Response> {
+    // The sandbox is served only by the route that applies its policy.
+    if (name.toLowerCase() === 'sandbox.html')
+      return new Response('Not found', { status: 404 });
+
     if (name === 'register-sw.js') {
       return textResponse(REGISTER_SW_JS, request, {
         'content-type': 'text/javascript; charset=utf-8',
@@ -438,7 +518,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
       'x-content-type-options': 'nosniff',
       ...(name === 'otio-audio-pcm-worker.js' ||
       name === 'otio-transport-gate-worklet.js' ||
-      name === 'model-parse-worker.js'
+      name === 'model-parse-worker.js' ||
+      name === 'spreadsheet-parse-worker.js'
         ? {
             'content-security-policy':
               name === 'model-parse-worker.js'
@@ -496,6 +577,57 @@ export function createApp(options: AppOptions = {}): RelicApp {
     });
   }
 
+  function errorReportQuota(key: string, at: number): Response | undefined {
+    const perIp = errorReportLimiter.peek(key, config.errorReportRateLimit, at);
+    if (!perIp.allowed) {
+      return refuse('error_report_rate_limited', {
+        retry_after_seconds: perIp.retryAfterSeconds,
+      });
+    }
+    if (
+      errorReportGlobalWindow !== undefined &&
+      at < errorReportGlobalWindow.resetAt &&
+      errorReportGlobalWindow.count >= config.errorReportGlobalRateLimit.limit
+    ) {
+      return refuse('error_report_rate_limited', {
+        retry_after_seconds: Math.ceil(
+          (errorReportGlobalWindow.resetAt - at) / 1000
+        ),
+      });
+    }
+    return undefined;
+  }
+
+  async function viewerAssetBounds(
+    file: string
+  ): Promise<readonly number[] | undefined> {
+    // A running revision serves immutable assets. Cache only files that exist,
+    // and share an in-flight read rather than rereading or decoding the asset.
+    const key = `${config.revision}:${file}`;
+    const cached = viewerBounds.get(key);
+    if (cached !== undefined) return cached;
+    const pending = (async () => {
+      let text: string;
+      if (file === 'assets/register-sw.js') {
+        text = REGISTER_SW_JS;
+      } else {
+        const body = (await assets.get(file.slice('assets/'.length)))?.body;
+        if (body === undefined) return undefined;
+        text = new TextDecoder('utf-8', { fatal: true }).decode(body);
+      }
+      return text.split(/\r\n|[\n\r\u2028\u2029]/u).map((line) => line.length);
+    })();
+    viewerBounds.set(key, pending);
+    try {
+      const bounds = await pending;
+      if (bounds === undefined) viewerBounds.delete(key);
+      return bounds;
+    } catch (error) {
+      viewerBounds.delete(key);
+      throw error;
+    }
+  }
+
   async function apiRoute(
     rest: readonly string[],
     request: Request,
@@ -504,6 +636,95 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number
   ): Promise<Response> {
     const [first, second, third, fourth] = rest;
+    if (first === 'error-reports' && rest.length === 1) {
+      // Host is taken from the request URL, never from forwarded host headers.
+      // The deployment also disables ingestion on the usercontent instance,
+      // even if a direct caller supplies the service host.
+      if (
+        options.acceptErrorReports === false ||
+        url.host === new URL(config.usercontentOrigin).host
+      ) {
+        return new Response('Not found', { status: 404 });
+      }
+      if (request.method !== 'POST') {
+        return new Response('Method not allowed', { status: 405 });
+      }
+      if (
+        !/^application\/json(?:\s*;|$)/i.test(
+          request.headers.get('content-type') ?? ''
+        )
+      ) {
+        return refuse('invalid_error_report');
+      }
+      try {
+        const input = await readBoundedJson(
+          request,
+          'invalid_error_report',
+          4096
+        );
+        const candidate = parseClientReport(input);
+        if (candidate === null) return refuse('invalid_error_report');
+
+        if (
+          candidate.source === 'viewer' &&
+          (config.revision === undefined ||
+            candidate.revision !== config.revision)
+        ) {
+          return refuse('invalid_error_report');
+        }
+        const key = rateLimitKey(
+          'error-report',
+          errorReportIp(request, config)
+        );
+        const earlyRefusal = errorReportQuota(key, clock());
+        if (earlyRefusal !== undefined) return earlyRefusal;
+
+        let report = candidate;
+        if (candidate.source === 'viewer') {
+          const linesByFile = new Map<string, readonly number[]>();
+          for (const frame of candidate.frames) {
+            if (linesByFile.has(frame.file)) continue;
+            const bounds = await viewerAssetBounds(frame.file);
+            if (bounds === undefined) return refuse('invalid_error_report');
+            linesByFile.set(frame.file, bounds);
+          }
+          report = {
+            ...candidate,
+            frames: candidate.frames.filter((frame) => {
+              const length = linesByFile.get(frame.file)?.[frame.line - 1];
+              // Stack columns are one-based; zero is allowed when unknown.
+              return length !== undefined && frame.column <= length + 1;
+            }),
+          };
+        }
+
+        // No rejected input spends either budget. There is no await between
+        // these checks and charges, so concurrent requests cannot overspend.
+        const at = clock();
+        const finalRefusal = errorReportQuota(key, at);
+        if (finalRefusal !== undefined) return finalRefusal;
+        errorReportLimiter.check(key, config.errorReportRateLimit, at);
+        if (
+          errorReportGlobalWindow === undefined ||
+          at >= errorReportGlobalWindow.resetAt
+        ) {
+          errorReportGlobalWindow = {
+            count: 1,
+            resetAt:
+              at + config.errorReportGlobalRateLimit.windowSeconds * 1000,
+          };
+        } else {
+          errorReportGlobalWindow.count += 1;
+        }
+        reporter.client(report);
+        return new Response(null, {
+          status: 204,
+          headers: { 'cache-control': 'no-store' },
+        });
+      } catch {
+        return refuse('invalid_error_report');
+      }
+    }
     const privateResponse = await privateApi(rest, request, url, ip, now);
     if (privateResponse !== undefined) return privateResponse;
 
@@ -624,6 +845,24 @@ export function createApp(options: AppOptions = {}): RelicApp {
       }
       return new Response('Method not allowed', { status: 405 });
     }
+    // The dashboard's thumbnails. A relic's cover is already public (its link
+    // preview names it), so this answers only for ids the caller names and
+    // only with the path the shell would put in og:image.
+    if (first === 'covers' && second === undefined) {
+      if (request.method === 'GET') return coverIndex(url, now);
+      return new Response('Method not allowed', { status: 405 });
+    }
+
+    if (
+      first === 'relics' &&
+      second !== undefined &&
+      third === 'settings' &&
+      fourth === undefined
+    ) {
+      if (request.method !== 'POST')
+        return new Response('Method not allowed', { status: 405 });
+      return guarded(() => changeSettings(second, request, ip, now));
+    }
 
     // Decisions:
     // - relics/{id}/decisions: POST record; POST .../options; POST .../list; any other method or path returns 405.
@@ -647,6 +886,36 @@ export function createApp(options: AppOptions = {}): RelicApp {
       }
       return new Response('Method not allowed', { status: 405 });
     }
+
+    if (
+      first === 'relics' &&
+      second !== undefined &&
+      third === 'signing' &&
+      (fourth === 'requests' ||
+        fourth === 'cancel' ||
+        fourth === 'read' ||
+        fourth === 'options' ||
+        fourth === 'signatures' ||
+        fourth === 'certificate') &&
+      rest[4] === undefined &&
+      request.method === 'POST'
+    ) {
+      return guarded(() =>
+        postSigningRequest(second, request, ip, now, fourth)
+      );
+    }
+
+    if (
+      first === 'relics' &&
+      second !== undefined &&
+      third === 'receipts' &&
+      fourth === 'opened' &&
+      rest[4] === undefined &&
+      request.method === 'POST'
+    )
+      return guarded(() =>
+        postSigningRequest(second, request, ip, now, 'opened')
+      );
 
     // Passkeys:
     // - auth/passkeys: POST register; POST .../options; otherwise 405.
@@ -694,12 +963,88 @@ export function createApp(options: AppOptions = {}): RelicApp {
       sendMail: async (to, mail) => {
         if (mailer?.sendMail !== undefined) await mailer.sendMail(to, mail);
       },
-      limit: (scope, key, budget) => {
-        const verdict = limiter.check(rateLimitKey(scope, key), budget, now);
+      sendSigningMail: async (relicId, address, completion, build) => {
+        if (mailer?.sendMail === undefined) return;
+        const normalized = normalizeEmail(address);
+        const addressHash = await sha256Hex(normalized);
+        if (await store.isOptedOut(relicId, addressHash)) return;
+        const key = `signing ${relicId} ${normalized}`;
+        if (!completion && config.signingMailRateLimit.limit <= 1) return;
+        const budget = completion
+          ? config.signingMailRateLimit
+          : {
+              ...config.signingMailRateLimit,
+              limit: config.signingMailRateLimit.limit - 1,
+            };
+        if (
+          !limiter.peek(key, budget, now).allowed ||
+          !limiter.peek('change-notice', config.changeNoticeRateLimit, now)
+            .allowed
+        )
+          return;
+        const row = await store.getRelic(relicId);
+        if (
+          row === undefined ||
+          (row.expiresAt !== undefined && row.expiresAt <= now) ||
+          (await store.getTombstone(relicId)) !== undefined
+        )
+          return;
+        const secret = await store.unsubscribeKey();
+        const mac = await hmacSha256(
+          secret,
+          `relic-unsubscribe:v1:${parseRelicId(relicId)}:${addressHash}`
+        );
+        const stopUrl = `${config.serviceOrigin}/api/relics/${relicId}/unsubscribe?addr=${addressHash}&token=${Buffer.from(mac).toString('base64url')}`;
+        if (await store.isOptedOut(relicId, addressHash)) return;
+        if (
+          !limiter.check(key, budget, now).allowed ||
+          !limiter.check('change-notice', config.changeNoticeRateLimit, now)
+            .allowed
+        )
+          return;
+        try {
+          await mailer.sendMail(normalized, build(stopUrl));
+        } catch (error) {
+          console.error(
+            `relic: signing notice failed: ${sanitizeMailError(error, normalized)}`
+          );
+        }
+      },
+      limit: (scope, key, budget, units = 1) => {
+        const verdict = limiter.check(
+          rateLimitKey(scope, key),
+          budget,
+          now,
+          units
+        );
         if (!verdict.allowed) {
           throw new ProblemError('private_rate_limited', {
             retry_after_seconds: verdict.retryAfterSeconds,
           });
+        }
+      },
+      limitAll: (charges) => {
+        // Peek every budget before charging any, so a refusal charges nothing.
+        const totals = new Map<
+          string,
+          { budget: (typeof charges)[number]['budget']; units: number }
+        >();
+        for (const charge of charges) {
+          if (charge.units < 1) continue;
+          const id = rateLimitKey(charge.scope, charge.key);
+          const sum = totals.get(id)?.units ?? 0;
+          totals.set(id, { budget: charge.budget, units: sum + charge.units });
+        }
+        for (const [id, total] of totals) {
+          const verdict = limiter.peek(id, total.budget, now, total.units);
+          if (!verdict.allowed) {
+            throw new ProblemError('private_rate_limited', {
+              retry_after_seconds: verdict.retryAfterSeconds,
+            });
+          }
+        }
+        for (const [id, total] of totals) {
+          limiter.check(id, total.budget, now, total.units);
         }
       },
       objectKey,
@@ -745,6 +1090,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return parsed as Record<string, unknown>;
   }
 
+  function requireOwnerOrigin(request: Request): void {
+    if (
+      request.headers.get('origin') !== new URL(config.serviceOrigin).origin ||
+      !/^application\/json(?:\s*;|$)/i.test(
+        request.headers.get('content-type') ?? ''
+      )
+    ) {
+      throw new ProblemError('invalid_statement', {
+        statement_check: 'origin',
+      });
+    }
+  }
+
   /** Turns a private-share refusal into its problem response. */
   async function guarded(run: () => Promise<Response>): Promise<Response> {
     try {
@@ -764,6 +1122,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
     'grant',
     'revoke',
     'delete',
+    'relic_settings',
+    'signing_request',
+    'signing_cancel',
   ]);
 
   /**
@@ -786,32 +1147,79 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return guarded(async () => {
         const session = await sessionOf(request, now);
         if (session === undefined) return refuse('sign_in_required');
-        const body = await privateBody(request, 'invalid_statement');
+        const type = request.headers.get('content-type') ?? '';
+        if (!/^application\/json(?:\s*;|$)/i.test(type)) {
+          throw new ProblemError('invalid_statement');
+        }
+        const parsed = await readBoundedJson(request, 'invalid_statement');
+        if (
+          typeof parsed !== 'object' ||
+          parsed === null ||
+          Array.isArray(parsed)
+        ) {
+          throw new ProblemError('invalid_statement');
+        }
+        const body = parsed as Record<string, unknown>;
         const purpose = body['purpose'];
-        if (typeof purpose !== 'string' || !(purpose in PURPOSE_KINDS)) {
+        if (
+          typeof purpose !== 'string' ||
+          !Object.hasOwn(PURPOSE_KINDS, purpose)
+        ) {
           throw new ProblemError('invalid_statement', {
             statement_check: 'purpose',
           });
+        }
+        if (purpose === 'sign') {
+          throw new ProblemError('invalid_statement', {
+            statement_check: 'purpose',
+          });
+        }
+        if (
+          config.killSwitchEngaged &&
+          (purpose === 'signing_request' || purpose === 'signing_cancel')
+        ) {
+          return refuse('service_paused');
         }
         env.limit('attest', session.email, config.privateRateLimit);
         const email = normalizeEmail(session.email);
         const relicId =
           typeof body['relic_id'] === 'string' ? body['relic_id'] : undefined;
+        let allowedCredentialIds: readonly string[] | undefined;
         if (purpose !== 'identity_register') {
           const identity = await currentIdentity(env, email);
           if (identity === undefined) return refuse('identity_required');
+          if (purpose === 'owner_publish') {
+            requireOwnerOrigin(request);
+            try {
+              if (relicId === undefined || parseRelicId(relicId) !== relicId)
+                throw new Error();
+            } catch {
+              throw new ProblemError('invalid_statement', {
+                statement_check: 'relic',
+              });
+            }
+            allowedCredentialIds = identity.credentials.map(
+              (binding) => binding.credentialId
+            );
+          }
           if (OWNER_PURPOSES.has(purpose)) {
             if (relicId === undefined) {
               throw new ProblemError('invalid_statement', {
                 statement_check: 'relic',
               });
             }
-            const owner = await ownerRecord(
-              env,
-              privateRow(await liveRelic(env, relicId))
-            );
-            if (owner.identityId !== identity.identityId)
+            const ownerRow = await liveRelic(env, relicId);
+            if (ownerRow.ownerIdentityId !== identity.identityId)
               return refuse('owner_required');
+            if (
+              purpose === 'relic_settings' ||
+              purpose === 'signing_request' ||
+              purpose === 'signing_cancel'
+            ) {
+              allowedCredentialIds = identity.credentials.map(
+                (binding) => binding.credentialId
+              );
+            }
           }
         }
         return Response.json(
@@ -820,6 +1228,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
             purpose: purpose as AttestPurpose,
             passkeys: await store.getPasskeys(email),
             relicId,
+            allowedCredentialIds,
             credentialId:
               typeof body['credential_id'] === 'string'
                 ? body['credential_id']
@@ -895,7 +1304,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
             });
           }
           return Response.json({
-            party: await lookupRecovery(env, body['email'], email),
+            party: await lookupRecovery(env, body['email'], email, ip),
           });
         }
         if (second === 'recovery' && third === undefined && post) {
@@ -1015,6 +1424,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
                 row.ownerEmail !== undefined &&
                 normalizeEmail(session.email) ===
                   normalizeEmail(row.ownerEmail),
+              manage:
+                session !== undefined &&
+                row.ownerIdentityId !== undefined &&
+                (await currentIdentity(env, normalizeEmail(session.email)))
+                  ?.identityId === row.ownerIdentityId,
+              settings: settingsView(row),
             });
           }
           if (session === undefined) return refuse('sign_in_required');
@@ -1071,6 +1486,70 @@ export function createApp(options: AppOptions = {}): RelicApp {
             ),
           });
         }
+        if (third === 'invites' && fourth === undefined && get) {
+          if (session === undefined) return refuse('sign_in_required');
+          return Response.json({
+            invites: await listInvitations(
+              env,
+              normalizeEmail(session.email),
+              relicId
+            ),
+          });
+        }
+        if (
+          third === 'invites' &&
+          fourth !== undefined &&
+          fifth === 'revoke' &&
+          post
+        ) {
+          if (session === undefined) return refuse('sign_in_required');
+          await privateBody(request, 'invalid_statement');
+          return Response.json({
+            invite: await revokeInvitation(
+              env,
+              normalizeEmail(session.email),
+              relicId,
+              fourth
+            ),
+          });
+        }
+        if (
+          third === 'invites' &&
+          fourth !== undefined &&
+          fifth === 'claim' &&
+          post
+        ) {
+          if (session === undefined) return refuse('sign_in_required');
+          env.limit('invite', ip, config.inviteRateLimit);
+          const body = await privateBody(request, 'invalid_statement');
+          const result = await claimInvitation(
+            env,
+            relicId,
+            normalizeEmail(session.email),
+            fourth,
+            body
+          );
+          return Response.json(result, {
+            status: result.status === 'claimed' ? 201 : 200,
+          });
+        }
+        if (
+          third === 'invites' &&
+          fourth !== undefined &&
+          fifth === 'open' &&
+          post
+        ) {
+          if (session === undefined) return refuse('sign_in_required');
+          return Response.json(
+            await openInvitation(
+              env,
+              relicId,
+              normalizeEmail(session.email),
+              fourth,
+              ip
+            )
+          );
+        }
         if (
           third === 'requests' &&
           fourth !== undefined &&
@@ -1086,8 +1565,90 @@ export function createApp(options: AppOptions = {}): RelicApp {
           );
           return Response.json({});
         }
+        if (
+          third === 'grants' &&
+          fourth === 'lookup' &&
+          fifth === undefined &&
+          post
+        ) {
+          if (session === undefined) return refuse('sign_in_required');
+          const body = await privateBody(request, 'invalid_identity');
+          const email = normalizeEmail(session.email);
+          const { row, owner } = await ownedPrivate(env, email, relicId);
+          const rawEmails = body['emails'];
+          if (
+            !Array.isArray(rawEmails) ||
+            rawEmails.length < 1 ||
+            rawEmails.length > config.privateShareMaxPerCall
+          ) {
+            throw new ProblemError('invalid_identity', {
+              identity_check: 'emails',
+            });
+          }
+          const addresses: string[] = [];
+          for (let index = 0; index < rawEmails.length; index++) {
+            const address = rawEmails[index];
+            if (
+              typeof address !== 'string' ||
+              !looksLikeEmail(address.trim())
+            ) {
+              throw new ProblemError('invalid_identity', {
+                identity_check: 'email',
+                index,
+              });
+            }
+            const normalized = normalizeEmail(address);
+            if (!addresses.includes(normalized)) addresses.push(normalized);
+          }
+          env.limitAll([
+            {
+              scope: 'identity-lookup',
+              key: email,
+              budget: config.identityLookupRateLimit,
+              units: addresses.length,
+            },
+            {
+              scope: 'identity-lookup-ip',
+              key: ip,
+              budget: config.identityLookupIpRateLimit,
+              units: addresses.length,
+            },
+          ]);
+          const results = [];
+          const invitations = await store.listInvites(row.id);
+          for (const address of addresses) {
+            const identity = await currentIdentity(env, address);
+            results.push({
+              email: address,
+              party: identity === undefined ? null : partyJson(identity),
+              standing:
+                identity === undefined
+                  ? null
+                  : (await standingOf(env, row, owner, identity)).role,
+              invites:
+                identity === undefined
+                  ? invitations
+                      .filter(
+                        (invite) =>
+                          invite.invitedEmail === address &&
+                          invite.status === 'open' &&
+                          !invitationRevokedByEpoch(row, invite) &&
+                          invite.expiresAt > now
+                      )
+                      .map((invite) => ({
+                        invite_id: invite.inviteId,
+                        expires_at: new Date(invite.expiresAt).toISOString(),
+                      }))
+                  : [],
+            });
+          }
+          return Response.json({ results });
+        }
         if (third === 'grants' && fourth === undefined && post) {
           if (session === undefined) return refuse('sign_in_required');
+          // Refused before grantAccess consumes the attestation nonce (plan 10, DIRECT_STEP_13).
+          if (config.killSwitchEngaged)
+            return refuse('service_paused', { retry_after_seconds: 300 });
           const body = await privateBody(request, 'invalid_wrap');
           const email = normalizeEmail(session.email);
           const result = await grantAccess(env, {
@@ -1096,8 +1657,16 @@ export function createApp(options: AppOptions = {}): RelicApp {
             passkeys: await store.getPasskeys(email),
             attestation: body['attestation'],
             wraps: body['wraps'],
+            ip,
           });
-          return Response.json({ grant: result.grant }, { status: 201 });
+          return Response.json(
+            {
+              grant: result.grants.length === 1 ? result.grants[0] : null,
+              grants: result.grants,
+              invites: result.invites,
+            },
+            { status: 201 }
+          );
         }
         if (third === 'grants' && fourth === undefined && get) {
           if (session === undefined) return refuse('sign_in_required');
@@ -1156,6 +1725,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
                 kind: 'publish',
                 token: body['publish_token'],
                 recipientKeyId: body['recipient_key_id'],
+              })
+            );
+          }
+          const inviteId = body['invite_id'];
+          if (typeof inviteId === 'string') {
+            if (session === undefined) {
+              return refuse('private_access_denied', { relic_id: relicId });
+            }
+            return Response.json(
+              await deliverInviteKey(env, relicId, version, {
+                email: normalizeEmail(session.email),
+                inviteId,
+                ip,
               })
             );
           }
@@ -1222,10 +1804,27 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return refuse('relic_expired', { relic_id: relicId });
       }
       let actor: IdentityRecord | undefined;
+      let inviteHold: HeldInvitation | undefined;
+      let inviteEmail: string | undefined;
+      const inviteId = body['invite_id'];
       if (typeof body['publish_token'] === 'string') {
         if (!(await publishTokenOk(row, body['publish_token']))) {
           return refuse('invalid_publish_token');
         }
+      } else if (typeof inviteId === 'string') {
+        const session = await sessionOf(request, now);
+        if (session === undefined) {
+          return refuse('private_access_denied', { relic_id: relicId });
+        }
+        inviteEmail = normalizeEmail(session.email);
+        inviteHold = await invitedWrap(
+          env,
+          relicId,
+          inviteEmail,
+          inviteId,
+          version,
+          clientIp(request, config)
+        );
       } else {
         const session = await sessionOf(request, now);
         if (session === undefined) {
@@ -1240,6 +1839,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
           version
         );
       }
+      if (version > (row.sealedVersion ?? 0)) {
+        return refuse('relic_not_yet_published', {
+          relic_id: relicId,
+          retry_after_seconds: 5,
+        });
+      }
       const object = await storage.stat(objectKey(relicId, version));
       if (object === undefined) {
         return refuse('relic_not_yet_published', {
@@ -1253,13 +1858,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
           download_cap: config.downloadCap,
         });
       }
-      const validity =
+      const validity = Math.min(
         row.expiresAt === undefined
           ? config.urlValiditySeconds
           : Math.min(
               config.urlValiditySeconds,
               Math.floor((row.expiresAt - now) / 1000)
-            );
+            ),
+        inviteHold === undefined
+          ? config.urlValiditySeconds
+          : Math.floor((inviteHold.invite.expiresAt - now) / 1000)
+      );
       if (validity < config.minViableValiditySeconds) {
         return refuse('relic_expired', { relic_id: relicId });
       }
@@ -1275,6 +1884,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
           version,
           actorIdentityId: actor.identityId,
           subjectIdentityId: actor.identityId,
+        });
+      } else if (
+        inviteEmail !== undefined &&
+        row.ownerIdentityId !== undefined
+      ) {
+        await logAccess(env, row.ownerIdentityId, relicId, 'wrap_fetch', {
+          version,
+          actorEmail: inviteEmail,
+          subjectEmail: inviteEmail,
         });
       }
       return Response.json(
@@ -1320,12 +1938,16 @@ export function createApp(options: AppOptions = {}): RelicApp {
         objectCrc32c: object.crc32c,
         digest,
       });
-      // Decision 7: the ciphertext erases one day after the relic expires. The
-      // object exists once it is sealed, so this is the first point it can be set.
-      if (row.expiresAt !== undefined) {
+      // A pending upload may have an older, later erasure deadline. Read the
+      // row again after sealing and never shorten the ciphertext's custom time.
+      const current = await liveRelic(env, relicId);
+      if (current.expiresAt !== undefined) {
         await storage.setCustomTime(
           objectKey(relicId, result.version),
-          row.expiresAt
+          Math.max(
+            current.expiresAt,
+            current.privateErasureAt ?? current.expiresAt
+          )
         );
       }
       return Response.json({
@@ -1334,7 +1956,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         version_digest: result.digest,
         object_length: object.length,
         object_crc32c: object.crc32c,
-        relic_expires_at: relicExpiryIso(row.expiresAt),
+        relic_expires_at: relicExpiryIso(current.expiresAt),
         access: 'private',
         access_epoch: result.access_epoch,
         owner_epoch: result.owner_epoch,
@@ -1374,6 +1996,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       report_url: `${config.serviceOrigin}/abuse`,
       challenge_expires_at: iso(now + config.challengeTtlSeconds * 1000),
       private_shares: {
+        browser_owner_publish: true,
         default_ttl_days: config.privateDefaultTtlDays,
         max_ttl_days: config.privateMaxTtlDays,
       },
@@ -1400,7 +2023,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
       });
     }
 
-    const body = (await readJson(request)) as Record<string, unknown>;
+    const parsed = await readBoundedJson(request, 'invalid_publish_metadata');
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return refuse('invalid_publish_metadata');
+    }
+    const body = parsed as Record<string, unknown>;
 
     const nonce = body['challenge_nonce'];
     if (typeof nonce !== 'string') {
@@ -1408,7 +2039,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
     const live = await store.consumeChallenge(
       nonce,
-      now,
+      clock(),
       config.challengeTtlSeconds
     );
     if (!live) return refuse('invalid_challenge_nonce');
@@ -1440,6 +2071,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('invalid_publish_metadata', { relic_id: relicId });
     }
     const isPrivate = access === 'private';
+    const isOwnerPublish = Object.hasOwn(body, 'owner_attestation');
+    if (isOwnerPublish && (!isPrivate || body['relic_id'] !== relicId)) {
+      return refuse('invalid_publish_metadata', { relic_id: relicId });
+    }
     let privateOwner: IdentityRecord | undefined;
     if (isPrivate) refusePrivatePolicy(body);
 
@@ -1585,9 +2220,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
     // the only way to ever republish this id. It is minted here, returned
     // exactly once below, and stored only as a hash, so the store's JSON
     // documents can never leak a replayable bearer token.
-    // A private relic takes its lifetime and owner from the signing device.
-    if (isPrivate) {
-      const verdict = await checkPrivatePublish(privateEnv(now), {
+    if (isPrivate && isOwnerPublish) {
+      requireOwnerOrigin(request);
+      const currentTime = clock();
+      const session = await sessionOf(request, currentTime);
+      if (session === undefined) return refuse('sign_in_required');
+      const verdict = await checkOwnerPublish(privateEnv(currentTime), {
+        body,
+        relicId,
+        declaredSizeBytes: declared,
+        email: session.email,
+        passkeys: await store.getPasskeys(normalizeEmail(session.email)),
+      });
+      privateOwner = verdict.owner;
+      expiresAt = verdict.expiresAt;
+    } else if (isPrivate) {
+      const verdict = await checkPrivatePublish(privateEnv(clock()), {
         body,
         relicId,
         declaredSizeBytes: declared,
@@ -1597,7 +2245,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
     const publishToken = mintPublishToken();
 
-    await store.putRelic({
+    const created = await store.createRelic({
       id: relicId,
       publishIp: ip,
       grantedAt: now,
@@ -1620,6 +2268,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         : {}),
       decisionsOpen,
     });
+    if (!created) return refuse('relic_id_collision', { relic_id: relicId });
     if (privateOwner !== undefined) {
       await store.putOwnedRelic({
         relicId,
@@ -1633,14 +2282,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
       objectKey(relicId, 1),
       declaredCiphertext,
       config.uploadUrlValiditySeconds,
-      now
+      now,
+      isOwnerPublish ? expiresAt : undefined
     );
 
     return Response.json({
       relic_id: relicId,
-      // The only time the token ever appears. A client that loses it can
-      // never republish; the server cannot recover it by construction.
-      publish_token: publishToken,
+      ...(!isOwnerPublish ? { publish_token: publishToken } : {}),
       upload_url: upload.url,
       upload_method: upload.method,
       upload_headers: upload.headers,
@@ -1890,16 +2538,23 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('invalid_publish_metadata', { relic_id: relicId });
     }
 
-    const next = await store.beginVersion(
-      relicId,
-      rendererClass as RendererClass,
-      declared,
-      titleUpdate,
-      ownerUpdate,
-      notify,
-      shareVerifierUpdate,
-      decisionsUpdate
-    );
+    let next: RelicRow | undefined;
+    try {
+      next = await store.beginVersion(
+        relicId,
+        rendererClass as RendererClass,
+        declared,
+        titleUpdate,
+        ownerUpdate,
+        notify,
+        shareVerifierUpdate,
+        decisionsUpdate
+      );
+    } catch (error) {
+      if (error instanceof ProblemError)
+        return refuse(error.code, error.options);
+      throw error;
+    }
     if (next === undefined) {
       return refuse('relic_not_found', { relic_id: relicId });
     }
@@ -2477,6 +3132,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
         mints_remaining: capRemaining,
         version,
         current_version: row.version,
+        settings: settingsView(row),
+        signing: {
+          open_version: row.signingOpen?.version ?? null,
+          locked_versions: row.lockedVersions ?? [],
+        },
       },
       { headers: { 'referrer-policy': 'no-referrer' } }
     );
@@ -2508,6 +3168,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
   }): Promise<void> {
     const { relicId, row, now, event } = params;
     const initialRow = (await store.getRelic(relicId)) ?? row;
+    if (initialRow.settings?.notifications === false) return;
     if ((await store.getTombstone(relicId)) !== undefined) {
       return;
     }
@@ -3045,13 +3706,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
       if (row.access === 'private') {
         // Readers of a private relic prove access by a live wrap, not a fragment proof (plan 4.7).
         await privateReach(row, request, now, undefined);
+        const env = privateEnv(now);
+        const owner = await ownerRecord(env, row);
+        const identity = await currentIdentity(env, session.email);
+        const role = (await standingOf(env, row, owner, identity)).role;
+        if (role !== 'owner' && role !== 'grantee' && role !== 'recovery') {
+          return refuse('private_access_denied', { relic_id: relicId });
+        }
       } else {
         const proofResult = await checkShareProof(row, body['share_proof']);
         if (proofResult === 'unavailable') {
           return refuse('share_unavailable', {
             relic_id: relicId,
             detail:
-              'This relic was published before sharing existed. Its publisher can republish it to turn sharing on.',
+              'This relik was published before sharing existed. Its publisher can republish it to turn sharing on.',
           });
         }
         if (proofResult === 'malformed') {
@@ -3289,7 +3957,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return unsubscribeResponse(
         200,
         'Nothing to stop',
-        '<p>This relic is no longer available, so it sends no emails.</p>',
+        '<p>This relik is no longer available, so it sends no emails.</p>',
         undefined,
         isHead
       );
@@ -3300,13 +3968,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return unsubscribeResponse(
         200,
         'Nothing to stop',
-        '<p>This relic is no longer available, so it sends no emails.</p>',
+        '<p>This relik is no longer available, so it sends no emails.</p>',
         undefined,
         isHead
       );
     }
 
-    const T = row.title ? `"${escapeHtml(row.title)}"` : 'this relic';
+    const T = row.title ? `"${escapeHtml(row.title)}"` : 'this relik';
 
     if (request.method === 'POST') {
       await store.putOptOut({
@@ -3319,7 +3987,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return unsubscribeResponse(
           200,
           'Nothing to stop',
-          '<p>This relic is no longer available, so it sends no emails.</p>',
+          '<p>This relik is no longer available, so it sends no emails.</p>',
           undefined,
           isHead
         );
@@ -3334,7 +4002,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     const action = `${config.serviceOrigin}/api/relics/${relicId}/unsubscribe?addr=${addr}&amp;token=${token}`;
-    const formHtml = `<p>Stop emails about ${T}?</p><form method="POST" action="${action}"><button type="submit">Stop these emails</button></form><p>Only this relic's emails stop.</p>`;
+    const formHtml = `<p>Stop emails about ${T}?</p><form method="POST" action="${action}"><button type="submit">Stop these emails</button></form><p>Only this relik's emails stop.</p>`;
     return unsubscribeResponse(200, 'Stop emails', formHtml, undefined, isHead);
   }
 
@@ -3368,7 +4036,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const row = await store.getRelic(relicId);
     if (existing === undefined && row === undefined) {
       // On this endpoint 404 means one thing only: never issued.
-      return new Response('No such relic id was ever issued', { status: 404 });
+      return new Response('No such relik id was ever issued', { status: 404 });
     }
 
     const reasonClass = (url.searchParams.get('reason') ??
@@ -3381,7 +4049,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
     if (existing === undefined) {
       if (row === undefined) {
-        return new Response('No such relic id was ever issued', {
+        return new Response('No such relik id was ever issued', {
           status: 404,
         });
       }
@@ -3446,10 +4114,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const sharesDeleted = await store.deleteSharesForRelic(relicId);
     const optOutsDeleted = await store.deleteOptOutsForRelic(relicId);
     const decisionsDeleted = await store.deleteDecisionsForRelic(relicId);
+    await store.deleteSettingsChanges(relicId);
+    const signingDeleted = await store.deleteSigningForRelic(relicId);
     if (row?.access === 'private') {
       await store.deleteWraps(relicId, {});
       await store.deleteSeals(relicId);
       await store.deleteGrantsForRelic(relicId);
+      await store.deleteInvitesForRelic(relicId);
+      await store.deleteInviteClaimsForRelic(relicId);
       await store.deleteAccessRequestsForRelic(relicId);
       if (row.ownerIdentityId !== undefined) {
         await store.deleteOwnedRelic(row.ownerIdentityId, relicId);
@@ -3471,6 +4143,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         shares_deleted: sharesDeleted,
         opt_outs_deleted: optOutsDeleted,
         decisions_deleted: decisionsDeleted,
+        signing_deleted: signingDeleted,
       });
     }
 
@@ -3484,6 +4157,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       shares_deleted: sharesDeleted,
       opt_outs_deleted: optOutsDeleted,
       decisions_deleted: decisionsDeleted,
+      signing_deleted: signingDeleted,
     });
   }
 
@@ -3559,6 +4233,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number,
     publishToken: unknown
   ): Promise<'all' | readonly number[]> {
+    if (row.expiresAt !== undefined && row.expiresAt <= now)
+      throw new ProblemError('relic_expired', { relic_id: row.id });
     if (
       typeof publishToken === 'string' &&
       (await publishTokenOk(row, publishToken))
@@ -3582,7 +4258,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     ) {
       throw new ProblemError('private_access_denied', { relic_id: row.id });
     }
-    return readableVersions(env, row, me.kemKeyId);
+    return readableVersions(env, row, me.kemKeyId, me, owner);
   }
 
   /**
@@ -3732,6 +4408,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const author = await resolveAuthor(body, request, row.publishTokenHash);
     if (author === undefined) {
       return refuse('invalid_session', { relic_id: relicId });
+    }
+    if (row.settings?.comments === false && author !== 'publisher') {
+      const session = await sessionOf(request, now);
+      const identity =
+        session === undefined
+          ? undefined
+          : await currentIdentity(
+              privateEnv(now),
+              normalizeEmail(session.email)
+            );
+      if (identity === undefined || identity.identityId !== row.ownerIdentityId)
+        return refuse('comments_closed', { relic_id: relicId });
     }
 
     const explicitVersion = body['version'];
@@ -3994,6 +4682,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     const author = await resolveAuthor(body, request, row.publishTokenHash);
+    if (
+      rawCiphertext !== undefined &&
+      row.settings?.comments === false &&
+      author !== 'publisher'
+    ) {
+      const session = await sessionOf(request, now);
+      const identity =
+        session === undefined
+          ? undefined
+          : await currentIdentity(
+              privateEnv(now),
+              normalizeEmail(session.email)
+            );
+      if (identity === undefined || identity.identityId !== row.ownerIdentityId)
+        return refuse('comments_closed', { relic_id: relicId });
+    }
 
     // The sealed body belongs to its author alone: the verified address
     // that made it, or the publish token when the comment was made as the
@@ -4470,6 +5174,52 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return json({ relics });
   }
 
+  /** The most ids one `/api/covers` call answers for. */
+  const COVER_INDEX_MAX_IDS = 100;
+
+  /**
+   * The current cover path for each named relic that has one.
+   *
+   * `GET /api/covers?ids=a,b,c`. A relic that is absent, tombstoned, expired,
+   * private, without a cover, or whose cover is for an older version is left
+   * out, exactly as the shell leaves it out of og:image. An id that does not
+   * parse is skipped.
+   */
+  async function coverIndex(url: URL, now: number): Promise<Response> {
+    const named = (url.searchParams.get('ids') ?? '')
+      .split(',')
+      .filter((id) => id.length > 0);
+    if (named.length > COVER_INDEX_MAX_IDS) {
+      return refuse('invalid_publish_metadata', {
+        detail: `Name at most ${COVER_INDEX_MAX_IDS} reliks at a time.`,
+      });
+    }
+    const covers: Record<string, string> = {};
+    await Promise.all(
+      [...new Set(named)].map(async (raw) => {
+        let id: string;
+        try {
+          id = parseRelicId(raw);
+        } catch {
+          return;
+        }
+        const [tombstone, row] = await Promise.all([
+          store.getTombstone(id),
+          store.getRelic(id),
+        ]);
+        if (tombstone !== undefined || row === undefined) return;
+        if (row.access === 'private') return;
+        if (row.expiresAt !== undefined && now >= row.expiresAt) return;
+        if (row.cover === undefined || row.cover.version !== row.version) {
+          return;
+        }
+        covers[id] =
+          `/${id}/cover/${row.cover.sha256}.${coverExtension(row.cover.type)}`;
+      })
+    );
+    return json({ covers });
+  }
+
   // --- decisions and passkeys ---------------------------------------------
 
   const inFlightDigests = new Map<string, Promise<string | undefined>>();
@@ -4492,6 +5242,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
     })();
     inFlightDigests.set(flightKey, promise);
     return promise;
+  }
+
+  async function digestStoredVersion(
+    row: RelicRow,
+    version: number
+  ): Promise<string> {
+    const digest = await singleFlightDigest(row.id, version);
+    if (digest === undefined)
+      throw new ProblemError('relic_not_yet_published', {
+        relic_id: row.id,
+        retry_after_seconds: 5,
+      });
+    return digest;
   }
 
   async function digestOnRecord(
@@ -4525,13 +5288,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
   async function readBoundedJson(
     request: Request,
-    malformedCode: ProblemError['code']
+    malformedCode: ProblemError['code'],
+    maxBytes = 65_536
   ): Promise<unknown> {
-    const MAX_BOUNDED_JSON_BYTES = 65_536;
     const clHeader = request.headers.get('content-length');
     if (clHeader !== null) {
       const cl = Number.parseInt(clHeader, 10);
-      if (Number.isNaN(cl) || cl > MAX_BOUNDED_JSON_BYTES) {
+      if (Number.isNaN(cl) || cl > maxBytes) {
         throw new ProblemError(malformedCode);
       }
     }
@@ -4547,7 +5310,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         const { done, value } = await reader.read();
         if (done) break;
         total += value.byteLength;
-        if (total > MAX_BOUNDED_JSON_BYTES) {
+        if (total > maxBytes) {
           await reader.cancel();
           throw new ProblemError(malformedCode);
         }
@@ -4626,6 +5389,366 @@ export function createApp(options: AppOptions = {}): RelicApp {
       throw new ProblemError('invalid_passkey', { passkey_check: 'shape' });
     }
     return (parsed as Record<string, unknown>)['challenge'] as string;
+  }
+
+  async function postSigningRequest(
+    rawId: string,
+    request: Request,
+    ip: string,
+    now: number,
+    operation:
+      | 'requests'
+      | 'cancel'
+      | 'read'
+      | 'options'
+      | 'signatures'
+      | 'opened'
+      | 'certificate'
+  ): Promise<Response> {
+    const isRead = operation === 'read' || operation === 'certificate';
+    if (!isRead && config.killSwitchEngaged)
+      throw new ProblemError('service_paused', { retry_after_seconds: 300 });
+    const verdict = limiter.check(
+      rateLimitKey(isRead ? 'signing-read' : 'signing-write', ip),
+      isRead ? config.signingReadRateLimit : config.signingRateLimit,
+      now
+    );
+    if (!verdict.allowed)
+      throw new ProblemError('signing_rate_limited', {
+        retry_after_seconds: verdict.retryAfterSeconds,
+      });
+    let relicId: string;
+    try {
+      relicId = parseRelicId(rawId);
+    } catch {
+      throw new ProblemError('invalid_relic_id');
+    }
+    if ((await store.getTombstone(relicId)) !== undefined)
+      throw new ProblemError('relic_removed', { relic_id: relicId });
+    const row = await store.getRelic(relicId);
+    if (row === undefined)
+      throw new ProblemError('relic_not_found', { relic_id: relicId });
+    const parsed = await readBoundedJson(request, 'invalid_signing_request');
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+      throw new ProblemError('invalid_signing_request', {
+        signing_check: 'shape',
+      });
+    const body = parsed as Record<string, unknown>;
+    if (
+      operation !== 'read' &&
+      !('publish_token' in body) &&
+      !/^application\/json(?:\s*;|$)/i.test(
+        request.headers.get('content-type') ?? ''
+      )
+    )
+      throw new ProblemError('invalid_signing_request', {
+        signing_check: 'shape',
+      });
+    const env = privateEnv(now);
+    const session = await sessionOf(request, now);
+    if (operation === 'opened') {
+      const result = await postOpenedReceipt(env, row, session, body);
+      return Response.json(result.body, { status: result.created ? 201 : 200 });
+    }
+    if (operation === 'read')
+      return Response.json(
+        await readSigningState(env, row, session, body, checkShareProof)
+      );
+    if (operation === 'certificate')
+      return Response.json(
+        await readSigningCertificate(env, row, session, body, checkShareProof)
+      );
+    if (operation === 'options')
+      return Response.json(
+        await signingOptions(
+          env,
+          row,
+          session,
+          body,
+          checkShareProof,
+          digestStoredVersion
+        )
+      );
+    if (operation === 'signatures')
+      return Response.json(
+        await recordSignature(
+          env,
+          row,
+          session,
+          body,
+          checkShareProof,
+          digestStoredVersion
+        ),
+        { status: 201 }
+      );
+    const result =
+      operation === 'cancel'
+        ? await cancelSigningRequest(env, row, session, body)
+        : await createSigningRequest(env, row, session, body, digestOnRecord);
+    return Response.json(result, {
+      status: operation === 'cancel' ? 200 : 201,
+    });
+  }
+
+  async function changeSettings(
+    rawId: string,
+    request: Request,
+    ip: string,
+    now: number
+  ): Promise<Response> {
+    let relicId: string;
+    try {
+      relicId = parseRelicId(rawId);
+    } catch {
+      throw new ProblemError('invalid_relic_id');
+    }
+    if ((await store.getTombstone(relicId)) !== undefined)
+      throw new ProblemError('relic_removed', { relic_id: relicId });
+    const row = await store.getRelic(relicId);
+    if (row === undefined)
+      throw new ProblemError('relic_not_found', { relic_id: relicId });
+    let parsed: unknown;
+    try {
+      parsed = await readBoundedJson(request, 'invalid_settings');
+    } catch (error) {
+      if (error instanceof ProblemError && error.code === 'invalid_settings')
+        throw new ProblemError('invalid_settings', { settings_check: 'shape' });
+      throw error;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+      throw new ProblemError('invalid_settings', { settings_check: 'shape' });
+    const body = parsed as Record<string, unknown>;
+    const candidate = body['settings'];
+    const isRead =
+      'publish_token' in body &&
+      (candidate === undefined ||
+        (typeof candidate === 'object' &&
+          candidate !== null &&
+          !Array.isArray(candidate) &&
+          Object.keys(candidate).length === 0));
+    const verdict = limiter.check(
+      rateLimitKey(isRead ? 'settings-read' : 'settings-write', ip),
+      isRead ? config.settingsReadRateLimit : config.settingsRateLimit,
+      now
+    );
+    if (!verdict.allowed)
+      throw new ProblemError('settings_rate_limited', {
+        retry_after_seconds: verdict.retryAfterSeconds,
+      });
+    if (!isRead && config.killSwitchEngaged)
+      throw new ProblemError('service_paused', { retry_after_seconds: 300 });
+    let changes: Record<string, unknown>;
+    let by: 'publisher' | 'owner';
+    let attestation: StoredAttestation | undefined;
+    let actorIdentityId: string | undefined;
+    if ('publish_token' in body) {
+      if (!(await publishTokenOk(row, body['publish_token'])))
+        throw new ProblemError('invalid_publish_token');
+      by = 'publisher';
+      const input = body['settings'];
+      if (input === undefined) changes = {};
+      else if (
+        input === null ||
+        typeof input !== 'object' ||
+        Array.isArray(input)
+      )
+        throw new ProblemError('invalid_settings', { settings_check: 'shape' });
+      else changes = input as Record<string, unknown>;
+    } else {
+      const contentType = request.headers.get('content-type') ?? '';
+      if (!/^application\/json(?:\s*;|$)/i.test(contentType))
+        throw new ProblemError('invalid_settings', { settings_check: 'shape' });
+      const session = await sessionOf(request, now);
+      if (session === undefined) throw new ProblemError('sign_in_required');
+      const identity = await currentIdentity(
+        privateEnv(now),
+        normalizeEmail(session.email)
+      );
+      if (identity === undefined) throw new ProblemError('identity_required');
+      if (identity.identityId !== row.ownerIdentityId)
+        throw new ProblemError('owner_required');
+      const proof = await verifyAttestation(privateEnv(now), {
+        bundle: body['attestation'],
+        purpose: 'relic_settings',
+        email: identity.email,
+        passkeys: await store.getPasskeys(identity.email),
+        signerKey: identitySigner(identity),
+        relicId,
+      });
+      if (
+        !identity.credentials.some(
+          (credential) => credential.credentialId === proof.credentialId
+        )
+      )
+        throw new ProblemError('passkey_verification_failed', {
+          passkey_check: 'credential',
+        });
+      const statement = proof.statements[0]?.statement;
+      if (
+        statement === undefined ||
+        statement['owner_identity_id'] !== identity.identityId
+      )
+        throw new ProblemError('invalid_statement', {
+          statement_check: 'owner',
+        });
+      changes = {
+        suggestions: statement['suggestions'],
+        comments: statement['comments'],
+        decisions: statement['decisions'],
+        signing: statement['signing'],
+        notifications: statement['notifications'],
+      };
+      if (statement['lifetime'] !== 'keep')
+        changes['ttl_days'] =
+          statement['lifetime'] === 'never' ? null : statement['lifetime'];
+      by = 'owner';
+      attestation = proof.attestation;
+      actorIdentityId = identity.identityId;
+    }
+    const valid: Record<string, true> = {
+      suggestions: true,
+      comments: true,
+      decisions: true,
+      signing: true,
+      notifications: true,
+      ttl_days: true,
+    };
+    if (Object.keys(changes).some((key) => !Object.hasOwn(valid, key)))
+      throw new ProblemError('invalid_settings', {
+        settings_check: 'unknown_key',
+      });
+    for (const [key, value] of Object.entries(changes)) {
+      if (key !== 'ttl_days' && typeof value !== 'boolean')
+        throw new ProblemError('invalid_settings', { settings_check: 'type' });
+    }
+    if (Object.keys(changes).length === 0)
+      return Response.json({
+        relic_id: relicId,
+        settings: settingsView(row),
+        relic_expires_at: relicExpiryIso(row.expiresAt),
+      });
+    if (row.expiresAt !== undefined && row.expiresAt <= now)
+      throw new ProblemError('relic_expired', { relic_id: relicId });
+    let expiresAt = row.expiresAt;
+    if ('ttl_days' in changes) {
+      const days = changes['ttl_days'];
+      if (days === null && row.access === 'private')
+        throw new ProblemError('invalid_settings', {
+          settings_check: 'private_lifetime',
+        });
+      if (days === null) expiresAt = undefined;
+      else if (
+        typeof days !== 'number' ||
+        !Number.isSafeInteger(days) ||
+        days < 1 ||
+        days >
+          (row.access === 'private'
+            ? config.privateMaxTtlDays
+            : config.maxTtlDays) ||
+        days * 86400 < config.settingsMinLifetimeSeconds
+      )
+        throw new ProblemError('invalid_settings', {
+          settings_check: 'lifetime',
+        });
+      else expiresAt = now + days * 86400000;
+    }
+    if (
+      row.access === 'private' &&
+      expiresAt !== undefined &&
+      (row.expiresAt === undefined || expiresAt > row.expiresAt)
+    )
+      await store.extendPrivateLifetime(relicId, expiresAt);
+    const updated = await store.updateRelic(relicId, (cur) => {
+      const current = settingsView(cur);
+      const nextExpiry = 'ttl_days' in changes ? expiresAt : cur.expiresAt;
+      if (
+        (cur.lockedVersions?.length ?? 0) > 0 &&
+        nextExpiry !== undefined &&
+        (cur.expiresAt === undefined || nextExpiry < cur.expiresAt)
+      )
+        throw new ProblemError('version_locked', {
+          locked_version: cur.lockedVersions![0]!,
+        });
+      const privateErasureAt =
+        cur.access === 'private' && nextExpiry !== undefined
+          ? Math.max(
+              cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
+              nextExpiry
+            )
+          : undefined;
+      return {
+        ...cur,
+        settings: {
+          suggestions:
+            (changes['suggestions'] as boolean | undefined) ??
+            current.suggestions,
+          comments:
+            (changes['comments'] as boolean | undefined) ?? current.comments,
+          signing:
+            (changes['signing'] as boolean | undefined) ?? current.signing,
+          notifications:
+            (changes['notifications'] as boolean | undefined) ??
+            current.notifications,
+        },
+        decisionsOpen:
+          (changes['decisions'] as boolean | undefined) ?? current.decisions,
+        expiresAt: nextExpiry,
+        ...(privateErasureAt === undefined ? {} : { privateErasureAt }),
+        settingsChangedAt: now,
+        settingsChangedBy: by,
+      };
+    });
+    if (updated === undefined)
+      throw new ProblemError('relic_not_found', { relic_id: relicId });
+    if (updated.access !== 'private' && 'ttl_days' in changes) {
+      for (let pass = 0; pass < 2; pass++) {
+        const current = await store.getRelic(relicId);
+        if (current === undefined) break;
+        await store.syncPublicSigningLifetime(relicId, current.expiresAt);
+      }
+    }
+    if (
+      updated.access === 'private' &&
+      'ttl_days' in changes &&
+      updated.expiresAt !== undefined
+    ) {
+      try {
+        await store.extendPrivateLifetime(relicId, updated.expiresAt);
+      } catch {
+        throw new ProblemError('service_paused', {
+          detail:
+            'The lifetime was updated, but its storage sweep failed. Retry the same change to finish the sweep.',
+          retry_after_seconds: 300,
+        });
+      }
+    }
+    const effective = settingsView(updated);
+    await store.appendSettingsChange(relicId, {
+      at: now,
+      by,
+      settings: {
+        suggestions: effective.suggestions,
+        comments: effective.comments,
+        decisions: effective.decisions,
+        signing: effective.signing,
+        notifications: effective.notifications,
+      },
+      expiresAt: updated.expiresAt,
+      ...(attestation === undefined ? {} : { attestation }),
+    });
+    if (row.access === 'private' && row.ownerIdentityId !== undefined)
+      await logAccess(
+        privateEnv(now),
+        row.ownerIdentityId,
+        relicId,
+        'settings',
+        actorIdentityId === undefined ? {} : { actorIdentityId }
+      );
+    return Response.json({
+      relic_id: relicId,
+      settings: settingsView(updated),
+      relic_expires_at: relicExpiryIso(updated.expiresAt),
+    });
   }
 
   interface DecisionPrefixResult {
@@ -4722,7 +5845,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
     if (row.access === 'private') {
       // Readers of a private relic prove access by a live wrap, not a fragment proof (plan 4.7).
-      await privateReach(row, request, now, undefined);
+      const reach = await privateReach(row, request, now, undefined);
+      if (reach !== 'all' && !reach.includes(version)) {
+        throw new ProblemError('private_access_denied', { relic_id: relicId });
+      }
       if (row.decisionsOpen !== true) {
         throw new ProblemError('decision_unavailable', { relic_id: relicId });
       }
@@ -5090,10 +6216,16 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('invalid_decision', { relic_id: relicId });
     }
 
+    let privateVersions: 'all' | readonly number[] = 'all';
     if (row.access === 'private') {
       // A private list needs access or the publish token (plan 4.7). A fragment proof does not apply.
       try {
-        await privateReach(row, request, now, body['publish_token']);
+        privateVersions = await privateReach(
+          row,
+          request,
+          now,
+          body['publish_token']
+        );
       } catch (error) {
         if (error instanceof ProblemError)
           return refuse(error.code, error.options);
@@ -5131,12 +6263,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
     } else {
       return refuse('invalid_relic_version', { relic_id: relicId });
     }
+    if (
+      targetVersion !== '*' &&
+      privateVersions !== 'all' &&
+      !privateVersions.includes(targetVersion)
+    ) {
+      return refuse('private_access_denied', { relic_id: relicId });
+    }
 
     const allDecisions = await store.listDecisions(relicId);
-    const filtered =
-      targetVersion === '*'
-        ? [...allDecisions]
-        : allDecisions.filter((d) => d.version === targetVersion);
+    const filtered = allDecisions.filter(
+      (d) =>
+        (targetVersion === '*' || d.version === targetVersion) &&
+        (privateVersions === 'all' || privateVersions.includes(d.version))
+    );
 
     filtered.sort(
       (a, b) =>
@@ -5283,7 +6423,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         mode: 'create',
         public_key: {
           challenge: newChallenge,
-          rp: { id: rpId, name: 'Relic' },
+          rp: { id: rpId, name: 'Relik' },
           user: {
             id: passkeyRecord.userHandle,
             name: email,
@@ -5341,7 +6481,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         mode: 'create',
         public_key: {
           challenge,
-          rp: { id: rpId, name: 'Relic' },
+          rp: { id: rpId, name: 'Relik' },
           user: { id: userHandle, name: email, displayName: email },
           pubKeyCredParams: [
             { type: 'public-key', alg: -7 },
@@ -6092,6 +7232,30 @@ export function clientIp(request: Request, config: RelicConfig): string {
   return '127.0.0.1';
 }
 
+/** Use only a complete configured proxy chain for the report rate key. */
+function errorReportIp(request: Request, config: RelicConfig): string {
+  const hops = config.trustedProxyHops;
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (hops > 0 && forwarded !== null) {
+    const entries = forwarded.split(',').map((entry) => entry.trim());
+    if (entries.length >= hops) {
+      const start = entries.length - hops;
+      let valid = true;
+      for (let i = start; i < entries.length; i += 1) {
+        const hop = entries[i];
+        if (hop === undefined || isIP(hop) === 0) {
+          valid = false;
+          break;
+        }
+      }
+      const candidate = entries[start];
+      if (valid && candidate !== undefined) return candidate;
+    }
+  }
+  // X-Real-IP and every forwarded entry are untrusted without this chain.
+  return 'unknown';
+}
+
 async function readJson(request: Request): Promise<unknown> {
   try {
     return await request.json();
@@ -6212,7 +7376,7 @@ function relicExpiryIso(epochMillis: number | undefined): string | null {
 }
 
 const CARD_IMAGE_ALT =
-  "Relic's accession label with an empty field stack: a relic's record with nothing filled in.";
+  "Relik's accession label with an empty field stack: a relik's record with nothing filled in.";
 
 const PUBLISH_TITLE = 'Publish a file';
 const PUBLISH_DESCRIPTION =
@@ -6320,14 +7484,14 @@ async function shell(
     ? PUBLISH_DESCRIPTION
     : (doc?.description ?? card.description);
   const documentTitle = publishView
-    ? `${PUBLISH_TITLE} · Relic`
+    ? `${PUBLISH_TITLE} · Relik`
     : doc !== undefined
-      ? `${doc.title} · Relic`
+      ? `${doc.title} · Relik`
       : storedTitle !== undefined
-        ? `${storedTitle} · Relic`
+        ? `${storedTitle} · Relik`
         : storedRendererClass !== undefined
           ? card.title
-          : 'Relic';
+          : 'Relik';
 
   const baseRootAttributes =
     typeof target === 'string'
@@ -6345,14 +7509,12 @@ async function shell(
         : `data-view="${publishView ? 'publish' : 'dashboard'}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`;
-  const rootAttributes = storedPrivate
-    ? `${baseRootAttributes} data-relic-access="private"`
-    : baseRootAttributes;
+  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
 
   const body = `<!doctype html>
 <meta charset="utf-8">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Relic">
+<meta property="og:site_name" content="Relik">
 <meta property="og:title" content="${escapeHtml(cardTitle)}">
 <meta property="og:description" content="${escapeHtml(cardDescription)}">
 <meta property="og:url" content="${escapeHtml(ogUrl)}">
@@ -6385,6 +7547,7 @@ async function shell(
 <div class="actions">
 <a class="action" href="/policy" aria-label="${escapeHtml(POLICY_LINK_LABEL)}"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" class="icon"><path d="M5.7 3.3 2 7l3.7 3.7.7-.7L3.4 7l3-3-.7-.7zm4.6 0-.7.7 3 3-3 3 .7.7L14 7l-3.7-3.7z"/></svg><span>${escapeHtml(POLICY_LINK_LABEL)}</span></a>
 <a class="action" href="/abuse" aria-label="${escapeHtml(REPORT_LINK_LABEL)}"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" class="icon"><path d="M3 1h1v14H3V1zm2 1h8l-2 3 2 3H5V2z"/></svg><span>${escapeHtml(REPORT_LINK_LABEL)}</span></a>
+<a class="action action-upload" href="/publish" data-upload aria-label="Upload a file" title="Publish a file as a new relik"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" class="icon"><path d="M8 1.8l3.8 3.8-.7.7-2.6-2.6V11h-1V3.7L4.9 6.3l-.7-.7L8 1.8zM2 12h12v1H2v-1z"/></svg><span>Upload</span></a>
 </div>
 </header>
 <main class="stage stage-loading" data-load-plate data-load-phase="opening">
@@ -6458,10 +7621,13 @@ ${
  * "you did not configure me" into a DNS error on the first publish.
  *
  * `/` and `/install` serve the same bytes, so install instructions cannot
- * drift. The page carries no script and a CSP that denies scripts outright.
- * It used to load a client script that listed the relics held in this
- * browser's local vault; that list now lives only at `/dashboard`, and the
- * header links there, so the landing page never touches the key vault.
+ * drift. The page loads exactly one script, `/assets/landing.js`, which makes
+ * the window a place to drop a file and wires the header's Upload button; the
+ * publisher it opens is a lazy chunk and the page still never touches the key
+ * vault. It used to be script-free (reversed 2026-11-20 on Jason Waldrip's
+ * instruction, so a file can be dropped on the homepage), and before that it
+ * loaded a script that listed the relics held in this browser's local vault.
+ * That list lives only at `/dashboard`, and the header links there.
  *
  * The screenshots are real renders of the viewer, produced by
  * `scripts/landing-shots.ts` and served from `/assets/`. `img-src 'self'`
@@ -6479,7 +7645,7 @@ export function landingPage(config: RelicConfig): Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1f6b64">
-<title>Relic: share a file the server cannot read</title>
+<title>Relik: share a file the server cannot read</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
 <style>
@@ -6563,6 +7729,9 @@ export function landingPage(config: RelicConfig): Response {
   .mine:hover,
   .mine:focus-visible { background: var(--ground); color: var(--patina); }
   .mine + .mine { margin-left: 0; }
+  .mine-upload { background: var(--patina); color: var(--surface); border-left: 0; }
+  .mine-upload:hover,
+  .mine-upload:focus-visible { background: var(--patina); color: var(--surface); filter: brightness(1.12); }
   .wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.5rem; }
   .hero {
     display: grid;
@@ -6713,8 +7882,8 @@ export function landingPage(config: RelicConfig): Response {
     <a href="#recipient">What they see</a>
     <a href="#limits">What we hold</a>
   </nav>
-  <a class="mine" href="/publish">Publish a file</a>
-  <a class="mine" href="/dashboard">Your relics</a>
+  <a class="mine" href="/dashboard">Your reliks</a>
+  <a class="mine mine-upload" href="/publish" data-upload title="Publish a file as a new relik">Upload</a>
 </header>
 <main>
   <div class="wrap hero" id="install">
@@ -6732,14 +7901,14 @@ export function landingPage(config: RelicConfig): Response {
 `
       }claude plugin marketplace add TheBushidoCollective/relik
 claude plugin install relic@relic</code></pre>
-      <p class="after">Then tell your agent <em>publish ./report.md as a relic</em>.
+      <p class="after">Then tell your agent <em>publish ./report.md as a relik</em>.
       The plugin includes a skill that teaches it when sharing a file is the
       right move and what to tell you about the link. Using another client?
       <a href="#elsewhere">It installs there too</a>.</p>
       <p class="after">No agent handy? <a href="/publish">Drop a file on the
       publish page</a> and your browser does the encrypting.</p>
     </div>
-    <figure class="tag" aria-label="The two halves of a relic link">
+    <figure class="tag" aria-label="The two halves of a relik link">
       <div class="tag-part">
         <code class="tag-url"><span class="u-host">${host}/</span>01JC9M4T7KQZ2V8XH5RN3PWEYD</code>
         <p>This much reaches our servers. It says where the ciphertext is stored.</p>
@@ -6759,7 +7928,7 @@ claude plugin install relic@relic</code></pre>
         <p>The agent passes a path, never the file&rsquo;s contents, so the
         plaintext does not enter your conversation. It encrypts here, uploads
         the ciphertext, and gives the link back.</p>
-        <pre class="transcript"><code><span class="who">you</span>    publish ./release-notes.html as a relic
+        <pre class="transcript"><code><span class="who">you</span>    publish ./release-notes.html as a relik
 <span class="who">agent</span>  Published. ${host}/01JC9M4T7KQZ2V8XH5RN3PWEYD#q7Tn-&hellip;</code></pre>
         <p>Send the link anywhere. Opening it takes a browser and the whole
         link, including the part after the <code>#</code>. Reading needs no
@@ -6767,7 +7936,7 @@ claude plugin install relic@relic</code></pre>
       </div>
       <figure class="shot">
         <img src="/assets/landing-html.png" width="1440" height="900" loading="lazy"
-          alt="A published HTML page open in the Relic viewer, rendered in a sandboxed frame.">
+          alt="A published HTML page open in the Relik viewer, rendered in a sandboxed frame.">
         <figcaption>What the other person sees for an HTML file: the page,
         rendered in their browser in a sandboxed frame that blocks its web requests.</figcaption>
       </figure>
@@ -6782,12 +7951,12 @@ claude plugin install relic@relic</code></pre>
       <div class="pair">
         <figure class="shot">
           <img src="/assets/landing-markdown.png" width="1440" height="900" loading="lazy"
-            alt="A Markdown README open in the Relic viewer, rendered as a formatted document.">
+            alt="A Markdown README open in the Relik viewer, rendered as a formatted document.">
           <figcaption>Markdown, as published. This is this project&rsquo;s own README.</figcaption>
         </figure>
         <figure class="shot">
           <img src="/assets/landing-code-dark.png" width="1440" height="900" loading="lazy"
-            alt="A source file open in the Relic viewer in its dark theme, with syntax highlighting.">
+            alt="A source file open in the Relik viewer in its dark theme, with syntax highlighting.">
           <figcaption>Code, in the dark theme, with highlighting.</figcaption>
         </figure>
       </div>
@@ -6805,7 +7974,7 @@ claude plugin install relic@relic</code></pre>
           Your agent reads the comments back.</p>
           <p>Publish a new version and the link stays the same, so everyone who
           has it sees the update. Earlier versions stay readable to anyone
-          holding the link. A relic is kept until it is deleted, unless you give
+          holding the link. A relik is kept until it is deleted, unless you give
           it a lifetime when you publish.</p>
         </div>
       </div>
@@ -6878,7 +8047,7 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
             <li><strong>The key.</strong> It sits after the <code>#</code>, and browsers never send a fragment to a server.</li>
             <li><strong>The file&rsquo;s contents</strong> in any form we could read.</li>
             <li><strong>The text of a comment.</strong> It is encrypted the way the file is.</li>
-            <li><strong>The keys a browser remembers</strong> for relics it opened. They stay in that browser&rsquo;s local storage.</li>
+            <li><strong>The keys a browser remembers</strong> for reliks it opened. They stay in that browser&rsquo;s local storage.</li>
           </ul>
         </div>
       </div>
@@ -6905,10 +8074,11 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
 <footer>
   <div class="wrap">
     <a href="/policy">What we store and what we can see</a> &middot;
-    <a href="/abuse">Report a relic</a> &middot;
+    <a href="/abuse">Report a relik</a> &middot;
     <a href="https://github.com/TheBushidoCollective/relik">Source</a>
   </div>
 </footer>
+<script type="module" src="/assets/landing.js"></script>
 `;
   return new Response(body, {
     headers: {
@@ -6919,8 +8089,13 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
       'x-robots-tag': 'noindex',
       'content-security-policy': [
         "default-src 'none'",
-        "style-src 'unsafe-inline'",
-        "img-src 'self'",
+        "script-src 'self'",
+        // The stylesheet the upload dialog brings with it comes from here.
+        "style-src 'self' 'unsafe-inline'",
+        // The ciphertext goes straight to storage, which is another https
+        // origin, so the dialog's upload needs https as well as this origin.
+        "connect-src 'self' https:",
+        "img-src 'self' blob:",
         // The page links the manifest so a browser can offer to install it,
         // and a manifest fetch falls back to default-src when manifest-src is
         // absent, which silently refused it on the shell for weeks.
@@ -6941,7 +8116,7 @@ function abuseForm(config: RelicConfig): Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1f6b64">
-<title>Report a relic</title>
+<title>Report a relik</title>
 <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
 <style>
   :root {
@@ -7089,14 +8264,14 @@ function abuseForm(config: RelicConfig): Response {
 </header>
 <main class="wrap">
   <div>
-    <h1>Report a relic</h1>
-    <p class="guidance" id="key-guidance">Paste the relic ID. <strong>Do not include the part after <code>#</code>:</strong> that is
+    <h1>Report a relik</h1>
+    <p class="guidance" id="key-guidance">Paste the relik ID. <strong>Do not include the part after <code>#</code>:</strong> that is
 the decryption key, and we do not want it. We strip it either way.</p>
     <p class="response">We respond within ${config.abuseSlaHours} hours of arrival.</p>
   </div>
   <form method="post" action="/abuse">
     <div class="field">
-      <label for="relic-id">Relic ID</label>
+      <label for="relic-id">Relik ID</label>
       <input id="relic-id" name="relic_id" required aria-describedby="key-guidance" autocapitalize="none" spellcheck="false">
     </div>
     <div class="field">
@@ -7161,9 +8336,12 @@ function escapeHtml(value: string): string {
   );
 }
 
-const DISCLOSURE_TITLE = 'What Relic knows about your relic';
+const DISCLOSURE_TITLE = 'What Relik knows about your relik';
 
 function disclosureStatement(config: RelicConfig): string {
+  const errorReportFields = ERROR_REPORT_DISCLOSED_FIELDS.map(
+    (field) => `\`${field}\``
+  ).join(', ');
   const retention = Math.round(config.retentionSeconds / 86_400);
   return `# ${DISCLOSURE_TITLE}
 
@@ -7174,47 +8352,63 @@ on it being readable first.
 
 Your file is encrypted on your machine with a key your machine generates. The
 key lives in the URL fragment, after the \`#\`. **Your browser never sends the
-key to Relic's servers.** That is the correct form of the claim. Saying "the
+key to Relik's servers.** That is the correct form of the claim. Saying "the
 key never reaches a server" unqualified would be wrong.
 
-A link whose key does not open a relic stops downloading after the first block,
+A link whose key does not open a relik stops downloading after the first block,
 so our storage provider and anyone watching the connection can tell the open
 stopped early but never see the key.
 
+## Relik settings
+
+The publisher can change settings with the publish token. A signed-in owner can
+change them with a passkey. An unowned public relik has no owner settings control.
+Closing comments stops new reader comments and edits, but the publisher and owner
+can still comment. Suggestions are enforced by the viewer only: an already-open
+page can still send one, and existing suggestions remain visible. Disabling
+notifications stops change and comment activity mail, not access or grant mail.
+Decisions can be opened or closed. The signing setting is stored but does not yet
+enforce signing. Changing the lifetime changes when access ends. Shortening a
+private lifetime does not move its storage erasure earlier.
+
+When a signed-in reader receives a private relik's version key, Relik records
+the reader's identity, version and time as a delivered receipt. This records
+key delivery, not that the reader opened or read the file.
+
 ## What your own browser keeps
 
-Opening a relic strips the key out of the address bar immediately, which means
+Opening a relik strips the key out of the address bar immediately, which means
 a reload would otherwise lose it. So the viewer remembers the key in your
-browser's local storage for that relic, until the relic expires, and clears it
-as soon as the relic is gone.
+browser's local storage for that relik, until the relik expires, and clears it
+as soon as the relik is gone.
 
-It never leaves your machine, and it is stored under Relic's origin rather than
+It never leaves your machine, and it is stored under Relik's origin rather than
 the usercontent origin that renders content. The trade is real and worth
 stating plainly: for as long as the entry lives, anyone using this browser
-profile can reopen that relic without ever having been sent the link. Clearing
+profile can reopen that relik without ever having been sent the link. Clearing
 site data for this origin removes every remembered key.
 
 ## What we do know
 
-- **A coarse renderer class**, one of: ${RENDERER_CLASSES.join(', ')}. Nothing finer. It is now also on the relic's card, so the kind
+- **A coarse renderer class**, one of: ${RENDERER_CLASSES.join(', ')}. Nothing finer. It is now also on the relik's card, so the kind
   of thing that was published is readable by anyone who fetches the link, not
   only by the operator.
-- **The name of the tool that published it**, so we can tell whether Relic
+- **The name of the tool that published it**, so we can tell whether Relik
   serves the contexts it was built for.
 - **Open activity, correlated with the publishing IP address.** Upload IP and
   timestamp are retained for abuse response regardless.
 - **A title, in the clear.** The publishing tool defaults it to your
-  filename. We store it, the relic's page carries it in its metadata, and
+  filename. We store it, the relik's page carries it in its metadata, and
   every link preview shows it.
 - **A cover image, unencrypted.** By default relic-mcp renders the first screen
   of the file on your machine and uploads a 1200x630 preview image. The server
   stores it and serves it at \`/\${id}/cover/\${sha256}.{png|jpg}\` for link previews;
   anyone who fetches the link, unfurl services, and their caches can see it
   without the decryption key. Publishing with \`cover: false\` or republishing
-  with \`cover: false\` clears the cover. Takedown deletes it. When a relic expires,
+  with \`cover: false\` clears the cover. Takedown deletes it. When a relik expires,
   the cover stops serving immediately while the underlying storage object
   remains until deletion per our soft-delete retention policy. For OpenTimelineIO
-  timeline relics (otio), unencrypted first-screen media rendering is skipped by
+  timeline reliks (otio), unencrypted first-screen media rendering is skipped by
   default; link previews use a generic card carrying the publisher-declared title
   and format label, preventing referenced media frames and track metadata from
   leaking into unencrypted cover previews.
@@ -7231,12 +8425,12 @@ every fetch, forever.
 
 ## The title is not encrypted
 
-A relic carries a plaintext title so that a pasted link previews as something
+A relik carries a plaintext title so that a pasted link previews as something
 legible rather than as a blank card on an unfamiliar domain, which is what a
 phishing link looks like. The publishing tool defaults that title to your
 filename.
 
-It is the one thing about your relic that anyone who fetches the link can read
+It is the one thing about your relik that anyone who fetches the link can read
 without the key: the chat client drawing a preview, a mail scanner following
 the URL, a crawler that ignores our robots file, and us. **If the name is the
 sensitive part, publish without a title.** The content is unaffected either
@@ -7247,7 +8441,7 @@ rather than anything finer. **Declining a title does not hide it.** The class is
 derived from the bytes rather than chosen, so anyone who fetches the link learns
 what kind of thing was published even when you publish without a title.
 
-A relic that is removed or has expired stops serving its title with the rest
+A relik that is removed or has expired stops serving its title with the rest
 of it.
 
 ## The key enters your AI session transcript
@@ -7260,84 +8454,92 @@ your transcripts. This is structural, not a defect we plan to fix.
 
 ## Publishing from the web page
 
-The page at \`/publish\` encrypts and uploads a file you drop on it, and so does
-any relic, dashboard or policy page: a file dropped there opens the same
-publisher in a dialog and starts a new relic, and nothing is sent until you
-confirm it. The key is drawn and the file encrypted by JavaScript in your
-browser, and the link it hands back is the only place the key exists: the page
-does not store it, and we cannot recover it. The key does not enter a model
-transcript on this path.
+Every page has an Upload button at the top right, and the page at \`/publish\`
+encrypts and uploads a file you drop on it. So does any other page of this
+site, the homepage included: a file dropped there, or chosen with Upload, opens
+the same publisher in a dialog and starts a new relik, and nothing is sent
+until you confirm it. The file is encrypted by JavaScript in your browser.
+For public reliks, the link holds the key; we cannot recover it. A private
+relik's link has no key, and access requires an authorized passkey. No model
+receives the key through this publishing path.
 
-What crosses to us is what the publishing tool would send: the coarse class,
-the tool's name (\`relik-web\`), the sizes, and a title, which the page fills in
-from your filename and lets you change or clear. The page publishes without a
-cover image. A relic published this way cannot be updated later, because the
-credential that allows an update is not kept in your browser; publishing again
-makes a new link.
+The homepage runs one small script of ours for this. It reads no key and no
+relik, and the publisher it opens is the same code the other pages use.
+
+For public reliks, we receive the coarse class, the tool's name
+(\`relik-web\`), sizes, and an optional title, which defaults to the filename
+and can be changed or cleared. If you choose a public preview image, the
+image shown before publishing is uploaded unencrypted and can be seen without
+the key. Public reliks published here cannot be updated at the same link,
+because the browser does not keep the publish token.
+
+Private publishing requires sign-in and a passkey-bound identity. The service
+stores identity and access metadata and encrypted key wraps, but no plaintext
+title or cover. A private relik always expires.
 
 ## Republishing keeps the earlier versions
 
-**Anyone holding a relic's link can fetch every version it has ever held, so
+**Anyone holding a relik's link can fetch every version it has ever held, so
 republishing does not withdraw earlier content.** The same fragment key
 decrypts every version in your browser. Republishing is not a redaction
 mechanism.
 
 ## Comments, email notices, and sharing
 
-Anyone holding a relic's link can read its comments and add one. Comment
+Anyone holding a relik's link can read its comments and add one. Comment
 bodies are encrypted with a key derived from the link, so we cannot read them.
-We do keep who commented on which relic and when: a commenter is the email address they verified with a sign-in email, by following its link or typing its code, stored in the clear beside each comment. A sign-in email, and every email below, passes the address through our mail provider. A sign-in code works once, only in the browser that asked for it: until it is used or the storage cleanup removes it, which takes about a day, the service keeps it as a hash keyed by a random value that only that browser holds, and for a day it counts code attempts for each address, filed under a hash of the address. A reader who added a passkey can later sign in to the same address with it, and that sends no email.
+We do keep who commented on which relik and when: a commenter is the email address they verified with a sign-in email, by following its link or typing its code, stored in the clear beside each comment. A sign-in email, and every email below, passes the address through our mail provider. A sign-in code works once, only in the browser that asked for it: until it is used or the storage cleanup removes it, which takes about a day, the service keeps it as a hash keyed by a random value that only that browser holds, and for a day it counts code attempts for each address, filed under a hash of the address. A reader who added a passkey can later sign in to the same address with it, and that sends no email.
 
-**When someone comments or a relic gets a new version, we email the people following it.**
+**When someone comments or a relik gets a new version, we email the people following it.**
 That is every verified address that commented on it, every address its publisher or a reader
-shared it with, and the relic's owner address, minus the author of the comment and anyone
-who stopped emails for that relic. A new comment email names the commenter (their verified
+shared it with, and the relik's owner address, minus the author of the comment and anyone
+who stopped emails for that relik. A new comment email names the commenter (their verified
 email address, or "The publisher" for comments posted with the publish token), so everyone
 on the list, including third-party shared addresses, sees the commenter's address. The email
-cannot quote the comment and links to the relic without its key. The publisher gets owner-specific
-wording ("commented on your relic"), an answered commenter gets reply wording ("answered your comment"),
-and everyone else gets a notice with the reason they are following the relic. When a new version is
+cannot quote the comment and links to the relik without its key. The publisher gets owner-specific
+wording ("commented on your relik"), an answered commenter gets reply wording ("answered your comment"),
+and everyone else gets a notice with the reason they are following the relik. When a new version is
 published, the email announces the new version number. A publisher can skip the email for a version.
 
 **Burst limiter and spend fuse.** Comment notices and version notices share the same rate
-limits: at most one email per recipient per relic per 10 minutes, collapsing rapid comments or
-version republishes with replies into a single email. Outbound notices across all relics are
+limits: at most one email per recipient per relik per 10 minutes, collapsing rapid comments or
+version republishes with replies into a single email. Outbound notices across all reliks are
 capped by a global fuse to bound mail spend.
 
 **Sharing gives us addresses, never the link.** A publisher, or a signed-in reader holding
-the key, can register addresses on a relic so they receive these emails. Web sharing by a reader
+the key, can register addresses on a relik so they receive these emails. Web sharing by a reader
 is gated by a proof derived from the key: the service learns the proof, but never the key, and does
-not store who shared it. We store each address in the clear, linked to the relic, and we do not ask
+not store who shared it. We store each address in the clear, linked to the relik, and we do not ask
 its owner first. The email that carries the link goes from the sharer's own mail, not from us, so
 the key never reaches our servers.
 
-**One stop link stops every email about that relic.** Every email (comment, reply, owner, and version)
+**One stop link stops every email about that relik.** Every email (comment, reply, owner, and version)
 carries an unauthenticated stop link and RFC 8058 one-click unsubscribe headers. It stops all emails
-about that relic to that address. We record that it was used as a SHA-256 of the address beside the
-relic id. A hash of an email address is not anonymous: anyone who can guess the address can match it.
+about that relik to that address. We record that it was used as a SHA-256 of the address beside the
+relik id. A hash of an email address is not anonymous: anyone who can guess the address can match it.
 
-Deleting a relic deletes its comments, its shared addresses, and its stop records. An expired
-relic sends no more emails, and those records stay until it is deleted, like the rest of it.
+Deleting a relik deletes its comments, its shared addresses, and its stop records. An expired
+relik sends no more emails, and those records stay until it is deleted, like the rest of it.
 
 ## Live presence while suggesting
 
-When you are signed in and have a relic open, your browser keeps a connection to Relic's presence relay so you can see other readers' cursors and when they are typing. While you are in Suggesting mode with the page in front of you, your browser sends one update a second; otherwise it sends nothing.
+When you are signed in and have a relik open, your browser keeps a connection to Relik's presence relay so you can see other readers' cursors and when they are typing. While you are in Suggesting mode with the page in front of you, your browser sends one update a second; otherwise it sends nothing.
 
-Each update is encrypted in your browser with a key derived from the relic's key (the link for a public relic, the version key you were granted for a private one), padded to one fixed size, and passed to the other people in the same room. For a private relic, anyone who has held that version's key, including a reader whose access was later revoked, can join the room and see these updates. The relay never writes an update down and cannot read one: it does not see your cursor, what you type, or the name you entered.
+Each update is encrypted in your browser with a key derived from the relik's key (the link for a public relik, the version key you were granted for a private one), padded to one fixed size, and passed to the other people in the same room. For a private relik, anyone who has held that version's key, including a reader whose access was later revoked, can join the room and see these updates. The relay never writes an update down and cannot read one: it does not see your cursor, what you type, or the name you entered.
 
-What we do see: that a browser at your IP address joined a room, when it connected and left, how many browsers share the room, and when yours is sending updates, which shows when you are suggesting. The room's name is derived from that key and does not name the relic, but we can usually match it to the relic from your IP address and timing. Your browser sends your sign-in cookie with the connection, as with every request to Relic; the relay does not read it. Connection records are kept with our other request logs for ${retention} days.
+What we do see: that a browser at your IP address joined a room, when it connected and left, how many browsers share the room, and when yours is sending updates, which shows when you are suggesting. The room's name is derived from that key and does not name the relik, but we can usually match it to the relik from your IP address and timing. Your browser sends your sign-in cookie with the connection, as with every request to Relik; the relay does not read it. Connection records are kept with our other request logs for ${retention} days.
 
 ## Decisions and passkeys
 
-**Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey that confirmed it, and the time. Anyone holding the relic's link can read its decisions. Decisions are never edited or deleted, except that removing a relic removes its decisions with it.
+**Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
 
-**Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relic. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
+**Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
 
 **Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and holds no key.
 
 ## The JavaScript caveat
 
-The code that decrypts a relic in your browser, and the code that encrypts a
+The code that decrypts a relik in your browser, and the code that encrypts a
 file you publish from the web page, is served by us, the same party this
 promise is made against, and we could serve different code tomorrow. This is
 a statement about our intent, not a property you can verify.
@@ -7345,7 +8547,7 @@ Anyone claiming otherwise about a service of this shape is overclaiming.
 
 ## What rendered content can do
 
-A relic that renders as HTML or JSX runs its author's code in your browser.
+A relik that renders as HTML or JSX runs its author's code in your browser.
 The frame that hosts it is served a policy that permits no remote source, so
 that code cannot make outbound HTTP, WebSocket, or worker requests: it cannot
 fetch external resources, and a page that expects external images, fonts, or
@@ -7354,7 +8556,7 @@ over WebRTC ICE candidate gathering, the viewer frame installs a runtime deny-li
 that neutralizes WebRTC constructors across the prototype chain and blocks nested
 frame creation to prevent UDP STUN egress. This containment is tested defense in
 depth rather than an architectural impossibility: future platform APIs could reopen
-channels, and nested frames or workers in HTML and JSX relics are denied.
+channels, and nested frames or workers in HTML and JSX reliks are denied.
 
 **The isolation is about network and cross-origin reach, not safety.** The
 code still runs locally in your browser, can consume your CPU, and can
@@ -7368,12 +8570,21 @@ Enterprise mail security products that rewrite links may transmit it to their
 vendor. We have not yet completed the empirical test that would tell us which
 of those happens, so we do not assert either way.
 
+## Error reports
+
+Scrubbed reports may become public issues in the Relik issue tracker. A submitted report contains only these report fields: ${errorReportFields}. The fields describe the source, error class, route template, build, code locations and an occurrence count. A public issue also includes a derived \`fingerprint\`, a \`builds\` list and a seven-day count (\`count7d\`).
+
+Reports never include content, keys, fragments, relik IDs, email addresses, IP addresses, your file names, URLs, error messages or free text. These limits prevent accidental capture; a person submitting a report can still choose valid values. The service and web viewer report errors automatically. The relic-mcp client reports only when its user sets \`RELIC_ERROR_REPORTS=1\`.
+
+The request carrying a report is logged with the sender's IP address like any other request, so it can be matched by time and address. An automated agent may read a public report and propose a change; a person reviews it before it ships.
+
 ## Retention, per sink
 
 - Application records and tombstones: ${retention} days
 - Mint log: ${retention} days
 - Edge and load balancer logs: ${retention} days
 - Abuse intake mailbox and ticket queue: ${retention} days
+- Error report records in our logs: ${ERROR_REPORT_LOG_RETENTION_DAYS} days. The public issue stays until we delete it.
 - Soft-deleted object bytes: 7 days after deletion
 
 **Deleted does not mean erased.** Deletion stops serving immediately, which is
@@ -7382,13 +8593,13 @@ further retention period, and we never promise erasure.
 
 ## Lifetime
 
-A relic is kept until it is deleted. The publisher can set a lifetime when
+A relik is kept until it is deleted. The publisher can set a lifetime when
 creating it, and once that lifetime has passed the link is dead; without one,
-time alone never retires a relic. Deletion still is not erasure, as the
-retention section above says. Each relic can be opened ${config.downloadCap}
+time alone never retires a relik. Deletion still is not erasure, as the
+retention section above says. Each relik can be opened ${config.downloadCap}
 times before the link stops working.
 
-> **Private relics.** A private relic's link carries no key. Each reader who is let in has their own copy of each version's key, encrypted to a key only their passkey can unlock; the service stores those encrypted copies and never the keys. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. It also stores each person's private-share key encrypted under a secret held by their passkey. Private relics carry no title or cover, always expire, and their notification emails say only that there is activity on a relic. The JavaScript that decrypts them comes from this service, the same as for every relic.
+> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own copy of each version's key, encrypted to a key only their passkey can unlock; the service stores those encrypted copies and never the keys. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. It also stores each person's private-share key encrypted under a secret held by their passkey. Private reliks carry no title or cover, always expire, and their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
 ## Reporting abuse
 

@@ -21,13 +21,14 @@
 
 import { normalizeEmail, type RendererClass } from '@relic/format';
 
-import { sha256Hex } from './gcs.ts';
+import { gcsObjectName, sha256Hex } from './gcs.ts';
 import { ProblemError } from './problems.ts';
 import {
   type AbuseReport,
   type AccessEvent,
   type AccessRequestRow,
   type AuthLinkRow,
+  assertPublicRepublishUnlocked,
   applyCommentPatch,
   type CommentedRelic,
   type CommentPatch,
@@ -37,6 +38,8 @@ import {
   type DeviceEnrollmentRow,
   type DeviceRecord,
   type GrantRow,
+  type InviteClaimIndex,
+  type InviteRow,
   type IdentityRecord,
   type KemHolder,
   looksLikeEmail,
@@ -47,6 +50,11 @@ import {
   type PasskeyRecord,
   type RelicCover,
   type RelicRow,
+  type ReceiptRow,
+  type SignatureRow,
+  type SigningRequestRow,
+  updateSigningStatus,
+  type SettingsChangeRow,
   type RelicStore,
   type SealRow,
   type SessionRow,
@@ -62,6 +70,8 @@ export interface GcsStoreOptions {
   readonly bucket: string;
   /** Key prefix for metadata objects. Kept clear of the ciphertext prefix. */
   readonly prefix?: string;
+  /** Prefix used by the ciphertext object store. */
+  readonly ciphertextPrefix?: string;
   readonly getAccessToken: () => Promise<string>;
   readonly host?: string;
   readonly fetch?: typeof globalThis.fetch;
@@ -121,10 +131,12 @@ const DAY_MS = 86_400_000;
  * whose objects never carry one.
  */
 function customTimeOf(
-  row: Pick<RelicRow, 'access' | 'expiresAt'>
+  row: Pick<RelicRow, 'access' | 'expiresAt' | 'privateErasureAt'>
 ): string | undefined {
   if (row.access !== 'private' || row.expiresAt === undefined) return undefined;
-  return new Date(row.expiresAt).toISOString();
+  return new Date(
+    Math.max(row.expiresAt, row.privateErasureAt ?? row.expiresAt)
+  ).toISOString();
 }
 
 /**
@@ -409,6 +421,94 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
     return row === undefined ? undefined : customTimeOf(row.value);
   }
 
+  function signingCustomTime(row: RelicRow): string | undefined {
+    if (row.access === 'private') return customTimeOf(row);
+    return row.expiresAt === undefined
+      ? undefined
+      : new Date(row.expiresAt).toISOString();
+  }
+
+  async function liveSigningRow(id: string): Promise<RelicRow> {
+    const [row, tomb] = await Promise.all([
+      get<RelicRow>(key('relic', `${id}.json`)),
+      get<Tombstone>(key('tomb', `${id}.json`)),
+    ]);
+    if (row === undefined || tomb !== undefined)
+      throw new ProblemError('relic_removed');
+    return row.value;
+  }
+
+  /** Rewrite only to clear a public deadline; otherwise PATCH forward, never earlier. */
+  async function reconcileSigningTime(
+    name: string,
+    wanted: string | undefined
+  ): Promise<void> {
+    const url = `${host}/storage/v1/b/${encodeURIComponent(options.bucket)}/o/${encodeURIComponent(name)}`;
+    for (let attempt = 0; attempt < casAttempts; attempt++) {
+      const response = await authorized(url);
+      if (response.status === 404) return;
+      if (!response.ok)
+        throw new Error(`gcs metadata ${name} returned ${response.status}`);
+      const metadata = (await response.json()) as {
+        customTime?: string;
+        metageneration?: string;
+      };
+      if (wanted === undefined) {
+        if (metadata.customTime === undefined) return;
+        const current = await get<unknown>(name);
+        if (current === undefined) return;
+        if (await put(name, current.value, current.generation)) return;
+      } else {
+        if (metadata.customTime !== undefined && metadata.customTime >= wanted)
+          return;
+        const params = new URLSearchParams();
+        if (metadata.metageneration !== undefined)
+          params.set('ifMetagenerationMatch', metadata.metageneration);
+        const patched = await authorized(`${url}?${params}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ customTime: wanted }),
+        });
+        if (patched.ok) return;
+        if (patched.status !== 412)
+          throw new Error(
+            `gcs metadata patch ${name} returned ${patched.status}`
+          );
+      }
+    }
+    throw new Error(
+      `gcs signing metadata ${name} lost ${casAttempts} compare-and-swap races`
+    );
+  }
+
+  async function finishSigningWrite(id: string, name: string): Promise<void> {
+    try {
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const row = await liveSigningRow(id);
+        const wanted = signingCustomTime(row);
+        await reconcileSigningTime(name, wanted);
+        const latest = await liveSigningRow(id);
+        if (signingCustomTime(latest) === wanted) return;
+      }
+      throw new Error(`gcs signing lifetime changed ${casAttempts} times`);
+    } catch (error) {
+      if (error instanceof ProblemError && error.code === 'relic_removed')
+        await remove(name);
+      throw error;
+    }
+  }
+
+  async function putSigningObject(
+    id: string,
+    name: string,
+    body: unknown
+  ): Promise<boolean> {
+    const row = await liveSigningRow(id);
+    const written = await put(name, body, '0', signingCustomTime(row));
+    if (written) await finishSigningWrite(id, name);
+    return written;
+  }
+
   /** `m/identity-address/{sha256Hex(normalizedEmail)}.json`. */
   async function addressObject(normalized: string): Promise<string> {
     return key('identity-address', `${await sha256Hex(normalized)}.json`);
@@ -454,6 +554,219 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
     await remove(key('grant-by-grantee', granteeIdentityId, `${relicId}.json`));
   }
   return {
+    async putSigningRequest(id, requestId, row) {
+      return putSigningObject(
+        id,
+        key('signing', id, requestId, 'request.json'),
+        row
+      );
+    },
+    async getSigningRequest(id, requestId) {
+      return (
+        await get<SigningRequestRow>(
+          key('signing', id, requestId, 'request.json')
+        )
+      )?.value;
+    },
+    async listSigningRequests(id) {
+      const names = (await listObjectNames(`${key('signing', id)}/`)).filter(
+        (name) => name.endsWith('/request.json')
+      );
+      const rows = await mapConcurrent(names, 16, (name) =>
+        get<SigningRequestRow>(name)
+      );
+      return rows
+        .flatMap((row) => (row === undefined ? [] : [row.value]))
+        .sort((a, b) => b.createdAt - a.createdAt);
+    },
+    async updateSigningRequest(id, requestId, change) {
+      const name = key('signing', id, requestId, 'request.json');
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const relic = await liveSigningRow(id);
+        const current = await get<SigningRequestRow>(name);
+        if (current === undefined) return undefined;
+        const metadataUrl = `${host}/storage/v1/b/${encodeURIComponent(options.bucket)}/o/${encodeURIComponent(name)}`;
+        const response = await authorized(metadataUrl);
+        if (response.status === 404) continue;
+        if (!response.ok)
+          throw new Error(`gcs metadata ${name} returned ${response.status}`);
+        const metadata = (await response.json()) as { customTime?: string };
+        const wanted = signingCustomTime(relic);
+        const customTime =
+          wanted === undefined
+            ? undefined
+            : metadata.customTime !== undefined && metadata.customTime > wanted
+              ? metadata.customTime
+              : wanted;
+        const next = updateSigningStatus(current.value, change);
+        if (await put(name, next, current.generation, customTime)) {
+          await finishSigningWrite(id, name);
+          return next;
+        }
+      }
+      throw new Error(
+        `gcs signing request lost ${casAttempts} compare-and-swap races`
+      );
+    },
+    async putSignature(id, requestId, row) {
+      return putSigningObject(
+        id,
+        key('signing', id, requestId, `signature-${row.signerIndex}.json`),
+        row
+      );
+    },
+    async listSignatures(id, requestId) {
+      const names = (
+        await listObjectNames(`${key('signing', id, requestId)}/`)
+      ).filter((name) => /\/signature-\d+\.json$/.test(name));
+      const rows = await mapConcurrent(names, 16, (name) =>
+        get<SignatureRow>(name)
+      );
+      return rows
+        .flatMap((row) => (row === undefined ? [] : [row.value]))
+        .sort((a, b) => a.signerIndex - b.signerIndex);
+    },
+    async putCertificate(id, requestId, certificate) {
+      return putSigningObject(
+        id,
+        key('signing', id, requestId, 'certificate.json'),
+        certificate
+      );
+    },
+    async getCertificate(id, requestId) {
+      return (
+        await get<Record<string, unknown>>(
+          key('signing', id, requestId, 'certificate.json')
+        )
+      )?.value;
+    },
+    async putReceipt(id, row) {
+      return putSigningObject(
+        id,
+        key(
+          'receipt',
+          id,
+          String(row.version),
+          row.identityId,
+          `${row.kind}.json`
+        ),
+        row
+      );
+    },
+    async listReceipts(id, version) {
+      return list<ReceiptRow>(
+        `${key('receipt', id)}/${version === undefined ? '' : `${version}/`}`
+      );
+    },
+    async deleteSigningForRelic(id) {
+      const names = [
+        ...(await listObjectNames(`${key('signing', id)}/`)),
+        ...(await listObjectNames(`${key('receipt', id)}/`)),
+      ];
+      for (const name of names) await remove(name);
+      return names.length;
+    },
+    async syncPublicSigningLifetime(id, expiresAt) {
+      const names = [
+        ...(await listObjectNames(`${key('signing', id)}/`)),
+        ...(await listObjectNames(`${key('receipt', id)}/`)),
+      ];
+      const wanted =
+        expiresAt === undefined ? undefined : new Date(expiresAt).toISOString();
+      for (const name of names) await reconcileSigningTime(name, wanted);
+    },
+    async appendSettingsChange(
+      id: string,
+      row: SettingsChangeRow
+    ): Promise<void> {
+      const stamp = String(row.at).padStart(15, '0');
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 8);
+        if (
+          await put(
+            key('settings', id, `${stamp}-${suffix}.json`),
+            row,
+            '0',
+            await privateCustomTime(id)
+          )
+        )
+          return;
+      }
+      throw new Error('Could not append settings change');
+    },
+
+    async deleteSettingsChanges(id: string): Promise<void> {
+      for (const name of await listObjectNames(`${key('settings', id)}/`)) {
+        await remove(name);
+      }
+    },
+
+    async extendPrivateLifetime(id: string, expiresAt: number): Promise<void> {
+      const scoped = [
+        'comment',
+        'commenter',
+        'share',
+        'optout',
+        'decision',
+        'wrap',
+        'seal',
+        'grant',
+        'invite-claim',
+        'access-request',
+        'settings',
+        'signing',
+        'receipt',
+      ];
+      const reverse = ['author_relic', 'grant-by-grantee', 'owner-relic'];
+      const names = new Set<string>();
+      for (const kind of scoped) {
+        for (const name of await listObjectNames(`${key(kind, id)}/`))
+          names.add(name);
+      }
+      for (const invite of await list<InviteRow>(`${key('invite', id)}/`)) {
+        if (invite.claimedAt !== undefined)
+          names.add(key('invite', id, `${invite.inviteId}.json`));
+      }
+      for (const kind of reverse) {
+        for (const name of await listObjectNames(`${key(kind)}/`)) {
+          if (name.endsWith(`/${id}.json`)) names.add(name);
+        }
+      }
+      names.add(key('relic', `${id}.json`));
+      const ciphertext = gcsObjectName(options.ciphertextPrefix, id);
+      names.add(ciphertext);
+      for (const name of await listObjectNames(`${ciphertext}/`))
+        names.add(name);
+      const customTime = new Date(expiresAt).toISOString();
+      for (const name of names) {
+        const url = `${host}/storage/v1/b/${encodeURIComponent(options.bucket)}/o/${encodeURIComponent(name)}`;
+        const response = await authorized(url);
+        if (response.status === 404) continue;
+        if (!response.ok)
+          throw new Error(`gcs metadata ${name} returned ${response.status}`);
+        const metadata = (await response.json()) as {
+          customTime?: string;
+          metageneration?: string;
+        };
+        if (
+          metadata.customTime !== undefined &&
+          metadata.customTime >= customTime
+        )
+          continue;
+        const params = new URLSearchParams();
+        if (metadata.metageneration !== undefined)
+          params.set('ifMetagenerationMatch', metadata.metageneration);
+        const patch = await authorized(`${url}?${params}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ customTime }),
+        });
+        if (!patch.ok)
+          throw new Error(
+            `gcs metadata patch ${name} returned ${patch.status}`
+          );
+      }
+    },
     async getRelic(id: string): Promise<RelicRow | undefined> {
       return (await get<RelicRow>(key('relic', `${id}.json`)))?.value;
     },
@@ -465,6 +778,10 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         undefined,
         customTimeOf(row)
       );
+    },
+
+    async createRelic(row: RelicRow): Promise<boolean> {
+      return put(key('relic', `${row.id}.json`), row, '0', customTimeOf(row));
     },
 
     async markPublished(
@@ -513,7 +830,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       if (!stored) {
         await remove(objectName);
         throw new Error(
-          `gcs relic ${id} lost ${casAttempts} compare-and-swap races; ` +
+          `gcs relik ${id} lost ${casAttempts} compare-and-swap races; ` +
             'refusing to write cover derived from stale state'
         );
       }
@@ -581,6 +898,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       decisionsUpdate?: { readonly decisionsOpen: boolean }
     ): Promise<RelicRow | undefined> {
       return mutateRelic(id, (row) => {
+        assertPublicRepublishUnlocked(row);
         const { noticePending: _priorPending, ...restRow } = row;
         return {
           ...restRow,
@@ -630,7 +948,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         }
       }
       throw new Error(
-        `gcs relic ${id} lost ${casAttempts} compare-and-swap races; refusing to claim version notice`
+        `gcs relik ${id} lost ${casAttempts} compare-and-swap races; refusing to claim version notice`
       );
     },
 
@@ -788,7 +1106,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
           customTime
         );
       } catch (error) {
-        console.error('Failed to update author relic index in GCS', error);
+        console.error('Failed to update author relik index in GCS', error);
       }
     },
 
@@ -1112,7 +1430,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       }
 
       throw new Error(
-        `gcs relic ${relicId} lost ${casAttempts} compare-and-swap races; ` +
+        `gcs relik ${relicId} lost ${casAttempts} compare-and-swap races; ` +
           'refusing to write share reservation derived from stale state'
       );
     },
@@ -1212,7 +1530,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         }
       }
       throw new Error(
-        `gcs relic ${id} lost ${casAttempts} compare-and-swap races; refusing to record version digest`
+        `gcs relik ${id} lost ${casAttempts} compare-and-swap races; refusing to record version digest`
       );
     },
 
@@ -1805,6 +2123,69 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       return doomed.length;
     },
 
+    /**
+     * Creates an absent wrap or replaces the wrap judged by `replaceIf`.
+     * Every write is conditional and reads the relik's current erasure time.
+     * A missing relik row is refused; a concurrent create or delete is judged
+     * again before another write.
+     */
+    async ensureWrap(
+      row: WrapRow,
+      replaceIf: (current: WrapRow) => boolean
+    ): Promise<'created' | 'replaced' | 'kept'> {
+      const name = key(
+        'wrap',
+        row.relicId,
+        String(row.version),
+        `${row.recipientKeyId}.json`
+      );
+      const write = async (generation: string): Promise<boolean> => {
+        const relic = await get<RelicRow>(key('relic', `${row.relicId}.json`));
+        if (relic === undefined) {
+          throw new ProblemError('relic_removed', { relic_id: row.relicId });
+        }
+        return put(name, row, generation, customTimeOf(relic.value));
+      };
+      if (await write('0')) return 'created';
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const current = await get<WrapRow>(name);
+        if (current === undefined) {
+          if (await write('0')) return 'created';
+          continue;
+        }
+        if (!replaceIf(current.value)) return 'kept';
+        if (await write(current.generation)) {
+          return 'replaced';
+        }
+      }
+      throw new Error(`gcs wrap lost ${casAttempts} compare-and-swap races`);
+    },
+
+    /**
+     * Deletes the wrap at this name when `matches` holds for it. The delete is
+     * conditional on the generation it judged, so a concurrent write makes it
+     * judge again and no wrap is removed unjudged.
+     */
+    async deleteWrapIf(
+      relicId: string,
+      version: number,
+      recipientKeyId: string,
+      matches: (current: WrapRow) => boolean
+    ): Promise<boolean> {
+      const name = key(
+        'wrap',
+        relicId,
+        String(version),
+        `${recipientKeyId}.json`
+      );
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const current = await get<WrapRow>(name);
+        if (current === undefined || !matches(current.value)) return false;
+        if (await remove(name, current.generation)) return true;
+      }
+      throw new Error(`gcs wrap lost ${casAttempts} compare-and-swap races`);
+    },
+
     async putSeal(row: SealRow): Promise<boolean> {
       return put(
         key('seal', row.relicId, `${row.version}.json`),
@@ -1855,7 +2236,14 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
           customTime
         );
       } catch (error) {
-        await remove(grantName);
+        const current = await get<GrantRow>(grantName);
+        if (
+          current !== undefined &&
+          current.value.attestation.nonce === row.attestation.nonce &&
+          current.value.revokedAt === undefined
+        ) {
+          await remove(grantName, current.generation);
+        }
         throw error;
       }
       return true;
@@ -1900,6 +2288,16 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       await removeGrant(relicId, granteeIdentityId);
     },
 
+    async deleteGrantIf(
+      relicId: string,
+      granteeIdentityId: string,
+      matches: (r: GrantRow) => boolean
+    ): Promise<boolean> {
+      const name = key('grant', relicId, `${granteeIdentityId}.json`);
+      const current = await get<GrantRow>(name);
+      if (current === undefined || !matches(current.value)) return false;
+      return remove(name, current.generation);
+    },
     async deleteGrantsForRelic(relicId: string): Promise<number> {
       const prefixUnder = `${key('grant', relicId)}/`;
       const names = await listObjectNames(prefixUnder);
@@ -1909,6 +2307,104 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
           .replace(/\.json$/, '');
         await removeGrant(relicId, granteeIdentityId);
       }
+      return names.length;
+    },
+
+    /**
+     * Create-only. The initial `customTime` is the invitation expiry, already
+     * capped by relik expiry. A claim moves it to the relik expiry.
+     */
+    async putInvite(row: InviteRow): Promise<boolean> {
+      return put(
+        key('invite', row.relicId, `${row.inviteId}.json`),
+        row,
+        '0',
+        new Date(row.expiresAt).toISOString()
+      );
+    },
+
+    async getInvite(
+      relicId: string,
+      inviteId: string
+    ): Promise<InviteRow | undefined> {
+      return (await get<InviteRow>(key('invite', relicId, `${inviteId}.json`)))
+        ?.value;
+    },
+
+    async listInvites(relicId: string): Promise<readonly InviteRow[]> {
+      const rows = await list<InviteRow>(`${key('invite', relicId)}/`);
+      return [...rows].sort(
+        (a, b) =>
+          a.createdAt - b.createdAt || (a.inviteId < b.inviteId ? -1 : 1)
+      );
+    },
+
+    async updateInvite(
+      relicId: string,
+      inviteId: string,
+      change: (r: InviteRow) => InviteRow
+    ): Promise<InviteRow | undefined> {
+      const name = key('invite', relicId, `${inviteId}.json`);
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const current = await get<InviteRow>(name);
+        if (current === undefined) return undefined;
+        const next = change(current.value);
+        const customTime =
+          next.claimedAt !== undefined || current.value.claimedAt !== undefined
+            ? await privateCustomTime(relicId)
+            : new Date(current.value.expiresAt).toISOString();
+        if (await put(name, next, current.generation, customTime)) return next;
+      }
+      throw new Error(`gcs invite lost ${casAttempts} compare-and-swap races`);
+    },
+
+    async deleteInvite(relicId: string, inviteId: string): Promise<void> {
+      await remove(key('invite', relicId, `${inviteId}.json`));
+    },
+
+    async deleteInvitesForRelic(relicId: string): Promise<number> {
+      const names = await listObjectNames(`${key('invite', relicId)}/`);
+      for (const name of names) await remove(name);
+      return names.length;
+    },
+
+    async addInviteClaimIndex(
+      relicId: string,
+      identityId: string,
+      inviteId: string
+    ): Promise<void> {
+      const name = key('invite-claim', relicId, `${identityId}.json`);
+      const customTime = await privateCustomTime(relicId);
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const current = await get<InviteClaimIndex>(name);
+        if (current?.value.inviteIds.includes(inviteId)) return;
+        const next: InviteClaimIndex = {
+          relicId,
+          identityId,
+          inviteIds: [...(current?.value.inviteIds ?? []), inviteId],
+        };
+        if (await put(name, next, current?.generation ?? '0', customTime))
+          return;
+      }
+      throw new Error(
+        `gcs invite claim index lost ${casAttempts} compare-and-swap races`
+      );
+    },
+
+    async getInviteClaimIndex(
+      relicId: string,
+      identityId: string
+    ): Promise<InviteClaimIndex | undefined> {
+      return (
+        await get<InviteClaimIndex>(
+          key('invite-claim', relicId, `${identityId}.json`)
+        )
+      )?.value;
+    },
+
+    async deleteInviteClaimsForRelic(relicId: string): Promise<number> {
+      const names = await listObjectNames(`${key('invite-claim', relicId)}/`);
+      for (const name of names) await remove(name);
       return names.length;
     },
 
@@ -1987,12 +2483,21 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       return names.length;
     },
 
-    async putOwnedRelic(row: OwnedRelicRow): Promise<void> {
+    async putOwnedRelic(
+      row: OwnedRelicRow,
+      options?: { readonly expiresAt: number | undefined }
+    ): Promise<void> {
+      const customTime =
+        options === undefined
+          ? await privateCustomTime(row.relicId)
+          : row.access === 'private'
+            ? customTimeOf({ access: 'private', expiresAt: options.expiresAt })
+            : undefined;
       await put(
         key('owner-relic', row.ownerIdentityId, `${row.relicId}.json`),
         row,
         undefined,
-        await privateCustomTime(row.relicId)
+        customTime
       );
     },
 
@@ -2077,7 +2582,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
     }
 
     throw new Error(
-      `gcs relic ${id} lost ${casAttempts} compare-and-swap races; ` +
+      `gcs relik ${id} lost ${casAttempts} compare-and-swap races; ` +
         'refusing to write a count derived from stale state'
     );
   }

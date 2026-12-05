@@ -6,6 +6,7 @@ export interface FakeObject {
   readonly generation: number;
   /** Set only by a multipart upload that carried one, as GCS records it. */
   readonly customTime?: string;
+  readonly metageneration?: number;
 }
 
 /**
@@ -22,6 +23,12 @@ export interface FakeGcs {
   readonly objects: Map<string, FakeObject>;
   /** Every request the store has made, in order, as the fake received it. */
   readonly requests: { readonly url: string; readonly init: RequestInit }[];
+  beforeNextUpload(name: string, hook: () => Promise<void>): void;
+  /** Runs after a create-only upload is refused, before the response returns. */
+  afterNextCreateConflict(name: string, hook: () => Promise<void>): void;
+  /** Runs before a generation-checked replacement is applied. */
+  beforeNextReplace(name: string, hook: () => Promise<void>): void;
+  beforeNextDelete(name: string, hook: () => Promise<void>): void;
   /** `times: -1` means every write, for modelling permanent contention. */
   contendOn(name: string, times: number): void;
 }
@@ -79,6 +86,10 @@ export function fakeGcs(): FakeGcs {
    * is what a competing create looks like.
    */
   const bumps = new Map<string, number>();
+  const uploadHooks = new Map<string, () => Promise<void>>();
+  const createConflictHooks = new Map<string, () => Promise<void>>();
+  const replaceHooks = new Map<string, () => Promise<void>>();
+  const deleteHooks = new Map<string, () => Promise<void>>();
 
   const competingIncrement = (name: string): void => {
     const remaining = bumps.get(name);
@@ -140,12 +151,31 @@ export function fakeGcs(): FakeGcs {
             : String(init?.body ?? '');
       }
 
+      const hook = uploadHooks.get(name);
+      if (hook !== undefined) {
+        uploadHooks.delete(name);
+        await hook();
+      }
+      if (precondition !== null && precondition !== '0') {
+        const replaceHook = replaceHooks.get(name);
+        if (replaceHook !== undefined) {
+          replaceHooks.delete(name);
+          await replaceHook();
+        }
+      }
       competingIncrement(name);
 
       if (precondition !== null) {
         const existing = objects.get(name);
         const current = existing === undefined ? 0 : existing.generation;
         if (String(current) !== precondition) {
+          if (precondition === '0') {
+            const conflictHook = createConflictHooks.get(name);
+            if (conflictHook !== undefined) {
+              createConflictHooks.delete(name);
+              await conflictHook();
+            }
+          }
           return new Response('precondition failed', { status: 412 });
         }
       }
@@ -163,6 +193,24 @@ export function fakeGcs(): FakeGcs {
       return new Response('{}', { status: 200 });
     }
 
+    if (method === 'PUT' && !url.pathname.startsWith('/storage/')) {
+      const name = decodeURIComponent(
+        url.pathname.split('/').slice(2).join('/')
+      );
+      const match = new Headers(init?.headers).get(
+        'x-goog-if-generation-match'
+      );
+      if (match === '0' && objects.has(name))
+        return new Response('precondition failed', { status: 412 });
+      const payload =
+        init?.body instanceof Uint8Array
+          ? init.body
+          : new TextEncoder().encode(String(init?.body ?? ''));
+      media.set(name, payload);
+      objects.set(name, { body: '', generation: nextGeneration++ });
+      return new Response('', { status: 200 });
+    }
+
     // List: /storage/v1/b/{bucket}/o?prefix=
     const listMatch = /^\/storage\/v1\/b\/[^/]+\/o$/.exec(url.pathname);
     if (listMatch !== null && method === 'GET') {
@@ -177,8 +225,55 @@ export function fakeGcs(): FakeGcs {
     const objectMatch = /^\/storage\/v1\/b\/[^/]+\/o\/(.+)$/.exec(url.pathname);
     if (objectMatch?.[1] !== undefined) {
       const name = decodeURIComponent(objectMatch[1]);
+      if (method === 'PATCH') {
+        const existing = objects.get(name);
+        if (existing === undefined)
+          return new Response('not found', { status: 404 });
+        const expectedMeta = url.searchParams.get('ifMetagenerationMatch');
+        if (
+          expectedMeta !== null &&
+          expectedMeta !== String(existing.metageneration ?? 1)
+        )
+          return new Response('precondition failed', { status: 412 });
+        const metadata = JSON.parse(String(init?.body ?? '{}')) as {
+          customTime?: string;
+        };
+        if (
+          metadata.customTime === undefined ||
+          (existing.customTime !== undefined &&
+            metadata.customTime < existing.customTime)
+        ) {
+          return new Response('invalid customTime', { status: 400 });
+        }
+        const metageneration = (existing.metageneration ?? 1) + 1;
+        objects.set(name, {
+          ...existing,
+          customTime: metadata.customTime,
+          metageneration,
+        });
+        return Response.json({
+          name,
+          customTime: metadata.customTime,
+          metageneration: String(metageneration),
+        });
+      }
+      if (method === 'GET' && url.searchParams.get('alt') !== 'media') {
+        const existing = objects.get(name);
+        if (existing === undefined)
+          return new Response('not found', { status: 404 });
+        return Response.json({
+          name,
+          customTime: existing.customTime,
+          metageneration: String(existing.metageneration ?? 1),
+        });
+      }
 
       if (method === 'DELETE') {
+        const deleteHook = deleteHooks.get(name);
+        if (deleteHook !== undefined) {
+          deleteHooks.delete(name);
+          await deleteHook();
+        }
         const precondition = url.searchParams.get('ifGenerationMatch');
         if (precondition !== null) {
           const existing = objects.get(name);
@@ -216,6 +311,18 @@ export function fakeGcs(): FakeGcs {
     fetch: handler as unknown as typeof globalThis.fetch,
     objects,
     requests,
+    beforeNextUpload(name: string, hook: () => Promise<void>) {
+      uploadHooks.set(name, hook);
+    },
+    afterNextCreateConflict(name: string, hook: () => Promise<void>) {
+      createConflictHooks.set(name, hook);
+    },
+    beforeNextReplace(name: string, hook: () => Promise<void>) {
+      replaceHooks.set(name, hook);
+    },
+    beforeNextDelete(name: string, hook: () => Promise<void>) {
+      deleteHooks.set(name, hook);
+    },
     contendOn(name: string, times: number) {
       bumps.set(name, times);
     },

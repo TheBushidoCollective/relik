@@ -26,13 +26,11 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { inflateRaw } from 'node:zlib';
 import { basename } from 'node:path';
 import {
   type AnchorRect,
   decodeKey,
   deriveRendererClass,
-  type InflaterFn,
   indexOtioZip,
   isOtioz,
   isRawOtio,
@@ -61,6 +59,8 @@ import { boxPosition, type CommentRecord, formatTimecode } from './comments.ts';
 import { privateVersionKey } from './private.ts';
 import type { PublishDeps } from './publish.ts';
 import { loadPrivatePublishState, loadPublishState } from './state.ts';
+import { resolveDocumentQuote } from './document-text.ts';
+import { nodeInflater } from './node-inflater.ts';
 import {
   readerForVersion,
   resolveStructuredComment,
@@ -169,6 +169,11 @@ export type ResolvedAnchor =
       readonly line: number;
       readonly context_before: string;
       readonly context_after: string;
+      /** Set on a Word document or an EPUB, whose line counts its own text lines. */
+      readonly format?: 'docx' | 'epub' | undefined;
+      readonly context_matched?: boolean | undefined;
+      readonly occurrences?: number | undefined;
+      readonly unreadable_chapters?: number | undefined;
     }
   | {
       readonly kind: 'quote' | 'text';
@@ -803,16 +808,17 @@ function selectEntry(
 async function fetchAndDecryptRelic(
   relicId: string,
   deps: PublishDeps,
-  requestedVersion?: number
+  requestedVersion?: number,
+  requireConfirmedVersion = false
 ): Promise<RawRelicFetch> {
   const privateState = await loadPrivatePublishState(relicId);
   const state =
     privateState === undefined ? await loadPublishState(relicId) : undefined;
-  if (privateState === undefined && (!state || !state.key)) {
+  if (privateState === undefined && !state?.key) {
     return {
       ok: false,
       error:
-        'No local publish state or decryption key found on this machine for this relic.',
+        'No local publish state or decryption key found on this machine for this relik.',
     };
   }
 
@@ -843,7 +849,7 @@ async function fetchAndDecryptRelic(
         return {
           ok: false,
           error:
-            'Relic was not found or has expired on the service, so its content cannot be retrieved.',
+            'Relik was not found or has expired on the service, so its content cannot be retrieved.',
         };
       }
       return {
@@ -860,9 +866,14 @@ async function fetchAndDecryptRelic(
   } catch (error) {
     return {
       ok: false,
-      error: `Network error reaching relic service: ${(error as Error).message}.`,
+      error: `Network error reaching relik service: ${(error as Error).message}.`,
     };
   }
+  if (requireConfirmedVersion && typeof mint.version !== 'number')
+    return {
+      ok: false,
+      error: 'The service did not confirm the requested historical revision.',
+    };
 
   const servedVersion =
     typeof mint.version === 'number' ? mint.version : requestedVersion;
@@ -874,13 +885,13 @@ async function fetchAndDecryptRelic(
     return {
       ok: false,
       error:
-        'The service mint did not name the relic revision, so historical content was not decrypted against a guessed version.',
+        'The service mint did not name the relik revision, so historical content was not decrypted against a guessed version.',
     };
   }
   if (requestedVersion !== undefined && servedVersion !== requestedVersion) {
     return {
       ok: false,
-      error: `Requested relic version ${requestedVersion} but the service returned version ${servedVersion}.`,
+      error: `Requested relik version ${requestedVersion} but the service returned version ${servedVersion}.`,
     };
   }
 
@@ -889,7 +900,7 @@ async function fetchAndDecryptRelic(
     if (!containerResponse.ok) {
       return {
         ok: false,
-        error: `Failed to fetch relic ciphertext: HTTP status ${containerResponse.status}.`,
+        error: `Failed to fetch relik ciphertext: HTTP status ${containerResponse.status}.`,
       };
     }
     if (containerResponse.body === null) {
@@ -901,7 +912,7 @@ async function fetchAndDecryptRelic(
     } else if (state !== undefined) {
       key = decodeKey(state.key);
     } else {
-      throw new Error('No local publish state found for this relic.');
+      throw new Error('No local publish state found for this relik.');
     }
     let content = new Uint8Array(0);
     let offset = 0;
@@ -926,7 +937,41 @@ async function fetchAndDecryptRelic(
   } catch (error) {
     return {
       ok: false,
-      error: `Failed to decrypt relic content: ${(error as Error).message}.`,
+      error: `Failed to decrypt relik content: ${(error as Error).message}.`,
+    };
+  }
+}
+
+/** Read a revision's sealed filename or complete folder manifest once. */
+export async function fetchRevisionNames(
+  relicId: string,
+  deps: PublishDeps,
+  version: number
+): Promise<
+  | { ok: true; shape: 'file'; filename: string }
+  | { ok: true; shape: 'folder'; paths: readonly string[] }
+  | { ok: false; error: string }
+> {
+  try {
+    const fetched = await fetchAndDecryptRelic(relicId, deps, version, true);
+    if (!fetched.ok) return fetched;
+    if (fetched.opened.envelope.version === 2) {
+      const folder = openFolder(fetched.opened);
+      return {
+        ok: true,
+        shape: 'folder',
+        paths: folder.manifest.entries.map((entry) => entry.path),
+      };
+    }
+    const filename = (fetched.opened as OpenedRelic).envelope.entries[0]
+      ?.filename;
+    if (!filename)
+      return { ok: false, error: 'The revision has no source filename.' };
+    return { ok: true, shape: 'file', filename };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `The revision could not be inspected: ${String(error)}`,
     };
   }
 }
@@ -992,51 +1037,6 @@ function findTextOccurrence(
   return { matchIndex: bestIndex, line };
 }
 
-const nodeInflater: InflaterFn = (compressed, uncompressedSize, maxBytes) => {
-  if (
-    !Number.isSafeInteger(uncompressedSize) ||
-    uncompressedSize < 0 ||
-    !Number.isSafeInteger(maxBytes) ||
-    maxBytes < 0
-  ) {
-    return Promise.reject(
-      new Error('decompression sizes must be non-negative safe integers')
-    );
-  }
-  if (uncompressedSize > maxBytes) {
-    return Promise.reject(
-      new Error(
-        `declared decompressed size ${uncompressedSize} exceeds ${maxBytes}`
-      )
-    );
-  }
-
-  const { promise, resolve, reject } = defer<Uint8Array>();
-  try {
-    // zlib requires a positive cap; an empty entry still has a zero-byte result budget.
-    inflateRaw(
-      compressed,
-      { maxOutputLength: Math.max(1, maxBytes) },
-      (error, result) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        if (result.length > maxBytes) {
-          reject(
-            new Error(`inflated size ${result.length} exceeds ${maxBytes}`)
-          );
-          return;
-        }
-        resolve(result);
-      }
-    );
-  } catch (error) {
-    reject(error);
-  }
-  return promise;
-};
-
 type OtioParse =
   | { readonly ok: true; readonly document: OtioDocumentV1 }
   | { readonly ok: false; readonly error: string };
@@ -1058,7 +1058,7 @@ async function parseOpenedOtio(opened: OpenedRelic): Promise<OtioParse> {
     ) {
       return {
         ok: false,
-        error: `Relic content is not an OTIO document${filename ? ` (${filename})` : ''}.`,
+        error: `Relik content is not an OTIO document${filename ? ` (${filename})` : ''}.`,
       };
     }
     return {
@@ -1680,9 +1680,19 @@ export async function resolveAnchors(
             resolved: {
               kind: anchor.kind,
               status: 'unresolvable',
-              explanation: `A text quote anchor cannot be resolved against a ${rendererClass} relic.`,
+              explanation: `A text quote anchor cannot be resolved against a ${rendererClass} relik.`,
             },
           });
+          break;
+        }
+
+        const documentQuote = await resolveDocumentQuote(
+          opened.content,
+          filename,
+          { kind: anchor.kind, exact: target, prefix, suffix }
+        );
+        if (documentQuote !== undefined) {
+          updatedComments.push({ ...comment, resolved: documentQuote });
           break;
         }
 
@@ -1698,7 +1708,7 @@ export async function resolveAnchors(
               kind: anchor.kind,
               status: 'unresolvable',
               explanation:
-                'The quoted text was not found in the current relic content (it may have been edited or removed in a newer version).',
+                'The quoted text was not found in the current relik content (it may have been edited or removed in a newer version).',
             },
           });
           break;
@@ -1734,7 +1744,7 @@ export async function resolveAnchors(
             resolved: {
               kind: 'region',
               status: 'unresolvable',
-              explanation: `Region anchor cannot be resolved against a non-image relic (type: ${rendererClass}).`,
+              explanation: `Region anchor cannot be resolved against a non-image relik (type: ${rendererClass}).`,
             },
           });
           break;
@@ -1899,7 +1909,7 @@ export async function resolveAnchors(
               t_end: anchor.t_end,
               has_frames: false,
               downscaled: false,
-              explanation: `Audio relics have no visual frames to display. Timecode: ${formatTimecode(anchor.t)}${anchor.t_end !== undefined ? ` to ${formatTimecode(anchor.t_end)}` : ''}.`,
+              explanation: `Audio reliks have no visual frames to display. Timecode: ${formatTimecode(anchor.t)}${anchor.t_end !== undefined ? ` to ${formatTimecode(anchor.t_end)}` : ''}.`,
             },
           });
           break;
@@ -1911,7 +1921,7 @@ export async function resolveAnchors(
             resolved: {
               kind: 'time',
               status: 'unresolvable',
-              explanation: `Time anchor cannot be resolved against a non-video relic (type: ${rendererClass}).`,
+              explanation: `Time anchor cannot be resolved against a non-video relik (type: ${rendererClass}).`,
             },
           });
           break;
@@ -2093,7 +2103,7 @@ export async function resolveAnchors(
               kind: 'page',
               status: 'unresolvable',
               page: anchor.page,
-              explanation: `Page anchor cannot be resolved against a non-PDF relic (type: ${rendererClass}).`,
+              explanation: `Page anchor cannot be resolved against a non-PDF relik (type: ${rendererClass}).`,
             },
           });
           break;

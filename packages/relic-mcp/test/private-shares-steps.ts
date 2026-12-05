@@ -111,7 +111,7 @@ export interface PrivateShareEnv {
 }
 
 /** A person's browser and what the steps learn about that person. */
-interface Actor {
+export interface Actor {
   readonly name: string;
   readonly email: string;
   readonly browser: RunningProofBrowser;
@@ -123,13 +123,15 @@ interface Actor {
 export const FILE_NAME = 'private-proof.txt';
 export const COMMENT_TEXT = 'The reader comment for the private shares proof.';
 const DOCUMENT_TEXT =
-  'Relic private shares proof document\nOne reader, one grant, one revocation.\n';
+  'Relik private shares proof document\nOne reader, one grant, one revocation.\n';
 const DEVICE_CERT_MS = 30 * 24 * 60 * 60 * 1000;
-/** The relic notification subjects from plan 4.14. Account mail (passkey and key notices) is not one of them. */
+/**
+ * The relic notification subjects from plan 4.14 that stay generic. Account mail (passkey and key notices) is not
+ * one of them, and the access request notice is not either: it names the requester on purpose (step 4 checks it).
+ */
 const RELIC_NOTICE_SUBJECTS: readonly string[] = [
-  'Someone asked for access to a relic',
-  'You have access to a relic',
-  'Activity on a relic',
+  'You have access to a relik',
+  'Activity on a relik',
 ];
 
 /** D1: the private identity section is missing from the dashboard after it renders. */
@@ -269,7 +271,7 @@ async function waitForOpened(
   browser: RunningProofBrowser,
   label: string
 ): Promise<void> {
-  await poll(`${label} opened relic`, 25000, async () => {
+  await poll(`${label} opened relik`, 25000, async () => {
     const shown = await browser.evaluate<boolean>(
       `document.body.innerText.includes(${JSON.stringify(FILE_NAME)})`
     );
@@ -644,7 +646,7 @@ async function viewerSignIn(
   );
   await poll(`${actor.name} code form`, 15000, async () => {
     const shown = await actor.browser.evaluate<boolean>(
-      `!document.querySelector('#signin-code-form')?.hidden`
+      `(() => { const form = document.querySelector('#signin-code-form'); return form !== null && !form.hidden; })()`
     );
     return shown ? true : undefined;
   });
@@ -698,7 +700,7 @@ interface OwnerKeys {
 }
 
 type Draft = {
-  readonly kind: 'identity_register' | 'grant' | 'device_cert';
+  readonly kind: 'identity_register' | 'grant' | 'device_cert' | 'invite';
   readonly statement: Json;
 };
 
@@ -1042,42 +1044,49 @@ async function approveDeviceFromProcess(
 /* Owner request panel helpers                                                */
 /* -------------------------------------------------------------------------- */
 
-/** The owner's relic page with the access panel open. The panel mounts before the unlock replaces the page. */
-async function openPanel(owner: Actor, relicUrl: string): Promise<void> {
-  await goto(owner.browser, `${relicUrl}?access=requests`);
+/**
+ * The owner's relik page with the access panel open, or with the mail link's
+ * one card when the query names a requester. The panel mounts before the
+ * unlock replaces the page.
+ */
+async function openPanel(
+  owner: Actor,
+  relicUrl: string,
+  query = 'access=requests'
+): Promise<void> {
+  await goto(owner.browser, `${relicUrl}?${query}`);
   await waitForState(
     owner.browser,
-    ['unlock'],
+    [query.includes('grant=') ? 'grant' : 'unlock'],
     'owner page with the access panel'
   );
 }
 
-async function typeFingerprint(
-  owner: Actor,
-  identityId: string,
-  value: string
-): Promise<void> {
-  await setField(
-    owner.browser,
-    `article[data-request-identity="${identityId}"] [data-fingerprint-input]`,
-    value
-  );
-}
-
-/** The grant button and the typed field's state inside one request, read from the page. */
+/** The grant button inside one request, read from the page. */
 async function grantState(
   owner: Actor,
   identityId: string
-): Promise<{ disabled: boolean; state: string | null }> {
+): Promise<{ disabled: boolean }> {
   return owner.browser.evaluate<{
     disabled: boolean;
-    state: string | null;
   }>(`(() => {
     const article = document.querySelector('article[data-request-identity="${identityId}"]');
     const grant = article?.querySelector('button[data-action="grant"]');
-    const field = article?.querySelector('.fp-field');
-    return { disabled: grant ? grant.disabled : true, state: field ? field.getAttribute('data-fingerprint-state') : null };
+    return { disabled: grant ? grant.disabled : true };
   })()`);
+}
+
+/** The fingerprint a request card shows, as the page computed it from the requester's keys. */
+async function shownRequesterFingerprint(
+  owner: Actor,
+  identityId: string
+): Promise<string> {
+  return poll('requester fingerprint on the card', 15000, async () => {
+    const text = await owner.browser.evaluate<string>(
+      `document.querySelector('article[data-request-identity="${identityId}"] [data-fingerprint="requester"]')?.textContent ?? ''`
+    );
+    return text === '' ? undefined : canonicalOf(text);
+  });
 }
 
 async function currentVersion(
@@ -1411,34 +1420,48 @@ async function stepsFourAndFive(
   const askMail = await env.mailbox.await(
     env.owner,
     mailMark,
-    (m) => m.subject === 'Someone asked for access to a relic',
+    (m) => m.subject === `${env.reader} asked for access to a relik`,
     'access request mail'
   );
-  // The review link carries the relic id, as the plan's requestUrl requires. Naming the relic means its file name.
+  // The mail names the requester and carries their fingerprint and a link that opens their request. It does not
+  // name the relic: the link carries the relic id, and naming the relic means its file name.
   const namesRelic = askMail.text.includes(FILE_NAME);
   const namesRequester = askMail.text.includes(env.reader);
+  const carriesFingerprint = canonicalOf(askMail.text).includes(shown);
+  const grantLink = askMail.text.includes(
+    `${relicUrl}?access=requests&grant=${identity.identityId}`
+  );
   env.receipt(
     4,
-    `PRIVATE_STEP_4_REQUESTED mail_names_relic=${namesRelic} mail_names_requester=${namesRequester}`
+    `PRIVATE_STEP_4_REQUESTED mail_names_relic=${namesRelic} mail_names_requester=${namesRequester} mail_fingerprint=${carriesFingerprint} mail_grant_link=${grantLink}`
   );
-  assert.equal(namesRelic, false, 'the request mail names the relic');
-  assert.equal(namesRequester, false, 'the request mail names the requester');
+  assert.equal(namesRelic, false, 'the request mail names the relik');
+  assert.equal(
+    namesRequester,
+    true,
+    'the request mail does not name the requester'
+  );
+  assert.equal(
+    carriesFingerprint,
+    true,
+    'the request mail lacks the requester fingerprint'
+  );
+  assert.equal(
+    grantLink,
+    true,
+    'the request mail lacks the link that opens the request'
+  );
 
-  // Step 5. The owner types a wrong fingerprint: the page blocks the grant, and the service refuses a validly
-  // signed grant carrying that fingerprint.
+  // Step 5. The card shows the requester's true fingerprint with no field to type, and the service refuses a
+  // validly signed grant carrying a wrong fingerprint.
   await openPanel(owner, relicUrl);
   await owner.browser.waitForSelector(
     `article[data-request-identity="${identity.identityId}"]`,
     25000
   );
   const wrong = altered(shown);
-  await typeFingerprint(owner, identity.identityId, wrong);
-  const blocked = await grantState(owner, identity.identityId);
-  assert.equal(
-    blocked.disabled && blocked.state === 'mismatch',
-    true,
-    'the grant was not blocked for a wrong fingerprint'
-  );
+  const onCard = await shownRequesterFingerprint(owner, identity.identityId);
+  assert.equal(onCard, shown, 'the card shows a different fingerprint');
   const refused = await postGrant(env, owner, ownerKeys, {
     relicId,
     granteeEmail: env.reader,
@@ -1465,7 +1488,7 @@ async function stepsFourAndFive(
     : undefined;
   env.receipt(
     5,
-    `PRIVATE_STEP_5_WRONG_FINGERPRINT ui=blocked api=${refused.status} requester_wraps=${wraps ?? 'unobserved'}`
+    `PRIVATE_STEP_5_WRONG_FINGERPRINT ui=shows_true_fingerprint api=${refused.status} requester_wraps=${wraps ?? 'unobserved'}`
   );
   assert.equal(
     wraps ?? 0,
@@ -1482,8 +1505,8 @@ async function stepSix(
   relicId: string,
   reader: ReaderIdentity
 ): Promise<void> {
-  // Step 6. Substitution: the stored request is replaced by the third identity's signed request. The owner types
-  // the reader's true fingerprint, and the page blocks it. The stored rows are restored afterwards.
+  // Step 6. Substitution: the stored request is replaced by the third identity's signed request. The owner's page
+  // shows the third identity's own fingerprint, never the reader's. The stored rows are restored afterwards.
   const store = env.store;
   if (store === undefined)
     throw new Error('PRIVATE_STEP_6 needs the loopback store');
@@ -1510,14 +1533,16 @@ async function stepSix(
       `article[data-request-identity="${thirdIdentity}"]`,
       25000
     );
-    await typeFingerprint(owner, thirdIdentity, reader.shown);
-    const blocked = await grantState(owner, thirdIdentity);
-    assert.equal(
-      blocked.disabled && blocked.state === 'mismatch',
-      true,
-      'the grant was not blocked for a substituted key'
+    const onCard = await shownRequesterFingerprint(owner, thirdIdentity);
+    assert.notEqual(
+      onCard,
+      reader.shown,
+      'the card for a substituted request shows the reader fingerprint'
     );
-    env.receipt(6, 'PRIVATE_STEP_6_SUBSTITUTED_KEY ui=blocked');
+    env.receipt(
+      6,
+      'PRIVATE_STEP_6_SUBSTITUTED_KEY ui=shows_substitute_fingerprint'
+    );
   } finally {
     await store.deleteAccessRequestsForRelic(relicId);
     await store.putAccessRequest(original);
@@ -1533,13 +1558,25 @@ async function stepSeven(
   relicUrl: string,
   readerIdentity: ReaderIdentity
 ): Promise<void> {
-  // Step 7. The owner types the true fingerprint, picks versions, and taps once. The reader opens and comments.
-  await openPanel(owner, relicUrl);
+  // Step 7. The owner follows the mail link, which lists that request first, picks versions, and taps once. The
+  // reader opens and comments.
+  await openPanel(
+    owner,
+    relicUrl,
+    `access=requests&grant=${readerIdentity.identityId}`
+  );
   await owner.browser.waitForSelector(
     `article[data-request-identity="${readerIdentity.identityId}"]`,
     25000
   );
-  await typeFingerprint(owner, readerIdentity.identityId, readerIdentity.shown);
+  const firstCard = await owner.browser.evaluate<string | null>(
+    `document.querySelector('#requests article')?.getAttribute('data-request-identity') ?? null`
+  );
+  assert.equal(
+    firstCard,
+    readerIdentity.identityId,
+    'the mail link did not list the requester first'
+  );
   await poll('grant enabled', 15000, async () => {
     const state = await grantState(owner, readerIdentity.identityId);
     return !state.disabled ? true : undefined;
@@ -1557,13 +1594,13 @@ async function stepSeven(
   const grantMail = await env.mailbox.await(
     env.reader,
     0,
-    (m) => m.subject === 'You have access to a relic',
+    (m) => m.subject === 'You have access to a relik',
     'grant mail'
   );
   assert.equal(
     grantMail.text.includes(FILE_NAME),
     false,
-    'the grant mail names the relic'
+    'the grant mail names the relik'
   );
   await goto(reader.browser, relicUrl);
   await waitForState(reader.browser, ['unlock'], 'reader unlock');
@@ -1647,7 +1684,7 @@ async function stepEight(
   await assertPrivateConfirmation(
     owner.browser,
     '#revoke-dialog',
-    'This changes who can read this relic, so it always asks.'
+    'This changes who can read this relik, so it always asks.'
   );
   await click(owner.browser, '[data-action="confirm-revoke"]');
   await owner.browser.waitForSelector('#rekey[data-rekey-state="done"]', 90000);
@@ -1803,18 +1840,18 @@ async function stepTen(
   assert.equal(
     cover.status,
     400,
-    `a private relic accepted a cover (${cover.status})`
+    `a private relik accepted a cover (${cover.status})`
   );
   assert.equal(ttlRefused, true, 'a lifetime over the maximum was accepted');
   assert.equal(
     shellTitleAbsent,
     true,
-    'the private shell names the relic or its file'
+    'the private shell names the relik or its file'
   );
   assert.equal(
     noticesGeneric,
     true,
-    'a notification names the relic or its file'
+    'a notification names the relik or its file'
   );
 }
 
@@ -1872,7 +1909,7 @@ async function stepEleven(
     0,
     'the delete left data behind'
   );
-  assert.equal(row, undefined, 'the relic row survived the delete');
+  assert.equal(row, undefined, 'the relik row survived the delete');
   assert.equal(stone?.kind, 'owner', 'the tombstone is not an owner tombstone');
 }
 
@@ -2172,17 +2209,45 @@ export async function runPrivateFolderRekey(
 }
 
 export {
-  callMcpRaw,
+  api,
+  approveDeviceFromProcess,
+  asObject,
+  attestationFor,
+  altered,
+  bootstrapOwner,
+  canonicalOf,
+  checkReadyStrip,
   click,
+  callMcpRaw,
+  cookieHeader,
+  countIdentityPosts,
+  currentState,
   currentVersion,
   goto,
+  hexOf,
+  identityOf,
+  inPage,
   launchActor,
   localPrivateState,
+  nodeSignIn,
   openPanel,
+  pageCreatePasskey,
   pageStatus,
+  postGrant,
   poll,
+  problemCode,
+  sessionCookieParams,
+  setCookiePairs,
+  setField,
+  signCountTotal,
   stepsFourAndFive,
   stepsOneToThree,
   stepSeven,
+  stringAt,
+  submitForm,
+  textOf,
+  viewerSignIn,
+  waitForOpened,
   waitForState,
 };
+export type { ApiResult, Json, OwnerKeys };

@@ -125,6 +125,18 @@ browser.cdp.onEvent((event) => {
   });
 });
 
+/** Keeps a screenshot when RELIC_PUBLISH_SHOTS_DIR is set, as the other proofs do. */
+const shot = async (name: string): Promise<void> => {
+  const dir = process.env['RELIC_PUBLISH_SHOTS_DIR'];
+  if (dir === undefined) return;
+  const taken = (await browser.cdp.send(
+    'Page.captureScreenshot',
+    { format: 'png' },
+    browser.sessionId
+  )) as { data: string };
+  await Bun.write(join(dir, `${name}.png`), Buffer.from(taken.data, 'base64'));
+};
+
 const goto = async (url: string): Promise<void> => {
   await browser.cdp.send('Page.navigate', { url }, browser.sessionId);
 };
@@ -177,6 +189,18 @@ try {
     `document.querySelector('.pub-title').value`
   );
   assert.equal(titleDefault, 'dropped-notes.md');
+  await browser.evaluate<void>(`(() => {
+    const name = document.querySelector('.pub-filename');
+    name.value = 'private-internal-name.md';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  assert.equal(
+    await browser.evaluate<string>(
+      `document.querySelector('.pub-title').value`
+    ),
+    'dropped-notes.md',
+    'editing the encrypted name must not change the public title'
+  );
   assert.equal(apiRequests().length, 0, 'a drop must not contact the service');
   console.log('PUBLISH_STEP_2_REVIEW title=filename api_requests=0');
 
@@ -203,6 +227,7 @@ try {
   assert.match(grantBody, /"title":"dropped-notes\.md"/);
   assert.match(grantBody, /"share_verifier":"[0-9a-f]{64}"/);
   assert.match(grantBody, /"publishing_client":"relik-web"/);
+  assert.doesNotMatch(grantBody, /private-internal-name/);
   for (const request of seen) {
     assert.ok(
       !request.body.includes(encodedKey) && !request.url.includes(encodedKey),
@@ -272,24 +297,111 @@ try {
     !apiRequests().some((r) => r.url.endsWith('/api/grant')),
     'an oversize file must not reach the grant'
   );
+  // The review stays open after validation so the publisher can correct it.
+  await browser.clickSelector('.pub-row .action:not(.primary)');
+  await browser.waitForSelector('.pub-drop');
 
   seen.length = 0;
   await browser.evaluate<void>(`(() => {
-    const file = new File(['x'], 'reports');
+    const file = new File(['# Report'], 'README.md');
+    const child = { name: 'README.md', isFile: true, isDirectory: false, file: done => done(file) };
+    const entry = { name: 'reports', isDirectory: true, isFile: false, createReader() {
+      let read = false;
+      return { readEntries(done) { done(read ? [] : [child]); read = true; } };
+    } };
     const event = new DragEvent('drop', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'dataTransfer', {
-      value: { files: [file], items: [{ webkitGetAsEntry: () => ({ isDirectory: true }) }] },
+      value: { files: [file], items: [{ webkitGetAsEntry: () => entry }] },
     });
     document.querySelector('.pub-drop').dispatchEvent(event);
   })()`);
-  await waitForText('A folder cannot be published');
+  await waitForText('Opens first: README.md');
   assert.equal(
     apiRequests().length,
     0,
-    'a folder drop must not contact the service'
+    'a folder review must not contact the service'
+  );
+  await browser.clickSelector('.pub-row .action:not(.primary)');
+  await browser.waitForSelector('.pub-drop');
+  await browser.evaluate<void>(`(() => {
+    window.__originalBlobRead = Blob.prototype.arrayBuffer;
+    window.__zipReads = [];
+    Blob.prototype.arrayBuffer = function() {
+      const {promise, resolve} = Promise.withResolvers();
+      window.__zipReads.push(resolve);
+      return promise;
+    };
+    const dt = new DataTransfer();
+    dt.items.add(new File(['x'.repeat(64)], 'original.zip'));
+    document.querySelector('.pub-drop').dispatchEvent(
+      new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })
+    );
+  })()`);
+  await waitForText('Checking folder entries on this device.');
+  await browser.evaluate<void>(`(() => {
+    const name = document.querySelector('.pub-filename');
+    name.value = 'private-renamed.zip';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    const zip = document.querySelector('.pub-expand');
+    zip.checked = false;
+    zip.dispatchEvent(new Event('change', { bubbles: true }));
+    zip.checked = true;
+    zip.dispatchEvent(new Event('change', { bubbles: true }));
+    zip.checked = false;
+    zip.dispatchEvent(new Event('change', { bubbles: true }));
+    Blob.prototype.arrayBuffer = window.__originalBlobRead;
+    for (const resolve of window.__zipReads) resolve(new ArrayBuffer(64));
+  })()`);
+  assert.equal(
+    await browser.evaluate<string>(
+      `document.querySelector('.pub-title').value`
+    ),
+    'original.zip',
+    'ZIP toggling must never turn the edited encrypted filename into a public title'
+  );
+  await browser.evaluate<void>(
+    `(() => { const {promise, resolve} = Promise.withResolvers(); setTimeout(resolve, 0); return promise; })()`
+  );
+  assert.equal(
+    await browser.evaluate<boolean>(
+      `document.body.innerText.includes('Could not expand this ZIP')`
+    ),
+    false,
+    'cancelled ZIP enumeration must not report a failure'
+  );
+  await browser.clickSelector('.pub-row .action:not(.primary)');
+  await browser.waitForSelector('.pub-drop');
+  await browser.evaluate<void>(`(() => {
+    const file = new File(['# Report'], 'README.md');
+    const entry = { name: 'slow', isDirectory: true, isFile: false, createReader() {
+      return { readEntries(done) { window.__finishDirectory = done; } };
+    } };
+    const event = new DragEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', {
+      value: { files: [file], items: [{ webkitGetAsEntry: () => entry }] },
+    });
+    document.querySelector('.pub-drop').dispatchEvent(event);
+  })()`);
+  await waitForText('Reading files for review.');
+  await browser.clickSelector('.pub-card .action');
+  await browser.waitForSelector('.pub-drop');
+  await browser.evaluate<void>(`window.__finishDirectory?.([])`);
+  await browser.evaluate<void>(
+    `(() => { const {promise, resolve} = Promise.withResolvers(); setTimeout(resolve, 0); return promise; })()`
+  );
+  assert.equal(
+    await browser.evaluate<boolean>(
+      `document.body.innerText.includes('could not be read')`
+    ),
+    false,
+    'cancelled directory enumeration must not report a failure'
+  );
+  assert.equal(apiRequests().length, 0);
+  console.log(
+    'PUBLISH_REVIEW_SAFETY title=original zip_cancel=ok directory_cancel=ok'
   );
   console.log(
-    'PUBLISH_STEP_6_REFUSALS oversize=refused folder=refused grants=0'
+    'PUBLISH_STEP_6_REFUSALS oversize=refused folder=reviewed grants=0'
   );
 
   // 7. A file dropped on any other page opens the same publisher over it.
@@ -315,22 +427,11 @@ try {
   );
   await browser.evaluate<void>(`(() => {
     const dt = new DataTransfer();
-    dt.items.add(new File(['# From a relic page\\n\\nDropped over another relic.\\n'], 'second.md'));
+    dt.items.add(new File(['# From a relik page\\n\\nDropped over another relik.\\n'], 'second.md'));
     document.body.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
   })()`);
   await browser.waitForSelector('dialog.pub-dialog .pub-title');
-  const shotsDir = process.env['RELIC_PUBLISH_SHOTS_DIR'];
-  if (shotsDir !== undefined) {
-    const shot = (await browser.cdp.send(
-      'Page.captureScreenshot',
-      { format: 'png' },
-      browser.sessionId
-    )) as { data: string };
-    await Bun.write(
-      join(shotsDir, 'dialog-over-relic.png'),
-      Buffer.from(shot.data, 'base64')
-    );
-  }
+  await shot('dialog-over-relic');
   assert.equal(
     await browser.evaluate<boolean>(
       `!document.querySelector('[data-file-curtain]')`
@@ -341,7 +442,7 @@ try {
   assert.equal(
     apiRequests().length,
     0,
-    'a drop over a relic must not contact the service'
+    'a drop over a relik must not contact the service'
   );
   await browser.clickSelector('dialog.pub-dialog .pub-row .action.primary');
   await browser.waitForSelector('dialog.pub-dialog .pub-link');
@@ -353,7 +454,7 @@ try {
   assert.notEqual(
     second.pathname.slice(1),
     relicId,
-    'the drop did not make a new relic'
+    'the drop did not make a new relik'
   );
   await browser.clickSelector('dialog.pub-dialog .pub-card > .action');
   await Bun.sleep(150);
@@ -407,6 +508,17 @@ try {
       browser.sessionId
     );
   };
+  /**
+   * Resolves once the page has finished loading, which is after every module
+   * script has run. The homepage and the relic's loading bar draw their Upload
+   * link in the HTML, so the link is on screen before the script that arms it,
+   * and a drop or a click in that gap goes to nothing.
+   */
+  const waitLoaded = (): Promise<void> =>
+    browser.evaluate<void>(`new Promise((resolve) => {
+      if (document.readyState === 'complete') resolve();
+      else window.addEventListener('load', () => resolve(), { once: true });
+    })`);
   const waitInPage = (selector: string): Promise<void> =>
     browser.evaluate<void>(`new Promise((resolve, reject) => {
       const deadline = Date.now() + 15000;
@@ -426,12 +538,36 @@ try {
   const realDrag = async (
     name: string,
     x: number,
-    y: number
+    y: number,
+    fromFrame = false
   ): Promise<void> => {
     const path = await draggedFile(name);
+    if (fromFrame)
+      await browser.evaluate<void>(`(() => {
+      window.__proofFrameDrag = false;
+      window.addEventListener('message', e => {
+        if (e.source === document.querySelector('iframe')?.contentWindow && e.data?.type === 'relic:file-drag') window.__proofFrameDrag = true;
+      }, { once: false });
+    })()`);
     await sendDrag('dragEnter', x, y, path);
     await sendDrag('dragOver', x, y, path);
     await waitInPage('[data-file-curtain]');
+    if (fromFrame) {
+      await browser.evaluate<void>(`new Promise((resolve, reject) => {
+        const deadline = Date.now() + 15000;
+        const look = () => {
+          const curtain = document.querySelector('[data-file-curtain]');
+          const hit = document.elementFromPoint(${x}, ${y});
+          if (window.__proofFrameDrag && curtain && (hit === curtain || curtain.contains(hit))) return resolve();
+          if (Date.now() > deadline) return reject(new Error('iframe drag signal or curtain hit target missing'));
+          requestAnimationFrame(look);
+        };
+        requestAnimationFrame(look);
+      })`);
+      // CDP does not synthesize the native widget-entry transition when the
+      // iframe raises a parent-window curtain during an existing drag.
+      await sendDrag('dragEnter', x, y, path);
+    }
     await sendDrag('dragOver', x, y, path);
     await sendDrag('drop', x, y, path);
   };
@@ -456,26 +592,60 @@ try {
   // The control: a real drag over the page's own bar. If this does not open
   // the dialog the drag mechanism is what failed, not the frame.
   await realDrag('over-the-bar.md', 300, 20);
-  await waitInPage('dialog.pub-dialog .pub-title');
+  await waitInPage('dialog.pub-dialog .pub-title').catch((error) => {
+    throw new Error(`real drag over bar: ${String(error)}`);
+  });
   assert.equal(await dialogTitle(), 'over-the-bar.md');
   await dialogClosed();
 
-  await realDrag('over-the-frame.md', frame.x, frame.y);
-  await waitInPage('dialog.pub-dialog .pub-title');
+  await realDrag('over-the-frame.md', frame.x, frame.y, true);
+  await waitInPage('dialog.pub-dialog .pub-title').catch((error) => {
+    throw new Error(`real drag over iframe: ${String(error)}`);
+  });
   assert.equal(await dialogTitle(), 'over-the-frame.md');
   console.log(
     'PUBLISH_STEP_8_REAL_DRAG over_bar=caught over_sandboxed_frame=caught'
   );
 
   // 9. A relic that takes file drops itself keeps them: the page does not
-  //    raise its curtain over a drag the relic claimed.
+  //    raise its curtain over a drag the relic claimed. Install the listener
+  //    before navigation, because the fixture may signal before the iframe
+  //    element is visible to the test.
+  const readyScript = (await browser.cdp.send(
+    'Page.addScriptToEvaluateOnNewDocument',
+    {
+      source: `if (window === window.top) {
+        const { promise, resolve } = Promise.withResolvers();
+        window.__claimDropReady = promise;
+        window.addEventListener('message', function onReady(e) {
+          if (e.data?.type !== 'relic-file-drop-ready' ||
+              e.source !== document.querySelector('iframe')?.contentWindow) return;
+          window.removeEventListener('message', onReady);
+          resolve();
+        });
+      }`,
+    },
+    browser.sessionId
+  )) as { identifier: string };
   await openHtmlRelic(
     'claims-drops.html',
     `<!doctype html><title>Claims</title><body style="margin:0"><h1>Drop a file here</h1><script>
       window.addEventListener('dragover', (e) => e.preventDefault());
       window.addEventListener('drop', (e) => { e.preventDefault(); parent.postMessage({ type: 'relic-got-file' }, '*'); });
+      parent.postMessage({ type: 'relic-file-drop-ready' }, '*');
     </script></body>`
   );
+  await browser.cdp.send(
+    'Page.removeScriptToEvaluateOnNewDocument',
+    { identifier: readyScript.identifier },
+    browser.sessionId
+  );
+  await browser.evaluate<void>(`(() => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const timer = setTimeout(() => reject(new Error('timed out waiting for relik drop handlers to be ready')), 5000);
+    window.__claimDropReady.then(() => { clearTimeout(timer); resolve(); });
+    return promise;
+  })()`);
   const claimed = await frameCentre();
   await browser.evaluate<void>(
     `window.__got = []; window.addEventListener('message', (e) => window.__got.push(e.data && e.data.type));`
@@ -483,35 +653,331 @@ try {
   const claimedPath = await draggedFile('claimed.md');
   await sendDrag('dragEnter', claimed.x, claimed.y, claimedPath);
   await sendDrag('dragOver', claimed.x, claimed.y, claimedPath);
-  // Real time: the shim decides after the relic's listeners have run, so the
-  // absence of a curtain can only be shown by letting that moment pass.
-  await Bun.sleep(1500);
+  // The drop acknowledgement below proves this drag reached the frame. The
+  // curtain check alone can pass after its watchdog has already hidden it.
+  await sendDrag('dragOver', claimed.x, claimed.y, claimedPath);
+  await sendDrag('drop', claimed.x, claimed.y, claimedPath);
+  // The relik's message crosses postMessage asynchronously. A fixed sleep was
+  // too short on loaded runners (main's deploy failed here three times), so
+  // poll for the message up to a bound instead.
+  let received = false;
+  for (let attempt = 0; attempt < 50 && !received; attempt++) {
+    received = await browser.evaluate<boolean>(
+      `window.__got.includes('relic-got-file')`
+    );
+    if (!received) await Bun.sleep(100);
+  }
+  assert.ok(received, 'the relik did not receive its own drop');
   assert.equal(
     await browser.evaluate<boolean>(
       `!document.querySelector('[data-file-curtain]')`
     ),
     true,
-    'the page took a drag the relic had claimed'
-  );
-  await sendDrag('dragOver', claimed.x, claimed.y, claimedPath);
-  await sendDrag('drop', claimed.x, claimed.y, claimedPath);
-  await Bun.sleep(300);
-  assert.ok(
-    (await browser.evaluate<string[]>(`window.__got`)).includes(
-      'relic-got-file'
-    ),
-    'the relic did not receive its own drop'
+    'the page took a drag the relik had claimed'
   );
   assert.equal(
     await browser.evaluate<boolean>(
       `!document.querySelector('dialog.pub-dialog')`
     ),
     true,
-    'a publish dialog opened over a relic that took the file'
+    'a publish dialog opened over a relik that took the file'
   );
   console.log(
     'PUBLISH_STEP_9_RELIC_CLAIMS curtain=none relic_got_drop=true dialog=none'
   );
+
+  // 10. The homepage, which loads no viewer, takes a drop and shows a styled dialog.
+  await goto(`${serviceOrigin}/`);
+  await waitForText('Share a file we can');
+  await waitLoaded();
+  const homeScripts = await browser.evaluate<string[]>(
+    `[...document.querySelectorAll('script')].map((s) => s.getAttribute('src'))`
+  );
+  assert.deepEqual(homeScripts, ['/assets/landing.js']);
+  seen.length = 0;
+  await browser.evaluate<void>(`(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['# From the homepage\\n\\nDropped on /.\\n'], 'home-drop.md'));
+    document.body.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  })()`);
+  await waitInPage('dialog.pub-dialog .pub-title');
+  assert.equal(await dialogTitle(), 'home-drop.md');
+  await shot('dialog-on-homepage');
+  assert.equal(
+    apiRequests().length,
+    0,
+    'a drop on the homepage sent something'
+  );
+  // The homepage has none of the viewer's stylesheet, so a dialog that looks
+  // like a button only does because the base sheet came with it.
+  const homeButton = await browser.evaluate<{
+    background: string;
+    padding: string;
+  }>(`(() => {
+    const s = getComputedStyle(document.querySelector('dialog.pub-dialog .pub-row .action.primary'));
+    return { background: s.backgroundColor, padding: s.paddingLeft };
+  })()`);
+  assert.notEqual(
+    homeButton.background,
+    'rgba(0, 0, 0, 0)',
+    'the dialog button has no fill'
+  );
+  assert.notEqual(
+    homeButton.padding,
+    '0px',
+    'the dialog button has no padding'
+  );
+  await browser.clickSelector('dialog.pub-dialog .pub-row .action.primary');
+  await waitInPage('dialog.pub-dialog .pub-link');
+  const homeLink = new URL(
+    await browser.evaluate<string>(
+      `document.querySelector('dialog.pub-dialog .pub-link').value`
+    )
+  );
+  assert.equal(homeLink.origin, serviceOrigin);
+  const homeKey = homeLink.hash.slice(1 + 'r1'.length);
+  assert.ok(
+    seen.every((r) => !r.body.includes(homeKey) && !r.url.includes(homeKey)),
+    'the key reached the service from the homepage'
+  );
+  console.log(
+    `PUBLISH_STEP_10_HOMEPAGE scripts=1 dialog=styled published=${homeLink.pathname.slice(1)} key_in_requests=false`
+  );
+
+  // 11. The Upload button opens a real file chooser, from a real click.
+  const chooserNodes: number[] = [];
+  browser.cdp.onEvent((event) => {
+    if (
+      event.method === 'Page.fileChooserOpened' &&
+      event.sessionId === browser.sessionId
+    ) {
+      const node = event.params['backendNodeId'];
+      if (typeof node === 'number') chooserNodes.push(node);
+    }
+  });
+  await browser.cdp.send(
+    'Page.setInterceptFileChooserDialog',
+    { enabled: true },
+    browser.sessionId
+  );
+  /** A click the browser treats as the visitor's own, which a chooser requires. */
+  const trustedClick = async (selector: string): Promise<void> => {
+    const at = await browser.evaluate<{ x: number; y: number }>(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await browser.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type, x: at.x, y: at.y, button: 'left', clickCount: 1 },
+        browser.sessionId
+      );
+    }
+  };
+  const chooseViaUpload = async (
+    selector: string,
+    name: string
+  ): Promise<void> => {
+    const before = chooserNodes.length;
+    await trustedClick(selector);
+    const deadline = Date.now() + 10000;
+    while (chooserNodes.length === before && Date.now() < deadline) {
+      await Bun.sleep(50);
+    }
+    assert.ok(
+      chooserNodes.length > before,
+      `no file chooser opened from ${selector}`
+    );
+    await browser.cdp.send(
+      'DOM.setFileInputFiles',
+      {
+        files: [await draggedFile(name)],
+        backendNodeId: chooserNodes[chooserNodes.length - 1],
+      },
+      browser.sessionId
+    );
+  };
+  await goto(`${serviceOrigin}/`);
+  await waitForText('Share a file we can');
+  await waitLoaded();
+  await chooseViaUpload('header a[data-upload]', 'chosen-on-home.md');
+  await waitInPage('dialog.pub-dialog .pub-title');
+  assert.equal(await dialogTitle(), 'chosen-on-home.md');
+  await dialogClosed();
+
+  await goto(link);
+  await waitForText('Encrypted in the page, then uploaded.');
+  await waitInPage('header.bar .action-upload');
+  await waitLoaded();
+  await chooseViaUpload('header.bar .action-upload', 'chosen-on-relic.md');
+  await waitInPage('dialog.pub-dialog .pub-title');
+  assert.equal(await dialogTitle(), 'chosen-on-relic.md');
+  await dialogClosed();
+  console.log(
+    'PUBLISH_STEP_11_UPLOAD_BUTTON chooser=opened homepage=dialog relic_page=dialog'
+  );
+
+  // 12. Every page's bar ends in Upload, and it stays on the row down to 320px.
+  const lastAction = (): Promise<string | null> =>
+    browser.evaluate<string | null>(`(() => {
+      const row = document.querySelector('header.bar .actions');
+      return row && row.lastElementChild ? (row.lastElementChild.getAttribute('aria-label') || row.lastElementChild.textContent.trim()) : null;
+    })()`);
+  const pages: ReadonlyArray<readonly [string, string, string]> = [
+    ['relic', link, 'header.bar .action-upload'],
+    ['dashboard', `${serviceOrigin}/dashboard`, 'header.bar .action-upload'],
+    ['policy', `${serviceOrigin}/policy`, 'header.bar .action-upload'],
+    ['publish', `${serviceOrigin}/publish`, 'header.bar .actions .action'],
+    ['unopenable', `${serviceOrigin}/${relicId}`, 'header.bar .action-upload'],
+  ];
+  const fit: string[] = [];
+  for (const width of [1280, 390, 320]) {
+    await browser.cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width, height: 800, deviceScaleFactor: 1, mobile: false },
+      browser.sessionId
+    );
+    for (const [name, url, selector] of pages) {
+      await goto(url);
+      await waitInPage(selector);
+      assert.match(
+        (await lastAction()) ?? '',
+        /Upload/,
+        `${name} at ${width}px does not end its bar with Upload`
+      );
+      const box = await browser.evaluate<{
+        right: number;
+        width: number;
+        scroll: number;
+      }>(`(() => {
+        const r = document.querySelector('header.bar .actions').lastElementChild.getBoundingClientRect();
+        return { right: Math.round(r.right), width: window.innerWidth, scroll: document.documentElement.scrollWidth };
+      })()`);
+      assert.ok(
+        box.right <= box.width,
+        `${name} at ${width}px: the Upload button is off the right edge (${box.right} > ${box.width})`
+      );
+      assert.ok(
+        box.scroll <= box.width,
+        `${name} at ${width}px scrolls sideways (${box.scroll} > ${box.width})`
+      );
+      await shot(`${name}-${width}`);
+    }
+    fit.push(String(width));
+  }
+  await browser.cdp.send(
+    'Emulation.clearDeviceMetricsOverride',
+    {},
+    browser.sessionId
+  );
+  console.log(
+    `PUBLISH_STEP_12_EVERY_BAR pages=${pages.map(([n]) => n).join(',')} last_action=Upload widths=${fit.join(',')} overflow=none`
+  );
+
+  // The review selections must affect the published relic, not just its form.
+  await goto(`${serviceOrigin}/publish`);
+  await browser.waitForSelector('.pub-drop');
+  await dropFile('source.txt', 'Options selected on the review form.');
+  await browser.waitForSelector('.pub-filename');
+  await browser.evaluate<void>(`(() => {
+    const name = document.querySelector('.pub-filename');
+    name.value = 'selected-name.txt';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    const title = document.querySelector('.pub-title');
+    title.value = '';
+    title.dispatchEvent(new Event('input', { bubbles: true }));
+    const ttl = document.querySelector('.pub-ttl');
+    ttl.value = '7';
+    ttl.dispatchEvent(new Event('input', { bubbles: true }));
+    const decisions = document.querySelector('.pub-decisions');
+    decisions.checked = true;
+    decisions.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const beforePublish = Date.now();
+  await browser.clickSelector('.pub-row .action.primary');
+  await browser.waitForSelector('.pub-link');
+  const optionsLink = await browser.evaluate<string>(
+    `document.querySelector('.pub-link').value`
+  );
+  const optionsId = new URL(optionsLink).pathname.slice(1);
+  const optionsRow = await store.getRelic(optionsId);
+  assert.equal(optionsRow?.decisionsOpen, true);
+  assert.equal(optionsRow?.title, undefined);
+  assert.ok(
+    optionsRow?.expiresAt !== undefined &&
+      optionsRow.expiresAt >= beforePublish + 7 * 86400_000
+  );
+  await goto(optionsLink);
+  await waitForText('Options selected on the review form.');
+  assert.equal(
+    await browser.evaluate<string>(
+      `document.querySelector('.filename').textContent`
+    ),
+    'selected-name.txt'
+  );
+  console.log(
+    'PUBLISH_STEP_13_OPTIONS filename=encrypted ttl=7 decisions=open title=omitted'
+  );
+
+  // The public image shown for approval must be the image served without a key.
+  await goto(`${serviceOrigin}/`);
+  await waitLoaded();
+  await browser.evaluate<void>(`(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['# Approved cover\\n\\nPreview this text.'], 'cover.md'));
+    document.body.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+  })()`);
+  await waitInPage('dialog.pub-dialog .pub-cover');
+  await browser.evaluate<void>(`(() => {
+    const control = document.querySelector('dialog.pub-dialog .pub-cover');
+    control.checked = true;
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitInPage('dialog.pub-dialog .pub-preview img');
+  await browser.evaluate<void>(`new Promise((resolve, reject) => {
+    const image = document.querySelector('dialog.pub-dialog .pub-preview img');
+    if (image.complete && image.naturalWidth > 0) return resolve();
+    image.addEventListener('load', resolve, { once: true });
+    image.addEventListener('error', reject, { once: true });
+  })`);
+  const approvedPixels = await browser.evaluate<string>(`(async () => {
+    const image = document.querySelector('dialog.pub-dialog .pub-preview img');
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    const digest = await crypto.subtle.digest('SHA-256', ctx.getImageData(0, 0, canvas.width, canvas.height).data);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  })()`);
+  await browser.clickSelector('dialog.pub-dialog .pub-row .action.primary');
+  await browser.waitForSelector('dialog.pub-dialog .pub-link');
+  const coverLink = await browser.evaluate<string>(
+    `document.querySelector('dialog.pub-dialog .pub-link').value`
+  );
+  const coverRow = await store.getRelic(new URL(coverLink).pathname.slice(1));
+  assert.ok(coverRow?.cover);
+  const coverUrl = `${serviceOrigin}/${coverRow.id}/cover/${coverRow.cover.sha256}.${coverRow.cover.type === 'image/png' ? 'png' : 'jpg'}`;
+  const servedCover = await fetch(coverUrl);
+  assert.equal(servedCover.status, 200);
+  const servedHash = await crypto.subtle.digest(
+    'SHA-256',
+    await servedCover.arrayBuffer()
+  );
+  assert.equal(Buffer.from(servedHash).toString('hex'), coverRow.cover.sha256);
+  const servedPixels = await browser.evaluate<string>(`(async () => {
+    const image = new Image();
+    const loaded = new Promise((resolve, reject) => { image.onload = resolve; image.onerror = reject; });
+    image.src = ${JSON.stringify(coverUrl)};
+    await loaded;
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    const digest = await crypto.subtle.digest('SHA-256', ctx.getImageData(0, 0, canvas.width, canvas.height).data);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  })()`);
+  assert.equal(servedPixels, approvedPixels);
+  console.log('PUBLISH_STEP_14_COVER approved=served_without_key');
 
   console.log('BROWSER_PUBLISH_PATH_OK');
 } finally {

@@ -48,6 +48,26 @@ export interface SuggestDraftOptions {
   readonly reader: string;
   readonly crlf?: boolean;
   readonly pending?: readonly PendingSuggestion[];
+  readonly encode?: (
+    block: number,
+    text: string,
+    start: number,
+    end: number
+  ) =>
+    | { readonly ok: true; readonly source: string }
+    | { readonly ok: false; readonly refusal: SuggestRefusal };
+  readonly decode?: (block: number, source: string) => string;
+  readonly decodeRange?: (block: number, start: number, end: number) => string;
+  readonly emptyAnchor?: (
+    block: number,
+    position: number
+  ) =>
+    | {
+        readonly start: number;
+        readonly end: number;
+        readonly mode: 'before' | 'after';
+      }
+    | undefined;
 }
 
 export interface SuggestDraft {
@@ -174,13 +194,16 @@ function newlineRefusal(kind: SuggestBlockKind): SuggestRefusal {
     `A line break can’t go inside ${inside}. Suggest the words, and reply if the layout should change.`
   );
 }
+function tabsAllowed(kind: SuggestBlockKind): boolean {
+  return kind === 'code' || kind === 'fenced-code' || kind === 'nb-code';
+}
 
-function validReplacement(text: string): boolean {
+function validReplacement(text: string, allowCR = false): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (
       code <= 0x08 ||
-      (code >= 0x0b && code <= 0x1f) ||
+      (code >= 0x0b && code <= 0x1f && !(allowCR && code === 0x0d)) ||
       code === 0x7f ||
       (code >= 0x202a && code <= 0x202e) ||
       (code >= 0x2066 && code <= 0x2069)
@@ -390,13 +413,41 @@ export class SuggestDraftModel {
       candidate.block
     );
     if (typeof block !== 'number') return block;
+    const encoded = this.options.encode?.(
+      candidate.block,
+      candidate.inserted,
+      candidate.start,
+      candidate.end
+    );
+    if (encoded && !encoded.ok) return encoded.refusal;
+    if (
+      encoded?.ok &&
+      bytes(encoded.source) > SUGGESTION_REPLACEMENT_LIMIT_BYTES
+    )
+      return insertionLimit(bytes(encoded.source));
     if (candidate.struckBytes > COMMENT_ANCHOR_QUOTE_LIMIT_BYTES)
       return quoteLimit(candidate.struckBytes);
     if (candidate.insertedBytes > SUGGESTION_REPLACEMENT_LIMIT_BYTES)
       return insertionLimit(candidate.insertedBytes);
     if (this.options.crlf && /[\r\n]/.test(candidate.inserted))
       return crlfLineBreak();
-    if (!validReplacement(candidate.inserted))
+    const hasCR = candidate.inserted.includes('\r');
+    const restrictedTabs =
+      !tabsAllowed(candidate.blockKind) && candidate.inserted.includes('\t');
+    const retained =
+      hasCR || restrictedTabs
+        ? (this.options.decodeRange?.(
+            candidate.block,
+            candidate.start,
+            candidate.end
+          ) ?? '')
+        : '';
+    const retainedCRs = hasCR ? retained.split('\r').length - 1 : 0;
+    const insertedCRs = hasCR ? candidate.inserted.split('\r').length - 1 : 0;
+    if (
+      insertedCRs > retainedCRs ||
+      !validReplacement(candidate.inserted, insertedCRs > 0)
+    )
       return refused(
         'invalid-character',
         'This suggestion contains unsupported characters.'
@@ -405,13 +456,15 @@ export class SuggestDraftModel {
       candidate.inserted.includes('\n') &&
       candidate.blockKind !== 'paragraph' &&
       candidate.blockKind !== 'code' &&
-      candidate.blockKind !== 'fenced-code'
+      candidate.blockKind !== 'fenced-code' &&
+      candidate.blockKind !== 'nb-markdown' &&
+      candidate.blockKind !== 'nb-code' &&
+      candidate.blockKind !== 'nb-raw'
     )
       return newlineRefusal(candidate.blockKind);
     if (
-      candidate.inserted.includes('\t') &&
-      candidate.blockKind !== 'code' &&
-      candidate.blockKind !== 'fenced-code'
+      restrictedTabs &&
+      candidate.inserted.split('\t').length > retained.split('\t').length
     )
       return refused('tab-here', 'Tab works only in code.');
     if (
@@ -434,6 +487,14 @@ export class SuggestDraftModel {
     text: string,
     blockKind: SuggestBlockKind
   ): DraftChange {
+    if (this.options.crlf && /[\r\n]/.test(text)) return crlfLineBreak();
+    if (!validReplacement(text))
+      return refused(
+        'invalid-character',
+        'This suggestion contains unsupported characters.'
+      );
+    if (text.includes('\t') && !tabsAllowed(blockKind))
+      return refused('tab-here', 'Tab works only in code.');
     const block = this.rangeBlock(start, end);
     if (typeof block !== 'number') return block;
     let draft = this.current;
@@ -453,7 +514,7 @@ export class SuggestDraftModel {
         draft = this.makeDraft(
           own.start,
           own.end,
-          own.inserted,
+          this.options.decode?.(block, own.inserted) ?? own.inserted,
           block,
           blockKind,
           own.id
@@ -468,7 +529,14 @@ export class SuggestDraftModel {
         this.makeDraft(
           draft.start,
           end,
-          draft.inserted + this.options.source.slice(draft.end, start) + text,
+          draft.inserted +
+            (this.options.decodeRange?.(block, draft.end, start) ??
+              this.options.decode?.(
+                block,
+                this.options.source.slice(draft.end, start)
+              ) ??
+              this.options.source.slice(draft.end, start)) +
+            text,
           block,
           blockKind,
           draft.existingId
@@ -480,7 +548,14 @@ export class SuggestDraftModel {
         this.makeDraft(
           start,
           draft.end,
-          text + this.options.source.slice(end, draft.start) + draft.inserted,
+          text +
+            (this.options.decodeRange?.(block, end, draft.start) ??
+              this.options.decode?.(
+                block,
+                this.options.source.slice(end, draft.start)
+              ) ??
+              this.options.source.slice(end, draft.start)) +
+            draft.inserted,
           block,
           blockKind,
           draft.existingId
@@ -503,6 +578,14 @@ export class SuggestDraftModel {
     blockKind: SuggestBlockKind,
     commentId?: string
   ): DraftChange {
+    if (this.options.crlf && /[\r\n]/.test(text)) return crlfLineBreak();
+    if (!validReplacement(text))
+      return refused(
+        'invalid-character',
+        'This suggestion contains unsupported characters.'
+      );
+    if (text.includes('\t') && !tabsAllowed(blockKind))
+      return refused('tab-here', 'Tab works only in code.');
     let draft = this.current;
     if (commentId !== undefined) {
       const pending = this.pending.find(
@@ -522,7 +605,7 @@ export class SuggestDraftModel {
         draft = this.makeDraft(
           pending.start,
           pending.end,
-          pending.inserted,
+          this.options.decode?.(block, pending.inserted) ?? pending.inserted,
           block,
           blockKind,
           pending.id
@@ -558,7 +641,10 @@ export class SuggestDraftModel {
     if (
       blockKind !== 'paragraph' &&
       blockKind !== 'code' &&
-      blockKind !== 'fenced-code'
+      blockKind !== 'fenced-code' &&
+      blockKind !== 'nb-markdown' &&
+      blockKind !== 'nb-code' &&
+      blockKind !== 'nb-raw'
     )
       return newlineRefusal(blockKind);
     return this.replace(
@@ -570,7 +656,11 @@ export class SuggestDraftModel {
   }
 
   tab(start: number, end: number, blockKind: SuggestBlockKind): DraftChange {
-    if (blockKind !== 'code' && blockKind !== 'fenced-code')
+    if (
+      blockKind !== 'code' &&
+      blockKind !== 'fenced-code' &&
+      blockKind !== 'nb-code'
+    )
       return refused('tab-here', 'Tab works only in code.');
     return this.replace(start, end, '\t', blockKind);
   }
@@ -618,7 +708,15 @@ export class SuggestDraftModel {
   commit(displayName: string | null): SuggestCommit {
     const draft = this.current;
     if (!draft) return { kind: 'empty' };
-    if (draft.struck === draft.inserted) {
+    const encoded = this.options.encode?.(
+      draft.block,
+      draft.inserted,
+      draft.start,
+      draft.end
+    );
+    if (encoded && !encoded.ok) return encoded.refusal;
+    const replacement = encoded?.ok ? encoded.source : draft.inserted;
+    if (draft.struck === replacement) {
       return draft.existingId === null
         ? { kind: 'empty' }
         : { kind: 'delete', existingId: draft.existingId };
@@ -630,7 +728,23 @@ export class SuggestDraftModel {
     if (start === end) {
       const previous = this.segmentAt(start, 'end', draft.block);
       const next = this.segmentAt(start, 'start', draft.block);
-      if (previous) {
+      const empty = this.options.emptyAnchor?.(draft.block, start);
+      if (empty) {
+        if (
+          !Number.isInteger(empty.start) ||
+          !Number.isInteger(empty.end) ||
+          empty.start < 0 ||
+          empty.end > source.length ||
+          empty.start >= empty.end ||
+          (empty.mode === 'before'
+            ? empty.start !== start
+            : empty.end !== start)
+        )
+          return invalidRange();
+        start = empty.start;
+        end = empty.end;
+        mode = empty.mode;
+      } else if (previous) {
         const found =
           previous.kind === 'join' || previous.kind === 'escape'
             ? previous.start
@@ -654,14 +768,20 @@ export class SuggestDraftModel {
       }
     }
     const exact = source.slice(start, end);
+    if (!exact || exact.includes('\r')) return invalidRange();
     if (bytes(exact) > COMMENT_ANCHOR_QUOTE_LIMIT_BYTES)
       return quoteLimit(bytes(exact));
     const prefix = takeTailUtf8(
-      source.slice(0, start),
+      source.slice(source.lastIndexOf('\r', start - 1) + 1, start),
       COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES
     );
     const suffix = takeHeadUtf8(
-      source.slice(end),
+      source.slice(
+        end,
+        source.indexOf('\r', end) < 0
+          ? source.length
+          : source.indexOf('\r', end)
+      ),
       COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES
     );
     const found = locate(source, exact, prefix, suffix);
@@ -678,7 +798,7 @@ export class SuggestDraftModel {
     const suggestion: SuggestionPayload = {
       v: 1,
       mode,
-      replacement: draft.inserted,
+      replacement,
     };
     return {
       kind: 'save',

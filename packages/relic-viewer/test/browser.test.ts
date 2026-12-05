@@ -6,14 +6,19 @@ import {
   markerLabelFor,
   renderSandboxedHtml,
   renderSandboxedJsx,
+  sandboxFrame,
   safeDownloadName,
   sniffImageType,
 } from '../src/main.ts';
-import type { Mark } from '../src/rendered-tree.ts';
+import { MAX_TREE_BYTES, type Mark } from '../src/rendered-tree.ts';
 import {
+  type ComparedDocument,
+  createAnnotator,
   createSandboxHandler,
   isRenderJsxMessage,
   isRenderMessage,
+  mountDocument,
+  type FrameInteraction,
 } from '../src/sandbox.ts';
 import { isCacheable } from '../src/sw-cache.ts';
 import type { ReadyView, RenderRoute } from '../src/viewer.ts';
@@ -269,7 +274,7 @@ describe('the service worker caches the shell and nothing else', () => {
     }
   });
 
-  test('never caches relic ciphertext from storage', () => {
+  test('never caches relik ciphertext from storage', () => {
     // A cache entry would outlive the TTL and the per-object cap, on the
     // recipient's disk, past a takedown.
     expect(
@@ -283,7 +288,7 @@ describe('the service worker caches the shell and nothing else', () => {
     expect(isCacheable(origin('/api/anything-added-later'), true)).toBe(false);
   });
 
-  test('never caches a relic shell, so a takedown is not papered over', () => {
+  test('never caches a relik shell, so a takedown is not papered over', () => {
     expect(isCacheable(origin('/aaaaaaaaaaaaaaaaaaaaaaaaaa'), true)).toBe(
       false
     );
@@ -301,6 +306,7 @@ describe('the usercontent frame the render routes build', () => {
     textContent = '';
     readonly children: ElementStub[] = [];
     readonly attributes = new Map<string, string>();
+    readonly listeners = new Map<string, (event: Event) => void>();
     readonly classList = { add: (_name: string): void => {} };
 
     constructor(tag: string) {
@@ -330,6 +336,12 @@ describe('the usercontent frame the render routes build', () => {
     setAttribute(name: string, value: string): void {
       this.attributes.set(name, value);
     }
+    removeAttribute(name: string): void {
+      this.attributes.delete(name);
+    }
+    hasAttribute(name: string): boolean {
+      return this.attributes.has(name);
+    }
     appendChild(child: ElementStub): ElementStub {
       this.children.push(child);
       return child;
@@ -339,7 +351,16 @@ describe('the usercontent frame the render routes build', () => {
       this.children.push(...kids);
     }
 
-    addEventListener(): void {}
+    addEventListener(type: string, listener: (event: Event) => void): void {
+      this.listeners.set(type, listener);
+    }
+    removeEventListener(type: string): void {
+      this.listeners.delete(type);
+    }
+    dispatchEvent(event: Event): boolean {
+      this.listeners.get(event.type)?.(event);
+      return true;
+    }
   }
 
   /** Bun tests run without a DOM; the render routes only need createElement
@@ -438,6 +459,376 @@ describe('the usercontent frame the render routes build', () => {
     );
   });
 
+  test('file-drag readiness follows the frame handshake and ends on navigation', () => {
+    let onMessage: ((event: unknown) => void) | undefined;
+    const source = { postMessage: () => {} };
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, callback: (event: unknown) => void) => {
+        if (type === 'message') onMessage = callback;
+      },
+      removeEventListener: () => {},
+    };
+    const handle = sandboxFrame(
+      view('sandboxed-html', ''),
+      USERCONTENT_ORIGIN,
+      {
+        type: 'relic:render',
+        html: '',
+      }
+    );
+    Object.assign(handle.frame, { contentWindow: source });
+    const frame = handle.frame as unknown as ElementStub;
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
+    onMessage?.({ source: {}, data: { type: 'relic:sandbox-ready' } });
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
+    onMessage?.({ source, data: { type: 'relic:sandbox-ready' } });
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(true);
+    frame.dispatchEvent(new Event('load'));
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(true);
+    frame.dispatchEvent(new Event('load'));
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
+    onMessage?.({ source, data: { type: 'relic:sandbox-ready' } });
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
+    handle.dispose();
+  });
+
+  test('document frame accepts one state only after handshake and disposes pending posts', () => {
+    let listener: ((event: unknown) => void) | undefined;
+    let removed = false;
+    const messages: unknown[] = [];
+    const states: unknown[] = [];
+    const source = { postMessage: (...args: unknown[]) => messages.push(args) };
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, callback: (event: unknown) => void) => {
+        if (type === 'message') listener = callback;
+      },
+      removeEventListener: (_type: string, callback: unknown) => {
+        removed = callback === listener;
+      },
+    };
+    const payload = {
+      type: 'relic:render-document',
+      format: 'docx',
+      module: 'x',
+      entries: [['x', new Uint8Array([1])]],
+    } as const;
+    const handle = sandboxFrame(
+      view('sandboxed-html', ''),
+      USERCONTENT_ORIGIN,
+      payload,
+      undefined,
+      [payload.entries[0][1].buffer],
+      (state) => states.push(state)
+    );
+    Object.assign(handle.frame, { contentWindow: source });
+    const send = (data: unknown, sender: unknown = source) =>
+      listener?.({ source: sender, data });
+    const ready = { type: 'relic:document-state', state: 'ready' };
+    send(ready);
+    send(ready, {});
+    expect(states).toEqual([]);
+    send({ type: 'relic:sandbox-ready' });
+    expect(messages[0]).toEqual([payload, '*', [payload.entries[0][1].buffer]]);
+    send({ ...ready, extra: true });
+    send(ready);
+    send({ type: 'relic:document-state', state: 'failed', reason: 'corrupt' });
+    expect(states).toEqual([ready]);
+    handle.dispose();
+    expect(removed).toBe(true);
+    const count = messages.length;
+    send({ type: 'relic:sandbox-ready' });
+    handle.post({ type: 'another' });
+    expect(messages).toHaveLength(count);
+    const pending = sandboxFrame(
+      view('sandboxed-html', ''),
+      USERCONTENT_ORIGIN,
+      payload,
+      undefined,
+      [payload.entries[0][1].buffer]
+    );
+    Object.assign(pending.frame, { contentWindow: source });
+    pending.dispose();
+    send({ type: 'relic:sandbox-ready' });
+    expect(messages).toHaveLength(count);
+  });
+
+  test('a frame retains complete bounded trees and reports oversized trees unavailable', () => {
+    let listener: ((event: unknown) => void) | undefined;
+    const received: unknown[] = [];
+    const source = { postMessage: () => {} };
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, callback: (event: unknown) => void) => {
+        if (type === 'message') listener = callback;
+      },
+      removeEventListener: () => {},
+    };
+    const handle = sandboxFrame(
+      view('sandboxed-html', '<p>Résumé</p>'),
+      USERCONTENT_ORIGIN,
+      { type: 'relic:render', html: '<p>Résumé</p>' },
+      (tree) => received.push(tree)
+    );
+    Object.assign(handle.frame, { contentWindow: source });
+    const send = (data: unknown) => listener?.({ source, data });
+    send({ type: 'relic:sandbox-ready' });
+    const tree = { tag: 'p', text: 'Résumé', attrs: [], children: [] };
+    send({ type: 'relic:tree', tree });
+    send({
+      type: 'relic:tree',
+      tree: {
+        tag: 'p',
+        text: 'é'.repeat(MAX_TREE_BYTES / 2),
+        attrs: [],
+        children: [],
+      },
+    });
+    expect(received).toEqual([tree, null]);
+    handle.dispose();
+  });
+
+  test('DOCX mount posts only scalar state on success and failure', async () => {
+    const messages: unknown[] = [];
+    let scheduled = 0;
+    let interactions = 0;
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const rafDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'requestAnimationFrame'
+    );
+    Object.assign(globalThis.document, { body: { replaceChildren: () => {} } });
+    (globalThis as { window?: unknown }).window = {
+      parent: { postMessage: (message: unknown) => messages.push(message) },
+    };
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: () => {
+        scheduled++;
+        return 1;
+      },
+    });
+    URL.revokeObjectURL = () => {};
+    try {
+      for (const [module, expected] of [
+        [
+          'export function render() { return { state: "ready" }; }',
+          { type: 'relic:document-state', state: 'ready' },
+        ],
+        [
+          'export function render() { throw new Error("invalid document"); }',
+          { type: 'relic:document-state', state: 'failed', reason: 'corrupt' },
+        ],
+      ] as const) {
+        URL.createObjectURL = () =>
+          `data:text/javascript,${encodeURIComponent(module)}`;
+        await mountDocument(
+          {
+            type: 'relic:render-document',
+            format: 'docx',
+            module,
+            entries: [],
+          },
+          () => {
+            interactions++;
+            return { requestExternalLink() {} } as unknown as FrameInteraction;
+          }
+        );
+        expect(messages.pop()).toEqual(expected);
+        expect(messages).toEqual([]);
+      }
+      expect(interactions).toBe(2);
+      expect(scheduled).toBe(0);
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      if (rafDescriptor === undefined)
+        Reflect.deleteProperty(globalThis, 'requestAnimationFrame');
+      else
+        Object.defineProperty(
+          globalThis,
+          'requestAnimationFrame',
+          rafDescriptor
+        );
+    }
+  });
+
+  /**
+   * Mounts one DOCX render with fake globals. Returns what the frame posted, in
+   * order, and each image-control flag it was given.
+   */
+  async function mountFrame(
+    module: string,
+    options: {
+      readonly compare?: true;
+      readonly adopt?: (compared: ComparedDocument) => void;
+      readonly entries?: readonly (readonly [string, Uint8Array])[];
+    } = {}
+  ): Promise<{ readonly messages: unknown[]; readonly controls: boolean[] }> {
+    const messages: unknown[] = [];
+    const controls: boolean[] = [];
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    Object.assign(globalThis.document, { body: { replaceChildren: () => {} } });
+    (globalThis as { window?: unknown }).window = {
+      parent: { postMessage: (message: unknown) => messages.push(message) },
+    };
+    // Base64, as image-identity.test.ts does: the test runtime loads a
+    // percent-encoded module that uses member expressions as CommonJS.
+    URL.createObjectURL = () =>
+      `data:text/javascript;base64,${Buffer.from(module).toString('base64')}`;
+    URL.revokeObjectURL = () => {};
+    try {
+      await mountDocument(
+        {
+          type: 'relic:render-document',
+          format: 'docx',
+          module,
+          entries: options.entries ?? [],
+          ...(options.compare === undefined
+            ? {}
+            : { compare: options.compare }),
+        },
+        (enabled) => {
+          controls.push(enabled);
+          return { requestExternalLink() {} } as unknown as FrameInteraction;
+        },
+        options.adopt
+      );
+      return { messages, controls };
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  }
+
+  const READY = 'export function render() { return { state: "ready" }; }';
+  const ONE_BLOCK =
+    'export function blocks() { return { blocks: [{ kind: "paragraph", text: "Hello", part: 0 }], elements: [{}] }; }';
+
+  test('a comparison render posts ready, then exactly one blocks message', async () => {
+    const { messages, controls } = await mountFrame(`${READY}\n${ONE_BLOCK}`, {
+      compare: true,
+    });
+    expect(messages).toEqual([
+      { type: 'relic:document-state', state: 'ready' },
+      {
+        type: 'relic:document-blocks',
+        blocks: [{ kind: 'paragraph', text: 'Hello', part: 0 }],
+      },
+    ]);
+    // The thread is off the page while versions are compared, so the frame
+    // paints no comment badges on images.
+    expect(controls).toEqual([false]);
+  });
+
+  test('a render that is not a comparison posts no blocks and keeps image controls', async () => {
+    const { messages, controls } = await mountFrame(
+      `${READY}\nexport function blocks() { throw new Error("not read"); }`
+    );
+    expect(messages).toEqual([
+      { type: 'relic:document-state', state: 'ready' },
+    ]);
+    expect(controls).toEqual([true]);
+  });
+
+  test('a comparison whose blocks() throws or returns nothing posts null blocks', async () => {
+    for (const reader of [
+      'export function blocks() { throw new Error("boom"); }',
+      'export function blocks() { return null; }',
+    ]) {
+      const { messages } = await mountFrame(`${READY}\n${reader}`, {
+        compare: true,
+      });
+      expect(messages).toEqual([
+        { type: 'relic:document-state', state: 'ready' },
+        { type: 'relic:document-blocks', blocks: null },
+      ]);
+    }
+  });
+
+  test('blocks the validator refuses post null, never a partial message', async () => {
+    const { messages } = await mountFrame(
+      `${READY}\nexport function blocks() { return { blocks: [{ kind: "bogus", text: "x", part: 0 }], elements: [{}] }; }`,
+      { compare: true }
+    );
+    expect(messages).toEqual([
+      { type: 'relic:document-state', state: 'ready' },
+      { type: 'relic:document-blocks', blocks: null },
+    ]);
+  });
+
+  test('a failed comparison render posts no blocks and reads none', async () => {
+    const { messages } = await mountFrame(
+      'export function render() { return { state: "failed", reason: "too-large" }; }\nexport function blocks() { throw new Error("must not be read"); }',
+      { compare: true }
+    );
+    expect(messages).toEqual([
+      { type: 'relic:document-state', state: 'failed', reason: 'too-large' },
+    ]);
+  });
+
+  test('annotations after a comparison render reach its module, never the rendered tree', async () => {
+    // The module reaches its sink through the entries it renders with. A module
+    // that names a global is loaded as CommonJS by the test runtime.
+    const received: unknown[] = [];
+    const treeMarks: unknown[] = [];
+    const annotator = createAnnotator((marks) => {
+      treeMarks.push(marks);
+    });
+    await mountFrame(
+      `let sink;
+export function render(root, input) {
+  sink = input.entries.get('sink');
+  return { state: 'ready' };
+}
+${ONE_BLOCK}
+export function annotate(snapshot, marks, anchors) {
+  sink.push({ count: snapshot.blocks.length, marks, anchors });
+  return 1;
+}`,
+      {
+        compare: true,
+        adopt: annotator.adopt,
+        entries: [['sink', received as unknown as Uint8Array]],
+      }
+    );
+    annotator.annotate(
+      [{ path: [0], kind: 'added' }],
+      [{ path: [0], syncId: 'a1' }]
+    );
+    expect(received).toEqual([
+      {
+        count: 1,
+        marks: [{ path: [0], kind: 'added' }],
+        anchors: [{ path: [0], syncId: 'a1' }],
+      },
+    ]);
+    expect(treeMarks).toEqual([]);
+  });
+
+  test('a comparison that failed to render still keeps annotations off the rendered tree', async () => {
+    const treeMarks: unknown[] = [];
+    const annotator = createAnnotator((marks) => {
+      treeMarks.push(marks);
+    });
+    await mountFrame(
+      'export function render() { return { state: "failed", reason: "corrupt" }; }',
+      { compare: true, adopt: annotator.adopt }
+    );
+    annotator.annotate([{ path: [0], kind: 'changed' }]);
+    expect(treeMarks).toEqual([]);
+  });
+
+  test('without a comparison, annotations mark the rendered tree', () => {
+    const treeMarks: unknown[] = [];
+    const annotator = createAnnotator((marks) => {
+      treeMarks.push(marks);
+    });
+    annotator.annotate([{ path: [0], kind: 'added' }]);
+    expect(treeMarks).toEqual([[{ path: [0], kind: 'added' }]]);
+  });
+
   test('a frame link request waits for the reader and opens nothing', () => {
     // Regression: the host used to call window.open for every valid request a
     // frame posted, so one click anywhere in the frame could open a tab. The
@@ -520,6 +911,15 @@ describe('the usercontent frame the render routes build', () => {
       'pdf',
       'download',
     ];
+    expect(markerLabelFor('sandboxed-document')).toBe(
+      'Downloads to your device, no author code'
+    );
+    expect(markerLabelFor('sandboxed-document', 'docx')).toBe(
+      'Rendered as a document, no author code'
+    );
+    expect(markerLabelFor('sandboxed-document', 'epub')).toBe(
+      'Rendered as a document, no author code'
+    );
 
     for (const route of [...executes, ...inert]) {
       const label = markerLabelFor(route);
@@ -573,14 +973,14 @@ describe('the usercontent frame the render routes build', () => {
     expect(name).toContain(visible);
   });
 
-  test('the bar carries the relics link targeting a new tab with rel="noopener"', () => {
+  test('the bar carries the reliks link targeting a new tab with rel="noopener"', () => {
     buildBar(view('sandboxed-html', '<p>hi</p>'), 'aaaaaaaaaaaaaaaaaaaaaaaaaa');
 
     const relicsLink = created.find((element) =>
       element.className.split(' ').includes('action-relics')
     );
     if (relicsLink === undefined)
-      throw new Error('the bar built no relics link');
+      throw new Error('the bar built no reliks link');
 
     expect(relicsLink.tagName).toBe('A');
     expect(relicsLink.attributes.get('href')).toBe('/dashboard');
@@ -592,11 +992,11 @@ describe('the usercontent frame the render routes build', () => {
       .map((child) => child.textContent)
       .join('')
       .trim();
-    expect(visible).toBe('Relics');
+    expect(visible).toBe('Reliks');
     expect(ariaLabel).toContain(visible);
   });
 
-  test('stylesheet collapses relics link at narrow widths along with other actions', async () => {
+  test('stylesheet collapses reliks link at narrow widths along with other actions', async () => {
     const css = await Bun.file(
       new URL('../src/styles.css', import.meta.url)
     ).text();

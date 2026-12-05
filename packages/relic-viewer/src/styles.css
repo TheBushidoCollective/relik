@@ -1529,94 +1529,70 @@ body {
   max-width: none;
 }
 
-/*
- * No height here, deliberately. Every frame this class reaches is inside a
- * sandboxed stage or a comparison pane, and both set their own: the only
- * routes that build a frame are `sandboxed-html` and `sandboxed-jsx`, plus the
- * two panes of a rendered comparison. This rule used to carry
- * `calc(100vh - var(--bar-height) - 4rem)`, a third answer nothing ever read,
- * which is how the same guess survived unnoticed in the rule below it.
- */
+/* HTML, JSX and document stages size their own frames. Comparison panes
+ * size theirs separately, so the base rule leaves height to the container. */
 .usercontent-frame {
   width: 100%;
   border: 1px solid var(--rule);
   background: #fff;
 }
 
-/*
- * A published HTML document is already a page. It brings its own margins, its
- * own background, and often a full-bleed hero that runs to the edge on
- * purpose. Sitting it inside the reading gutter puts a second margin around a
- * document that already decided how it wants to sit, and frames somebody's
- * design in a border they did not ask for.
- *
- * So the HTML and component routes get the whole surface. Markdown and code
- * keep the gutter, because that markup is generated here from a plain file
- * and has no opinion of its own to respect.
- */
+/* Framed content brings its own margins. Give it the pane; loading and
+ * download states on the document route keep the normal reading gutter. */
 .stage-sandboxed-html,
-.stage-sandboxed-jsx {
+.stage-sandboxed-jsx,
+.stage-sandboxed-document:has(> .doc > .usercontent-frame) {
   display: flex;
   flex-direction: column;
   height: 100%;
   padding: 0;
 }
 
-/*
- * The wrapper is in the chain and skipping it broke the viewer once.
- *
- * The frame is not a child of the stage: `renderSandboxedHtml` wraps it in a
- * `.doc` first. An earlier attempt put the fill on the frame and the flex
- * container on the stage, so the flex properties applied to something that
- * was not a flex child and did nothing, while the height they replaced was
- * the only thing sizing the iframe. It collapsed to its intrinsic 300x150 in
- * production. This rule is the missing middle.
- *
- * A flex child rather than `height: 100%` so a notice above it takes its own
- * height instead of being added to a frame already claiming the whole row.
- */
+/* The .doc wrapper fills the height left by stage notices and anchors the
+ * link confirmation overlay. Skipping it leaves the frame at its intrinsic
+ * 150px height. */
 .stage-sandboxed-html .doc,
-.stage-sandboxed-jsx .doc {
+.stage-sandboxed-jsx .doc,
+.stage-sandboxed-document > .doc:has(> .usercontent-frame) {
   flex: 1 1 auto;
   min-height: 0;
   margin: 0;
+  position: relative;
 }
 
+/* Use the wrapper's height rather than guessing the height of the taskbar. */
 .stage-sandboxed-html .usercontent-frame,
 .stage-sandboxed-jsx .usercontent-frame {
-  /* Block, or the iframe sits on the text baseline and leaves a strip of page
-     background under it that reads as one more stray margin. */
   display: block;
-
-  /*
-   * Fills the wrapper rather than guessing at the chrome. This was
-   * `calc(100vh - var(--bar-height))`, and the reserve has to equal the real
-   * taskbar to the pixel. It does not: `.bar` carries a min-height and the
-   * identity zone stacks a filename over an accession number, so the frame
-   * ended up taller than the row, `.stage-wrap` grew a scrollbar for the
-   * overflow, and the iframe kept its own.
-   */
   height: 100%;
   border: 0;
 }
 
-/* The network notice sits above every frame, and a downgrade notice would
-   too if routing ever changed; either way it must not be jammed against the
-   window edge. */
+/* In a document wrapper the frame fills the space below the in-flow
+ * remembered-link strip, including when the strip wraps on a phone. */
+.stage-sandboxed-document > .doc:has(> .usercontent-frame) {
+  display: flex;
+  flex-direction: column;
+  max-width: none;
+}
+
+.stage-sandboxed-document > .doc > .usercontent-frame {
+  display: block;
+  flex: 1 1 0;
+  min-height: 0;
+  border: 0;
+}
+
+/* Notices take their own height and keep their gutter above the frame. */
 .stage-sandboxed-html .notice,
-.stage-sandboxed-jsx .notice {
+.stage-sandboxed-jsx .notice,
+.stage-sandboxed-document:has(> .doc > .usercontent-frame) > .notice {
+  flex: none;
   margin: 1rem 1.25rem;
 }
 
 /* ---------- frame link confirmation ----------
-   A frame's link opens only after the reader confirms it here. The bar is host
-   chrome: it overlays the top of the stage and never sits inside the frame, so
-   the frame keeps its full-height layout. Its buttons are the popover's own
-   action classes, so they look like the rest of the viewer's chrome. */
-.stage-sandboxed-html .doc,
-.stage-sandboxed-jsx .doc {
-  position: relative;
-}
+   This host overlay leaves the frame's height unchanged. */
 
 .link-confirm {
   position: absolute;
@@ -2358,6 +2334,17 @@ canvas.relic-page {
   height: 100%;
   border: 0;
 }
+
+/*
+ * A document pane holds the document route's .doc wrapper. In a pane it is
+ * the frame's container, not a reading column: the 46rem cap would centre a
+ * narrow page in swipe mode, and without a height the frame stays 150 px.
+ */
+.compare-pane > .doc {
+  max-width: none;
+  height: 100%;
+  margin: 0;
+}
 .compare-divider {
   position: absolute;
   top: 0;
@@ -2404,6 +2391,21 @@ canvas.relic-page {
 .compare-stage[data-layout='split'] .compare-label-current {
   left: auto;
   right: 0.6rem;
+}
+
+/*
+ * Over grids the labels sit at the foot, each at its pane's right edge: at the
+ * top they covered the cell bar and a sheet's placeholder, and at the left
+ * they covered the row numbers.
+ */
+.diff-view-xlsx .compare-label {
+  top: auto;
+  bottom: 0.6rem;
+}
+
+.diff-view-xlsx .compare-stage[data-layout='split'] .compare-label-before {
+  left: auto;
+  right: calc(50% + 0.6rem);
 }
 
 .compare-controls {
@@ -2614,6 +2616,51 @@ canvas.relic-page {
   text-decoration: none;
 }
 
+/*
+ * A changed row with word segments reads as one sentence, as the mock draws
+ * it: removed words struck through, added words underlined, unchanged words
+ * plain. The clamp above is for rows that show the old and new text whole.
+ */
+.diff-change-words {
+  display: block;
+  overflow: visible;
+}
+
+.diff-change-words del,
+.diff-change-words ins {
+  display: inline;
+  overflow: visible;
+  -webkit-line-clamp: none;
+  line-clamp: none;
+}
+
+.diff-change-words ins {
+  border-bottom: 1px solid var(--patina);
+}
+
+.diff-change-words del + ins {
+  margin-left: 0.18em;
+}
+
+/*
+ * Each piece of a changed sentence is an isolated run, so a bidi control in one
+ * piece cannot reorder the words beside it. A bdi isolates already; del and ins
+ * are made to.
+ */
+.diff-change-words > bdi,
+.diff-change-words > del,
+.diff-change-words > ins {
+  unicode-bidi: isolate;
+}
+
+/* The row that says there are more changes than the list holds. */
+.diff-change-more {
+  padding: 0.55rem 0.75rem;
+  border-top: 1px solid var(--rule);
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+
 .diff-result {
   display: flex;
   flex-direction: column;
@@ -2642,10 +2689,13 @@ canvas.relic-page {
   flex: 1 1 auto;
   min-height: 0;
   gap: 1rem;
+  padding: 1rem 1.25rem;
+  overflow: auto;
 }
 
 .diff-single > .notice {
   margin: 0;
+  max-width: 52rem;
 }
 
 .diff-single-label {
@@ -2666,6 +2716,7 @@ canvas.relic-page {
   max-width: none;
 }
 
+.diff-lazy,
 .diff-view,
 .diff-view-markdown,
 .diff-view-rendered,
@@ -2690,6 +2741,94 @@ canvas.relic-page {
 .diff-summary span {
   color: var(--ink-soft);
   text-align: right;
+}
+
+/* What the comparison compares, and what it leaves out. */
+.diff-scope {
+  margin: 0 0 0.75rem;
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+
+/* A book whose title changed says so once, in the sidebar's type size. */
+.diff-title-line {
+  margin: 0 0 0.75rem;
+  font-size: 0.85rem;
+}
+
+/*
+ * The chapters of a book comparison, above its list of changes. Each chapter
+ * is a row: its label, then how it changed.
+ */
+.diff-chapters {
+  margin: 0 0 0.75rem;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.diff-chapters h2 {
+  margin: 0;
+  padding: 0.45rem 0.75rem;
+  border-bottom: 1px solid var(--rule);
+  color: var(--patina-ink);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.diff-chapters ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.diff-chapters li + li {
+  border-top: 1px solid var(--rule);
+}
+
+.diff-chapter-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.45rem 0.75rem;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.84rem;
+  text-align: left;
+}
+
+button.diff-chapter-row {
+  cursor: pointer;
+}
+
+button.diff-chapter-row:hover {
+  background: color-mix(in srgb, var(--patina) 10%, transparent);
+}
+
+button.diff-chapter-row:focus-visible {
+  outline: 2px solid var(--patina);
+  outline-offset: -2px;
+}
+
+.diff-chapter-state {
+  flex: none;
+  color: var(--ink-soft);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.diff-chapter-added .diff-chapter-state {
+  color: var(--patina-ink);
+}
+
+.diff-chapter-removed .diff-chapter-state {
+  color: var(--oxide);
 }
 
 .diff-empty {
@@ -2854,6 +2993,13 @@ canvas.relic-page {
     flex-direction: column;
     gap: 0.85rem;
   }
+
+  /* In a column the heading's 16rem basis became 16rem of height, leaving a
+     gap under the history note. It takes its content's height instead. */
+  .diff-heading {
+    flex: none;
+    min-width: 0;
+  }
   .compare-picker {
     flex-wrap: wrap;
     gap: 0.5rem;
@@ -2878,6 +3024,20 @@ canvas.relic-page {
   .compare-stage[data-layout='split'] .compare-label-current {
     top: auto;
     bottom: 0.6rem;
+  }
+
+  /* Over grids both labels sit at their pane's foot: the historical one at
+     the foot of the top pane, the current one at the foot of the stage. */
+  .diff-view-xlsx .compare-stage[data-layout='split'] .compare-label-before {
+    right: 0.6rem;
+    bottom: calc(50% + 0.6rem);
+  }
+
+  /* A book pane ends in its reader bar (Contents, A-, A+), so the current
+     label sits at the head of the lower pane instead of over those controls. */
+  .diff-view-epub .compare-stage[data-layout='split'] .compare-label-current {
+    top: calc(50% + 0.6rem);
+    bottom: auto;
   }
 
   .compare-pane,
@@ -3207,6 +3367,23 @@ canvas.relic-page {
   }
   .thread.is-open ~ .thread-resizer {
     display: none;
+  }
+
+  /*
+   * A comparison needs both panes on the screen, so its Changes list does not
+   * take the row. It is a drawer over the foot of the stage, opened from its
+   * tab; side by side it left the panes 245 px and clipped its own rows.
+   */
+  .diff-row > .diff-changes-sidebar.is-open {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    max-height: 72%;
+    border-top: 1px solid var(--rule-strong);
+    border-left: 0;
+    box-shadow: 0 -12px 28px rgb(0 0 0 / 22%);
   }
 }
 
@@ -4768,9 +4945,9 @@ canvas.relic-page {
   position: relative;
   display: grid;
   grid-template-rows: 1fr auto;
-  flex: 0 0 4.75rem;
-  width: 4.75rem;
-  height: 3.35rem;
+  flex: 0 0 6.25rem;
+  width: 6.25rem;
+  height: 3.3rem;
   padding: 0.42rem;
   overflow: hidden;
   border: 1px solid var(--rule-strong);
@@ -4806,6 +4983,25 @@ canvas.relic-page {
   text-transform: uppercase;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The relic's own link-preview image, when the service has one. It is drawn at
+   the preview's 1.9:1 shape and fills the tile; the drawn tile is the fallback. */
+.relic-thumbnail.has-cover {
+  padding: 0;
+  background: var(--ground);
+}
+.relic-thumbnail.has-cover > .relic-thumbnail-rule,
+.relic-thumbnail.has-cover > .relic-thumbnail-label {
+  display: none;
+}
+.relic-thumbnail-cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
 }
 
 .relic-thumbnail-code,
@@ -4863,6 +5059,38 @@ canvas.relic-page {
   border-color: var(--oxide);
   color: var(--oxide);
   background: var(--diff-removed);
+}
+
+.dashboard-relic-actions .forget-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  max-width: 22rem;
+}
+
+.forget-question {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--oxide);
+  text-align: right;
+}
+
+.dashboard-relic-actions .forget-continue,
+.dashboard-relic-actions .forget-confirm,
+.dashboard-relic-actions .forget-cancel {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+  font-family: var(--sans);
+}
+
+.relic-expiry {
+  margin: 0.2rem 0 0;
+  font-size: 0.78rem;
+  color: var(--ink-soft);
 }
 
 .relic-title-unopenable {
@@ -6752,19 +6980,14 @@ mark[data-concealed] {
 .action.danger { background: var(--oxide); color: var(--surface); border: 0; padding: 0.55rem 1rem; }
 .action.danger:hover { background: color-mix(in srgb, var(--oxide) 78%, var(--ink)); color: var(--surface); }
 .signin { display: grid; gap: 1rem; }
-.signin-or {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  color: var(--ink-soft);
-  font-family: var(--mono);
-  font-size: 0.66rem;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-}
-.signin-or::before, .signin-or::after { content: ""; flex: 1; border-top: 1px solid var(--rule); }
-.signin-row { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: flex-end; }
-.signin-row .compose-field { flex: 1 1 12rem; }
+/* The private relic's sign-in card: the field above its button, both on the
+   card's own column, with the passkey option under them. */
+.signin-form { display: grid; gap: 0.75rem; justify-items: start; }
+.signin-form .compose-field { width: 100%; }
+.card-fine { margin: 0; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.45; }
+.card > .disclosure { margin-top: 1.5rem; }
+.disclosure blockquote { margin: 0.6rem 0 0 1.25rem; font-size: 0.88rem; line-height: 1.5; color: var(--ink-soft); }
+.disclosure blockquote a { color: var(--patina-ink); }
 .card, .dashboard-section, .found-party, .fp-field, .approval-steps > li { container-type: inline-size; }
 .fingerprint {
   display: grid;
@@ -6785,6 +7008,11 @@ mark[data-concealed] {
 }
 .fingerprint.is-small { font-size: 0.86rem; padding: 0.55rem 0.75rem; gap: 0.15rem 0.75em; }
 .fingerprint.is-foreign { border-left-color: var(--oxide); }
+/* A button sits above or below a fingerprint box without touching it. */
+.btn + .fingerprint, .action + .fingerprint { margin-top: 0.75rem; }
+.fingerprint + .btn, .fingerprint + .action { margin-top: 0.75rem; }
+/* Before a passkey unlocks it, the dashboard's box has nothing in it; an empty bar reads as a broken field. */
+.dashboard-section .fingerprint:empty { display: none; }
 @container (min-width: 36rem) {
   .fingerprint, .fp-echo { grid-template-columns: repeat(8, max-content); }
 }
@@ -6878,6 +7106,28 @@ mark[data-concealed] {
 @media (max-width: 34rem) {
   .private-strip { padding: 0.6rem 0.75rem; }
 }
+
+/* The owner's Access control on the band: a stroked glyph, then its label. */
+.bar > [data-action="open-access-panel"] .icon { fill: none; }
+/*
+ * The private owner's band carries Access and Settings beside every reader
+ * action: more than a 1440px screen holds with every label, which pushed
+ * Access past the edge. Below 95rem the least-used actions keep only their
+ * icons, below 80rem all of them do (as every action does under 34rem), and
+ * Access keeps its word. Each keeps its accessible name.
+ */
+@media (max-width: 95rem) {
+  .bar:has(> [data-action="open-access-panel"]) :is(.action-relics, .action-history, .action-report, .action-upload) > span {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
+}
+@media (max-width: 80rem) {
+  .bar:has(> [data-action="open-access-panel"]) .actions .action > span:not(.action-count, .decision-tally) {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
+}
 /*
  * ---------- the access panel ----------
  *
@@ -6926,7 +7176,9 @@ mark[data-concealed] {
 .panel-close:hover { color: var(--patina-ink); background: var(--ground); }
 .panel-close:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
 
-.panel-body { display: grid; gap: 1.5rem; padding: 1.1rem 1.25rem 1.5rem; }
+/* One column the panel's width: a long word (an invitation link, an
+   address) wraps inside it rather than widening the grid past the sheet. */
+.panel-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding: 1.1rem 1.25rem 1.5rem; }
 .panel-lead { margin: 0; font-size: 0.86rem; color: var(--ink-soft); }
 .panel-section { display: grid; gap: 0.6rem; }
 .panel-section > h3 {
@@ -6940,6 +7192,8 @@ mark[data-concealed] {
   background: var(--ground); border-left: 3px solid var(--patina);
 }
 .panel-notice.is-oxide { border-left-color: var(--oxide); }
+.panel-notice p { margin: 0; }
+.panel-notice p + p { margin-top: 0.4rem; }
 .panel-foot { margin: 0; padding-top: 0.85rem; border-top: 1px solid var(--rule); font-size: 0.82rem; color: var(--ink-soft); }
 
 /* On a wide screen the relic moves over rather than sitting under the sheet. */
@@ -6998,6 +7252,107 @@ fieldset.versions legend { padding: 0; margin: 0 0 0.45rem; font-size: 0.86rem; 
 .row-kind {
   font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.12em; text-transform: uppercase;
   color: var(--ink-soft); border: 1px solid var(--rule-strong); padding: 0 0.3rem; white-space: nowrap;
+}
+
+/*
+ * ---------- direct share and invitations ----------
+ *
+ * The Share and Invitations sections of the access panel (mock DS and IV).
+ * A row is a ticket on a grid: a check or a mark, the address and what it
+ * means, its kind and its action, and under them anything the owner has to
+ * read before the tap, such as a fingerprint plate.
+ */
+.row-list > li:is([data-share-row], [data-invite]) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.35rem 0.7rem;
+  padding: 0.75rem 0.25rem;
+}
+:is([data-share-row], [data-invite]) > .row-main { grid-column: 2; gap: 0.15rem; }
+:is([data-share-row], [data-invite]) > .row-end { grid-column: 3; display: flex; align-items: center; gap: 0.4rem; }
+:is([data-share-row], [data-invite]) > .row-extra {
+  grid-column: 2 / -1;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem;
+}
+:is([data-share-row], [data-invite]) .row-meta { font-size: 0.8rem; }
+:is([data-share-row], [data-invite]) .row-kind { align-self: start; margin-top: 0.15rem; }
+.row-extra .fp-caption { margin: 0; }
+.row-check { margin: 0.2rem 0 0; accent-color: var(--patina); width: 1rem; height: 1rem; }
+.row-dot { display: inline-flex; width: 1rem; height: 1rem; margin-top: 0.2rem; color: var(--ink-soft); }
+/* The row marks and the remove control are stroked glyphs, not filled ones. */
+.row-dot .icon, .row-end .btn .icon { fill: none; }
+.row-meta.is-oxide { color: var(--oxide); }
+.row-kind.is-patina { color: var(--patina); border-color: var(--patina); }
+.row-kind.is-oxide { color: var(--oxide); border-color: var(--oxide); }
+.btn.is-oxide { color: var(--oxide); }
+.btn.is-oxide:hover { border-color: var(--oxide); color: var(--oxide); }
+.btn.is-icon { padding: 0.3rem 0.4rem; }
+
+.add-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; }
+.add-row .compose-input { padding: 0.45rem 0.6rem; font-size: 0.88rem; }
+.days { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--ink-soft); }
+.days select {
+  padding: 0.2rem 0.35rem; background: var(--ground); color: var(--ink);
+  border: 1px solid var(--rule-strong); font-family: var(--mono); font-size: 0.78rem;
+}
+.lifetime { display: grid; gap: 0.35rem; padding: 0.65rem 0.75rem; background: var(--ground); border: 1px solid var(--rule); }
+.lifetime-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.86rem; }
+.lifetime-row .compose-input { width: 4.5rem; padding: 0.3rem 0.45rem; font-size: 0.88rem; }
+.lifetime-row .compose-input[aria-invalid="true"] { border-color: var(--oxide); }
+.lifetime .hint { margin: 0; font-size: 0.78rem; color: var(--ink-soft); }
+:is([data-share-section], [data-invites-section]) .err {
+  display: flex; gap: 0.35rem; align-items: flex-start; margin: 0; font-size: 0.8rem; color: var(--oxide);
+}
+:is([data-share-section], [data-invites-section]) .err:empty { display: none; }
+.share-foot { display: grid; gap: 0.5rem; justify-items: start; }
+.share-sum { margin: 0; font-size: 0.82rem; color: var(--ink-soft); }
+[data-share-section] .passkey-note { margin: 0; font-size: 0.78rem; color: var(--ink-soft); }
+
+/* A primary that cannot be pressed yet reads as resting, not as ready. */
+.access-panel .action.primary:disabled,
+.invite-banner .action.primary:disabled {
+  color: var(--ink-soft);
+  background: var(--ground);
+  box-shadow: inset 0 0 0 1px var(--rule-strong);
+  cursor: default;
+}
+.access-panel .btn:disabled { color: var(--ink-soft); border-color: var(--rule); background: var(--surface); cursor: default; }
+
+/* After the tap: each invitation link once, on its own card, broken anywhere so it never widens the sheet. */
+.link-card {
+  display: grid; gap: 0.5rem; padding: 0.75rem 0.85rem; background: var(--ground);
+  border: 1px solid var(--rule); border-left: 3px solid var(--oxide);
+}
+.link-card strong { font-weight: 600; font-size: 0.9rem; word-break: break-word; }
+.link-text {
+  margin: 0; padding: 0.45rem 0.55rem; background: var(--surface); border: 1px dashed var(--rule-strong);
+  font-family: var(--mono); font-size: 0.72rem; line-height: 1.45; word-break: break-all; color: var(--ink);
+  user-select: all;
+}
+.link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.link-actions .btn { text-decoration: none; }
+[data-invite-links] .feedback { font-family: var(--mono); font-size: 0.72rem; color: var(--patina); min-height: 1em; }
+.link-gone { margin: 0; font-size: 0.82rem; color: var(--ink-soft); font-style: italic; }
+
+/* The composer's grants: each address with the fingerprint to check with that person. */
+.grant-list { display: grid; gap: 0.6rem; margin: 0.6rem 0 0; padding: 0; list-style: none; }
+.grant-list li { display: grid; gap: 0.35rem; justify-items: start; }
+.grant-list strong { font-weight: 600; word-break: break-word; }
+
+/* The invitee's banner above the file (mock `invite-ready`): who invited
+   them and until when, with Keep access beside it. */
+.invite-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1.25rem;
+  padding: 0.75rem 1.25rem; background: var(--surface);
+  border-bottom: 1px solid var(--rule); border-left: 3px solid var(--patina);
+  font-size: 0.9rem;
+}
+.invite-banner p { margin: 0; min-width: 0; }
+.invite-banner .note { flex-basis: 100%; font-size: 0.8rem; color: var(--ink-soft); }
+.invite-banner .action.primary { align-self: center; }
+@media (max-width: 34rem) {
+  .invite-banner { padding: 0.6rem 0.75rem; }
 }
 
 /* ---------- dialogs: revoke and delete ---------- */
@@ -7249,3 +7604,353 @@ fieldset.delete-choice legend { margin-bottom: 0.4rem; padding: 0; font-weight: 
   white-space: nowrap;
 }
 /* suggestions: presence end */
+
+/* signing */
+.signing-box-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+.signing-box-overlay.is-editable {
+  pointer-events: auto;
+  touch-action: none;
+  cursor: crosshair;
+}
+.signing-box {
+  position: absolute;
+  overflow: hidden;
+  border: 2px solid var(--patina);
+  background: color-mix(in srgb, var(--patina) 16%, transparent);
+  color: var(--ink);
+  font: 600 0.75rem var(--sans);
+  pointer-events: auto;
+}
+.signing-box.signer-1,
+.signing-box.signer-3 {
+  border-color: var(--oxide);
+  background: color-mix(in srgb, var(--oxide) 14%, transparent);
+}
+.signing-box.is-selected {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.signing-panel .input {
+  width: 100%;
+  min-width: 0;
+}
+.signing-panel .seg,
+.signing-panel .sign-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+.signing-panel .consent {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+}
+.signing-panel .consent-detail,
+.signing-panel .passkey-note {
+  color: var(--ink-soft);
+  font-size: 0.82rem;
+}
+.signing-panel .typed-mark,
+.signing-panel .mark-pad {
+  min-height: 6rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+}
+.signing-panel .typed-mark {
+  padding: 1rem;
+  font: italic 1.8rem var(--serif);
+}
+.signing-panel .mark-pad canvas {
+  display: block;
+  width: 100%;
+  height: 6rem;
+  touch-action: none;
+}
+.signing-panel .status-list {
+  display: grid;
+  gap: 0.7rem;
+  padding: 0;
+  list-style: none;
+}
+.signing-panel .status-list li {
+  display: grid;
+  gap: 0.2rem;
+}
+.sig-block,
+.signing-lock {
+  margin: 1.5rem auto;
+  padding: 1rem;
+  max-width: 48rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+}
+.sig-block button {
+  margin-left: 1rem;
+}
+@media (max-width: 40rem) {
+  .signing-panel {
+    top: auto;
+    bottom: 0;
+    width: 100%;
+    max-height: 60dvh;
+  }
+}
+.signing-panel .input {
+  box-sizing: border-box;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+}
+.signing-panel .signer-row {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) 2rem;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+  padding: 0.5rem;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--oxide);
+  background: var(--ground);
+}
+.signing-panel .signer-row[data-selected="true"] {
+  border-color: var(--patina);
+  background: color-mix(in srgb, var(--patina) 10%, var(--surface));
+}
+.signing-panel .signer-tag {
+  padding: 0.2rem;
+  background: var(--patina);
+  color: var(--surface);
+  text-align: center;
+}
+.signing-panel .row-meta {
+  grid-column: 2 / 4;
+  color: var(--ink-soft);
+  font-size: 0.75rem;
+}
+.signing-panel .field-hint {
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+.signing-panel .btn.primary {
+  justify-self: end;
+  border-color: var(--patina);
+  background: var(--patina);
+  color: var(--surface);
+}
+.signing-panel .btn.primary:disabled {
+  border-color: var(--rule-strong);
+  background: var(--ground);
+  color: var(--ink-soft);
+}
+.signing-panel .seg {
+  border: 1px solid var(--rule-strong);
+}
+.signing-panel .seg button {
+  padding: 0.4rem 0.75rem;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+.signing-panel .seg button[aria-pressed="true"] {
+  background: var(--patina);
+  color: var(--surface);
+}
+.signing-panel .panel-notice:empty {
+  display: none;
+}
+@media (min-width: 64rem) {
+  body:has(.signing-panel) .relic-row {
+    padding-right: 28rem;
+  }
+  body:has(.signing-panel) .pdf-page-container {
+    max-width: 60%;
+  }
+}
+.signing-placement {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+.signing-placement select {
+  padding: 0.35rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+  color: var(--ink);
+}
+.signing-strip {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  min-height: 3rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--rule);
+  border-left: 3px solid var(--patina);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-size: 0.85rem;
+}
+.signing-strip strong {
+  color: var(--ink);
+}
+.signing-fingerprint {
+  font: 0.72rem var(--mono);
+  overflow-wrap: anywhere;
+}
+@media (min-width: 64rem) {
+  body:has(.signing-strip) .signing-panel {
+    top: calc(var(--bar-height) + 3rem);
+    max-height: calc(100dvh - var(--bar-height) - 3rem);
+  }
+}
+@media (max-width: 40rem) {
+  .signing-strip {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+}
+.certificate-view {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  overflow: auto;
+  background: var(--ground);
+  color: var(--ink);
+}
+.certificate-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  min-height: var(--bar-height);
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface);
+}
+.certificate-body {
+  max-width: 52rem;
+  margin: 1.5rem auto;
+  border: 1px solid var(--rule-strong);
+  border-top: 3px double var(--ink);
+  background: var(--surface);
+}
+.certificate-heading,
+.certificate-section {
+  padding: 1.3rem 1.75rem;
+  border-bottom: 1px solid var(--rule);
+}
+.certificate-heading h2 {
+  margin: 0.2rem 0;
+  font: 600 1.6rem var(--serif);
+}
+.certificate-heading small,
+.certificate-section h3,
+.certificate-facts small {
+  color: var(--ink-soft);
+  font: 0.68rem var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.certificate-result {
+  color: var(--patina-ink);
+  font-size: 0.85rem;
+}
+.certificate-facts,
+.certificate-explanation {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--rule);
+}
+.certificate-facts > div,
+.certificate-explanation > div {
+  display: grid;
+  gap: 0.4rem;
+  padding: 1rem;
+  border-right: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+.certificate-explanation {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.certificate-explanation h3,
+.certificate-explanation p {
+  margin: 0;
+}
+.certificate-body > .btn {
+  margin: 1rem 1.75rem;
+}
+@media (max-width: 40rem) {
+  .certificate-body { margin: 0; }
+  .certificate-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .certificate-explanation { grid-template-columns: 1fr; }
+}
+.signing-panel .receipt-list {
+  gap: 0;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--patina);
+  background: var(--ground);
+  padding: 0.75rem;
+}
+.signing-panel .receipt-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(3.3rem, auto));
+  gap: 0.4rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+  font-size: 0.72rem;
+}
+.signing-panel .receipt-list .receipt-head {
+  color: var(--ink-soft);
+  font: 0.62rem var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.signing-panel .signer-row:nth-child(even) .signer-tag {
+  background: var(--oxide);
+}
+.signing-panel .signer-row:nth-child(even)[data-selected="true"] {
+  border-color: var(--oxide);
+  background: color-mix(in srgb, var(--oxide) 10%, var(--surface));
+}
+body:has(.signing-panel) canvas.relic-page {
+  height: auto !important;
+}
+.certificate-section p {
+  margin: 0;
+  padding: 0.3rem 0;
+  border-bottom: 1px dotted var(--rule);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+.signing-panel .panel-meta {
+  margin: 0;
+  padding: 0.65rem;
+  border: 1px dashed var(--rule-strong);
+  background: var(--ground);
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+.signing-panel [hidden] {
+  display: none !important;
+}
+.signing-summary {
+  margin: 0;
+  color: var(--ink-soft);
+  font: 0.72rem var(--mono);
+}
+.signing-panel .panel-section > .btn.is-small {
+  justify-self: start;
+}

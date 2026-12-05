@@ -63,6 +63,15 @@ import {
   takeHeadUtf8,
   takeTailUtf8,
 } from './annotate-frame.ts';
+import {
+  type DocumentBlockSnapshot,
+  type DocumentModule,
+  type DocumentRenderHooks,
+  isDocumentBlocksMessage,
+  isDocumentStateMessage,
+  isRenderDocumentMessage,
+  type RenderDocumentMessage,
+} from './frame-document-protocol.ts';
 import { announceUnclaimedFileDrags } from './frame-file-drag.ts';
 import { isSetScrollMessage } from './frame-scroll.ts';
 import { scrubFrameHtml } from './frame-html-scrub.ts';
@@ -142,6 +151,7 @@ export interface FrameInteractionHandler {
 }
 
 export interface FrameInteraction extends FrameInteractionHandler {
+  requestExternalLink(event: MouseEvent, href: string | null): void;
   isArmed(): boolean;
   onTrackMark(id: string | null): void;
   onFrameVisibility(visible: boolean): void;
@@ -902,6 +912,67 @@ export function applyDocumentScrollFraction(
   applyDocumentScrollTop(doc, win, bounded * travel);
 }
 
+export interface ImageIdentitySource {
+  readonly settled: Promise<void>;
+  digest(img: HTMLImageElement): Promise<string>;
+}
+
+export function createImageIdentitySource(): {
+  readonly source: ImageIdentitySource;
+  readonly hooks: DocumentRenderHooks;
+  seal(): void;
+} {
+  const identities = new Map<string, Promise<string>>();
+  let registered = false;
+  let sealed = false;
+  const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
+  const hooks: DocumentRenderHooks = {
+    registerImageIdentities(entries) {
+      if (registered || sealed) return;
+      registered = true;
+      for (const [url, identity] of entries) {
+        const digest = Promise.resolve(identity);
+        // A digest may fail before an image is inspected.
+        void digest.catch(() => {});
+        identities.set(url, digest);
+      }
+    },
+  };
+  return {
+    source: {
+      settled,
+      async digest(img) {
+        await settled;
+        const url = img.getAttribute('src');
+        const parent = img.parentElement;
+        if (
+          !url?.startsWith('blob:') ||
+          img.hasAttribute('srcset') ||
+          img.hasAttribute('sizes') ||
+          (parent?.tagName.toLowerCase() === 'picture' &&
+            Array.from(parent.children).some(
+              (child) => child.tagName.toLowerCase() === 'source'
+            ))
+        ) {
+          throw new Error('Image has no stable identity');
+        }
+        const identity = identities.get(url);
+        if (!identity) throw new Error('Image has no stable identity');
+        const digest = await identity;
+        if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest))
+          throw new Error('Invalid image identity');
+        return digest;
+      },
+    },
+    hooks,
+    seal() {
+      if (sealed) return;
+      sealed = true;
+      settle();
+    },
+  };
+}
+
 type ImagePath = readonly { readonly tag: string; readonly index: number }[];
 type ImageFrameMark = {
   readonly id: string;
@@ -946,7 +1017,8 @@ function setupImageMarks(
   post: (msg: object) => void,
   tracked: () => string | null,
   enabled: boolean,
-  inParent: () => boolean
+  inParent: () => boolean,
+  identitySource?: ImageIdentitySource
 ) {
   type Entry = {
     mark: ImageFrameMark;
@@ -964,6 +1036,12 @@ function setupImageMarks(
     HTMLImageElement,
     { source: string; hash: Promise<string> }
   >();
+  type IdentityState = {
+    declaration: string;
+    status: 'pending' | 'ready' | 'unavailable';
+  };
+  const imageIdentities = new WeakMap<HTMLImageElement, IdentityState>();
+  let identitySettled = identitySource === undefined;
   let layer: HTMLElement | undefined;
   let scheduled = false;
   let serial = 0;
@@ -998,6 +1076,7 @@ function setupImageMarks(
         : [],
     ]);
   const fingerprint = (img: HTMLImageElement): Promise<string> => {
+    if (identitySource) return identitySource.digest(img);
     const value = source(img);
     const cached = hashes.get(img);
     if (cached?.source === value) return cached.hash;
@@ -1222,11 +1301,13 @@ function setupImageMarks(
     if (row && entry.badge) revealButton(row, entry.badge);
   };
   const reportRows = (): void => {
+    if (disposed) return;
     for (const entry of entries.values()) {
       if (
         !entry.badge ||
         !entry.image ||
-        entry.declaration !== source(entry.image)
+        entry.declaration !== source(entry.image) ||
+        (identitySource !== undefined && !visible(entry.image))
       )
         continue;
       const row = rows.get(entry.image);
@@ -1330,7 +1411,36 @@ function setupImageMarks(
       win.requestAnimationFrame(run);
     else setTimeout(run, 0);
   };
+  const identify = (img: HTMLImageElement): IdentityState => {
+    const declaration = source(img);
+    const cached = imageIdentities.get(img);
+    if (cached?.declaration === declaration) return cached;
+    const state: IdentityState = { declaration, status: 'pending' };
+    imageIdentities.set(img, state);
+    void fingerprint(img).then(
+      () => {
+        if (disposed || imageIdentities.get(img) !== state) return;
+        if (source(img) !== declaration) imageIdentities.delete(img);
+        else state.status = 'ready';
+        schedule();
+      },
+      () => {
+        if (disposed || imageIdentities.get(img) !== state) return;
+        if (source(img) !== declaration) imageIdentities.delete(img);
+        else state.status = 'unavailable';
+        schedule();
+      }
+    );
+    return state;
+  };
+  const dropControl = (img: HTMLImageElement): void => {
+    rows.get(img)?.remove();
+    rows.delete(img);
+    controls.delete(img);
+    resizeObserver?.unobserve(img);
+  };
   const refresh = (): void => {
+    if (!identitySettled) return;
     const host = getLayer();
     if (!host || !doc.body) return;
     const images = Array.from(doc.body.querySelectorAll('img')).filter(
@@ -1338,14 +1448,17 @@ function setupImageMarks(
     );
     const live = new Set(images);
     for (const img of controls.keys()) {
-      if (!live.has(img)) {
-        rows.get(img)?.remove();
-        rows.delete(img);
-        controls.delete(img);
-        resizeObserver?.unobserve(img);
-      }
+      if (!live.has(img)) dropControl(img);
     }
     for (const img of images) {
+      if (
+        identitySource &&
+        (identify(img).status !== 'ready' ||
+          (img.complete && img.naturalWidth === 0))
+      ) {
+        dropControl(img);
+        continue;
+      }
       let button = controls.get(img);
       if (!button) {
         button = doc.createElement('button');
@@ -1381,6 +1494,7 @@ function setupImageMarks(
               };
               const box = markFrameRect(control);
               if (
+                disposed ||
                 !box ||
                 !visible(img) ||
                 source(img) !== before ||
@@ -1425,6 +1539,26 @@ function setupImageMarks(
         });
         continue;
       }
+      if (identitySource) {
+        const identity = identify(img);
+        if (identity.status === 'pending') {
+          remove(entry);
+          continue;
+        }
+        if (
+          identity.status === 'unavailable' ||
+          (img.complete && img.naturalWidth === 0)
+        ) {
+          remove(entry);
+          post({
+            type: 'relic:frame-image-placement',
+            id: mark.id,
+            requestId: mark.requestId,
+            status: 'unavailable',
+          });
+          continue;
+        }
+      }
       if (!rect) {
         // Not drawn is not the same as not placeable: the image is still in the
         // document, so the parent is told why rather than told it is gone.
@@ -1439,7 +1573,11 @@ function setupImageMarks(
         remove(entry);
       void fingerprint(img)
         .then((digest) => {
-          if (entries.get(mark.id) !== entry || entry.serial !== generation)
+          if (
+            disposed ||
+            entries.get(mark.id) !== entry ||
+            entry.serial !== generation
+          )
             return;
           const currentRect = visible(img);
           if (
@@ -1505,7 +1643,11 @@ function setupImageMarks(
           scheduleRowReport();
         })
         .catch(() => {
-          if (entries.get(mark.id) !== entry || entry.serial !== generation)
+          if (
+            disposed ||
+            entries.get(mark.id) !== entry ||
+            entry.serial !== generation
+          )
             return;
           remove(entry);
           post({
@@ -1546,10 +1688,18 @@ function setupImageMarks(
   doc.addEventListener('pointermove', onPointerMove, true);
   doc.addEventListener('mouseout', onPointerLeave);
   doc.addEventListener('load', schedule, true);
+  doc.addEventListener('error', schedule, true);
   doc.addEventListener('scroll', schedule, true);
   doc.addEventListener('DOMContentLoaded', schedule);
   win.addEventListener?.('resize', schedule);
   win.addEventListener?.('scroll', schedule, { passive: true });
+  if (identitySource) {
+    void identitySource.settled.then(() => {
+      if (disposed) return;
+      identitySettled = true;
+      schedule();
+    });
+  }
   schedule();
   return {
     dispose(): void {
@@ -1559,6 +1709,7 @@ function setupImageMarks(
       doc.removeEventListener('pointermove', onPointerMove, true);
       doc.removeEventListener('mouseout', onPointerLeave);
       doc.removeEventListener('load', schedule, true);
+      doc.removeEventListener('error', schedule, true);
       doc.removeEventListener('scroll', schedule, true);
       doc.removeEventListener('DOMContentLoaded', schedule);
       win.removeEventListener?.('resize', schedule);
@@ -1655,6 +1806,7 @@ function setupImageMarks(
         void fingerprint(img)
           .then((digest) => {
             if (
+              disposed ||
               entries.get(id) !== entry ||
               digest !== entry.mark.source_sha256 ||
               source(img) !== declaration ||
@@ -1678,8 +1830,13 @@ export function setupFrameInteraction(
   doc: Document,
   win: Window,
   postOutward: (msg: object) => void,
-  imageControlsEnabled = true
+  imageControlsEnabled = true,
+  imageIdentitySource?: ImageIdentitySource
 ): FrameInteraction {
+  let disposed = false;
+  const post = (message: object): void => {
+    if (!disposed) postOutward(message);
+  };
   let armed = false;
   let startX = 0;
   let startY = 0;
@@ -1712,6 +1869,7 @@ export function setupFrameInteraction(
   let trackedConcealment: Concealment | undefined;
   const conceal = (): void => {
     concealScheduled = false;
+    if (disposed) return;
     if (!doc.body || typeof doc.body.querySelectorAll !== 'function') return;
     const marks: ConcealableMark[] = [];
     const overlay = frameRegionOverlays.get(doc);
@@ -1735,7 +1893,7 @@ export function setupFrameInteraction(
     }
   };
   const scheduleConceal = (): void => {
-    if (concealScheduled) return;
+    if (disposed || concealScheduled) return;
     concealScheduled = true;
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(conceal);
@@ -1747,10 +1905,11 @@ export function setupFrameInteraction(
   const imageMarks = setupImageMarks(
     doc,
     win,
-    postOutward,
+    post,
     () => trackedId,
     imageControlsEnabled,
-    () => parentVisible
+    () => parentVisible,
+    imageIdentitySource
   );
 
   const reportMarkRect = (
@@ -1855,10 +2014,11 @@ export function setupFrameInteraction(
   const reportTracked = (): void => {
     if (trackedId === null) return;
     const report = reportMarkRect(doc, trackedId);
-    postOutward(report);
+    post(report);
   };
 
   const scheduleTrackReport = (): void => {
+    if (disposed) return;
     scheduleConceal();
     if (trackedId === null) return;
     if (typeof requestAnimationFrame === 'function') {
@@ -1890,14 +2050,14 @@ export function setupFrameInteraction(
   const reportSelectionCleared = (): void => {
     if (!selectionLive) return;
     selectionLive = false;
-    postOutward({ type: 'relic:frame-selection-cleared' });
+    post({ type: 'relic:frame-selection-cleared' });
   };
 
   const handleScroll = (): void => {
     if (suppressScroll) return;
     const position = documentScrollPosition(doc, win);
     if (position === null) return;
-    postOutward({ type: 'relic:frame-scroll', ...position });
+    post({ type: 'relic:frame-scroll', ...position });
   };
 
   // Guarded because this function is called with a stub window in the frame
@@ -1929,6 +2089,12 @@ export function setupFrameInteraction(
     attributeFilter: ['class', 'hidden', 'open', 'style'],
   });
   scheduleConceal();
+  const requestExternalLink = (event: MouseEvent, rawHref: string | null) => {
+    event.preventDefault();
+    if (armed || !event.isTrusted) return;
+    const href = normaliseFrameExternalLink(rawHref);
+    if (href !== undefined) post({ type: 'relic:open-link', href });
+  };
   doc.addEventListener('click', (event: MouseEvent) => {
     let node = event.target as Element | null;
     if (node?.nodeType !== 1) node = node?.parentElement ?? null;
@@ -1937,15 +2103,8 @@ export function setupFrameInteraction(
     }
     if (node === null) return;
 
-    // Every authored anchor is contained here. The frame never navigates and
-    // never opens its own popup, even when the URL is rejected or pointing is
-    // armed. Only a trusted reader action may ask the parent to navigate.
-    event.preventDefault();
-    if (armed || !event.isTrusted) return;
-
-    const href = normaliseFrameExternalLink(node.getAttribute('href'));
-    if (href === undefined) return;
-    postOutward({ type: 'relic:open-link', href });
+    // Authored links and reader footnotes share the same pointing-mode gate.
+    requestExternalLink(event, node.getAttribute('href'));
   });
 
   // A selection collapses by more paths than mouseup: clicking elsewhere,
@@ -2106,7 +2265,7 @@ export function setupFrameInteraction(
       ...(truncated ? { truncated } : {}),
     };
     selectionLive = true;
-    postOutward(message);
+    post(message);
   }
 
   doc.addEventListener('mouseup', (event: MouseEvent) => {
@@ -2160,7 +2319,7 @@ export function setupFrameInteraction(
         rect: gesture.rect,
         ...(regionBox !== undefined ? { box: regionBox } : {}),
       };
-      postOutward(msg);
+      post(msg);
     } else {
       const clientX = event.clientX ?? event.pageX ?? 0;
       const clientY = event.clientY ?? event.pageY ?? 0;
@@ -2176,11 +2335,12 @@ export function setupFrameInteraction(
         y: gesture.y,
         box: pointBox,
       };
-      postOutward(msg);
+      post(msg);
     }
   });
 
   return {
+    requestExternalLink,
     setArmed(nextArmed: boolean) {
       armed = nextArmed;
       if (!armed) stopDrawing();
@@ -2346,7 +2506,7 @@ export function setupFrameInteraction(
       if (!doc.body) return;
       if (id !== null) {
         const report = reportMarkRect(doc, id);
-        postOutward(report);
+        post(report);
       }
       for (const mark of Array.from(
         doc.body.querySelectorAll('[data-comment-id]')
@@ -2371,6 +2531,10 @@ export function setupFrameInteraction(
       conceal();
     },
     dispose() {
+      disposed = true;
+      if (trackRaf !== undefined && typeof cancelAnimationFrame === 'function')
+        cancelAnimationFrame(trackRaf);
+      clearTimeout(scrollResetTimer);
       imageMarks.dispose();
       if (typeof doc.removeEventListener === 'function') {
         doc.removeEventListener('scroll', scheduleConceal, true);
@@ -2402,7 +2566,8 @@ export function createSandboxHandler(
     marks: readonly Mark[],
     anchors?: readonly Anchor[]
   ) => void = () => {},
-  interaction?: FrameInteractionHandler
+  interaction?: FrameInteractionHandler,
+  writeDocument: (message: RenderDocumentMessage) => void = () => {}
 ): (data: unknown) => boolean {
   let rendered = false;
   let annotated = false;
@@ -2420,6 +2585,11 @@ export function createSandboxHandler(
         rendered = true;
         cover = data.cover === true;
         writeJsx(data.code);
+        return true;
+      }
+      if (isRenderDocumentMessage(data)) {
+        rendered = true;
+        writeDocument(data);
         return true;
       }
       return false;
@@ -2518,6 +2688,136 @@ async function mountComponent(code: string): Promise<void> {
       'padding: 2rem; color: #333;';
     failure.textContent = 'This component could not be rendered.';
     root.replaceChildren(failure);
+  }
+}
+
+/**
+ * The document a comparison render left on screen. Its annotations go to the
+ * module that drew it, which knows which element each block is.
+ */
+export interface ComparedDocument {
+  annotate(marks: readonly Mark[], anchors: readonly Anchor[]): void;
+}
+
+export interface Annotator {
+  annotate(marks: readonly Mark[], anchors?: readonly Anchor[]): void;
+  adopt(compared: ComparedDocument): void;
+}
+
+/**
+ * Routes `relic:annotate` for this frame. A comparison document is marked by
+ * the module that drew it, never by `markTree`, which paints the rendered tree.
+ * Every other frame is marked through `markTree`, as before.
+ */
+export function createAnnotator(
+  markTree: (marks: readonly Mark[], anchors?: readonly Anchor[]) => void
+): Annotator {
+  let compared: ComparedDocument | undefined;
+  return {
+    annotate(marks, anchors) {
+      if (compared === undefined) markTree(marks, anchors);
+      else compared.annotate(marks, anchors ?? []);
+    },
+    adopt(next) {
+      compared = next;
+    },
+  };
+}
+
+/**
+ * Posts the blocks this frame read, once and after ready. A reader that throws
+ * or reports nothing posts `null`, and so does a message the validator would
+ * refuse. The snapshot is returned only when blocks were posted, so annotations
+ * reach nothing this frame did not send.
+ */
+function postBlocks(
+  frame: Partial<DocumentModule>,
+  root: HTMLElement
+): DocumentBlockSnapshot | undefined {
+  let snapshot: DocumentBlockSnapshot | null | undefined;
+  try {
+    snapshot = frame.blocks?.(root);
+  } catch {
+    snapshot = undefined;
+  }
+  const message = {
+    type: 'relic:document-blocks',
+    blocks: snapshot?.blocks ?? null,
+  };
+  if (!isDocumentBlocksMessage(message)) {
+    window.parent.postMessage(
+      { type: 'relic:document-blocks', blocks: null },
+      '*'
+    );
+    return undefined;
+  }
+  window.parent.postMessage(message, '*');
+  return snapshot ?? undefined;
+}
+
+export async function mountDocument(
+  message: RenderDocumentMessage,
+  initInteraction: (
+    imageControlsEnabled: boolean,
+    imageIdentitySource?: ImageIdentitySource
+  ) => FrameInteraction,
+  adopt?: (compared: ComparedDocument) => void
+): Promise<void> {
+  const comparing = message.compare === true;
+  const identity =
+    message.format === 'docx' ? createImageIdentitySource() : undefined;
+  let url: string | undefined;
+  let frame: Partial<DocumentModule> | undefined;
+  let blocks: DocumentBlockSnapshot | undefined;
+  if (comparing) {
+    // Adopted before anything awaits, so no annotation can reach the rendered
+    // tree while the comparison is still loading.
+    adopt?.({
+      annotate(marks, anchors) {
+        if (blocks !== undefined) frame?.annotate?.(blocks, marks, anchors);
+      },
+    });
+  }
+  try {
+    const root = document.createElement('div');
+    root.id = 'relic-document';
+    document.body.replaceChildren(root);
+    // A comparison paints no comment badges on images. The thread is off the
+    // page while versions are compared, so there is nothing to attach them to.
+    const interaction = identity
+      ? initInteraction(!comparing, identity.source)
+      : initInteraction(!comparing);
+    url = URL.createObjectURL(
+      new Blob([message.module], { type: 'text/javascript' })
+    );
+    // The parent supplies our selected renderer as text for this opaque frame.
+    const module: Partial<DocumentModule> = await import(url);
+    if (typeof module.render !== 'function')
+      throw new Error('Missing renderer');
+    frame = module;
+    const input = {
+      entries: new Map(message.entries),
+      requestExternalLink: interaction.requestExternalLink,
+      ...(message.book === undefined ? {} : { book: message.book }),
+    };
+    const outcome = identity
+      ? await module.render(root, input, identity.hooks)
+      : await module.render(root, input);
+    const state = { ...outcome, type: 'relic:document-state' };
+    if (!isDocumentStateMessage(state))
+      throw new Error('Invalid renderer outcome');
+    identity?.seal();
+    window.parent.postMessage(state, '*');
+    if (comparing && outcome.state === 'ready')
+      blocks = postBlocks(module, root);
+  } catch {
+    identity?.seal();
+    window.parent.postMessage(
+      { type: 'relic:document-state', state: 'failed', reason: 'corrupt' },
+      '*'
+    );
+  } finally {
+    if (url !== undefined) URL.revokeObjectURL(url);
   }
 }
 
@@ -3128,7 +3428,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   installSandboxContainment(window, document);
   let interaction: FrameInteraction | undefined;
 
-  function initInteraction(imageControlsEnabled: boolean): void {
+  function initInteraction(
+    imageControlsEnabled: boolean,
+    imageIdentitySource?: ImageIdentitySource
+  ): FrameInteraction {
     interaction?.dispose();
     interaction = setupFrameInteraction(
       document,
@@ -3136,10 +3439,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       (msg) => {
         window.parent.postMessage(msg, '*');
       },
-      imageControlsEnabled
+      imageControlsEnabled,
+      imageIdentitySource
     );
+    return interaction;
   }
 
+  // A comparison document is marked by the module that drew it. Only the
+  // rendered tree is marked through `applyMarks`.
+  const annotator = createAnnotator((marks, anchors) => {
+    const style = document.createElement('style');
+    style.textContent = HIGHLIGHT_CSS;
+    document.head.appendChild(style);
+    applyMarks(document.body, marks);
+    // After the marks, never before: `applyMarks` clears every authored
+    // copy of the id attribute first, and anchors written ahead of that
+    // sweep would be wiped by it.
+    if (anchors !== undefined) applyAnchors(document.body, anchors);
+  });
   const handle = createSandboxHandler(
     (html, imageControlsEnabled) => {
       // Author scripts are re-emitted as blob scripts first, so the policy never
@@ -3168,16 +3485,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       initInteraction(false);
       void mountComponent(code).then(scheduleReport, scheduleReport);
     },
-    (marks, anchors) => {
-      const style = document.createElement('style');
-      style.textContent = HIGHLIGHT_CSS;
-      document.head.appendChild(style);
-      applyMarks(document.body, marks);
-      // After the marks, never before: `applyMarks` clears every authored
-      // copy of the id attribute first, and anchors written ahead of that
-      // sweep would be wiped by it.
-      if (anchors !== undefined) applyAnchors(document.body, anchors);
-    },
+    annotator.annotate,
     {
       setArmed: (armed) => interaction?.setArmed(armed),
       onPaintMark: (mark) => interaction?.onPaintMark(mark) ?? false,
@@ -3193,6 +3501,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       onRevealChange: (changeId, top) =>
         interaction?.onRevealChange?.(changeId, top),
       onSetScroll: (fraction) => interaction?.onSetScroll?.(fraction),
+    },
+    (message) => {
+      void mountDocument(message, initInteraction, annotator.adopt);
     }
   );
 

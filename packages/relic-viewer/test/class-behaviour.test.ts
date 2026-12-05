@@ -29,6 +29,8 @@ const RENDER_ROUTES: readonly (RenderRoute | 'folder')[] = [
   'pdf',
   'model',
   'notebook',
+  'sandboxed-document',
+  'spreadsheet',
   'folder',
 ];
 

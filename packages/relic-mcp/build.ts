@@ -13,12 +13,16 @@
  * packages to answer "what happens to my file".
  */
 
-import { chmod, mkdir } from 'node:fs/promises';
+import { chmod, copyFile, mkdir } from 'node:fs/promises';
 import { buildCover } from '@relic/viewer/build';
 import { buildProgramPage } from '@relic/viewer/program-render/build';
 
 const out = new URL('./dist/', import.meta.url).pathname;
 await mkdir(out, { recursive: true });
+await copyFile(
+  new URL('../relic-format/node_modules/entities/LICENSE', import.meta.url),
+  `${out}entities-license.txt`
+);
 await buildCover({ outdir: `${out}cover/` });
 await buildProgramPage(`${out}program/`);
 
@@ -47,6 +51,9 @@ const built = await Bun.build({
   // drift from the tarball the way a literal in the source did.
   define: {
     'process.env.RELIC_MCP_VERSION': JSON.stringify(pkg.version),
+    __RELIC_RELEASE_BUILD__: JSON.stringify(
+      process.env.RELIC_RELEASE_BUILD === '1'
+    ),
     'process.env.RELIC_MCP_COVER_DIR': JSON.stringify('./cover/'),
     __RELIC_PROGRAM_ASSET_BASE__: JSON.stringify('./program/'),
   },
@@ -138,7 +145,7 @@ await Bun.write(
   './.claude-plugin/plugin.json',
   `${JSON.stringify(
     {
-      name: 'relic',
+      name: 'relik',
       version: pkg.version,
       description: PLUGIN_DESCRIPTION,
       mcpServers: './mcp-servers.json',
@@ -167,14 +174,14 @@ await Bun.write(
   `${JSON.stringify(
     {
       $schema: 'https://anthropic.com/claude-code/marketplace.schema.json',
-      name: 'relic',
+      name: 'relik',
       description:
-        'Relic: zero-knowledge publishing for agent output. Turns a local ' +
+        'Relik: zero-knowledge publishing for agent output. Turns a local ' +
         'file into a shareable link without handing the file to anybody.',
       owner: author,
       plugins: [
         {
-          name: 'relic',
+          name: 'relik',
           description: PLUGIN_DESCRIPTION,
           version: pkg.version,
           source: './',

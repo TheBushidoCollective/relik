@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   attestationChallenge,
@@ -13,6 +13,7 @@ import {
   signStatement,
   statementBytes,
   keyCommitment,
+  unwrapVersionKey,
   wrapVersionKey,
   type IdentityKeys,
 } from '@relic/format/private';
@@ -22,10 +23,17 @@ import {
   type RequestOptionsJSON,
 } from '@relic/format';
 import { createApp, type RelicApp } from '../src/app.ts';
-import { verifyStoredAttestation } from '../src/private/attest.ts';
+import { removeWrapsUpTo, sweepWrapsFor } from '../src/private/access.ts';
+import type { PrivateEnv } from '../src/private/context.ts';
+import {
+  verifyAttestation,
+  verifyStoredAttestation,
+} from '../src/private/attest.ts';
+import { verifyAssertion } from '../src/webauthn.ts';
 import { MemoryStorage } from '../src/storage.ts';
-import { MemoryStore } from '../src/store.ts';
+import { MemoryStore, type RelicStore } from '../src/store.ts';
 import { fakeAuthenticator } from './fake-authenticator.ts';
+import { fakeGcs, storeOn } from './fake-gcs.ts';
 import { attestation, DAY, NOW, RELIC_ID, relic } from './private-fixtures.ts';
 
 type FakeAuthenticator = Awaited<ReturnType<typeof fakeAuthenticator>>;
@@ -37,7 +45,7 @@ const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
 
 let now = NOW;
 let app: RelicApp;
-let store: MemoryStore;
+let store: RelicStore;
 let storage: MemoryStorage;
 
 beforeEach(() => {
@@ -45,6 +53,237 @@ beforeEach(() => {
   store = new MemoryStore();
   storage = new MemoryStorage();
   app = createApp({ store, storage, now: () => now });
+});
+
+test('signing owner nonces on public reliks require the bound identity and sign is not public', async () => {
+  const owner = await person('owner@example.com');
+  const stranger = await person('stranger@example.com');
+  await registerIdentity(owner);
+  await registerIdentity(stranger);
+  await store.putRelic(relic({ ownerIdentityId: owner.identityId as string }));
+  for (const purpose of ['signing_request', 'signing_cancel']) {
+    const allowed = await send(
+      '/api/attest/nonce',
+      post({ purpose, relic_id: RELIC_ID }, owner.cookie)
+    );
+    expect(allowed.status).toBe(200);
+    const denied = await send(
+      '/api/attest/nonce',
+      post({ purpose, relic_id: RELIC_ID }, stranger.cookie)
+    );
+    expect(denied.status).toBe(403);
+    expect(denied.body['code']).toBe('owner_required');
+  }
+  const sign = await send(
+    '/api/attest/nonce',
+    post({ purpose: 'sign', relic_id: RELIC_ID }, owner.cookie)
+  );
+  expect(sign.status).toBe(400);
+  expect(sign.body['statement_check']).toBe('purpose');
+});
+
+test('paused signing nonce requests do not write a challenge', async () => {
+  const owner = await person('owner@example.com');
+  await registerIdentity(owner);
+  await store.putRelic(relic({ ownerIdentityId: owner.identityId as string }));
+  app = createApp({
+    store,
+    storage,
+    now: () => now,
+    config: { killSwitchEngaged: true },
+  });
+  const writes = spyOn(store, 'putWebauthnChallenge');
+  try {
+    for (const purpose of ['signing_request', 'signing_cancel']) {
+      const response = await send(
+        '/api/attest/nonce',
+        post({ purpose, relic_id: RELIC_ID }, owner.cookie)
+      );
+      expect(response.status).toBe(503);
+      expect(response.body['code']).toBe('service_paused');
+    }
+    expect(writes).not.toHaveBeenCalled();
+  } finally {
+    writes.mockRestore();
+  }
+});
+
+test('fresh and stored signing attestations reject signed trailing data, while identity attestations keep their existing behavior', async () => {
+  const owner = await person('owner@example.com');
+  await registerIdentity(owner);
+  await store.putRelic(relic({ ownerIdentityId: owner.identityId as string }));
+  const keys = owner.keys as IdentityKeys;
+  const identityId = owner.identityId as string;
+  const digest = 'a'.repeat(64);
+  const requestId = Buffer.alloc(16, 3).toString('base64url');
+  const cases = [
+    {
+      purpose: 'signing_request',
+      kind: 'signing_request',
+      statement: {
+        at: now,
+        ciphertext_sha256: digest,
+        consent: 'relic/sign-consent/v1',
+        content_mac: digest,
+        layout_sha256: digest,
+        order: 'parallel',
+        owner_identity_id: identityId,
+        relic_id: RELIC_ID,
+        request_id: requestId,
+        require_opened: false,
+        signer_id: identityId,
+        signers: [{ email: owner.email, identity_id: null }],
+        version: 1,
+      },
+    },
+    {
+      purpose: 'signing_cancel',
+      kind: 'signing_cancel',
+      statement: {
+        at: now,
+        owner_identity_id: identityId,
+        relic_id: RELIC_ID,
+        request_id: requestId,
+        signer_id: identityId,
+      },
+    },
+    {
+      purpose: 'sign',
+      kind: 'signature',
+      statement: {
+        at: now,
+        ciphertext_sha256: digest,
+        consent: 'relic/sign-consent/v1',
+        content_mac: digest,
+        mark_sha256: digest,
+        opened_receipt_sha256: null,
+        relic_id: RELIC_ID,
+        request_id: requestId,
+        request_sha256: digest,
+        signer_email: owner.email,
+        signer_identity_id: null,
+        signer_index: 0,
+        version: 1,
+      },
+    },
+    {
+      purpose: 'identity_bind',
+      kind: 'identity_bind',
+      statement: {
+        at: now,
+        credential_id: owner.auth.credentialId,
+        identity_id: identityId,
+      },
+    },
+  ] as const;
+  const passkeys = await store.getPasskeys(owner.email);
+  expect(passkeys).toBeDefined();
+  for (const entry of cases) {
+    const nonce = encodeBase64url(randomBytes(32));
+    await store.putWebauthnChallenge({
+      challengeHash: hex(
+        new Uint8Array(createHash('sha256').update(nonce).digest())
+      ),
+      email: owner.email,
+      purpose: 'attest',
+      attestPurpose: entry.purpose,
+      relicId: RELIC_ID,
+      ...(entry.purpose === 'sign' ? { signingRequestId: requestId } : {}),
+      expiresAt: now + 60_000,
+    });
+    const bytes = statementBytes(entry.kind, entry.statement as never);
+    const challenge = encodeBase64url(
+      await attestationChallenge(decodeBase64url(nonce), [bytes])
+    );
+    const base = await owner.auth.assert({ challenge, rpId: RP }, ORIGIN);
+    const data = Buffer.concat([
+      Buffer.from(base.response.authenticatorData, 'base64url'),
+      Buffer.from([0xff]),
+    ]);
+    const signed = await owner.auth.resign({
+      ...base,
+      response: {
+        ...base.response,
+        authenticatorData: data.toString('base64url'),
+      },
+    });
+    const { clientExtensionResults: _, ...credential } = signed;
+    const identitySignature =
+      entry.purpose === 'sign' ? '' : await signStatement(signer(keys), bytes);
+    const bundle = {
+      nonce,
+      credential,
+      statements: [
+        {
+          kind: entry.kind,
+          statement: entry.statement,
+          identity_signature: identitySignature,
+        },
+      ],
+    };
+    const privateEnv = {
+      store,
+      storage,
+      now,
+      config: app.config,
+      assertPasskey: async () => {
+        await verifyAssertion(credential, {
+          challenge,
+          origin: ORIGIN,
+          rpId: RP,
+          stored: {
+            credentialId: owner.auth.credentialId,
+            publicKeyJwk: owner.auth.publicJwk,
+            alg: -7,
+          },
+          userHandle: 'dXNlcg',
+        });
+        return { ok: true as const, credentialId: owner.auth.credentialId };
+      },
+    } as never;
+    const input = {
+      bundle,
+      purpose: entry.purpose,
+      email: owner.email,
+      passkeys,
+      signerKey: () => keys.sigPublicKey,
+      relicId: RELIC_ID,
+      ...(entry.purpose === 'sign'
+        ? { identityFree: true, signingRequestId: requestId }
+        : {}),
+    };
+    const stored = {
+      statements: [
+        { kind: entry.kind, statement: entry.statement, identitySignature },
+      ],
+      nonce,
+      credential,
+      credentialId: owner.auth.credentialId,
+      credentialPublicKeyJwk: owner.auth.publicJwk,
+      credentialAlg: -7 as const,
+      rpId: RP,
+      origin: ORIGIN,
+      verifiedAt: now,
+    };
+    if (entry.purpose === 'identity_bind') {
+      await expect(verifyAttestation(privateEnv, input)).resolves.toBeDefined();
+      expect(
+        await verifyStoredAttestation(stored, () => keys.sigPublicKey)
+      ).toBe(true);
+    } else {
+      await expect(verifyAttestation(privateEnv, input)).rejects.toMatchObject({
+        code: 'invalid_passkey',
+        options: { passkey_check: 'auth_data' },
+      });
+      expect(
+        await verifyStoredAttestation(
+          stored,
+          () => keys.sigPublicKey,
+          entry.purpose === 'sign'
+        )
+      ).toBe(false);
+    }
+  }
 });
 
 /** A signed-in person: a passkey, a session, and a fresh identity when wanted. */
@@ -62,7 +301,7 @@ async function person(email: string): Promise<Person> {
   await auth.register(
     {
       challenge: encodeBase64url(randomBytes(32)),
-      rp: { id: RP, name: 'Relic' },
+      rp: { id: RP, name: 'Relik' },
       user: { id: 'dXNlcg', name: email, displayName: email },
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
       extensions: { prf: {} },
@@ -115,10 +354,12 @@ function post(
   };
 }
 
+type TestResponse = { status: number; body: Record<string, unknown> };
+
 async function send(
   path: string,
   init: RequestInit & { cookie?: string } = {}
-): Promise<{ status: number; body: Record<string, unknown> }> {
+): Promise<TestResponse> {
   const response = await app.fetch(req(path, init));
   const text = await response.text();
   return {
@@ -287,7 +528,10 @@ async function certifyDevice(
  * A private relic published by the owner's device and sealed at version 1,
  * with the owner and the device as its recipients.
  */
-async function sealedPrivateRelic(owner: Person): Promise<{
+async function sealedPrivateRelic(
+  owner: Person,
+  beforeSeal?: (publishToken: string) => Promise<void>
+): Promise<{
   deviceKeys: IdentityKeys;
   deviceId: string;
   versionKey: Uint8Array;
@@ -332,6 +576,8 @@ async function sealedPrivateRelic(owner: Person): Promise<{
 
   // The owner's store-side bytes, as the browser or the MCP would upload them.
   storage.put(RELIC_ID, content);
+  if (beforeSeal !== undefined)
+    await beforeSeal(granted.body['publish_token'] as string);
   const digest = hex(
     new Uint8Array(createHash('sha256').update(content).digest())
   );
@@ -403,7 +649,47 @@ async function wrap(
   return { recipient_key_id: w.recipientKeyId, version, enc: w.enc, ct: w.ct };
 }
 
-describe("a private relic: publish, seal and the owner's own read", () => {
+describe("a private relik: publish, seal and the owner's own read", () => {
+  test('a pending upload sealed after shortening keeps its original erasure time', async () => {
+    class StrictStorage extends MemoryStorage {
+      override async setCustomTime(id: string, time: number): Promise<void> {
+        const previous = this.customTimeOf(id);
+        if (previous !== undefined && time < previous)
+          throw new Error('customTime cannot move earlier');
+        return super.setCustomTime(id, time);
+      }
+    }
+    storage = new StrictStorage();
+    app = createApp({ store, storage, now: () => now });
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    let original = 0;
+    await sealedPrivateRelic(owner, async (token) => {
+      original = (await store.getRelic(RELIC_ID))?.expiresAt as number;
+      await storage.setCustomTime(RELIC_ID, original);
+      expect(original).toBe(now + 30 * DAY);
+      await expect(storage.setCustomTime(RELIC_ID, now + DAY)).rejects.toThrow(
+        'cannot move earlier'
+      );
+      const changed = await send(
+        `/api/relics/${RELIC_ID}/settings`,
+        post({ publish_token: token, settings: { ttl_days: 1 } })
+      );
+      expect(changed.status).toBe(200);
+    });
+    expect(storage.customTimeOf(RELIC_ID)).toBe(original);
+    expect((await store.getRelic(RELIC_ID))?.expiresAt).toBe(now + DAY);
+    now += 2 * DAY;
+    expect(
+      (
+        await send(
+          `/api/relics/${RELIC_ID}/mint`,
+          post({ version: 1 }, owner.cookie)
+        )
+      ).body['code']
+    ).toBe('relic_expired');
+  });
+
   test('the seal stores the wraps, sets the ciphertext customTime, and the owner can read the key', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
@@ -418,6 +704,23 @@ describe("a private relic: publish, seal and the owner's own read", () => {
     expect(typeof (key.body['wrap'] as Record<string, unknown>)['enc']).toBe(
       'string'
     );
+    const firstReceipt = (await store.listReceipts(RELIC_ID, 1)).find(
+      (receipt) => receipt.kind === 'served'
+    );
+    expect(firstReceipt).toEqual({
+      version: 1,
+      identityId: owner.identityId as string,
+      kind: 'served',
+      at: now,
+    });
+    now += 1000;
+    app = createApp({ store, storage, now: () => now });
+    const again = await send(
+      `/api/relics/${RELIC_ID}/versions/1/key`,
+      post({}, owner.cookie)
+    );
+    expect(again.status).toBe(200);
+    expect(await store.listReceipts(RELIC_ID, 1)).toEqual([firstReceipt!]);
 
     expect(storage.customTimeOf(RELIC_ID)).toBe(
       (await store.getRelic(RELIC_ID))!.expiresAt
@@ -471,6 +774,100 @@ describe("a private relic: publish, seal and the owner's own read", () => {
 });
 
 describe('grant, offline re-verification, revocation and key refusal', () => {
+  test('shortened expiry closes private comment reads and writes for a grantee', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    const sealed = await sealedPrivateRelic(owner);
+    const reader = await person('reader@example.com');
+    await registerIdentity(reader);
+    const readerRecord = (await store.getIdentity(
+      reader.identityId as string
+    ))!;
+    const proof = await attest(owner, 'grant', RELIC_ID, [
+      {
+        kind: 'grant',
+        statement: {
+          at: now,
+          fingerprint_typed: await identityFingerprint(
+            reader.identityId as string,
+            reader.email
+          ),
+          grantee_email: reader.email,
+          grantee_identity_id: reader.identityId,
+          owner_identity_id: owner.identityId,
+          relic_id: RELIC_ID,
+          versions: [1],
+        },
+      },
+    ]);
+    expect(
+      (
+        await send(
+          `/api/relics/${RELIC_ID}/grants`,
+          post(
+            {
+              attestation: proof,
+              wraps: [
+                await wrap(
+                  decodeBase64url(readerRecord.kemPublicKey),
+                  sealed.versionKey,
+                  1
+                ),
+              ],
+            },
+            owner.cookie
+          )
+        )
+      ).status
+    ).toBe(201);
+    const created = await send(
+      `/api/relics/${RELIC_ID}/comments`,
+      post({ ciphertext: 'YWJjZA', version: 1 }, reader.cookie)
+    );
+    expect(created.status).toBe(201);
+    expect(
+      (
+        await send(`/api/relics/${RELIC_ID}/comments`, {
+          cookie: reader.cookie,
+        })
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await send(
+          `/api/relics/${RELIC_ID}/settings`,
+          post({
+            publish_token: sealed.publishToken,
+            settings: { ttl_days: 1 },
+          })
+        )
+      ).status
+    ).toBe(200);
+    now += 2 * DAY;
+    const get = await send(`/api/relics/${RELIC_ID}/comments`, {
+      cookie: reader.cookie,
+    });
+    expect(get.status).toBe(410);
+    expect(get.body['code']).toBe('relic_expired');
+    expect(
+      (
+        await send(
+          `/api/relics/${RELIC_ID}/comments`,
+          post({ ciphertext: 'YWJjZA', version: 1 }, reader.cookie)
+        )
+      ).body['code']
+    ).toBe('relic_expired');
+    const commentId = created.body['comment_id'] as string;
+    expect(
+      (
+        await send(`/api/relics/${RELIC_ID}/comments/${commentId}`, {
+          ...post({ ciphertext: 'ZWZnaA' }, reader.cookie),
+          method: 'PATCH',
+        })
+      ).body['code']
+    ).toBe('relic_expired');
+  });
+
   test('a grant wraps the reader, re-verifies from the stored bytes alone, and revocation cuts access at once', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
@@ -598,9 +995,28 @@ describe('grant, offline re-verification, revocation and key refusal', () => {
 
 describe('owner hard delete', () => {
   test('removes the row, wraps, seals and objects, leaves an id-only tombstone, and keeps the access log', async () => {
+    const fake = fakeGcs();
+    store = storeOn(fake);
+    app = createApp({ store, storage, now: () => now });
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
-    await sealedPrivateRelic(owner);
+    const sealed = await sealedPrivateRelic(owner);
+    expect(
+      (
+        await send(
+          `/api/relics/${RELIC_ID}/settings`,
+          post({
+            publish_token: sealed.publishToken,
+            settings: { comments: false },
+          })
+        )
+      ).status
+    ).toBe(200);
+    expect(
+      [...fake.objects.keys()].some((name) =>
+        name.startsWith(`m/settings/${RELIC_ID}/`)
+      )
+    ).toBe(true);
 
     const attestation = await attest(owner, 'delete', RELIC_ID, [
       {
@@ -619,6 +1035,11 @@ describe('owner hard delete', () => {
     );
     expect(deleted.status).toBe(200);
     expect(deleted.body['relic_deleted']).toBe(true);
+    expect(
+      [...fake.objects.keys()].some((name) =>
+        name.startsWith(`m/settings/${RELIC_ID}/`)
+      )
+    ).toBe(false);
 
     expect(await store.getRelic(RELIC_ID)).toBeUndefined();
     expect(await store.listWraps(RELIC_ID)).toHaveLength(0);
@@ -634,8 +1055,115 @@ describe('owner hard delete', () => {
   });
 });
 
+describe('owner hard delete of a public relik', () => {
+  const deleteStatement = (owner: Person, versions: 'all' | number[]) => [
+    {
+      kind: 'delete',
+      statement: {
+        at: now,
+        owner_identity_id: owner.identityId,
+        relic_id: RELIC_ID,
+        versions,
+      },
+    },
+  ];
+
+  test('the bound owner removes the stored file and the relik, and leaves an id-only tombstone', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    await store.putRelic(
+      relic({ ownerIdentityId: owner.identityId as string })
+    );
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+
+    const attestation = await attest(
+      owner,
+      'delete',
+      RELIC_ID,
+      deleteStatement(owner, 'all')
+    );
+    const deleted = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation }, owner.cookie)
+    );
+    expect(deleted.status).toBe(200);
+    expect(deleted.body['relic_deleted']).toBe(true);
+    expect(await storage.stat(RELIC_ID)).toBeUndefined();
+    expect(await store.getRelic(RELIC_ID)).toBeUndefined();
+    expect(await store.getTombstone(RELIC_ID)).toEqual({
+      kind: 'owner',
+      id: RELIC_ID,
+      deletedAt: now,
+    });
+  });
+
+  test('someone who is not the bound owner cannot delete it, and the file stays', async () => {
+    const owner = await person('owner@example.com');
+    const stranger = await person('stranger@example.com');
+    await registerIdentity(owner);
+    await registerIdentity(stranger);
+    await store.putRelic(
+      relic({ ownerIdentityId: owner.identityId as string })
+    );
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+
+    const nonce = await send(
+      '/api/attest/nonce',
+      post({ purpose: 'delete', relic_id: RELIC_ID }, stranger.cookie)
+    );
+    expect(nonce.status).toBe(403);
+    expect(nonce.body['code']).toBe('owner_required');
+    const refused = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation: {} }, stranger.cookie)
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.body['code']).toBe('owner_required');
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+    expect(await store.getRelic(RELIC_ID)).toBeDefined();
+  });
+
+  test('a public relik has no versions to prune, so a version list is refused', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    await store.putRelic(
+      relic({ ownerIdentityId: owner.identityId as string })
+    );
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+
+    const attestation = await attest(
+      owner,
+      'delete',
+      RELIC_ID,
+      deleteStatement(owner, [1])
+    );
+    const refused = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation }, owner.cookie)
+    );
+    expect(refused.status).toBe(400);
+    expect(refused.body['statement_check']).toBe('versions');
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+  });
+
+  test('a public relik with no bound owner cannot be deleted by anyone', async () => {
+    const someone = await person('someone@example.com');
+    await registerIdentity(someone);
+    await store.putRelic(relic());
+    storage.put(RELIC_ID, new Uint8Array([1, 2, 3]));
+    const refused = await send(
+      `/api/relics/${RELIC_ID}/delete`,
+      post({ attestation: {} }, someone.cookie)
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.body['code']).toBe('owner_required');
+    expect(await storage.stat(RELIC_ID)).toBeDefined();
+  });
+});
+
 describe('private gating: comments, shell, cover and republish', () => {
-  test('comments on a private relic are refused to anyone without access, and served to the owner', async () => {
+  test('comments on a private relik are refused to anyone without access, and served to the owner', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     await sealedPrivateRelic(owner);
@@ -658,18 +1186,18 @@ describe('private gating: comments, shell, cover and republish', () => {
     expect(listed.status).toBe(200);
   });
 
-  test('the shell of a private relic shows the generic card, never the title', async () => {
+  test('the shell of a private relik shows the generic card, never the title', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     await sealedPrivateRelic(owner);
     const response = await app.fetch(req(`/${RELIC_ID}`));
     const html = await response.text();
     expect(html).toContain('data-relic-access="private"');
-    expect(html).toContain('A private relic. Sign in to open it.');
+    expect(html).toContain('A private relik. Sign in to open it.');
     expect(html).not.toContain('Secret title');
   });
 
-  test('a cover upload to a private relic is refused', async () => {
+  test('a cover upload to a private relik is refused', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     await sealedPrivateRelic(owner);
@@ -681,7 +1209,7 @@ describe('private gating: comments, shell, cover and republish', () => {
     expect(response.body['code']).toBe('private_policy_violation');
   });
 
-  test('a republish of a private relic with a title is refused before any version opens', async () => {
+  test('a republish of a private relik with a title is refused before any version opens', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     await sealedPrivateRelic(owner);
@@ -797,14 +1325,113 @@ async function revocationRequest(owner: Person, reader: Person) {
   );
 }
 
+/** Prepare an owner-signed delete without sending it. */
+async function deleteRequest(owner: Person, versions: number[] | 'all') {
+  const attestation = await attest(owner, 'delete', RELIC_ID, [
+    {
+      kind: 'delete',
+      statement: {
+        at: now,
+        owner_identity_id: owner.identityId,
+        relic_id: RELIC_ID,
+        versions,
+      },
+    },
+  ]);
+  return post({ attestation }, owner.cookie);
+}
+
+/** Prepare a version 1 grant before interleaving another signed operation. */
+async function grantVersionOneRequest(
+  owner: Person,
+  reader: Person,
+  versionKey: Uint8Array
+) {
+  const readerRecord = (await store.getIdentity(reader.identityId as string))!;
+  return post(
+    {
+      attestation: await attest(owner, 'grant', RELIC_ID, [
+        {
+          kind: 'grant',
+          statement: {
+            at: now,
+            fingerprint_typed: await identityFingerprint(
+              reader.identityId as string,
+              reader.email
+            ),
+            grantee_email: reader.email,
+            grantee_identity_id: reader.identityId,
+            owner_identity_id: owner.identityId,
+            relic_id: RELIC_ID,
+            versions: [1],
+          },
+        },
+      ]),
+      wraps: [
+        await wrap(decodeBase64url(readerRecord.kemPublicKey), versionKey, 1),
+      ],
+    },
+    owner.cookie
+  );
+}
+
+/** A grant for version 1, signed and submitted as the owner. */
+async function grantVersionOne(
+  owner: Person,
+  reader: Person,
+  versionKey: Uint8Array
+) {
+  return send(
+    `/api/relics/${RELIC_ID}/grants`,
+    await grantVersionOneRequest(owner, reader, versionKey)
+  );
+}
+
+/** Fetch and decrypt the returned wrap as the reader. */
+async function expectReaderOpens(reader: Person, versionKey: Uint8Array) {
+  const response = await send(
+    `/api/relics/${RELIC_ID}/versions/1/key`,
+    post({}, reader.cookie)
+  );
+  expect(response.status).toBe(200);
+  const saved = response.body['wrap'] as { enc: string; ct: string };
+  const keys = reader.keys as IdentityKeys;
+  const opened = await unwrapVersionKey({
+    recipient: {
+      publicKey: keys.kemPublicKey,
+      dh: async (peer) => {
+        const publicKey = await crypto.subtle.importKey(
+          'raw',
+          peer as BufferSource,
+          { name: 'ECDH', namedCurve: 'P-256' },
+          false,
+          []
+        );
+        return new Uint8Array(
+          await crypto.subtle.deriveBits(
+            { name: 'ECDH', public: publicKey },
+            keys.kem.privateKey,
+            256
+          )
+        );
+      },
+    },
+    relicId: RELIC_ID,
+    version: 1,
+    enc: saved.enc,
+    ct: saved.ct,
+  });
+  expect(Buffer.from(opened)).toEqual(Buffer.from(versionKey));
+}
+
 /** Makes the next wrap sweep throw, as a failed storage write would. Returns the restore. */
 function failNextSweep(): () => void {
-  const real = store.deleteWraps.bind(store);
-  store.deleteWraps = async () => {
+  const real = store.deleteWrapIf.bind(store);
+  store.deleteWrapIf = async () => {
     throw new Error('store unavailable');
   };
   return () => {
-    store.deleteWraps = real;
+    store.deleteWrapIf = real;
   };
 }
 
@@ -884,7 +1511,7 @@ describe('security review: server fixes', () => {
     expect(await store.getIdentityForAddress(stranger.email)).toBeUndefined();
   });
 
-  test('a failed wrap sweep leaves the grant standing, so the owner can retry the revocation', async () => {
+  test('a failed wrap sweep leaves the grant revoked and returns the republish upload', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     const sealed = await sealedPrivateRelic(owner);
@@ -921,30 +1548,383 @@ describe('security review: server fixes', () => {
     expect(granted.status).toBe(201);
 
     const restore = failNextSweep();
-    await expect(
-      app.fetch(
-        req(
-          `/api/relics/${RELIC_ID}/revocations`,
-          await revocationRequest(owner, reader)
-        )
-      )
-    ).rejects.toThrow('store unavailable');
-    restore();
-    expect(
-      (await store.getGrant(RELIC_ID, reader.identityId as string))?.revokedAt
-    ).toBeUndefined();
-
-    const retried = await send(
+    const revoked = await send(
       `/api/relics/${RELIC_ID}/revocations`,
       await revocationRequest(owner, reader)
     );
-    expect(retried.status).toBe(200);
-    expect(retried.body['revoked_identity_id']).toBe(reader.identityId);
+    restore();
+    expect(revoked.status).toBe(200);
+    expect(revoked.body['revoked_identity_id']).toBe(reader.identityId);
+    expect(revoked.body['republish']).toBeDefined();
+    expect(
+      (await store.getGrant(RELIC_ID, reader.identityId as string))?.revokedAt
+    ).toBeDefined();
     const denied = await send(
       `/api/relics/${RELIC_ID}/versions/1/key`,
       post({}, reader.cookie)
     );
     expect(denied.status).toBe(403);
+  });
+
+  test.each([
+    'after a refused create',
+    'after reading the old generation',
+  ] as const)('a regrant survives its revocation sweep %s', async (window) => {
+    const fake = fakeGcs();
+    store = storeOn(fake);
+    app = createApp({ store, storage, now: () => now });
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    const sealed = await sealedPrivateRelic(owner);
+    const reader = await person('reader@example.com');
+    await registerIdentity(reader);
+    const readerKey = (await store.getIdentity(reader.identityId as string))!
+      .kemKeyId;
+    expect(
+      (await grantVersionOne(owner, reader, sealed.versionKey)).status
+    ).toBe(201);
+
+    const restore = failNextSweep();
+    const revoked = await (async () => {
+      try {
+        return await send(
+          `/api/relics/${RELIC_ID}/revocations`,
+          await revocationRequest(owner, reader)
+        );
+      } finally {
+        restore();
+      }
+    })();
+    expect(revoked.status).toBe(200);
+    const revokeEpoch = (await store.getRelic(RELIC_ID))!.accessEpoch ?? 0;
+    const old = await store.getWrap(RELIC_ID, 1, readerKey);
+    expect(old).toBeDefined();
+    expect(old!.epoch ?? 0).toBeLessThanOrEqual(revokeEpoch);
+
+    let fired = false;
+    let deleted = false;
+    const sweep = async () => {
+      fired = true;
+      await removeWrapsUpTo(
+        { store, now } as unknown as PrivateEnv,
+        RELIC_ID,
+        readerKey,
+        revokeEpoch
+      );
+      deleted = (await store.getWrap(RELIC_ID, 1, readerKey)) === undefined;
+    };
+    const name = `m/wrap/${RELIC_ID}/1/${readerKey}.json`;
+    if (window === 'after a refused create') {
+      fake.afterNextCreateConflict(name, sweep);
+    } else {
+      fake.beforeNextReplace(name, sweep);
+    }
+
+    const granted = await grantVersionOne(owner, reader, sealed.versionKey);
+    expect(granted.status).toBe(201);
+    expect(fired).toBe(true);
+    expect(deleted).toBe(true);
+    expect(await store.getWrap(RELIC_ID, 1, readerKey)).toMatchObject({
+      source: 'grant',
+      epoch: revokeEpoch + 1,
+    });
+    await expectReaderOpens(reader, sealed.versionKey);
+  });
+
+  test.each([
+    'after a refused create',
+    'after reading the old generation',
+  ] as const)(
+    'a grant survives a former recovery holder sweep %s',
+    async (window) => {
+      const fake = fakeGcs();
+      store = storeOn(fake);
+      app = createApp({ store, storage, now: () => now });
+      const owner = await person('owner@example.com');
+      await registerIdentity(owner);
+      const sealed = await sealedPrivateRelic(owner);
+      const holder = await person('recovery@example.com');
+      await registerIdentity(holder);
+      const holderRecord = (await store.getIdentity(
+        holder.identityId as string
+      ))!;
+      await store.updateIdentity(owner.identityId as string, (current) => ({
+        ...current,
+        recovery: {
+          recoveryIdentityId: holder.identityId as string,
+          recoveryEmail: holder.email,
+          designatedAt: now,
+          attestation: attestation(),
+        },
+      }));
+      const old = await wrap(holder.keys!.kemPublicKey, sealed.versionKey, 1);
+      const epoch = (await store.getRelic(RELIC_ID))!.accessEpoch ?? 0;
+      expect(
+        await store.putWrap({
+          relicId: RELIC_ID,
+          version: 1,
+          recipientKeyId: holderRecord.kemKeyId,
+          enc: old.enc,
+          ct: old.ct,
+          createdAt: now,
+          source: 'backfill',
+          epoch,
+        })
+      ).toBe(true);
+      const freshOwner = await store.updateIdentity(
+        owner.identityId as string,
+        (current) => ({
+          ...current,
+          recovery: undefined,
+          recipientsEpoch: current.recipientsEpoch + 1,
+          pendingRecoverySweep: [holderRecord.kemKeyId],
+        })
+      );
+      expect(freshOwner).toBeDefined();
+
+      let fired = false;
+      let deleted = false;
+      const sweep = async () => {
+        fired = true;
+        await sweepWrapsFor(
+          { store, now } as unknown as PrivateEnv,
+          freshOwner!,
+          [holderRecord.kemKeyId]
+        );
+        deleted =
+          (await store.getWrap(RELIC_ID, 1, holderRecord.kemKeyId)) ===
+          undefined;
+      };
+      const name = `m/wrap/${RELIC_ID}/1/${holderRecord.kemKeyId}.json`;
+      if (window === 'after a refused create') {
+        fake.afterNextCreateConflict(name, sweep);
+      } else {
+        fake.beforeNextReplace(name, sweep);
+      }
+
+      const granted = await grantVersionOne(owner, holder, sealed.versionKey);
+      expect(granted.status).toBe(201);
+      expect(fired).toBe(true);
+      expect(deleted).toBe(true);
+      expect(
+        await store.getWrap(RELIC_ID, 1, holderRecord.kemKeyId)
+      ).toMatchObject({ source: 'grant', epoch: epoch + 1 });
+      await expectReaderOpens(holder, sealed.versionKey);
+    }
+  );
+
+  test.each([
+    'before the first create',
+    'after a refused create',
+    'after reading the old generation',
+    'after the deletion check but before the epoch commit',
+  ] as const)(
+    'a version delete fences a crossing regrant %s',
+    async (window) => {
+      const fake = fakeGcs();
+      store = storeOn(fake);
+      app = createApp({ store, storage, now: () => now });
+      const owner = await person('owner@example.com');
+      await registerIdentity(owner);
+      const sealed = await sealedPrivateRelic(owner);
+      const reader = await person('reader@example.com');
+      await registerIdentity(reader);
+      const readerKey = (await store.getIdentity(reader.identityId as string))!
+        .kemKeyId;
+      expect(
+        (await grantVersionOne(owner, reader, sealed.versionKey)).status
+      ).toBe(201);
+
+      const restore =
+        window === 'before the first create' ? undefined : failNextSweep();
+      let revoked: TestResponse;
+      try {
+        revoked = await send(
+          `/api/relics/${RELIC_ID}/revocations`,
+          await revocationRequest(owner, reader)
+        );
+      } finally {
+        restore?.();
+      }
+      expect(revoked.status).toBe(200);
+      expect((await store.getRelic(RELIC_ID))?.version).toBe(2);
+      const name = `m/wrap/${RELIC_ID}/1/${readerKey}.json`;
+      expect(fake.objects.has(name)).toBe(window !== 'before the first create');
+
+      // The grant assertion must be made first: its counter is verified before
+      // the delete assertion during the interleaving.
+      const grantRequest = await grantVersionOneRequest(
+        owner,
+        reader,
+        sealed.versionKey
+      );
+      const deletionRequest = await deleteRequest(owner, [1]);
+      const deletionState: { response?: TestResponse } = {};
+      const removeVersion = async () => {
+        deletionState.response = await send(
+          `/api/relics/${RELIC_ID}/delete`,
+          deletionRequest
+        );
+      };
+      if (window === 'before the first create') {
+        fake.beforeNextUpload(name, removeVersion);
+      } else if (window === 'after a refused create') {
+        fake.afterNextCreateConflict(name, removeVersion);
+      } else if (window === 'after reading the old generation') {
+        fake.beforeNextReplace(name, removeVersion);
+      } else {
+        fake.beforeNextReplace(`m/relic/${RELIC_ID}.json`, removeVersion);
+      }
+
+      const granted = await send(
+        `/api/relics/${RELIC_ID}/grants`,
+        grantRequest
+      );
+      expect(deletionState.response?.status).toBe(200);
+      expect(granted.status).toBe(410);
+      expect(granted.body['code']).toBe('version_deleted');
+      expect(fake.objects.has(name)).toBe(false);
+      expect(
+        (await store.getGrant(RELIC_ID, reader.identityId as string))?.revokedAt
+      ).toBeDefined();
+      const key = await send(
+        `/api/relics/${RELIC_ID}/versions/1/key`,
+        post({}, reader.cookie)
+      );
+      expect(key.status).toBe(410);
+      expect(key.body['code']).toBe('version_deleted');
+    }
+  );
+
+  test('a whole-relik delete fences a grant after its sweep but before row removal', async () => {
+    const fake = fakeGcs();
+    store = storeOn(fake);
+    app = createApp({ store, storage, now: () => now });
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    const sealed = await sealedPrivateRelic(owner);
+    const reader = await person('reader@example.com');
+    await registerIdentity(reader);
+    const readerKey = (await store.getIdentity(reader.identityId as string))!
+      .kemKeyId;
+    const grantRequest = await grantVersionOneRequest(
+      owner,
+      reader,
+      sealed.versionKey
+    );
+    const deletionRequest = await deleteRequest(owner, 'all');
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    fake.beforeNextDelete(`m/relic/${RELIC_ID}.json`, async () => {
+      reached.resolve();
+      await gate.promise;
+    });
+
+    const deletionState: { promise?: Promise<TestResponse> } = {};
+    const name = `m/wrap/${RELIC_ID}/1/${readerKey}.json`;
+    fake.beforeNextUpload(name, async () => {
+      const deletion = send(`/api/relics/${RELIC_ID}/delete`, deletionRequest);
+      deletionState.promise = deletion;
+      const outcome = await Promise.race([
+        reached.promise.then(() => 'reached' as const),
+        deletion.then(
+          () => 'finished' as const,
+          () => 'failed' as const
+        ),
+      ]);
+      expect(outcome).toBe('reached');
+    });
+
+    let granted: TestResponse;
+    try {
+      granted = await send(`/api/relics/${RELIC_ID}/grants`, grantRequest);
+    } finally {
+      gate.resolve();
+    }
+    expect(deletionState.promise).toBeDefined();
+    expect((await deletionState.promise)?.status).toBe(200);
+    expect(granted.status).toBe(410);
+    expect(granted.body['code']).toBe('relic_removed');
+    expect(
+      [...fake.objects.keys()].some(
+        (object) =>
+          object.startsWith(`m/wrap/${RELIC_ID}/`) ||
+          object.startsWith(`m/grant/${RELIC_ID}/`)
+      )
+    ).toBe(false);
+  });
+
+  test('a stale grant without an owner deletion keeps its wrap', async () => {
+    const fake = fakeGcs();
+    store = storeOn(fake);
+    app = createApp({ store, storage, now: () => now });
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    const sealed = await sealedPrivateRelic(owner);
+    const reader = await person('reader@example.com');
+    await registerIdentity(reader);
+    const readerKey = (await store.getIdentity(reader.identityId as string))!
+      .kemKeyId;
+    fake.beforeNextReplace(`m/relic/${RELIC_ID}.json`, async () => {
+      await store.updateRelic(RELIC_ID, (row) => ({
+        ...row,
+        accessEpoch: (row.accessEpoch ?? 0) + 1,
+      }));
+    });
+
+    const granted = await grantVersionOne(owner, reader, sealed.versionKey);
+    expect(granted.status).toBe(409);
+    expect(granted.body['code']).toBe('grant_stale_version');
+    expect(await store.getWrap(RELIC_ID, 1, readerKey)).toBeDefined();
+    expect(
+      await store.getGrant(RELIC_ID, reader.identityId as string)
+    ).toBeUndefined();
+    expect(
+      (
+        await send(
+          `/api/relics/${RELIC_ID}/versions/1/key`,
+          post({}, reader.cookie)
+        )
+      ).status
+    ).toBe(403);
+  });
+
+  test('a grant preserves a same-epoch wrap and the reader can open it', async () => {
+    const fake = fakeGcs();
+    store = storeOn(fake);
+    app = createApp({ store, storage, now: () => now });
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    const sealed = await sealedPrivateRelic(owner);
+    const reader = await person('reader@example.com');
+    await registerIdentity(reader);
+    const readerRecord = (await store.getIdentity(
+      reader.identityId as string
+    ))!;
+    const existing = await wrap(
+      reader.keys!.kemPublicKey,
+      sealed.versionKey,
+      1
+    );
+    const row = {
+      relicId: RELIC_ID,
+      version: 1,
+      recipientKeyId: readerRecord.kemKeyId,
+      enc: existing.enc,
+      ct: existing.ct,
+      createdAt: now,
+      source: 'grant' as const,
+      epoch: ((await store.getRelic(RELIC_ID))!.accessEpoch ?? 0) + 1,
+    };
+    expect(await store.putWrap(row)).toBe(true);
+
+    expect(
+      (await grantVersionOne(owner, reader, sealed.versionKey)).status
+    ).toBe(201);
+    expect(await store.getWrap(RELIC_ID, 1, readerRecord.kemKeyId)).toEqual(
+      row
+    );
+    await expectReaderOpens(reader, sealed.versionKey);
   });
 
   test('a failed wrap sweep leaves the device revoked and fenced, and the retry sweeps its wraps', async () => {
@@ -971,9 +1951,14 @@ describe('security review: server fixes', () => {
     const path = `/api/devices/${device}/revoke`;
 
     const restore = failNextSweep();
-    await expect(app.fetch(req(path, await revocationFor()))).rejects.toThrow(
-      'store unavailable'
-    );
+    const sweep = spyOn(store, 'deleteWrapIf');
+    // Reverse the former rejection assertion: the boundary returns a generic 500.
+    const failedResponse = await app.fetch(req(path, await revocationFor()));
+    expect(sweep).toHaveBeenCalled();
+    expect(failedResponse.status).toBe(500);
+    expect(failedResponse.headers.get('content-type')).toBe('text/plain');
+    expect(await failedResponse.text()).toBe('Something went wrong!');
+    sweep.mockRestore();
     restore();
     expect((await store.getDevice(device))?.revokedAt).toBeDefined();
 
@@ -1026,7 +2011,7 @@ describe('security review: server fixes', () => {
     expect(short.body['code']).toBe('invalid_device');
   });
 
-  test('a refused mint of a private relic writes no raw-IP mint log', async () => {
+  test('a refused mint of a private relik writes no raw-IP mint log', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     await sealedPrivateRelic(owner);
@@ -1113,7 +2098,7 @@ describe('security review: server fixes', () => {
     expect(found.body['party']).toMatchObject({ email: owner.email });
   });
 
-  test('an owner bind gives an unowned private relic the device owner, once, and a nonce binds one relic only', async () => {
+  test('an owner bind gives an unowned private relik the device owner, once, and a nonce binds one relik only', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     const device = await certifyDevice(owner);
@@ -1217,8 +2202,8 @@ function unownedPublicRelic(token: string, id: string = RELIC_ID) {
   });
 }
 
-describe('owner bind on a public relic', () => {
-  test('binds an unowned public relic to the device owner, indexes it as public, and leaves its access alone', async () => {
+describe('owner bind on a public relik', () => {
+  test('binds an unowned public relik to the device owner, indexes it as public, and leaves its access alone', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     const device = await certifyDevice(owner);
@@ -1254,7 +2239,7 @@ describe('owner bind on a public relic', () => {
     ]);
   });
 
-  test('a bound public relic serves, refuses and accepts exactly as an unbound one, and no response names the owner', async () => {
+  test('a bound public relik serves, refuses and accepts exactly as an unbound one, and no response names the owner', async () => {
     const owner = await person('owner@example.com');
     await registerIdentity(owner);
     const device = await certifyDevice(owner);

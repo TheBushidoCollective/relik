@@ -352,7 +352,7 @@ async function publish(path: string): Promise<Published> {
   const url = result.data['url'];
   assert.ok(
     typeof id === 'string' && typeof url === 'string',
-    'publish returned no relic id or URL'
+    'publish returned no relik id or URL'
   );
   assert.equal(
     new URL(url).origin,
@@ -537,7 +537,7 @@ try {
   const calibrated = await browser.memoryNegativeControl(calibration);
   await browser.closePage(calibration);
   console.log(
-    `LARGE_MEMORY_NEG_OK allocation_bytes=${512 * MIB} detected_growth=${calibrated.allocation.footprint} ${memoryControlReceipt('allocation', calibrated.allocation)} ${memoryControlReceipt('retained', calibrated.retained)} ${memoryControlReceipt('churn', calibrated.churn)} measurement=${memoryMeasurement()} browser_process_storage=not_gated transient_renderer_peak=not_gated`
+    `LARGE_MEMORY_NEG_OK allocation_bytes=${512 * MIB} detected_growth=${calibrated.allocation.footprint} ${memoryControlReceipt('allocation', calibrated.allocation)} ${memoryControlReceipt('release', calibrated.release)} release_rounds=${calibrated.releaseRounds} ${memoryControlReceipt('retained', calibrated.retained)} ${memoryControlReceipt('churn', calibrated.churn)} measurement=${memoryMeasurement()} browser_process_storage=not_gated transient_renderer_peak=not_gated`
   );
   const canceled = await browser.page(media.url);
   await browser.waitFor(

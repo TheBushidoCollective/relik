@@ -10,7 +10,7 @@
  * carries the metadata demuxer.
  */
 
-import { copyFile, mkdir, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { REGISTER_SW_JS } from '../relic-server/src/assets.ts';
 
 const pkgDir = new URL('.', import.meta.url).pathname;
@@ -196,7 +196,40 @@ export async function buildViewer(options?: {
 }): Promise<string> {
   const out = options?.outdir ?? `${pkgDir}dist/`;
   await mkdir(out, { recursive: true });
+  const sourceMaps = process.env['RELIC_VIEWER_SOURCEMAP'] === '1';
+  if (!sourceMaps) {
+    // A previous symbolication build must not leave maps in a normal build.
+    const oldMaps = (await readdir(out)).filter((name) =>
+      name.endsWith('.js.map')
+    );
+    await Promise.all(oldMaps.map((name) => rm(`${out}${name}`)));
+  }
   const mediabunny = await readMediabunnyDistribution();
+
+  // Build renderer code separately so the parent can transfer it as text.
+  const frameModules = await Bun.build({
+    entrypoints: [`${pkgDir}src/frame-docx.ts`, `${pkgDir}src/frame-epub.ts`],
+    outdir: `${pkgDir}dist-frame`,
+    naming: '[name].frame.js',
+    target: 'browser',
+    format: 'esm',
+    minify: true,
+    splitting: false,
+    plugins: [
+      {
+        name: 'docx-entry-archive',
+        setup(build) {
+          build.onResolve({ filter: /^jszip$/ }, () => ({
+            path: `${pkgDir}src/frame-zip-entries.ts`,
+          }));
+        },
+      },
+    ],
+  });
+  if (!frameModules.success) {
+    for (const log of frameModules.logs) console.error(log);
+    throw new Error('Frame module build failed');
+  }
 
   // Two builds here, because exactly one entrypoint wants code splitting and the
   // others must not have it. `main.ts` dynamically imports the PDF renderer,
@@ -206,12 +239,15 @@ export async function buildViewer(options?: {
   // cannot make; `sw.ts` is a service worker, which cannot import a sibling
   // chunk either.
   const built = await Bun.build({
-    entrypoints: [`${pkgDir}src/main.ts`],
+    // `landing.ts` is the homepage's own entry. It shares the chunks it has in
+    // common with the viewer rather than carrying a second copy of them.
+    entrypoints: [`${pkgDir}src/main.ts`, `${pkgDir}src/landing.ts`],
     outdir: out,
     target: 'browser',
     format: 'esm',
     minify: true,
     splitting: true,
+    sourcemap: sourceMaps ? 'external' : 'none',
     naming: '[name].js',
     // React picks its development or production build by reading
     // `process.env.NODE_ENV`; with no define the bundler keeps the development
@@ -287,8 +323,12 @@ export async function buildViewer(options?: {
     for (const log of builtTransportGate.logs) console.error(log);
     process.exit(1);
   }
-  // Model parsing and WebGL are loaded only when a 3D relic is opened.
-  for (const entry of ['model-view', 'model-parse-worker']) {
+  // Load model and spreadsheet workers only for their respective routes.
+  for (const entry of [
+    'model-view',
+    'model-parse-worker',
+    'spreadsheet-parse-worker',
+  ]) {
     const modelBuild = await Bun.build({
       entrypoints: [`${pkgDir}src/${entry}.ts`],
       outdir: out,
@@ -296,6 +336,7 @@ export async function buildViewer(options?: {
       format: 'esm',
       minify: true,
       splitting: false,
+      sourcemap: sourceMaps && entry === 'model-view' ? 'external' : 'none',
       naming: '[name].js',
     });
     if (!modelBuild.success) {
@@ -309,10 +350,12 @@ export async function buildViewer(options?: {
   await copyFile(`${pkgDir}src/data-table.css`, `${out}data-table.css`);
   await copyFile(`${pkgDir}src/notebook-view.css`, `${out}notebook-view.css`);
   await copyFile(`${pkgDir}src/publish-view.css`, `${out}publish-view.css`);
+  await copyFile(`${pkgDir}src/publish-base.css`, `${out}publish-base.css`);
 
   // `main.js` is served as `viewer.js`, because that is the name the shell and
   // the service worker's cache list both reference.
   await copyFile(`${out}main.js`, `${out}viewer.js`);
+  if (sourceMaps) await copyFile(`${out}main.js.map`, `${out}viewer.js.map`);
   await Bun.write(
     `${out}styles.css`,
     new Blob([
@@ -332,6 +375,18 @@ export async function buildViewer(options?: {
     throw new Error('Timing worker build did not emit its fixed worker asset');
   }
   await copyFile(mediabunny.licensePath, `${out}mediabunny-license.txt`);
+  await copyFile(
+    `${pkgDir}node_modules/docx-preview/LICENSE`,
+    `${out}docx-preview-license.txt`
+  );
+  await copyFile(
+    `${pkgDir}node_modules/image-size/LICENSE`,
+    `${out}image-size-license.txt`
+  );
+  await copyFile(
+    `${pkgDir}../relic-format/node_modules/entities/LICENSE`,
+    `${out}entities-license.txt`
+  );
 
   /**
    * Inline the sandbox bundle into its page, rather than linking it.
@@ -416,8 +471,21 @@ export async function buildViewer(options?: {
     }))
   );
 
+  // The homepage's script and the publisher's stylesheets are not precached by
+  // the service worker, so they are not in `shellAssetFiles`. They are still
+  // part of what a deploy ships, so a change to one changes the build id.
+  const homepageBuffers = await Promise.all(
+    ['landing.js', 'publish-view.css', 'publish-base.css'].map(
+      async (name) => ({
+        path: `/assets/${name}`,
+        content: new Uint8Array(await Bun.file(`${out}${name}`).arrayBuffer()),
+      })
+    )
+  );
+
   const buildHash = computeShellHash([
     ...assetBuffers,
+    ...homepageBuffers,
     { path: '/assets/register-sw.js', content: REGISTER_SW_JS },
   ]);
   await Bun.write(`${out}shell-build.txt`, buildHash);

@@ -241,9 +241,28 @@ function pointAt(
   const all = segmentElements(root);
   let segmentElement = element?.closest<HTMLElement>('[data-seg]') ?? null;
   let local: number | null = null;
-  if (segmentElement && root.contains(segmentElement)) {
+  if (
+    !segmentElement &&
+    node.nodeType === 1 &&
+    node.childNodes.length === 1 &&
+    offset >= 0 &&
+    offset <= 1
+  ) {
+    const child = (node as Element).firstElementChild;
+    const candidate = child ? all.indexOf(child as HTMLElement) : -1;
+    const segment = segments[candidate];
+    if (
+      candidate >= 0 &&
+      segment?.start === segment?.end &&
+      segment?.text === ''
+    ) {
+      segmentElement = child as HTMLElement;
+      local = 0;
+    }
+  }
+  if (segmentElement && root.contains(segmentElement) && local === null) {
     local = offsetWithin(segmentElement, node, offset, true);
-  } else {
+  } else if (!segmentElement) {
     let before: HTMLElement | null = null;
     let after: HTMLElement | null = null;
     for (const candidate of all) {
@@ -433,6 +452,18 @@ export function mountSuggestEditor(
     version,
     reader,
     crlf: options.crlf ?? false,
+    ...(options.surface?.encode
+      ? { encode: options.surface.encode.bind(options.surface) }
+      : {}),
+    ...(options.surface?.decode
+      ? { decode: options.surface.decode.bind(options.surface) }
+      : {}),
+    ...(options.surface?.decodeRange
+      ? { decodeRange: options.surface.decodeRange.bind(options.surface) }
+      : {}),
+    ...(options.surface?.emptyAnchor
+      ? { emptyAnchor: options.surface.emptyAnchor.bind(options.surface) }
+      : {}),
     pending,
   });
   let on = false;
@@ -440,7 +471,6 @@ export function mountSuggestEditor(
   let composing = false;
   let compositionOffset = 0;
   let compositionLength = 0;
-  let compositionBaseLength = 0;
   let draftIns: HTMLElement | null = null;
   let hiddenInsertions: { element: HTMLElement; hidden: boolean }[] = [];
   let snapshot: Node | null = null;
@@ -452,7 +482,12 @@ export function mountSuggestEditor(
       'too_large',
       options.fileBytes ?? encoder.encode(source).length
     );
-  if (!unavailable && /[\r\0]/.test(source))
+  if (
+    !unavailable &&
+    (source.includes('\0') ||
+      (source.includes('\r') &&
+        (!options.surface || !options.crlf || /\r(?!\n)/.test(source))))
+  )
     unavailable = suggestingUnavailable('has_cr');
 
   // Code views use the pre itself as the single source segment.
@@ -626,24 +661,35 @@ export function mountSuggestEditor(
       ) &&
       Array.from(draftIns.childNodes).every((node) => node.nodeType === 3);
     if (insideComposition && draftIns && model.draft) {
-      const change = model.editInsertion(
-        0,
-        model.draft.inserted.length,
-        draftIns.textContent ?? '',
-        model.draft.blockKind
-      );
-      if (change.kind === 'changed') {
-        compositionLength = Math.max(
-          0,
-          change.draft.inserted.length - compositionBaseLength
-        );
+      const old = model.draft.inserted;
+      const value = draftIns.textContent ?? '';
+      const prefix = old.slice(0, compositionOffset);
+      const suffix = old.slice(compositionOffset + compositionLength);
+      const withinComposition =
+        value.length >= prefix.length + suffix.length &&
+        value.startsWith(prefix) &&
+        value.endsWith(suffix);
+      const text = withinComposition
+        ? value.slice(prefix.length, value.length - suffix.length)
+        : null;
+      const change =
+        text === null
+          ? null
+          : model.editInsertion(
+              compositionOffset,
+              compositionOffset + compositionLength,
+              text,
+              model.draft.blockKind
+            );
+      if (change?.kind === 'changed') {
+        compositionLength = text!.length;
         snapshot = root.cloneNode(true);
         updateHint();
         options.onDraftChange(change.draft);
         observe();
         return;
       }
-      if (change.kind === 'refused')
+      if (change?.kind === 'refused')
         displayRefusal(change.message, change.code);
     }
     if (!reverse(records)) {
@@ -809,7 +855,22 @@ export function mountSuggestEditor(
     return true;
   }
 
+  function selectionAllowed(): boolean {
+    const selection = doc.getSelection();
+    if (!selection || selection.rangeCount === 0) return true;
+    const range = selection.getRangeAt(0);
+    for (const node of [range.startContainer, range.endContainer]) {
+      const allowed = options.surface?.acceptsSelection?.(node);
+      if (allowed && allowed !== true) {
+        displayRefusal(allowed.message, allowed.code);
+        return false;
+      }
+    }
+    return true;
+  }
+
   function applyInput(type: string, text: string): void {
+    if (!selectionAllowed()) return;
     const points = selectionPoints(root, segments, options.surface);
     if (!points) {
       displayRefusal(INVALID_SELECTION, 'invalid-range');
@@ -834,9 +895,13 @@ export function mountSuggestEditor(
         start.offset === end.offset
       ) {
         const direction = type === 'deleteContentBackward' ? 'left' : 'right';
-        const value = start.id
+        const encoded = start.id
           ? (pending.find((item) => item.id === start.id)?.inserted ?? '')
-          : (draft?.inserted ?? '');
+          : null;
+        const value =
+          encoded === null
+            ? (draft?.inserted ?? '')
+            : (options.surface?.decode?.(start.block, encoded) ?? encoded);
         if (
           (direction === 'left' && start.offset === 0) ||
           (direction === 'right' && start.offset === value.length)
@@ -919,7 +984,15 @@ export function mountSuggestEditor(
     const prior = model.draft;
     const base =
       prior && a >= prior.end
-        ? prior.inserted.length + source.slice(prior.end, a).length
+        ? prior.inserted.length +
+          (
+            options.surface?.decodeRange?.(start.block, prior.end, a) ??
+            options.surface?.decode?.(
+              start.block,
+              source.slice(prior.end, a)
+            ) ??
+            source.slice(prior.end, a)
+          ).length
         : 0;
     if (type === 'insertParagraph' || type === 'insertLineBreak') {
       const value = start.blockKind === 'paragraph' ? '\n\n' : '\n';
@@ -1013,7 +1086,8 @@ export function mountSuggestEditor(
       if (
         points &&
         (points[0].blockKind === 'code' ||
-          points[0].blockKind === 'fenced-code')
+          points[0].blockKind === 'fenced-code' ||
+          points[0].blockKind === 'nb-code')
       ) {
         event.preventDefault();
         applyInput('insertTab', '\t');
@@ -1053,6 +1127,7 @@ export function mountSuggestEditor(
 
   function compositionStart(): void {
     if (!on) return;
+    if (!selectionAllowed()) return;
     const points = selectionPoints(root, segments, options.surface);
     if (!points) return;
     const [start, end] = points;
@@ -1098,7 +1173,6 @@ export function mountSuggestEditor(
     }
     compositionOffset = start.kind === 'insertion' ? start.offset : 0;
     compositionLength = 0;
-    compositionBaseLength = model.draft?.inserted.length ?? 0;
     composing = draftIns !== null;
   }
 
@@ -1106,6 +1180,16 @@ export function mountSuggestEditor(
     const queued = observer.takeRecords();
     if (queued.length) handleMutations(queued);
     composing = false;
+  }
+  function surfaceMutation(event: Event): void {
+    if (
+      !on ||
+      !(event instanceof CustomEvent) ||
+      typeof event.detail !== 'function'
+    )
+      return;
+    event.preventDefault();
+    mutate(event.detail as () => void);
   }
 
   reading.addEventListener('click', () => setSuggesting(false));
@@ -1117,6 +1201,7 @@ export function mountSuggestEditor(
   root.addEventListener('focusout', focusOut);
   root.addEventListener('compositionstart', compositionStart);
   root.addEventListener('compositionend', compositionEnd);
+  root.addEventListener('relic:surface-ui-mutation', surfaceMutation);
   doc.addEventListener('selectionchange', selectionChange);
   updateControls();
   if (unavailable === LAYOUT) options.onRefusal(LAYOUT);
@@ -1202,6 +1287,18 @@ export function mountSuggestEditor(
           version,
           reader,
           crlf: options.crlf ?? false,
+          ...(options.surface?.encode
+            ? { encode: options.surface.encode.bind(options.surface) }
+            : {}),
+          ...(options.surface?.decode
+            ? { decode: options.surface.decode.bind(options.surface) }
+            : {}),
+          ...(options.surface?.decodeRange
+            ? { decodeRange: options.surface.decodeRange.bind(options.surface) }
+            : {}),
+          ...(options.surface?.emptyAnchor
+            ? { emptyAnchor: options.surface.emptyAnchor.bind(options.surface) }
+            : {}),
           pending,
         });
       };
@@ -1234,6 +1331,7 @@ export function mountSuggestEditor(
       root.removeEventListener('focusout', focusOut);
       root.removeEventListener('compositionstart', compositionStart);
       root.removeEventListener('compositionend', compositionEnd);
+      root.removeEventListener('relic:surface-ui-mutation', surfaceMutation);
       doc.removeEventListener('selectionchange', selectionChange);
       controls.remove();
       hint.remove();

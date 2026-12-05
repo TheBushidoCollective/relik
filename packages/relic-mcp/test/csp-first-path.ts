@@ -247,7 +247,7 @@ function candidateCsp(js: string, host: string): string {
 
 function shimDocument(js: string): string {
   return (
-    '<!doctype html><meta charset="utf-8"><title>Relic content</title>' +
+    '<!doctype html><meta charset="utf-8"><title>Relik content</title>' +
     scriptTag(js)
   );
 }
@@ -1062,7 +1062,7 @@ async function drive(connection: CdpConnection, run: Run): Promise<Observed> {
               results: Record<string, unknown>[];
               done: boolean;
             });
-      if (probe !== null && probe.done) break;
+      if (probe?.done) break;
       await Bun.sleep(150);
     }
     await Bun.sleep(800);

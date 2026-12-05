@@ -59,6 +59,12 @@ import {
   type PublishState,
   savePublishState,
 } from './state.ts';
+import {
+  buildCachedFormat,
+  nextVersionFormats,
+  saveCachedVersionFormat,
+  versionFormatFor,
+} from './suggestion-format.ts';
 
 export interface RepublishAddressEntry {
   readonly comment_id: string;
@@ -109,6 +115,11 @@ export interface RepublishInput {
   readonly decisions?: boolean | undefined;
 }
 
+export interface RepublishWarning {
+  readonly code: 'suggestion_format_cache_failed';
+  readonly message: string;
+}
+
 export interface RepublishResult {
   readonly shape: 'file' | 'folder';
   readonly folder?: FolderReport | undefined;
@@ -138,6 +149,7 @@ export interface RepublishResult {
    * Acknowledgement comments posted for comments addressed by this update.
    */
   readonly acknowledgements?: readonly CommentResult[] | undefined;
+  readonly warnings?: readonly RepublishWarning[] | undefined;
   /**
    * Deliberately no `url` member. The share URL is unchanged by a new
    * version, and reprinting it would reprint the key for no new benefit;
@@ -161,7 +173,7 @@ export async function republish(
   if (!isValidRelicId(input.relic_id)) {
     throw new PublishError(
       'no_local_publish_state',
-      `"${input.relic_id}" is not a relic id. Republish takes the ` +
+      `"${input.relic_id}" is not a relik id. Republish takes the ` +
         '26-character id the original publish returned.'
     );
   }
@@ -172,11 +184,11 @@ export async function republish(
     if (loaded === undefined) {
       throw new PublishError(
         'no_local_publish_state',
-        `relic ${input.relic_id} was published from another machine and ` +
+        `relik ${input.relic_id} was published from another machine and ` +
           'cannot be republished here. The key and the publish token live ' +
           'only on the machine that made the first publish, and neither can ' +
           'be reconstructed from the link or from the service. Publish the ' +
-          'content as a new relic instead.'
+          'content as a new relik instead.'
       );
     }
     state = loaded;
@@ -323,10 +335,10 @@ export async function republish(
       if (!previous) {
         throw new PublishError(
           'duplicate_version',
-          `version ${state.version} of relic ${input.relic_id} already holds ` +
+          `version ${state.version} of relik ${input.relic_id} already holds ` +
             'exactly this content, under this name and title, so a new version ' +
             'would show a reader nothing they are not already reading at the ' +
-            'same link. Change the file, or leave the relic where it is.',
+            'same link. Change the file, or leave the relik where it is.',
           {
             relic_id: input.relic_id,
             version: state.version,
@@ -339,10 +351,10 @@ export async function republish(
       if (previous) {
         throw new PublishError(
           'duplicate_version',
-          `version ${state.version} of relic ${input.relic_id} already holds ` +
+          `version ${state.version} of relik ${input.relic_id} already holds ` +
             'exactly this content, under this name and title, so a new version ' +
             'would show a reader nothing they are not already reading at the ' +
-            'same link. Change the file, or leave the relic where it is.',
+            'same link. Change the file, or leave the relik where it is.',
           {
             relic_id: input.relic_id,
             version: state.version,
@@ -363,11 +375,11 @@ export async function republish(
       } else {
         throw new PublishError(
           'duplicate_version',
-          `version ${state.version} of relic ${input.relic_id} already holds ` +
+          `version ${state.version} of relik ${input.relic_id} already holds ` +
             'exactly this content, under this name and title, so a new version ' +
             'would show a reader nothing they are not already reading at the ' +
             `same link, and no cover could be rendered: ${outcome.detail}. ` +
-            'Change the file, or leave the relic where it is.',
+            'Change the file, or leave the relik where it is.',
           {
             relic_id: input.relic_id,
             version: state.version,
@@ -454,7 +466,7 @@ export async function republish(
       if (!match) {
         throw new PublishError(
           'unknown_comment_id',
-          `comment ${entry.comment_id} does not exist on relic ${input.relic_id}. The comment ids can only come from having read the relic's comments.`
+          `comment ${entry.comment_id} does not exist on relik ${input.relic_id}. The comment ids can only come from having read the relik's comments.`
         );
       }
       if (!match.readable) {
@@ -640,6 +652,12 @@ export async function republish(
   }
   const resolvedVersionDigest =
     typeof serverDigest === 'string' ? serverDigest : localVersionDigest;
+  const versionFormats = nextVersionFormats(
+    state,
+    version,
+    versionFormatFor(folderSource ? 'folder' : 'file', filename)
+  );
+  const warnings: RepublishWarning[] = [];
   try {
     // The filename tracks the newest version, because that is the one the
     // link now serves and the one an inventory should name. `published_at`
@@ -649,6 +667,7 @@ export async function republish(
       ...state,
       version,
       shape: folderSource ? 'folder' : 'file',
+      version_formats: versionFormats,
       filename,
       content_sha256: digest,
       updated_at: new Date().toISOString(),
@@ -662,6 +681,34 @@ export async function republish(
         `report a stale version number: ${(error as Error).message}`,
       { relic_id: input.relic_id, version }
     );
+  }
+
+  if (folderSource) {
+    try {
+      const key = decodeKey(state.key);
+      await saveCachedVersionFormat(
+        input.relic_id,
+        version,
+        key,
+        buildCachedFormat(
+          { shape: 'folder' },
+          folderSource.folder.entries.map((entry) => entry.path),
+          key,
+          input.relic_id,
+          version
+        )
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      warnings.push({
+        code: 'suggestion_format_cache_failed',
+        message:
+          `Version ${version} is live, but this machine could not record its encrypted folder format cache: ` +
+          `${reason.replace(/[.!?]+$/, '')}. ` +
+          `Applying a suggestion made on version ${version} is refused while the cache cannot be verified or recorded. ` +
+          "If the cache is absent, recovering its file formats spends one of the relik's downloads.",
+      });
+    }
   }
 
   let coverReport: CoverReport;
@@ -688,6 +735,7 @@ export async function republish(
           ...state,
           version,
           shape: folderSource ? 'folder' : 'file',
+          version_formats: versionFormats,
           filename,
           content_sha256: digest,
           updated_at: new Date().toISOString(),
@@ -736,6 +784,7 @@ export async function republish(
     disclosure_url: String(grant['disclosure_url']),
     key_phrase: keyToMnemonic(decodeKey(state.key)).join(' '),
     ...(acknowledgements.length > 0 ? { acknowledgements } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     cover: coverReport,
     notify: input.notify !== false,
     ...(programBuild.report.status === 'not_applicable'

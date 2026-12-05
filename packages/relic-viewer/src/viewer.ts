@@ -25,7 +25,8 @@ import {
   INSECURE_ADVICE,
   INSECURE_DETAIL,
   INSECURE_TITLE,
-  isOtiozSource,
+  zipContainerKind,
+  zipContainerKindSync,
   KeyIdPresentError,
   leastPrivileged,
   LOAD_OPENING,
@@ -124,6 +125,9 @@ export type ViewerState =
       resume?: LoadResume | undefined;
     };
 
+import type { RelicSettingsJSON } from '@relic/format/private';
+import type { UnlockedIdentity } from './private/keys.ts';
+
 export interface ReadyView {
   readonly filename: string;
   readonly folder?: FolderRelic | undefined;
@@ -134,6 +138,7 @@ export interface ReadyView {
     | { readonly bytes: Uint8Array; readonly truncated: boolean }
     | undefined;
   readonly route: RenderRoute;
+  readonly documentKind?: 'docx' | 'epub' | undefined;
   /**
    * Set when the declared type and the sniffed type disagreed. The recipient
    * is told, because silently downgrading is how a viewer trains people to
@@ -166,6 +171,15 @@ export interface ReadyView {
    * reader.
    */
   readonly access?: 'private';
+  readonly settings?: RelicSettingsJSON | null | undefined;
+  readonly manage?: boolean;
+  /**
+   * A temporary invitee's view (D14): the file, view and download only. No
+   * comments, decisions, signing or sharing, whatever the relik's settings say.
+   */
+  readonly viewOnly?: boolean;
+  /** Available only while a private reader's identity is unlocked in this page. */
+  readonly signingIdentity?: UnlockedIdentity;
   /** Resolves the key for one retained version of a private relic. */
   keyFor?(version: number): Promise<Uint8Array>;
   /**
@@ -192,6 +206,8 @@ export type RenderRoute =
   | 'model'
   | 'pdf'
   | 'notebook'
+  | 'spreadsheet'
+  | 'sandboxed-document'
   | 'download';
 
 export type DeadAction =
@@ -220,6 +236,7 @@ export interface MintResponse {
   readonly version: number;
   /** The newest revision retained for this relic. */
   readonly current_version: number;
+  readonly settings?: RelicSettingsJSON;
 }
 
 export type HistoricalVersionState =
@@ -452,7 +469,7 @@ export async function load(
     return {
       kind: 'dead',
       dead: {
-        headline: 'No such relic',
+        headline: 'No such relik',
         detail:
           'This link does not point at anything. It may have been mistyped.',
         action: 'none',
@@ -533,7 +550,7 @@ export async function load(
   } catch (error) {
     if (error instanceof UnknownVersionError) {
       return dead(
-        'This relic uses a newer format',
+        'This relik uses a newer format',
         'This viewer does not know how to read it. Nothing was fetched.',
         'none',
         'unknown_version'
@@ -578,7 +595,7 @@ export async function load(
     mintResponse.version !== resume.requestedVersion
   ) {
     return dead(
-      'This relic does not match its link',
+      'This relik does not match its link',
       'The service signed a different version.',
       'retry',
       'version_mismatch'
@@ -678,7 +695,7 @@ export async function load(
           };
     if (!entry || !state.sink) {
       return dead(
-        'This relic is empty',
+        'This relik is empty',
         'Its envelope declares no content.',
         'none',
         'empty_envelope'
@@ -704,6 +721,7 @@ export async function load(
         downgradeNotice: undefined,
         shareUrl,
         relicId,
+        settings: mintResponse.settings,
         version: mintResponse.version,
         currentVersion: mintResponse.current_version,
         versionDigest: digest.hex(),
@@ -731,10 +749,12 @@ export async function load(
         content,
         document: route.document,
         route: route.route,
+        documentKind: route.documentKind,
         downgradeNotice: route.notice,
         componentModule: route.componentModule,
         shareUrl,
         relicId,
+        settings: mintResponse.settings,
         version: mintResponse.version,
         currentVersion: mintResponse.current_version,
         versionDigest: digest.hex(),
@@ -772,7 +792,7 @@ export async function load(
     if (error instanceof DownloadFailure) {
       if (error.code === 'removed_after_mint') {
         return dead(
-          'This relic is no longer available',
+          'This relik is no longer available',
           'It was removed after this page started loading.',
           'report',
           error.code
@@ -790,14 +810,14 @@ export async function load(
       }
       if (error.code === 'version_mismatch') {
         return dead(
-          'This relic does not match its link',
+          'This relik does not match its link',
           'The service signed a different version.',
           'retry',
           error.code
         );
       }
       return dead(
-        'This relic could not be opened',
+        'This relik could not be opened',
         'Something went wrong reaching the service.',
         'retry',
         error.code,
@@ -808,7 +828,7 @@ export async function load(
     if (error instanceof JsxCompilerUnavailableError) {
       return {
         ...dead(
-          'This relic could not be opened',
+          'This relik could not be opened',
           'Something went wrong reaching the service.',
           'retry',
           'service_unreachable',
@@ -838,7 +858,7 @@ export async function load(
       return {
         kind: 'dead',
         dead: {
-          headline: 'This relic could not be opened',
+          headline: 'This relik could not be opened',
           detail:
             'The file did not decrypt. That can mean the link was altered or ' +
             'shortened, or that the stored file was changed. There is no way ' +
@@ -864,8 +884,8 @@ export async function load(
         );
       }
       return dead(
-        'This file is larger than Relic allows',
-        'This file is larger than Relic allows. Report this link, because that should not be possible.',
+        'This file is larger than Relik allows',
+        'This file is larger than Relik allows. Report this link, because that should not be possible.',
         'report',
         'too_large'
       );
@@ -873,7 +893,7 @@ export async function load(
 
     if (error instanceof KeyIdPresentError) {
       return dead(
-        'This relic is malformed',
+        'This relik is malformed',
         'It sets a header field this format forbids.',
         'none',
         'keyid_present'
@@ -883,7 +903,7 @@ export async function load(
     if (error instanceof UnsupportedEnvelopeVersionError) {
       deps.keyVault.remember(relicId, fragment, keyExpiry(mintResponse), {});
       return dead(
-        'This relic uses a newer format',
+        'This relik uses a newer format',
         'Reload this page to get the current viewer.',
         'none',
         'unsupported_format'
@@ -891,7 +911,7 @@ export async function load(
     }
     if (error instanceof StrictParseError && envelopeFired) {
       return dead(
-        'This relic could not be read',
+        'This relik could not be read',
         'Its file list is damaged or names a file in a way Relik does not accept.',
         'none',
         'malformed_container'
@@ -900,7 +920,7 @@ export async function load(
 
     if (error instanceof VersionMismatchError) {
       return dead(
-        'This relic does not match its link',
+        'This relik does not match its link',
         'The format version inside the file disagrees with the one in the ' +
           'link. The link may have been altered.',
         'none',
@@ -921,7 +941,7 @@ export async function load(
       };
     }
     return dead(
-      'This relic could not be read',
+      'This relik could not be read',
       'Its contents are not in a shape this viewer understands.',
       'none',
       'malformed_container'
@@ -932,7 +952,8 @@ export async function load(
 export async function mint(
   rawRelicId: string,
   deps: ViewerDeps,
-  requestedVersion?: number
+  requestedVersion?: number,
+  inviteId?: string
 ): Promise<{ mint: MintResponse } | { dead: DeadView }> {
   let relicId: string;
   try {
@@ -949,13 +970,17 @@ export async function mint(
         : {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ version: requestedVersion }),
+            body: JSON.stringify(
+              inviteId === undefined
+                ? { version: requestedVersion }
+                : { version: requestedVersion, invite_id: inviteId }
+            ),
           }
     );
   } catch {
     return {
       dead: {
-        headline: 'This relic could not be opened',
+        headline: 'This relik could not be opened',
         detail: 'Something went wrong reaching the service.',
         action: 'retry',
         code: 'service_unreachable',
@@ -1117,20 +1142,20 @@ export function deadFromProblem(code: string): DeadView {
   switch (code) {
     case 'relic_not_found':
       return view(
-        'No such relic',
+        'No such relik',
         'This link does not point at anything. It may have been mistyped.',
         'none'
       );
     case 'relic_expired':
       return view(
-        'This relic has expired',
-        'Relics are deleted on a fixed schedule and cannot be extended. Ask ' +
+        'This relik has expired',
+        'Reliks are deleted on a fixed schedule and cannot be extended. Ask ' +
           'the sender to publish it again.',
         'none'
       );
     case 'relic_never_published':
       return view(
-        'This relic was never uploaded',
+        'This relik was never uploaded',
         'The sender started publishing it and it never finished. Ask them ' +
           'to publish it again.',
         'none'
@@ -1139,12 +1164,12 @@ export function deadFromProblem(code: string): DeadView {
       // Temporary. It must not read as a dead link.
       return view(
         'Still uploading',
-        'The sender is still uploading this relic. It will be ready shortly.',
+        'The sender is still uploading this relik. It will be ready shortly.',
         'retry'
       );
     case 'relic_removed':
       return view(
-        'This relic was removed',
+        'This relik was removed',
         'It is no longer available. If you believe this was a mistake, you ' +
           'can contact us.',
         'report'
@@ -1152,7 +1177,7 @@ export function deadFromProblem(code: string): DeadView {
     case 'download_cap_exhausted':
       return view(
         'This link has been opened too many times',
-        'Each relic can be opened a fixed number of times. Waiting will not ' +
+        'Each relik can be opened a fixed number of times. Waiting will not ' +
           'help. Ask the sender to publish it again.',
         'none'
       );
@@ -1164,19 +1189,19 @@ export function deadFromProblem(code: string): DeadView {
       );
     case 'service_paused':
       return view(
-        'Relic is paused',
-        'The service is temporarily not serving relics. Try again later.',
+        'Relik is paused',
+        'The service is temporarily not serving reliks. Try again later.',
         'retry'
       );
     case 'invalid_relic_id':
       return view(
         'This link is not valid',
-        'The relic id in the link is not a well-formed one.',
+        'The relik id in the link is not a well-formed one.',
         'none'
       );
     default:
       return view(
-        'This relic could not be opened',
+        'This relik could not be opened',
         'Something went wrong reaching the service.',
         'retry'
       );
@@ -1258,6 +1283,7 @@ export interface RouteDecision {
    * when it compiles. Routing compiles once, so render posts this text as is.
    */
   readonly componentModule?: string | undefined;
+  readonly documentKind?: 'docx' | 'epub';
 }
 
 /** Content-derived facts only, never server-supplied renderer metadata. */
@@ -1267,6 +1293,7 @@ export interface RouteSample {
   readonly component: boolean;
   /** Set when the notebook's whole text parsed as nbformat 4. */
   readonly notebook?: boolean;
+  readonly containerKind?: 'docx' | 'xlsx' | 'epub' | undefined;
   /** The transpiled component, when the caller has already compiled it. */
   readonly componentModule?: string | undefined;
 }
@@ -1280,10 +1307,13 @@ export interface ContentRouteDecision extends RouteDecision {
 export async function routeContent(
   filename: string,
   mimetype: string,
-  content: RelicContent
+  content: RelicContent,
+  signal?: AbortSignal
 ): Promise<ContentRouteDecision> {
+  signal?.throwIfAborted();
   const head = content.head;
   let sniffed = sniffContentClass(head);
+  let containerKind: 'docx' | 'xlsx' | 'epub' | undefined;
   const zip =
     head.length >= 4 &&
     head[0] === 0x50 &&
@@ -1292,19 +1322,30 @@ export async function routeContent(
     head[3] === 0x04;
   if (zip) {
     let failure: ContentStoreError | undefined;
-    const isOtio = await isOtiozSource({
-      size: content.size,
-      async read(start, end) {
-        try {
-          return await content.read(start, end);
-        } catch (error) {
-          if (error instanceof ContentStoreError) failure = error;
-          throw error;
-        }
+    const kind = await zipContainerKind(
+      {
+        size: content.size,
+        async read(start, end) {
+          try {
+            return await content.read(start, end);
+          } catch (error) {
+            if (error instanceof ContentStoreError) failure = error;
+            throw error;
+          }
+        },
       },
-    });
+      signal
+    );
+    signal?.throwIfAborted();
     if (failure) throw failure;
-    sniffed = isOtio ? 'otio' : 'archive';
+    containerKind =
+      kind === 'docx' || kind === 'xlsx' || kind === 'epub' ? kind : undefined;
+    sniffed =
+      kind === 'docx' || kind === 'epub'
+        ? 'document'
+        : kind === 'xlsx'
+          ? 'spreadsheet'
+          : kind;
   }
 
   // A notebook is decided from its whole text, which is read once here the
@@ -1316,6 +1357,7 @@ export async function routeContent(
   let notebook = false;
   if (declaredNotebook && !oversizedNotebook) {
     const whole = await content.readWhole(NOTEBOOK_RENDER_LIMIT_BYTES);
+    signal?.throwIfAborted();
     notebook = whole !== undefined && isNbformat4Notebook(whole);
   }
 
@@ -1326,6 +1368,7 @@ export async function routeContent(
       size <= head.length
         ? head.subarray(0, size)
         : await content.read(0, size);
+    signal?.throwIfAborted();
     model = sniffModelFormat(prefix, content.size);
   }
 
@@ -1338,14 +1381,17 @@ export async function routeContent(
     content.size <= DOCUMENT_RENDER_LIMIT_BYTES
   ) {
     documentBytes = await content.readWhole(DOCUMENT_RENDER_LIMIT_BYTES);
+    signal?.throwIfAborted();
     if (documentBytes) {
       const { isComponentSource } = await loadJsxCompiler();
+      signal?.throwIfAborted();
       component = isComponentSource(
         new TextDecoder('utf-8', { fatal: false }).decode(documentBytes),
         filename
       );
       if (component) {
         componentModule = await compileComponent(documentBytes, filename);
+        signal?.throwIfAborted();
       }
     }
   }
@@ -1357,7 +1403,26 @@ export async function routeContent(
         component,
         componentModule,
         notebook,
+        containerKind,
       });
+  signal?.throwIfAborted();
+  if (
+    decision.route === 'sandboxed-document' &&
+    content.size > 64 * 1024 * 1024
+  ) {
+    decision = {
+      route: 'download',
+      notice: 'This document is too large to show here.',
+    };
+  } else if (
+    decision.route === 'spreadsheet' &&
+    content.size > 100 * 1024 * 1024
+  ) {
+    decision = {
+      route: 'download',
+      notice: 'This spreadsheet is too large to show here.',
+    };
+  }
   if (
     !zip &&
     decision.route === 'otio' &&
@@ -1377,6 +1442,7 @@ export async function routeContent(
     decision.route === 'notebook'
   ) {
     documentBytes ??= await content.readWhole(DOCUMENT_RENDER_LIMIT_BYTES);
+    signal?.throwIfAborted();
   } else {
     documentBytes = undefined;
   }
@@ -1443,6 +1509,46 @@ export async function routeFor(
       (!declaredModel || candidate === declaredModel)
     ) {
       return { route: 'model', notice: undefined };
+    }
+    return {
+      route: 'download',
+      notice:
+        'The file name or type does not match its contents. Download it to inspect it.',
+    };
+  }
+
+  // Office and ebook containers never fall back to text or active HTML.
+  if (
+    declared === 'document' ||
+    declared === 'spreadsheet' ||
+    sniffed === 'document' ||
+    sniffed === 'spreadsheet'
+  ) {
+    const namedClass = deriveRendererClass(new Uint8Array([0]), filename);
+    const nameSilent =
+      (mime === '' || mime === 'application/octet-stream') &&
+      namedClass === 'binary';
+    if (
+      (sniffed === 'document' || sniffed === 'spreadsheet') &&
+      (declared === sniffed || nameSilent) &&
+      (namedClass === 'binary' || namedClass === sniffed)
+    ) {
+      const kind =
+        content instanceof Uint8Array
+          ? zipContainerKindSync(content)
+          : content.containerKind;
+      const extension = filenameExtension(filename);
+      const notice =
+        extension === 'epub' && kind === 'docx'
+          ? 'This file is named like an ebook but its contents are a Word document.'
+          : extension === 'docx' && kind === 'epub'
+            ? 'This file is named like a Word document but its contents are an ebook.'
+            : undefined;
+      return {
+        route: routeForClass(sniffed),
+        notice,
+        ...(kind === 'docx' || kind === 'epub' ? { documentKind: kind } : {}),
+      };
     }
     return {
       route: 'download',
@@ -1547,6 +1653,10 @@ export function routeForClass(
       return 'pdf';
     case 'notebook':
       return 'notebook';
+    case 'document':
+      return 'sandboxed-document';
+    case 'spreadsheet':
+      return 'spreadsheet';
     default:
       // Archives and arbitrary binaries are download-only in the
       // first release. The framing keeps range decryption available so this
@@ -1567,6 +1677,16 @@ function classFromMimetype(mimetype: string, filename: string): RendererClass {
   if (type.startsWith('video/') || type.startsWith('audio/')) return 'media';
   if (type === 'application/pdf') return 'pdf';
   if (type === 'application/x-ipynb+json') return 'notebook';
+  if (
+    type === 'application/epub+zip' ||
+    type ===
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  )
+    return 'document';
+  if (
+    type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  )
+    return 'spreadsheet';
   if (type === 'application/x-subrip') return 'code';
   // relic-mcp before the notebook class declared a notebook as text/plain.
   if (
@@ -1612,6 +1732,10 @@ function describe(cls: RendererClass | 'folder'): string {
       return 'a PDF document';
     case 'notebook':
       return 'a Jupyter notebook';
+    case 'document':
+      return 'a document';
+    case 'spreadsheet':
+      return 'a spreadsheet';
     case 'image':
       return 'an image';
     case 'media':
@@ -1807,7 +1931,7 @@ export async function openRelicWithKey(
       if (error instanceof DecryptFailedError) {
         return {
           kind: 'wrong_key',
-          message: 'That key does not open this relic.',
+          message: 'That key does not open this relik.',
           cachedPrefix,
         };
       }
@@ -1822,7 +1946,7 @@ export async function openRelicWithKey(
   if (state.dead.code === 'decrypt_failed') {
     return {
       kind: 'wrong_key',
-      message: 'That key does not open this relic.',
+      message: 'That key does not open this relik.',
       cachedPrefix: state.cachedPrefix ?? cachedPrefix,
     };
   }

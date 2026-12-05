@@ -4,6 +4,7 @@ import type {
   SuggestionOutcome,
   SuggestionPayload,
 } from '@relic/format';
+import { emptyNotebookSourceOffsets } from '@relic/format/notebook';
 import {
   codeSegments,
   renderMarkdownWithSource,
@@ -19,6 +20,7 @@ import {
   SUGGESTION_NOT_FOUND,
   type SuggestionThreadRow,
 } from '../src/suggestions.ts';
+import { placeableSuggestionPaint } from '../src/suggestion-views.ts';
 
 // Like the other viewer unit tests, use a structural DOM stub. Browser layout
 // and event behavior are exercised by the integrating viewer path.
@@ -257,7 +259,123 @@ function mappedRoot(source: string): {
   };
 }
 
+test('chooses a placeable conflict member without losing the full thread', () => {
+  const views = buildSuggestionViews(
+    'Ada,other',
+    [textRow('cross', 'Ada,other', 'x'), textRow('cell', 'other', 'changed')],
+    1,
+    1
+  );
+  expect(views.paint.map((view) => view.row.id)).toEqual(['cross']);
+  const cellPaint = placeableSuggestionPaint(
+    views,
+    (view) => view.location.status === 'resolved' && view.location.start >= 4
+  );
+  expect(cellPaint.map((view) => view.row.id)).toEqual(['cell']);
+  expect(cellPaint[0]?.conflict?.members).toEqual(['cross', 'cell']);
+  const card = renderSuggestionCard(
+    cellPaint[0]!,
+    views,
+    documentLike
+  ) as unknown as TestNode;
+  expect(card.querySelectorAll('.card-member')).toHaveLength(2);
+});
+
+test('applied notebook preview selects one empty-cell alternative', () => {
+  const source =
+    '{"nbformat":4,"cells":[{"cell_type":"code","source":[],"outputs":[]}]}';
+  const rows = ['first', 'second'].map((id) => {
+    const row = textRow(id, '[', JSON.stringify(id), { mode: 'after' });
+    return {
+      ...row,
+      plaintext: {
+        ...row.plaintext,
+        anchor: {
+          kind: 'source' as const,
+          exact: '[',
+          prefix: '"source":',
+          suffix: '],"outputs"',
+        },
+      },
+    };
+  });
+  const views = buildSuggestionViews(
+    source,
+    rows,
+    1,
+    1,
+    null,
+    emptyNotebookSourceOffsets(source)
+  );
+  expect(views.byId.get('first')?.conflict?.members).toEqual([
+    'first',
+    'second',
+  ]);
+  const applied = renderAppliedView(
+    views,
+    'code',
+    documentLike
+  ) as unknown as TestNode;
+  expect(
+    JSON.parse(applied.querySelector('.code-body')!.textContent).cells[0].source
+  ).toEqual(['first']);
+});
+
 describe('suggestion views', () => {
+  test('paints an insertion in an empty mapped segment', () => {
+    const source = 'a,,b';
+    const base = textRow('one', ',', 'x', { mode: 'after' });
+    const row = {
+      ...base,
+      plaintext: {
+        ...base.plaintext,
+        anchor: {
+          kind: 'source' as const,
+          exact: ',',
+          prefix: 'a',
+          suffix: ',b',
+        },
+      },
+    };
+    const views = buildSuggestionViews(source, [row], 1, 1);
+    const root = testDocument.createElement('div');
+    const holder = testDocument.createElement('span');
+    holder.setAttribute('data-seg', '0');
+    root.appendChild(holder);
+    const segments: SourceSegment[] = [
+      { text: '', start: 2, end: 2, block: 4, kind: 'text' },
+    ];
+    expect(
+      paintSuggestions(asElement(root), segments, views, 'markdown')
+    ).toEqual({ ok: true });
+    expect(holder.querySelector('ins')?.textContent).toBe('x');
+  });
+
+  test('paints decoded text while retaining source replacement', () => {
+    const views = buildSuggestionViews(
+      'abc',
+      [textRow('one', 'b', 'x""y')],
+      1,
+      1
+    );
+    const { root, segments } = mappedRoot('abc');
+    expect(
+      paintSuggestions(asElement(root), segments, views, 'markdown')
+    ).toEqual({ ok: true });
+    expect(root.querySelector('ins')?.textContent).not.toBe('x"y');
+    expect(
+      paintSuggestions(
+        asElement(root),
+        segments,
+        views,
+        'markdown',
+        (_block, text) => text.replaceAll('""', '"')
+      )
+    ).toEqual({ ok: true });
+    expect(root.querySelector('ins')?.textContent).toBe('x"y');
+    expect(views.pending[0]?.inserted).toBe('x""y');
+  });
+
   test('uses publisher outcomes before resolution and replies, and ignores reader outcomes', () => {
     const source = 'one two three four five six seven eight nine ten';
     const rows: SuggestionThreadRow[] = [
