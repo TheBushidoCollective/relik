@@ -199,7 +199,7 @@ test.skipIf(!shell)(
           return new Response('ok');
         }
         return new Response(
-          `<style>body{margin:0}</style><script type="module">import {docxPaginationCases} from '/case.js'; try {const result = await docxPaginationCases(); await fetch('/result',{method:'POST',body:JSON.stringify(result)});} catch(e) {await fetch('/result',{method:'POST',body:JSON.stringify({error:e.stack||String(e)})});}</script>`,
+          `<style>body{margin:0}</style><script type="module">import {docxPaginationCases,docxMarkSpaceCases} from '/case.js'; try {const markSpace = await docxMarkSpaceCases(); const result = await docxPaginationCases(); result.markSpace = markSpace; await fetch('/result',{method:'POST',body:JSON.stringify(result)});} catch(e) {await fetch('/result',{method:'POST',body:JSON.stringify({error:e.stack||String(e)})});}</script>`,
           { headers: { 'content-type': 'text/html' } }
         );
       },
@@ -314,6 +314,11 @@ test.skipIf(!shell)(
       }
       console.log('DOCX mobile proof:', JSON.stringify(mobile));
       console.log('DOCX browser proof:', JSON.stringify(outcome));
+      console.log(
+        'DOCX mark space proof:',
+        JSON.stringify(Reflect.get(outcome, 'markSpace'))
+      );
+      expect(Reflect.get(outcome, 'markSpace')).toBeDefined();
     } finally {
       clearTimeout(timer);
       cdp.dispose();
