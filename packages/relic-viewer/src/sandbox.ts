@@ -34,6 +34,13 @@
 // First, so the WebRTC constructors are gone before any other module runs.
 import './rtc-guard.ts';
 import type { AnchorRect } from '@relic/format';
+import { documentSize } from './frame-geometry.ts';
+import {
+  type DocxMarkSpace,
+  gestureForStoredLayout,
+  markForCurrentLayout,
+  revealForCurrentLayout,
+} from './frame-docx-marks.ts';
 import {
   COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES,
   COMMENT_ANCHOR_QUOTE_LIMIT_BYTES,
@@ -73,6 +80,7 @@ import {
   type RenderDocumentMessage,
 } from './frame-document-protocol.ts';
 import { announceUnclaimedFileDrags } from './frame-file-drag.ts';
+import { openParentChannel } from './frame-port.ts';
 import { isSetScrollMessage } from './frame-scroll.ts';
 import { scrubFrameHtml } from './frame-html-scrub.ts';
 import { reemitAuthorScripts } from './frame-scripts.ts';
@@ -355,35 +363,30 @@ function markFrameRect(el: Element): FrameRect | undefined {
  * owns the popover precisely so plaintext stays out of an origin that runs
  * the relic's own code.
  */
-function wireFrameMark(mark: Element, id: string, doc: Document): void {
+function wireFrameMark(
+  mark: Element,
+  id: string,
+  post?: (message: object) => void
+): void {
   mark.addEventListener('click', (e) => {
     (e as MouseEvent).stopPropagation?.();
     const rect = markFrameRect(mark);
-    doc.defaultView?.parent?.postMessage(
-      {
-        type: 'relic:frame-mark-click',
-        id,
-        ...(rect === undefined ? {} : { rect }),
-      },
-      '*'
-    );
+    post?.({
+      type: 'relic:frame-mark-click',
+      id,
+      ...(rect === undefined ? {} : { rect }),
+    });
   });
   mark.addEventListener('mouseenter', () => {
     const rect = markFrameRect(mark);
-    doc.defaultView?.parent?.postMessage(
-      {
-        type: 'relic:frame-mark-hover',
-        id,
-        ...(rect === undefined ? {} : { rect }),
-      },
-      '*'
-    );
+    post?.({
+      type: 'relic:frame-mark-hover',
+      id,
+      ...(rect === undefined ? {} : { rect }),
+    });
   });
   mark.addEventListener('mouseleave', () => {
-    doc.defaultView?.parent?.postMessage(
-      { type: 'relic:frame-mark-hover', id: null },
-      '*'
-    );
+    post?.({ type: 'relic:frame-mark-hover', id: null });
   });
 }
 
@@ -399,7 +402,8 @@ export function wrapFrameQuote(
   exact: string,
   prefix?: string,
   suffix?: string,
-  id = ''
+  id = '',
+  post?: (message: object) => void
 ): boolean {
   if (exact.length === 0) return false;
   const doc = root.ownerDocument;
@@ -412,7 +416,7 @@ export function wrapFrameQuote(
       const parent = (node as Text).parentElement;
       if (
         parent?.closest(
-          'mark.relic-text-mark, script, style, #relic-frame-overlay'
+          'script, style, #relic-frame-overlay, [data-relic-page-chrome]'
         )
       ) {
         return NodeFilter.FILTER_REJECT;
@@ -428,113 +432,57 @@ export function wrapFrameQuote(
   }
   if (textNodes.length === 0) return false;
 
-  type Candidate = {
-    node: Text;
-    index: number;
-    score: number;
-  };
-  const candidates: Candidate[] = [];
-
+  let fullText = '';
+  const spans: { node: Text; start: number; end: number }[] = [];
   for (const node of textNodes) {
-    let startPos = 0;
-    while (startPos < node.data.length) {
-      const index = node.data.indexOf(exact, startPos);
-      if (index === -1) break;
-      let score = 0;
-      if (prefix && prefix.length > 0) {
-        const preceding = node.data.slice(0, index);
-        if (preceding.endsWith(prefix) || prefix.endsWith(preceding)) {
-          score += Math.min(preceding.length, prefix.length);
-        }
-      }
-      if (suffix && suffix.length > 0) {
-        const following = node.data.slice(index + exact.length);
-        if (following.startsWith(suffix) || suffix.startsWith(following)) {
-          score += Math.min(following.length, suffix.length);
-        }
-      }
-      candidates.push({ node, index, score });
-      startPos = index + 1;
-    }
+    const start = fullText.length;
+    fullText += node.data;
+    spans.push({ node, start, end: fullText.length });
   }
 
-  if (candidates.length === 0) {
-    let fullText = '';
-    const spans: { node: Text; start: number; end: number }[] = [];
-    for (const node of textNodes) {
-      const start = fullText.length;
-      fullText += node.data;
-      spans.push({ node, start, end: fullText.length });
+  let chosen = -1;
+  let bestScore = -1;
+  for (let start = 0; start < fullText.length; ) {
+    const index = fullText.indexOf(exact, start);
+    if (index < 0) break;
+    let score = 0;
+    if (prefix) {
+      for (let i = 1; i <= prefix.length && i <= index; i++) {
+        if (prefix[prefix.length - i] !== fullText[index - i]) break;
+        score++;
+      }
     }
-
-    const multiCandidates: { start: number; end: number; score: number }[] = [];
-    let startPos = 0;
-    while (startPos < fullText.length) {
-      const idx = fullText.indexOf(exact, startPos);
-      if (idx === -1) break;
-      let score = 0;
-      if (prefix && prefix.length > 0) {
-        const preceding = fullText.slice(Math.max(0, idx - prefix.length), idx);
-        if (preceding === prefix) score += prefix.length;
+    if (suffix) {
+      const end = index + exact.length;
+      for (let i = 0; i < suffix.length && end + i < fullText.length; i++) {
+        if (suffix[i] !== fullText[end + i]) break;
+        score++;
       }
-      if (suffix && suffix.length > 0) {
-        const following = fullText.slice(
-          idx + exact.length,
-          idx + exact.length + suffix.length
-        );
-        if (following === suffix) score += suffix.length;
-      }
-      multiCandidates.push({ start: idx, end: idx + exact.length, score });
-      startPos = idx + 1;
     }
-
-    if (multiCandidates.length === 0) return false;
-
-    multiCandidates.sort((a, b) => b.score - a.score);
-    const chosen = multiCandidates[0];
-    if (!chosen) return false;
-    for (const span of spans) {
-      if (span.end <= chosen.start || span.start >= chosen.end) continue;
-      const nodeStart = Math.max(0, chosen.start - span.start);
-      const nodeEnd = Math.min(span.node.data.length, chosen.end - span.start);
-      const matchLen = nodeEnd - nodeStart;
-      if (matchLen <= 0) continue;
-
-      let target = span.node;
-      if (nodeStart > 0) {
-        target = target.splitText(nodeStart);
-      }
-      if (target.data.length > matchLen) {
-        target.splitText(matchLen);
-      }
-
-      const mark = doc.createElement('mark');
-      mark.className = `relic-text-mark${id === 'pending:target' ? ' is-pending' : ''}`;
-      mark.dataset.commentId = id;
-      target.parentNode?.insertBefore(mark, target);
-      mark.appendChild(target);
-      wireFrameMark(mark, id, doc);
+    if (score > bestScore) {
+      bestScore = score;
+      chosen = index;
     }
-    return true;
+    start = index + 1;
   }
-
-  candidates.sort((a, b) => b.score - a.score);
-  const best = candidates[0];
-  if (!best) return false;
-  let target = best.node;
-  if (best.index > 0) {
-    target = target.splitText(best.index);
+  if (chosen < 0) return false;
+  const end = chosen + exact.length;
+  for (const span of spans) {
+    if (span.end <= chosen || span.start >= end) continue;
+    const nodeStart = Math.max(0, chosen - span.start);
+    const nodeEnd = Math.min(span.node.data.length, end - span.start);
+    const matchLen = nodeEnd - nodeStart;
+    if (matchLen <= 0) continue;
+    let target = span.node;
+    if (nodeStart > 0) target = target.splitText(nodeStart);
+    if (target.data.length > matchLen) target.splitText(matchLen);
+    const mark = doc.createElement('mark');
+    mark.className = `relic-text-mark${id === 'pending:target' ? ' is-pending' : ''}`;
+    mark.dataset.commentId = id;
+    target.parentNode?.insertBefore(mark, target);
+    mark.appendChild(target);
+    wireFrameMark(mark, id, post);
   }
-  if (target.data.length > exact.length) {
-    target.splitText(exact.length);
-  }
-
-  const mark = doc.createElement('mark');
-  mark.className = `relic-text-mark${id === 'pending:target' ? ' is-pending' : ''}`;
-  mark.dataset.commentId = id;
-  target.parentNode?.insertBefore(mark, target);
-  mark.appendChild(target);
-  wireFrameMark(mark, id, doc);
   return true;
 }
 
@@ -552,22 +500,6 @@ export function unwrapFrameQuotes(root: HTMLElement, id?: string): void {
     parent.removeChild(mark);
     parent.normalize();
   }
-}
-
-/** The scrolling document's size in pixels, or undefined before it has one. */
-function documentSize(
-  doc: Document
-): { readonly width: number; readonly height: number } | undefined {
-  const width = Math.max(
-    doc.documentElement.scrollWidth,
-    doc.body?.scrollWidth ?? 0
-  );
-  const height = Math.max(
-    doc.documentElement.scrollHeight,
-    doc.body?.scrollHeight ?? 0
-  );
-  if (width <= 0 || height <= 0) return undefined;
-  return { width, height };
 }
 
 // Authored elements cannot claim ownership by copying a class or attribute.
@@ -654,7 +586,8 @@ function frameOverlay(doc: Document):
 export function paintFrameRegion(
   root: HTMLElement,
   rect: AnchorRect,
-  id: string
+  id: string,
+  post?: (message: object) => void
 ): HTMLElement | undefined {
   const doc = root.ownerDocument;
   const layer = doc ? frameOverlay(doc) : undefined;
@@ -670,7 +603,7 @@ export function paintFrameRegion(
   div.style.width = `${rect.w * docWidth}px`;
   div.style.height = `${rect.h * docHeight}px`;
 
-  wireFrameMark(div, id, doc);
+  wireFrameMark(div, id, post);
   const subject = subjectAt(
     doc,
     (rect.x + rect.w / 2) * docWidth,
@@ -693,7 +626,8 @@ export function paintFrameRegion(
 export function paintFramePin(
   root: HTMLElement,
   point: { readonly x: number; readonly y: number },
-  id: string
+  id: string,
+  post?: (message: object) => void
 ): HTMLElement | undefined {
   const doc = root.ownerDocument;
   const layer = doc ? frameOverlay(doc) : undefined;
@@ -713,7 +647,7 @@ export function paintFramePin(
   );
   if (subject) markSubjects.set(pin, subject);
   // A point nobody has commented on yet has no comment to open.
-  if (!pending) wireFrameMark(pin, id, doc);
+  if (!pending) wireFrameMark(pin, id, post);
 
   layer.overlay.appendChild(pin);
   return pin;
@@ -912,6 +846,12 @@ export function applyDocumentScrollFraction(
   applyDocumentScrollTop(doc, win, bounded * travel);
 }
 
+/**
+ * The DOCX mark space of the document this frame shows, while it is paginated.
+ * Stored pins and regions are in its legacy coordinates (see frame-docx-marks.ts).
+ */
+let docxMarkSpace: DocxMarkSpace | undefined;
+
 export interface ImageIdentitySource {
   readonly settled: Promise<void>;
   digest(img: HTMLImageElement): Promise<string>;
@@ -936,6 +876,9 @@ export function createImageIdentitySource(): {
         void digest.catch(() => {});
         identities.set(url, digest);
       }
+    },
+    registerMarkSpace(space) {
+      docxMarkSpace = space;
     },
   };
   return {
@@ -1618,7 +1561,7 @@ function setupImageMarks(
             entry.badge.classList.toggle('is-paired', pairedIds.has(mark.id));
             entry.badge.classList.toggle('is-resolved', quietIds.has(mark.id));
             rows.get(img)?.insertBefore(entry.badge, controls.get(img) ?? null);
-            wireFrameMark(entry.badge, mark.id, doc);
+            wireFrameMark(entry.badge, mark.id, post);
             entry.badge.addEventListener('focus', () => {
               revealBadge(entry);
               reportRows();
@@ -2177,7 +2120,19 @@ export function setupFrameInteraction(
       reportSelectionCleared();
       return;
     }
-    const raw = sel.toString().trim();
+    const range = sel.getRangeAt(0);
+    const hasPageChrome = Boolean(
+      doc.querySelector('[data-relic-page-chrome]')
+    );
+    const rangeText = (part: Range): string => {
+      if (!hasPageChrome) return part.toString();
+      const fragment = part.cloneContents();
+      fragment.querySelectorAll('[data-relic-page-chrome]').forEach((node) => {
+        node.remove();
+      });
+      return fragment.textContent ?? '';
+    };
+    const raw = (hasPageChrome ? rangeText(range) : sel.toString()).trim();
     if (raw.length === 0) {
       reportSelectionCleared();
       return;
@@ -2189,7 +2144,6 @@ export function setupFrameInteraction(
       return;
     }
 
-    const range = sel.getRangeAt(0);
     let prefix = '';
     let suffix = '';
     try {
@@ -2198,7 +2152,7 @@ export function setupFrameInteraction(
         preRange.selectNodeContents(doc.body);
         preRange.setEnd(range.startContainer, range.startOffset);
         prefix = takeTailUtf8(
-          preRange.toString(),
+          rangeText(preRange),
           COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES
         );
 
@@ -2206,7 +2160,7 @@ export function setupFrameInteraction(
         postRange.selectNodeContents(doc.body);
         postRange.setStart(range.endContainer, range.endOffset);
         suffix = takeHeadUtf8(
-          postRange.toString(),
+          rangeText(postRange),
           COMMENT_ANCHOR_CONTEXT_LIMIT_BYTES
         );
       }
@@ -2313,10 +2267,11 @@ export function setupFrameInteraction(
       size.height
     );
     if (gesture === undefined) return;
-    if (gesture.kind === 'region') {
+    const stored = gestureForStoredLayout(docxMarkSpace, gesture);
+    if (stored.kind === 'region') {
       const msg: FrameRegionMessage = {
         type: 'relic:frame-region',
-        rect: gesture.rect,
+        rect: stored.rect,
         ...(regionBox !== undefined ? { box: regionBox } : {}),
       };
       post(msg);
@@ -2331,8 +2286,8 @@ export function setupFrameInteraction(
       };
       const msg: FramePointMessage = {
         type: 'relic:frame-point',
-        x: gesture.x,
-        y: gesture.y,
+        x: stored.x,
+        y: stored.y,
         box: pointBox,
       };
       post(msg);
@@ -2353,7 +2308,8 @@ export function setupFrameInteraction(
       return armed;
     },
 
-    onPaintMark(mark: FrameMarkPayload): boolean {
+    onPaintMark(incoming: FrameMarkPayload): boolean {
+      const mark = markForCurrentLayout(docxMarkSpace, incoming);
       if (mark.kind === 'image') {
         imageMarks.paint(mark);
         return true;
@@ -2367,12 +2323,14 @@ export function setupFrameInteraction(
           mark.exact,
           mark.prefix,
           mark.suffix,
-          mark.id
+          mark.id,
+          post
         );
       } else if (mark.kind === 'region') {
-        placed = paintFrameRegion(doc.body, mark.rect, mark.id) !== undefined;
+        placed =
+          paintFrameRegion(doc.body, mark.rect, mark.id, post) !== undefined;
       } else if (mark.kind === 'pin') {
-        placed = paintFramePin(doc.body, mark, mark.id) !== undefined;
+        placed = paintFramePin(doc.body, mark, mark.id, post) !== undefined;
       }
       scheduleTrackReport();
       return placed;
@@ -2404,7 +2362,8 @@ export function setupFrameInteraction(
       scheduleTrackReport();
     },
 
-    onRevealMark(msg: RevealMarkMessage) {
+    onRevealMark(incoming: RevealMarkMessage) {
+      const msg = revealForCurrentLayout(docxMarkSpace, incoming);
       if (!doc.body) return;
       if (msg.id && imageMarks.reveal(msg.id)) return;
       if (msg.id) {
@@ -2732,7 +2691,8 @@ export function createAnnotator(
  */
 function postBlocks(
   frame: Partial<DocumentModule>,
-  root: HTMLElement
+  root: HTMLElement,
+  post: (message: object) => void
 ): DocumentBlockSnapshot | undefined {
   let snapshot: DocumentBlockSnapshot | null | undefined;
   try {
@@ -2745,13 +2705,10 @@ function postBlocks(
     blocks: snapshot?.blocks ?? null,
   };
   if (!isDocumentBlocksMessage(message)) {
-    window.parent.postMessage(
-      { type: 'relic:document-blocks', blocks: null },
-      '*'
-    );
+    post({ type: 'relic:document-blocks', blocks: null });
     return undefined;
   }
-  window.parent.postMessage(message, '*');
+  post(message);
   return snapshot ?? undefined;
 }
 
@@ -2761,7 +2718,11 @@ export async function mountDocument(
     imageControlsEnabled: boolean,
     imageIdentitySource?: ImageIdentitySource
   ) => FrameInteraction,
-  adopt?: (compared: ComparedDocument) => void
+  post: (message: object) => void,
+  adopt?: (compared: ComparedDocument) => void,
+  adoptSigning?: (
+    layer: { handle(message: unknown): boolean; destroy(): void } | undefined
+  ) => void
 ): Promise<void> {
   const comparing = message.compare === true;
   const identity =
@@ -2797,25 +2758,27 @@ export async function mountDocument(
     frame = module;
     const input = {
       entries: new Map(message.entries),
+      post,
       requestExternalLink: interaction.requestExternalLink,
       ...(message.book === undefined ? {} : { book: message.book }),
     };
+    docxMarkSpace = undefined;
     const outcome = identity
       ? await module.render(root, input, identity.hooks)
       : await module.render(root, input);
     const state = { ...outcome, type: 'relic:document-state' };
     if (!isDocumentStateMessage(state))
       throw new Error('Invalid renderer outcome');
+    if (!comparing && message.format === 'docx' && outcome.state === 'ready') {
+      adoptSigning?.(module.createSigningLayer?.(root, post));
+    }
     identity?.seal();
-    window.parent.postMessage(state, '*');
+    post(state);
     if (comparing && outcome.state === 'ready')
-      blocks = postBlocks(module, root);
+      blocks = postBlocks(module, root, post);
   } catch {
     identity?.seal();
-    window.parent.postMessage(
-      { type: 'relic:document-state', state: 'failed', reason: 'corrupt' },
-      '*'
-    );
+    post({ type: 'relic:document-state', state: 'failed', reason: 'corrupt' });
   } finally {
     if (url !== undefined) URL.revokeObjectURL(url);
   }
@@ -2824,19 +2787,16 @@ export async function mountDocument(
 /**
  * Tell the parent what this frame ended up rendering.
  */
-function reportTree(): void {
-  window.parent.postMessage(
-    { type: 'relic:tree', tree: captureTree(document.body) },
-    '*'
-  );
+function reportTree(post: (message: object) => void): void {
+  post({ type: 'relic:tree', tree: captureTree(document.body) });
 }
 
-function scheduleReport(): void {
+function scheduleReport(post: (message: object) => void): void {
   if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => requestAnimationFrame(reportTree));
+    requestAnimationFrame(() => requestAnimationFrame(() => reportTree(post)));
     return;
   }
-  window.setTimeout(reportTree, 0);
+  window.setTimeout(() => reportTree(post), 0);
 }
 
 /**
@@ -3427,6 +3387,10 @@ export function installSandboxContainment(win: Window, _doc?: Document): void {
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   installSandboxContainment(window, document);
   let interaction: FrameInteraction | undefined;
+  const channel = openParentChannel('relic:sandbox-ready');
+  let signingLayer:
+    | { handle(message: unknown): boolean; destroy(): void }
+    | undefined;
 
   function initInteraction(
     imageControlsEnabled: boolean,
@@ -3436,9 +3400,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     interaction = setupFrameInteraction(
       document,
       window,
-      (msg) => {
-        window.parent.postMessage(msg, '*');
-      },
+      channel.post,
       imageControlsEnabled,
       imageIdentitySource
     );
@@ -3464,26 +3426,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const markup = reemitAuthorScripts(sanitizeFrameHtml(html));
       document.open();
       installSandboxContainment(window, document);
-      // `document.open()` erased every listener on the window, this one
-      // included. It goes back before the author's markup is written, so it is
-      // still first on the window when the relic's own scripts run.
-      announceUnclaimedFileDrags(window);
+      // document.open removes window listeners; the MessagePort stays bound.
+      announceUnclaimedFileDrags(window, channel.post);
       // Install the capture listener before authored inline scripts execute
       // during document.write. A script-triggered anchor click must never win
       // the race and replace the rendered relic before interaction is wired.
       initInteraction(imageControlsEnabled);
       document.write(markup);
       document.close();
-      listen();
-      scheduleReport();
+      scheduleReport(channel.post);
       // A re-emitted script runs once its blob loads, which can be after the
       // report above. The load event follows every script the parser ran.
-      window.addEventListener('load', scheduleReport, { once: true });
+      window.addEventListener('load', () => scheduleReport(channel.post), {
+        once: true,
+      });
     },
     (code) => {
       // React render and effects may run before the mount promise settles.
       initInteraction(false);
-      void mountComponent(code).then(scheduleReport, scheduleReport);
+      void mountComponent(code).then(
+        () => scheduleReport(channel.post),
+        () => scheduleReport(channel.post)
+      );
     },
     annotator.annotate,
     {
@@ -3503,22 +3467,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       onSetScroll: (fraction) => interaction?.onSetScroll?.(fraction),
     },
     (message) => {
-      void mountDocument(message, initInteraction, annotator.adopt);
+      void mountDocument(
+        message,
+        initInteraction,
+        channel.post,
+        annotator.adopt,
+        (layer) => {
+          signingLayer?.destroy();
+          signingLayer = layer;
+        }
+      );
     }
   );
 
-  const onMessage = (event: MessageEvent): void => {
-    if (event.source !== window.parent) return;
-    handle(event.data);
-  };
-
-  function listen(): void {
-    window.addEventListener('message', onMessage);
-  }
-  listen();
-  // Registered before the relic's own script exists, so the shim is first on
-  // the window and the relic's listeners run after it.
-  announceUnclaimedFileDrags(window);
-
-  window.parent.postMessage({ type: 'relic:sandbox-ready' }, '*');
+  channel.onMessage((data) => {
+    if (signingLayer?.handle(data)) return;
+    handle(data);
+  });
+  // Register before the relic's own scripts.
+  announceUnclaimedFileDrags(window, channel.post);
+  channel.announce();
 }

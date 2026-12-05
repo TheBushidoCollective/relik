@@ -140,7 +140,7 @@ test('settings control follows access and disabled suggestions never mount', asy
       {
         const stage=document.createElement('main');document.body.append(stage);
         const deps={serviceOrigin:location.origin,locationHref:location.href,fetch:async()=>Response.json({results:[]})};
-        const panel=openSigningComposer({deps,relicId:id,version:1,digest:'0'.repeat(64),content:base.content,signingKey:key,private:true,grants:[{email:'a@example.test',identityId:'a'.repeat(64)}],pdf:false,stage,shareUrl:base.shareUrl,onSent(){}});
+        const panel=openSigningComposer({deps,relicId:id,version:1,digest:'0'.repeat(64),content:base.content,signingKey:key,private:true,grants:[{email:'a@example.test',identityId:'a'.repeat(64)}],paged:null,member:null,stage,shareUrl:base.shareUrl,onSent(){}});
         const email=panel.querySelector('input[type=email]');email.value='a@example.test';
         const send=Array.from(panel.querySelectorAll('button')).find(b=>b.textContent==='Review and send');send.click();
         await frame();await frame();check(send.textContent==='Send with passkey','private review missing');
@@ -152,7 +152,7 @@ test('settings control follows access and disabled suggestions never mount', asy
         const calls=[];
         const stage=document.createElement('main');document.body.append(stage);
         const deps={serviceOrigin:location.origin,locationHref:location.href,fetch:async(url)=>{calls.push(String(url));return Response.json({results:[]})}};
-        const panel=openSigningComposer({deps,relicId:id,version:1,digest:'0'.repeat(64),content:base.content,signingKey:key,private:false,grants:[],pdf:false,stage,shareUrl:base.shareUrl,onSent(){}});
+        const panel=openSigningComposer({deps,relicId:id,version:1,digest:'0'.repeat(64),content:base.content,signingKey:key,private:false,grants:[],paged:null,member:null,stage,shareUrl:base.shareUrl,onSent(){}});
         const email=panel.querySelector('input[type=email]');email.value='a@example.test';email.dispatchEvent(new Event('input',{bubbles:true}));
         const send=Array.from(panel.querySelectorAll('button')).find(b=>b.textContent==='Review and send');send.click();
         await frame();await frame();

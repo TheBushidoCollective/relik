@@ -66,7 +66,7 @@ import {
 import { type AssetSource, memoryAssets, REGISTER_SW_JS } from './assets.ts';
 import { COVER_ALT, cardCopy } from './card.ts';
 import { assertConfig, DEFAULT_CONFIG, type RelicConfig } from './config.ts';
-import { sandboxPolicy } from './sandbox-policy.ts';
+import { docxPrintSandboxPolicy, sandboxPolicy } from './sandbox-policy.ts';
 import {
   changeNoticeMail,
   commentNoticeMail,
@@ -434,7 +434,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (head === 'sw.js') return serveAsset('sw.js', request);
     // Served on the usercontent origin in production. One binary serves both
     // here, and the deployment routes by Host.
-    if (head === 'sandbox.html') return serveSandbox(request);
+    if (head === 'sandbox.html') {
+      if (segments.length === 1) return serveSandbox(request);
+      if (segments.length === 2 && segments[1] === 'document')
+        return serveSandbox(request, true);
+      return new Response('Not found', { status: 404 });
+    }
 
     return new Response('Not found', { status: 404 });
   }
@@ -482,7 +487,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
   async function serveAsset(name: string, request: Request): Promise<Response> {
     // The sandbox is served only by the route that applies its policy.
-    if (name.toLowerCase() === 'sandbox.html')
+    const assetName = name.toLowerCase();
+    if (assetName === 'sandbox.html' || assetName === 'sandbox-document.html')
       return new Response('Not found', { status: 404 });
 
     if (name === 'register-sw.js') {
@@ -551,13 +557,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
    *
    * What is measured, and what is not, is in docs/spec/viewer.md, section 4.
    */
-  async function serveSandbox(request: Request): Promise<Response> {
-    const asset = await assets.get('sandbox.html');
+  async function serveSandbox(
+    request: Request,
+    printDocument = false
+  ): Promise<Response> {
+    const asset = await assets.get(
+      printDocument ? 'sandbox-document.html' : 'sandbox.html'
+    );
     if (asset === undefined) return new Response('Not found', { status: 404 });
 
     let policy: string;
     try {
-      policy = sandboxPolicy(
+      policy = (printDocument ? docxPrintSandboxPolicy : sandboxPolicy)(
         new URL(config.serviceOrigin).origin,
         new TextDecoder().decode(asset.body)
       );
@@ -7598,9 +7609,8 @@ ${
         "media-src 'self' blob: data:",
         "manifest-src 'self'",
         `connect-src 'self' ${new URL(config.serviceOrigin).origin} wss://${new URL(config.serviceOrigin).host} https:`,
-        // The exact shim path, not the origin: an origin lets same-origin HTML
-        // through, and the frame's self-navigation is governed by this directive.
-        `frame-src ${new URL(config.usercontentOrigin).origin}/sandbox.html`,
+        // Only the two exact shim paths may be framed or self-navigated to.
+        `frame-src ${new URL(config.usercontentOrigin).origin}/sandbox.html ${new URL(config.usercontentOrigin).origin}/sandbox.html/document`,
         "base-uri 'none'",
         "form-action 'none'",
       ].join('; '),

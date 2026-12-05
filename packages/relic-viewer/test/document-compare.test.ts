@@ -138,6 +138,7 @@ function probeUi(): { ui: CompareUi; frames: FrameProbe[] } {
       frames.push(probe);
       const handle: DocumentFrameHandle = {
         frame: frame as unknown as HTMLIFrameElement,
+        mount: frame as unknown as HTMLElement,
         linkConfirm: new El('div') as unknown as HTMLElement,
         linkRemembered: new El('div') as unknown as HTMLElement,
         dispose: () => {

@@ -758,14 +758,17 @@ const origin = `http://127.0.0.1:${service.port}`;
 const storage = new MemoryStorage(`${origin}/__storage`);
 
 const CONTROL_SHIM = `<!doctype html><meta charset="utf-8"><title>Relik content</title><script>
-addEventListener('message', function (event) {
-  if (event.source !== parent) return;
+var channel = new MessageChannel();
+channel.port1.onmessage = function (event) {
   var data = event.data;
+  if (data && data.type === 'relic:frame-ping') {
+    channel.port1.postMessage({ type: 'relic:frame-pong', nonce: data.nonce }); return;
+  }
   if (data && data.type === 'relic:render' && typeof data.html === 'string') {
     document.open(); document.write(data.html); document.close();
   }
-});
-parent.postMessage({ type: 'relic:sandbox-ready' }, '*');
+};
+parent.postMessage({ type: 'relic:sandbox-ready' }, '*', [channel.port2]);
 </script>`;
 
 function leaf(url: URL): Response {

@@ -103,6 +103,7 @@ export const ERROR_CLASSES = Object.freeze([
   'RangeCopyTooLargeError',
   'Unreadable',
   'DocxLimitError',
+  'DocxPaginationLimitError',
   'DocumentTooLarge',
   'ModelParseError',
   'OtioPcmStopExpiredError',

@@ -1,5 +1,24 @@
 import { describe, expect, test } from 'bun:test';
-import { FrameHandshake } from '../src/frame-handshake.ts';
+import {
+  FrameHandshake,
+  frameCanPost,
+  registerFrameLifetime,
+  unregisterFrameLifetime,
+} from '../src/frame-handshake.ts';
+
+test('frame users share owning handshake and lose permission at navigation or disposal', () => {
+  const frame = {} as HTMLIFrameElement;
+  const handshake = new FrameHandshake();
+  registerFrameLifetime(frame, handshake);
+  expect(frameCanPost(frame)).toBe(false);
+  handshake.onLoad();
+  handshake.onReady();
+  expect(frameCanPost(frame)).toBe(true);
+  handshake.onLoad();
+  expect(frameCanPost(frame)).toBe(false);
+  unregisterFrameLifetime(frame, handshake);
+  expect(frameCanPost(frame)).toBe(false);
+});
 
 describe('FrameHandshake', () => {
   test('the payload goes once, in reply to the first ready, whatever else arrives', () => {

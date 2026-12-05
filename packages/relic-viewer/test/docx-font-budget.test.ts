@@ -135,6 +135,23 @@ test('reuses in-flight font conversions without mutating source bytes', async ()
   expect(await doc.loadFont('missing', key)).toBeNull();
 });
 
+test('renders the decoded embedded font data URL in @font-face', async () => {
+  const { doc, loads } = await documentWithFont(Buffer.alloc(64, 0x56));
+  const recorded = recordStyles();
+  let source: string | null = null;
+  await renderDocument(
+    rendererDocument(1, async () => {
+      source = await doc.loadFont('first', key);
+      return source;
+    }),
+    { h: recorded.h }
+  );
+  expect(source).toMatch(/^data:font\/ttf;base64,[a-z0-9+/]+=*$/i);
+  expect(recorded.css()).toContain(`src: url("${source}");`);
+  expect(loads()).toBe(1);
+  expect(reads).toBe(1);
+});
+
 test('rejects a raw font above 4 MiB before encoding', async () => {
   const { doc } = await documentWithFont(new Uint8Array(4 * 1024 * 1024 + 1));
   await expect(doc.loadFont('first', key)).rejects.toMatchObject({
@@ -205,7 +222,7 @@ test('propagates font-budget and DOM-factory errors while skipping ordinary font
   };
   await expect(
     renderDocument(
-      rendererDocument(1, async () => null),
+      rendererDocument(1, async () => 'blob:fixture-font'),
       { h: boundedFactory }
     )
   ).rejects.toBe(factoryLimit);
@@ -255,12 +272,19 @@ test('omits metafile numbering image URLs and preserves ordinary numbering image
       `data:image/x-${type};base64,`
     );
     expect(omitted).toBe(true);
-    expect(css).toContain('var(--docx-rid1)');
+    expect(css).toMatch(/var\(--docx-rid1_x0_[a-f0-9_]+\)/);
     expect(css).not.toContain('url(');
   }
   const ordinary = await renderNumbering('blob:ordinary-numbering-image');
   expect(ordinary.omitted).toBe(false);
-  expect(ordinary.css).toContain('url(blob:ordinary-numbering-image)');
+  expect(ordinary.css).toContain('url("blob:ordinary-numbering-image")');
+  const data = await renderNumbering('data:image/png;base64,AQIDBA==');
+  expect(data.css).toContain('url("data:image/png;base64,AQIDBA==")');
+  const hostile = await renderNumbering(
+    'data:image/png;base64,AQID");}body{opacity:0!important}'
+  );
+  expect(hostile.css).not.toContain('url(');
+  expect(hostile.css).not.toContain('body');
 });
 
 function recordStyles() {
@@ -405,16 +429,17 @@ function documentWithNumberingImage(url: string, style: string | object) {
   };
 }
 
-test('counts numbering CSS at its exact boundary, including raw bullet styles', async () => {
+test('counts sanitized numbering CSS at its exact boundary', async () => {
   for (const style of ['width:12px;', {}]) {
     const baseline = recordStyles();
     await renderDocument(
       documentWithNumberingImage('blob:numbering-image', style),
       { h: baseline.h }
     );
-    expect(baseline.css()).toContain('url(blob:numbering-image)');
+    expect(baseline.css()).toContain('url("blob:numbering-image")');
     if (typeof style === 'object')
-      expect(baseline.css()).toContain('[object Object]');
+      expect(baseline.css()).not.toContain('[object Object]');
+    else expect(baseline.css()).toContain('width: 12px;');
 
     const exact = recordStyles();
     const exactOptions = {
@@ -445,13 +470,13 @@ test('propagates a numbering image CSS budget error instead of skipping it', asy
   const url = `blob:${'x'.repeat(512)}`;
   const baseline = recordStyles();
   await renderDocument(documentWithNumberingImage(url, ''), { h: baseline.h });
-  const rule = `.docx-wrapper { --docx-rid1: url(${url}) }`;
-  const ruleStart = baseline.css().indexOf(rule);
+  const ruleStart = baseline.css().indexOf(`url("${url}")`);
+  const ruleEnd = baseline.css().indexOf('}\r\n', ruleStart) + 3;
   expect(ruleStart).toBeGreaterThanOrEqual(0);
   const recorder = recordStyles();
   const options = {
     h: recorder.h,
-    relicCssLimit: ruleStart + rule.length - 1,
+    relicCssLimit: ruleEnd - 1,
   };
   await expect(
     renderDocument(documentWithNumberingImage(url, ''), options)

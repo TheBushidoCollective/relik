@@ -2,7 +2,7 @@ import type { SigningRequestJSON } from '@relic/format/signing';
 import { nowMs } from '../private/keys.ts';
 import { privateKeysOf } from '../private/ops.ts';
 import type { ViewerDeps } from '../viewer.ts';
-import { signingApi } from './api.ts';
+import { signingApi, type SigningPlacement } from './api.ts';
 
 export function openSigningStatus(input: {
   readonly deps: ViewerDeps;
@@ -12,6 +12,9 @@ export function openSigningStatus(input: {
   readonly owner: boolean;
   readonly verifiedSignatures: ReadonlySet<number>;
   readonly withheldSignatures?: ReadonlySet<number>;
+  readonly placement: SigningPlacement;
+  readonly layoutMember: string | null;
+  readonly signingBlocked?: () => string | undefined;
   readonly signerIndex?: number;
   readonly onSignIn?: () => void;
   readonly onSign?: () => void;
@@ -41,6 +44,15 @@ export function openSigningStatus(input: {
   lead.className = 'panel-lead';
   lead.textContent = `${input.request.owner.identity.email} (claimed) asked ${input.request.signers.length} people to sign version ${input.request.version}.`;
   body.appendChild(lead);
+  if (input.placement === 'elsewhere' || input.placement === 'none') {
+    const location = document.createElement('p');
+    location.className = 'signing-summary';
+    location.textContent =
+      input.placement === 'elsewhere'
+        ? `Boxes in ${input.layoutMember}`
+        : 'Signature block after the document';
+    body.appendChild(location);
+  }
   const me = input.request.signers.find(
     (signer) => signer.index === input.signerIndex
   );
@@ -137,6 +149,13 @@ export function openSigningStatus(input: {
   notice.className = 'panel-notice';
   notice.setAttribute('role', 'status');
   body.appendChild(notice);
+  const initialBlock = input.signingBlocked?.();
+  if (initialBlock && input.request.status === 'open') {
+    const blocked = document.createElement('p');
+    blocked.className = 'panel-notice';
+    blocked.textContent = initialBlock;
+    body.appendChild(blocked);
+  }
   if (input.onSignIn && input.request.status === 'open') {
     const signIn = document.createElement('button');
     signIn.type = 'button';
@@ -165,6 +184,11 @@ export function openSigningStatus(input: {
     sign.className = 'btn primary';
     sign.textContent = 'Sign';
     sign.addEventListener('click', () => {
+      const blocked = input.signingBlocked?.();
+      if (blocked) {
+        notice.textContent = blocked;
+        return;
+      }
       panel.remove();
       input.onSign?.();
     });

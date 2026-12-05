@@ -25,13 +25,18 @@ import {
   registrationResponseToJSON,
   requestOptionsFromJSON,
 } from '../passkey-common.ts';
+import { visibleText } from '../data-table.ts';
 import {
   postJson,
   PrivateRequestError,
   type UnlockedIdentity,
 } from '../private/keys.ts';
 import type { ViewerDeps } from '../viewer.ts';
-import { signingApi, type SigningOptions } from './api.ts';
+import {
+  signingApi,
+  type SigningOptions,
+  type SigningPlacement,
+} from './api.ts';
 import { createMarkPad } from './mark-pad.ts';
 
 interface Prepared {
@@ -50,6 +55,12 @@ export function openSignerPanel(input: {
   readonly request: SigningRequestJSON;
   readonly signerIndex: number;
   readonly layout?: SigningLayout;
+  readonly placement?: SigningPlacement;
+  readonly folder?: { readonly name: string; readonly count: number };
+  readonly position?: {
+    readonly pages: readonly number[];
+    readonly valid: () => boolean;
+  };
   readonly signedCount?: number;
   readonly signingKey: Uint8Array;
   readonly shareProof?: string;
@@ -132,10 +143,15 @@ export function openSignerPanel(input: {
   consent.type = 'checkbox';
   const consentText = document.createElement('span');
   const consentLead = document.createElement('strong');
-  consentLead.textContent = 'I agree to sign this document electronically.';
+  consentLead.textContent = input.folder
+    ? 'I agree to sign this entire folder electronically.'
+    : 'I agree to sign this document electronically.';
   const detail = document.createElement('span');
   detail.className = 'consent-detail';
-  detail.textContent = `Your passkey approval is your signature on version ${request.version} of this file. It shows that a device holding your passkey for ${signer.email}, signed in to that address, approved this exact file at the time shown. Relik doesn't check who you are, and it doesn't say whether an electronic signature is legally binding where you are.`;
+  const scope = input.folder
+    ? `the complete folder "${visibleText(input.folder.name)}", including all ${input.folder.count} ${input.folder.count === 1 ? 'file' : 'files'}`
+    : 'this file';
+  detail.textContent = `Your passkey approval is your signature on version ${request.version} of ${scope}. It shows that a device holding your passkey for ${signer.email}, signed in to that address, approved that exact version at the time shown. Relik doesn't check who you are, and it doesn't say whether an electronic signature is legally binding where you are.`;
   consentText.append(consentLead, document.createElement('br'), detail);
   consentLabel.append(consent, consentText);
   consentSection.append(consentTitle, consentLabel);
@@ -160,8 +176,18 @@ export function openSignerPanel(input: {
   summary.className = 'signing-summary';
   const boxes =
     input.layout?.boxes.filter((box) => box.signer === input.signerIndex) ?? [];
-  const pages = [...new Set(boxes.map((box) => box.page))].join(', ');
-  summary.textContent = `${boxes.length ? `${boxes.length} ${boxes.length === 1 ? 'box' : 'boxes'}, pages ${pages}` : 'Signature block after the document'} · ${input.signedCount ?? 0} of ${request.signers.length} signed`;
+  const pages = [
+    ...new Set(input.position?.pages ?? boxes.map((box) => box.page)),
+  ].join(', ');
+  const location =
+    input.placement === 'elsewhere' && input.layout?.v === 2
+      ? `Boxes in ${input.layout.member}`
+      : input.placement === 'none'
+        ? 'Signature block after the document'
+        : boxes.length
+          ? `${boxes.length} ${boxes.length === 1 ? 'box' : 'boxes'}, pages ${pages}`
+          : 'Signature block after the document';
+  summary.textContent = `${location} · ${input.signedCount ?? 0} of ${request.signers.length} signed`;
   body.append(person, consentSection, row, summary);
   panel.append(head, body);
   let mode: 'typed' | 'drawn' = 'typed';
@@ -185,12 +211,24 @@ export function openSignerPanel(input: {
     pad.element.hidden = mode !== 'drawn';
     clear.hidden = mode !== 'drawn';
   }
+  let positionInvalidated = false;
+  function positionValid(): boolean {
+    if (!input.position) return true;
+    if (!positionInvalidated && input.position.valid()) return true;
+    positionInvalidated = true;
+    prepared = undefined;
+    sign.disabled = true;
+    status.textContent =
+      'Signature positions changed or could not be confirmed. Close this panel and reopen it after the document is ready.';
+    return false;
+  }
   function changed(): void {
     preview.textContent = name.value;
     prepared = undefined;
     sign.disabled = true;
     const current = ++generation;
     window.clearTimeout(timer);
+    if (!positionValid()) return;
     if (name.value.trim() === '') {
       status.textContent = 'Type your name to sign.';
       return;
@@ -210,10 +248,12 @@ export function openSignerPanel(input: {
     void settled.promise
       .then(() => {
         if (current !== generation) throw new Error('superseded');
+        if (!positionValid())
+          throw new Error(status.textContent ?? 'Signature positions changed.');
         return prepare();
       })
       .then((value) => {
-        if (current !== generation) return;
+        if (current !== generation || !positionValid()) return;
         prepared = value;
         sign.disabled = false;
         status.textContent = 'Your passkey confirms it.';
@@ -384,6 +424,7 @@ export function openSignerPanel(input: {
     passkey.disabled = false;
   }
   passkey.addEventListener('click', () => {
+    if (!positionValid()) return;
     const current = bootstrap;
     if (!current) return;
     const credentials = input.deps.credentials ?? navigator.credentials;
@@ -443,6 +484,7 @@ export function openSignerPanel(input: {
     changed();
   });
   sign.addEventListener('click', () => {
+    if (!positionValid()) return;
     const current = prepared;
     if (
       !current ||
@@ -466,6 +508,7 @@ export function openSignerPanel(input: {
     void pending
       .then(async (credential) => {
         if (credential === null) throw new Error('Passkey cancelled.');
+        if (!positionValid()) throw new Error('Signature positions changed.');
         await api.signature(
           request.request_id,
           {

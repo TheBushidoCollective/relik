@@ -10,6 +10,8 @@ import { contentFromBytes } from '../src/content.ts';
 
 import { describe, expect, test } from 'bun:test';
 import { diffModeForView } from '../src/diff.ts';
+import type { FramePort } from '../src/frame-channel.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
 import {
   isFrameScrollMessage,
   isSetScrollMessage,
@@ -310,10 +312,7 @@ function withDocument<T>(run: (flushFrames: () => void) => T): T {
     rafQueue = [];
     for (const f of due) f();
   };
-  // The shim announces itself by a data-free ready message. A rendered frame
-  // registers its message listener right after it is created, so the fake window
-  // delivers that ready message from the most recent frame at registration. The
-  // host then posts the payload once, as it does in the browser.
+  // Bind the frame to a fake shim port and record what it receives.
   let lastIframe: ElementStub | undefined;
   const win = {
     addEventListener: (
@@ -321,9 +320,25 @@ function withDocument<T>(run: (flushFrames: () => void) => T): T {
       listener: (event: unknown) => void
     ): void => {
       if (type !== 'message' || lastIframe?.contentWindow === undefined) return;
+      const frame = lastIframe;
+      const port: FramePort = {
+        onmessage: null,
+        postMessage: (message) => {
+          if (isFramePing(message)) {
+            port.onmessage?.({
+              data: { type: 'relic:frame-pong', nonce: message.nonce },
+            });
+          } else {
+            frame.postedMessages.push(message);
+          }
+        },
+        close: () => {},
+      };
       listener({
-        source: lastIframe.contentWindow,
+        source: frame.contentWindow,
+        origin: 'null',
         data: { type: 'relic:sandbox-ready' },
+        ports: [port],
       });
     },
     removeEventListener: () => {},

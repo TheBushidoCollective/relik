@@ -759,8 +759,9 @@ body {
   /* The marker collapses with the buttons. Exempting it kept a fact at full
      width while the actions lost their labels, which pushed Report off the
      row at 420px. Its accessible name carries the meaning when the text
-     goes. */
-  .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open) span) {
+     goes. The dashboard's List and Gallery keep their words: on a phone the
+     switch has a line of its own. */
+  .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open, .dashboard-layout) span) {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1537,11 +1538,16 @@ body {
   background: #fff;
 }
 
+/* The custom element tracks frame connection without changing layout. */
+relic-frame-slot {
+  display: contents;
+}
+
 /* Framed content brings its own margins. Give it the pane; loading and
  * download states on the document route keep the normal reading gutter. */
 .stage-sandboxed-html,
 .stage-sandboxed-jsx,
-.stage-sandboxed-document:has(> .doc > .usercontent-frame) {
+.stage-sandboxed-document:has(> .doc > relic-frame-slot > .usercontent-frame) {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1553,7 +1559,7 @@ body {
  * 150px height. */
 .stage-sandboxed-html .doc,
 .stage-sandboxed-jsx .doc,
-.stage-sandboxed-document > .doc:has(> .usercontent-frame) {
+.stage-sandboxed-document > .doc:has(> relic-frame-slot > .usercontent-frame) {
   flex: 1 1 auto;
   min-height: 0;
   margin: 0;
@@ -1570,13 +1576,13 @@ body {
 
 /* In a document wrapper the frame fills the space below the in-flow
  * remembered-link strip, including when the strip wraps on a phone. */
-.stage-sandboxed-document > .doc:has(> .usercontent-frame) {
+.stage-sandboxed-document > .doc:has(> relic-frame-slot > .usercontent-frame) {
   display: flex;
   flex-direction: column;
   max-width: none;
 }
 
-.stage-sandboxed-document > .doc > .usercontent-frame {
+.stage-sandboxed-document > .doc > relic-frame-slot > .usercontent-frame {
   display: block;
   flex: 1 1 0;
   min-height: 0;
@@ -1586,7 +1592,7 @@ body {
 /* Notices take their own height and keep their gutter above the frame. */
 .stage-sandboxed-html .notice,
 .stage-sandboxed-jsx .notice,
-.stage-sandboxed-document:has(> .doc > .usercontent-frame) > .notice {
+.stage-sandboxed-document:has(> .doc > relic-frame-slot > .usercontent-frame) > .notice {
   flex: none;
   margin: 1rem 1.25rem;
 }
@@ -2031,12 +2037,14 @@ body {
 
 /* ---------- PDF stage and marks ---------- */
 
+/* The last page gets the same 5rem under it that the reading surface leaves
+   under a document. At 1.5rem it ended almost against the window edge. */
 .stage-pdf {
   display: flex;
   flex-direction: column;
   align-items: center;
   overflow: auto;
-  padding: 1.5rem 1rem;
+  padding: 1.5rem 1rem 5rem;
 }
 
 .doc-pdf {
@@ -4861,6 +4869,9 @@ button.diff-chapter-row:focus-visible {
 .stage-dashboard {
   display: flex;
   justify-content: center;
+  /* The container grows with its content. Stretched, it stops at the viewport
+     height and the content overflows past the stage's own bottom padding. */
+  align-items: flex-start;
   padding: 2.5rem 1.5rem 5rem;
   width: 100%;
   overflow-y: auto;
@@ -4869,6 +4880,7 @@ button.diff-chapter-row:focus-visible {
 .dashboard-container {
   max-width: 48rem;
   width: 100%;
+  padding-bottom: 2rem;
 }
 
 .dashboard-title {
@@ -5107,8 +5119,56 @@ button.diff-chapter-row:focus-visible {
   font-style: italic;
 }
 
-.dashboard-search {
+/* The search and the layout switch share one row, with the search status on
+   a line of its own under both. On a column too narrow for the pair, the
+   switch drops under the field rather than squeezing it. */
+.dashboard-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem 1rem;
   margin: 0 0 1.75rem;
+}
+
+.dashboard-search {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+/* List or gallery: two pressed-or-not buttons in one ruled box, the control
+   the comparison uses for its layouts. It stands as tall as the search field
+   beside it, so the two read as one row. */
+.dashboard-layout {
+  display: flex;
+  flex: none;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+}
+
+.dashboard-layout .action {
+  min-height: 2.4rem;
+  padding: 0 0.8rem;
+}
+
+.dashboard-layout .action:last-child {
+  border-right: 0;
+}
+
+.dashboard-layout .action[aria-pressed='true'] {
+  background: var(--patina);
+  color: var(--surface);
+}
+
+/* A finger needs 44 px. The field grows with the switch, so the two still
+   line up while they share a row. */
+@media (max-width: 600px) {
+  .dashboard-layout .action {
+    min-height: 44px;
+  }
+
+  .dashboard-search-input {
+    min-height: 46px;
+  }
 }
 
 .dashboard-search-input {
@@ -5117,7 +5177,8 @@ button.diff-chapter-row:focus-visible {
 }
 
 .dashboard-search-status {
-  margin: 0.4rem 0 0;
+  flex: 1 0 100%;
+  margin: 0;
   min-height: 1.2em;
   font-size: 0.8rem;
   color: var(--ink-soft);
@@ -5140,6 +5201,123 @@ button.diff-chapter-row:focus-visible {
   color: var(--ink-soft);
   font-style: italic;
   text-align: center;
+}
+
+/* ---------- the dashboard gallery ----------
+ *
+ * The same rows, laid out as plates in a drawer: each relik's own cover, the
+ * link preview the service already holds for it, above its accession details.
+ * Nothing is fetched for the gallery that the list does not already fetch,
+ * and a relik with no cover keeps its drawn card, at the cover's shape.
+ */
+.dashboard-container[data-layout='gallery'] .dashboard-relic-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 13rem), 1fr));
+  gap: 1rem;
+  border-top: 0;
+}
+
+.dashboard-container[data-layout='gallery'] .dashboard-relic-item {
+  position: relative;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  transition: border-color 120ms ease;
+}
+
+/* The whole plate opens the relik, so its edge answers the pointer. Forget
+   sits above the link and does not light it. */
+.dashboard-container[data-layout='gallery']
+  .dashboard-relic-item:has(.relic-link:hover) {
+  border-color: var(--patina);
+}
+
+.dashboard-container[data-layout='gallery'] .relic-thumbnail {
+  flex: none;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1200 / 630;
+  padding: 0.75rem 0.85rem 0.65rem;
+  border: 0;
+  border-top: 4px solid var(--thumb-tone);
+  border-bottom: 1px solid var(--rule);
+}
+
+/* The drawn card at plate size: ruled like an index card beside its margin
+   line, with the kind of relik at the foot. */
+.dashboard-container[data-layout='gallery'] .relic-thumbnail-rule {
+  align-self: stretch;
+  height: auto;
+  margin: 0.2rem 0 0.55rem;
+  background: repeating-linear-gradient(
+    to bottom,
+    transparent 0 0.62rem,
+    color-mix(in srgb, var(--thumb-tone) 24%, transparent) 0.62rem 0.7rem
+  );
+}
+
+.dashboard-container[data-layout='gallery'] .relic-thumbnail-label {
+  font-size: 0.66rem;
+}
+
+.dashboard-container[data-layout='gallery'] .dashboard-relic-info {
+  padding: 0.75rem 0.85rem 0.6rem;
+}
+
+.dashboard-container[data-layout='gallery'] .dashboard-relic-info:last-child {
+  padding-bottom: 0.85rem;
+}
+
+/* Titles and snippets stop at three lines, so one long name cannot stretch
+   every plate in its row. The whole title is still the link's name. */
+.dashboard-container[data-layout='gallery'] .relic-link,
+.dashboard-container[data-layout='gallery'] .relic-title-unopenable,
+.dashboard-container[data-layout='gallery'] .relic-match-snippet {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.dashboard-container[data-layout='gallery'] .relic-link {
+  line-height: 1.35;
+}
+
+/* The link stretches over its plate, cover included, so the picture opens
+   the relik as well. Still one link, one name and one tab stop. */
+.dashboard-container[data-layout='gallery'] .relic-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.dashboard-container[data-layout='gallery'] .relic-link:focus-visible {
+  outline: none;
+}
+
+.dashboard-container[data-layout='gallery'] .relic-link:focus-visible::after {
+  outline: 2px solid var(--patina);
+  outline-offset: 2px;
+}
+
+.dashboard-container[data-layout='gallery'] .dashboard-relic-actions {
+  position: relative;
+  z-index: 1;
+  padding: 0 0.85rem 0.85rem;
+}
+
+.dashboard-container[data-layout='gallery']
+  .dashboard-relic-actions
+  .forget-control {
+  justify-content: flex-start;
+}
+
+.dashboard-container[data-layout='gallery'] .forget-question {
+  text-align: left;
 }
 
 .vault-tools {
@@ -7668,7 +7846,8 @@ fieldset.delete-choice legend { margin-bottom: 0.4rem; padding: 0; font-weight: 
 .signing-panel .mark-pad canvas {
   display: block;
   width: 100%;
-  height: 6rem;
+  height: auto;
+  aspect-ratio: 10 / 3;
   touch-action: none;
 }
 .signing-panel .status-list {

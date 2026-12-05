@@ -277,6 +277,31 @@ export async function buildViewer(options?: {
     process.exit(1);
   }
 
+  // This separate bundle contains the trusted DOCX renderer, but no HTML or
+  // JSX renderer and no message-supplied executable module.
+  const builtDocxPrint = await Bun.build({
+    entrypoints: [`${pkgDir}src/frame-print-docx.ts`],
+    target: 'browser',
+    format: 'esm',
+    minify: true,
+    splitting: false,
+    plugins: [
+      {
+        name: 'docx-entry-archive',
+        setup(build) {
+          build.onResolve({ filter: /^jszip$/ }, () => ({
+            path: `${pkgDir}src/frame-zip-entries.ts`,
+          }));
+        },
+      },
+    ],
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  if (!builtDocxPrint.success || !builtDocxPrint.outputs[0]) {
+    for (const log of builtDocxPrint.logs) console.error(log);
+    throw new Error('DOCX print frame build failed');
+  }
+
   // The metadata scanner has a deliberately separate entrypoint. Unlike the
   // app shell, it may bundle the demuxer, and must never share a chunk with it.
   const builtTimingWorker = await Bun.build({
@@ -435,6 +460,15 @@ export async function buildViewer(options?: {
       () =>
         `<script type="module">${sandboxJs.replace(/<\/script/gi, '<\\/script')}</script>`
     )
+  );
+
+  const printJs = await builtDocxPrint.outputs[0]!.text();
+  await Bun.write(
+    `${out}sandbox-document.html`,
+    '<!doctype html><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<title>Relik document print</title>' +
+      `<script type="module">${printJs.replace(/<\/script/gi, '<\\/script')}</script>`
   );
 
   // Compute the shell asset hash across viewer.js, every code-split chunk it

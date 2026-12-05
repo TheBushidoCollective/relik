@@ -168,17 +168,10 @@ describe('document mount image identity', () => {
       configurable: true,
       value: { createElement: () => ({}), body: { replaceChildren() {} } },
     });
-    Object.defineProperty(globalThis, 'window', {
-      configurable: true,
-      value: {
-        parent: {
-          postMessage(message: unknown) {
-            messages.push(message);
-            queueMicrotask(() => events.push('state delivered'));
-          },
-        },
-      },
-    });
+    const post = (message: object) => {
+      messages.push(message);
+      queueMicrotask(() => events.push('state delivered'));
+    };
     Object.defineProperty(globalThis, '__imageIdentityTest', {
       configurable: true,
       value: {
@@ -229,7 +222,8 @@ describe('document mount image identity', () => {
               registeredSources.push(received);
             void source?.settled.then(() => events.push('sealed'));
             return interaction;
-          }
+          },
+          post
         );
         expect(interactionCalls).toEqual([true]);
         expect(messages.pop()).toEqual(expected);
@@ -257,7 +251,8 @@ describe('document mount image identity', () => {
           interactionCalls.push(enabled);
           source = received;
           return interaction;
-        }
+        },
+        post
       );
       expect(interactionCalls).toEqual([true]);
       expect(source).toBeUndefined();

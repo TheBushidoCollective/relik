@@ -12,6 +12,7 @@ import type { ChangeJump } from '../src/domdiff.ts';
 import { changeSidebarContent, renderChangeList } from '../src/main.ts';
 import { renderSpreadsheetComparison } from '../src/spreadsheet-compare.ts';
 import type { ReadyView } from '../src/viewer.ts';
+import { preserveGlobalDescriptors } from './global-descriptors.ts';
 
 /**
  * A small DOM for this suite: elements, text, classes, attributes, listeners and
@@ -327,7 +328,7 @@ const answerWithComparison: Answer = (worker, message) => {
 let answer: Answer = answerWithComparison;
 
 /** The real worker, for the tests that check the message protocol end to end. */
-const RealWorker = globalThis.Worker;
+let RealWorker: typeof Worker;
 let realMode = false;
 const realWorkers: Worker[] = [];
 
@@ -405,16 +406,17 @@ function stubDocument() {
   };
 }
 
-/** The globals this suite replaces, kept so each test hands them back. */
-const saved = {
-  document: globalThis.document,
-  window: globalThis.window,
-  Element: globalThis.Element,
-  MutationObserver: globalThis.MutationObserver,
-  Worker: globalThis.Worker,
-};
+let restoreGlobals: () => void;
 
 beforeEach(() => {
+  restoreGlobals = preserveGlobalDescriptors(
+    'document',
+    'window',
+    'Element',
+    'MutationObserver',
+    'Worker'
+  );
+  RealWorker = globalThis.Worker;
   timers.length = 0;
   wakers.length = 0;
   StubObserver.active = [];
@@ -441,8 +443,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const worker of realWorkers.splice(0)) worker.terminate();
-  Object.assign(globalThis, saved);
+  try {
+    for (const worker of realWorkers.splice(0)) worker.terminate();
+  } finally {
+    restoreGlobals();
+  }
 });
 
 /** The shell's services for this suite: the real Changes list, a plain stage, and recorded single versions. */

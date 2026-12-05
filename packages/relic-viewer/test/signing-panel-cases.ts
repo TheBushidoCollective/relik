@@ -150,6 +150,8 @@ export async function signerCases(): Promise<void> {
   tabs.find((entry) => entry.textContent === 'Draw')!.click();
   if (!button.disabled) throw new Error('An empty drawn mark enabled Sign');
   const canvas = panel.querySelector<HTMLCanvasElement>('canvas')!;
+  // Synthetic pointer events have no active browser pointer to capture.
+  canvas.setPointerCapture = () => {};
   const box = canvas.getBoundingClientRect();
   if (box.width === 0 || box.height === 0)
     throw new Error('The drawing pad has no size');
@@ -166,6 +168,11 @@ export async function signerCases(): Promise<void> {
   at('pointerdown', 0.1);
   for (let step = 1; step <= 60; step++) at('pointermove', 0.1 + step / 80);
   at('pointerup', 0.9);
+  const pixels = canvas
+    .getContext('2d')
+    ?.getImageData(0, 0, canvas.width, canvas.height).data;
+  if (!pixels || !pixels.some((value, index) => index % 4 === 3 && value > 0))
+    throw new Error('The drawn mark produced no visible canvas pixels');
   await untilStatus('Your passkey confirms it.');
   if (button.disabled) throw new Error('A drawn mark did not enable Sign');
   if (optionCalls !== calls)
@@ -279,4 +286,184 @@ export async function signerCases(): Promise<void> {
   if (!createCalledSynchronously)
     throw new Error('Passkey creation did not start synchronously');
   setupPanel.remove();
+  for (const [placement, expected] of [
+    ['elsewhere', 'Boxes in contracts/lease.pdf'],
+    ['none', 'Signature block after the document'],
+  ] as const) {
+    const locationPanel = openSignerPanel({
+      deps,
+      relicId,
+      request,
+      signerIndex: 0,
+      signingKey: new Uint8Array(32),
+      placement,
+      folder: { name: 'Lease packet', count: 2 },
+      layout:
+        placement === 'elsewhere'
+          ? {
+              v: 2,
+              member: 'contracts/lease.pdf',
+              boxes: [
+                {
+                  signer: 0,
+                  page: 1,
+                  rect: { x: 0.1, y: 0.1, w: 0.2, h: 0.1 },
+                },
+              ],
+            }
+          : {
+              v: 1,
+              boxes: [
+                {
+                  signer: 0,
+                  page: 1,
+                  rect: { x: 0.1, y: 0.1, w: 0.2, h: 0.1 },
+                },
+              ],
+            },
+      onSigned: () => {},
+    });
+    if (
+      !locationPanel
+        .querySelector('.signing-summary')
+        ?.textContent?.includes(expected)
+    )
+      throw new Error(`Wrong signing location for ${placement}`);
+    if (
+      !locationPanel.textContent?.includes('complete folder "Lease packet"') ||
+      !locationPanel.textContent?.includes('including all 2 files')
+    )
+      throw new Error(`Folder scope was omitted for ${placement}`);
+    locationPanel.remove();
+  }
+  badDigest = false;
+  let positionIsValid = true;
+  let credentialCalls = 0;
+  let submitted = 0;
+  const credential = Promise.withResolvers<Credential | null>();
+  const guardedDeps = {
+    ...deps,
+    credentials: {
+      get: () => {
+        credentialCalls++;
+        return credential.promise;
+      },
+    },
+    fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).endsWith('/signatures')) submitted++;
+      return deps.fetch(url, init);
+    },
+  } as unknown as ViewerDeps;
+  const guarded = openSignerPanel({
+    deps: guardedDeps,
+    relicId,
+    request,
+    signerIndex: 0,
+    signingKey: new Uint8Array(32),
+    placement: 'here',
+    folder: { name: 'Lease packet', count: 2 },
+    layout: {
+      v: 2,
+      member: 'contracts/lease.docx',
+      boxes: [
+        {
+          signer: 0,
+          page: 1,
+          rect: { x: 0.1, y: 0.1, w: 0.2, h: 0.1 },
+          anchor: { block: 0, offset: 0, sha256: 'a'.repeat(64) },
+        },
+      ],
+    },
+    position: { pages: [2], valid: () => positionIsValid },
+    onSigned: () => {},
+  });
+  if (
+    !guarded.querySelector('.signing-summary')?.textContent?.includes('pages 2')
+  )
+    throw new Error('Approval did not show the resolved DOCX page');
+  const guardedName = guarded.querySelector<HTMLInputElement>(
+    'input[autocomplete="name"]'
+  )!;
+  const guardedConsent = guarded.querySelector<HTMLInputElement>(
+    'input[type="checkbox"]'
+  )!;
+  const guardedSign =
+    guarded.querySelector<HTMLButtonElement>('button.btn.primary')!;
+  const guardedStatus = guarded.querySelector<HTMLElement>('[role="status"]')!;
+  const waitGuarded = (text: string): Promise<void> => {
+    const result = Promise.withResolvers<void>();
+    const observer = new MutationObserver(() => {
+      if (guardedStatus.textContent?.includes(text)) {
+        observer.disconnect();
+        result.resolve();
+      }
+    });
+    if (guardedStatus.textContent?.includes(text)) result.resolve();
+    else observer.observe(guardedStatus, { childList: true, subtree: true });
+    return result.promise;
+  };
+  guardedName.value = 'Ana Ruiz';
+  guardedName.dispatchEvent(new Event('input'));
+  guardedConsent.checked = true;
+  guardedConsent.dispatchEvent(new Event('change'));
+  await waitGuarded('Your passkey confirms it.');
+  positionIsValid = false;
+  guardedSign.click();
+  if (credentialCalls !== 0 || !guardedSign.disabled)
+    throw new Error('Unconfirmed position opened a passkey');
+  positionIsValid = true;
+  guardedName.dispatchEvent(new Event('input'));
+  if (credentialCalls !== 0 || !guardedSign.disabled)
+    throw new Error('Restored position reused a stale approval panel');
+  guarded.remove();
+  const pendingPanel = openSignerPanel({
+    deps: guardedDeps,
+    relicId,
+    request,
+    signerIndex: 0,
+    signingKey: new Uint8Array(32),
+    position: { pages: [2], valid: () => positionIsValid },
+    onSigned: () => {},
+  });
+  const pendingName = pendingPanel.querySelector<HTMLInputElement>(
+    'input[autocomplete="name"]'
+  )!;
+  const pendingConsent = pendingPanel.querySelector<HTMLInputElement>(
+    'input[type="checkbox"]'
+  )!;
+  const pendingSign =
+    pendingPanel.querySelector<HTMLButtonElement>('button.btn.primary')!;
+  const pendingReady = Promise.withResolvers<void>();
+  const pendingObserver = new MutationObserver(() => {
+    if (!pendingSign.disabled) {
+      pendingObserver.disconnect();
+      pendingReady.resolve();
+    }
+  });
+  pendingObserver.observe(pendingSign, {
+    attributes: true,
+    attributeFilter: ['disabled'],
+  });
+  pendingName.value = 'Ana Ruiz';
+  pendingName.dispatchEvent(new Event('input'));
+  pendingConsent.checked = true;
+  pendingConsent.dispatchEvent(new Event('change'));
+  await pendingReady.promise;
+  pendingSign.click();
+  if (Number(credentialCalls) !== 1)
+    throw new Error('Confirmed position did not open a passkey');
+  positionIsValid = false;
+  credential.resolve({} as Credential);
+  const pendingTick = Promise.withResolvers<void>();
+  setTimeout(pendingTick.resolve, 0);
+  await pendingTick.promise;
+  if (
+    !pendingPanel.textContent?.includes(
+      'positions changed or could not be confirmed'
+    )
+  )
+    throw new Error('A changed position did not invalidate passkey approval');
+  if (submitted !== 0)
+    throw new Error('A changed position submitted a signature');
+  pendingPanel.remove();
 }

@@ -76,6 +76,10 @@ html, body {
   max-width: none;
   height: 100%;
 }
+relic-frame-slot {
+  display: contents;
+}
+
 
 .cv .usercontent-frame {
   display: block;

@@ -37,16 +37,18 @@ function fillChainFaults(
   const scope = `.stage-sandboxed-${route}`;
   const documentRoute = route === 'document';
   const stage = rule(
-    documentRoute ? `${scope}:has(> .doc > .usercontent-frame)` : scope
+    documentRoute
+      ? `${scope}:has(> .doc > relic-frame-slot > .usercontent-frame)`
+      : scope
   );
   const doc = rule(
     documentRoute
-      ? `${scope} > .doc:has(> .usercontent-frame)`
+      ? `${scope} > .doc:has(> relic-frame-slot > .usercontent-frame)`
       : `${scope} .doc`
   );
   const frame = rule(
     documentRoute
-      ? `${scope} > .doc > .usercontent-frame`
+      ? `${scope} > .doc > relic-frame-slot > .usercontent-frame`
       : `${scope} .usercontent-frame`
   );
 

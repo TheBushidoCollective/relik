@@ -10,6 +10,8 @@ import {
   safeDownloadName,
   sniffImageType,
 } from '../src/main.ts';
+import { frameChannel } from '../src/frame-channel.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
 import { MAX_TREE_BYTES, type Mark } from '../src/rendered-tree.ts';
 import {
   type ComparedDocument,
@@ -306,7 +308,7 @@ describe('the usercontent frame the render routes build', () => {
     textContent = '';
     readonly children: ElementStub[] = [];
     readonly attributes = new Map<string, string>();
-    readonly listeners = new Map<string, (event: Event) => void>();
+    readonly listeners = new Map<string, Set<(event: Event) => void>>();
     readonly classList = { add: (_name: string): void => {} };
 
     constructor(tag: string) {
@@ -352,14 +354,41 @@ describe('the usercontent frame the render routes build', () => {
     }
 
     addEventListener(type: string, listener: (event: Event) => void): void {
-      this.listeners.set(type, listener);
+      const listeners = this.listeners.get(type) ?? new Set();
+      listeners.add(listener);
+      this.listeners.set(type, listeners);
     }
-    removeEventListener(type: string): void {
-      this.listeners.delete(type);
+    removeEventListener(type: string, listener: (event: Event) => void): void {
+      this.listeners.get(type)?.delete(listener);
     }
     dispatchEvent(event: Event): boolean {
-      this.listeners.get(event.type)?.(event);
+      for (const listener of this.listeners.get(event.type) ?? [])
+        listener(event);
       return true;
+    }
+  }
+
+  class PortStub {
+    readonly messages: Array<[unknown, Transferable[] | undefined]> = [];
+    onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+    closed = false;
+    postMessage(message: unknown, transfer?: Transferable[]): void {
+      this.messages.push([message, transfer]);
+    }
+    close(): void {
+      this.closed = true;
+    }
+    send(data: unknown): void {
+      this.onmessage?.({ data });
+    }
+    answerPing(): void {
+      for (let index = this.messages.length - 1; index >= 0; index--) {
+        const ping = this.messages[index]?.[0];
+        if (!isFramePing(ping)) continue;
+        this.send({ type: 'relic:frame-pong', nonce: ping.nonce });
+        return;
+      }
+      throw new Error('frame ping missing');
     }
   }
 
@@ -423,7 +452,10 @@ describe('the usercontent frame the render routes build', () => {
     // The render functions return HTMLElement but build with this file's
     // stubs, so the children read needs one unchecked cast to the stub type.
     const wrapperChildren = (wrapper as unknown as ElementStub).children;
-    expect(wrapperChildren).toContain(frame);
+    const slot = wrapperChildren.find(
+      (element) => element.tagName === 'RELIC-FRAME-SLOT'
+    );
+    expect(slot?.children).toContain(frame);
     return frame.attributes.get('sandbox') ?? '';
   };
 
@@ -459,45 +491,174 @@ describe('the usercontent frame the render routes build', () => {
     );
   });
 
-  test('file-drag readiness follows the frame handshake and ends on navigation', () => {
+  test('file-drag readiness survives loads and ends on a second ready', () => {
     let onMessage: ((event: unknown) => void) | undefined;
-    const source = { postMessage: () => {} };
+    const source = {};
     (globalThis as { window?: unknown }).window = {
       addEventListener: (type: string, callback: (event: unknown) => void) => {
         if (type === 'message') onMessage = callback;
       },
       removeEventListener: () => {},
     };
+    const payload = { type: 'relic:render', html: '<p>secret</p>' } as const;
     const handle = sandboxFrame(
       view('sandboxed-html', ''),
       USERCONTENT_ORIGIN,
-      {
-        type: 'relic:render',
-        html: '',
-      }
+      payload
     );
     Object.assign(handle.frame, { contentWindow: source });
     const frame = handle.frame as unknown as ElementStub;
+    let readyEvents = 0;
+    let navigationEvents = 0;
+    frame.addEventListener('relic:frame-ready', () => readyEvents++);
+    frame.addEventListener('relic:frame-navigation', () => navigationEvents++);
+    const dragReports: unknown[] = [];
+    frame.addEventListener('relic:frame-file-drag', (event) => {
+      dragReports.push((event as CustomEvent).detail);
+    });
+    const port = new PortStub();
+    const ready = { type: 'relic:sandbox-ready' };
+    onMessage?.({ source: {}, data: ready, origin: 'null', ports: [port] });
+    onMessage?.({ source, data: ready, origin: 'null', ports: [] });
     expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
-    onMessage?.({ source: {}, data: { type: 'relic:sandbox-ready' } });
+    expect(port.messages).toEqual([]);
+    onMessage?.({ source, data: ready, origin: 'null', ports: [port] });
+    expect(port.messages[0]?.[0]).toMatchObject({ type: 'relic:frame-ping' });
     expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
-    onMessage?.({ source, data: { type: 'relic:sandbox-ready' } });
+    expect(readyEvents).toBe(0);
+    port.answerPing();
+    expect(port.messages[1]).toEqual([payload, []]);
     expect(frame.hasAttribute('data-file-drag-ready')).toBe(true);
+    expect(readyEvents).toBe(1);
+    const drag = { type: 'relic:file-drag' };
+    onMessage?.({ source, data: drag, origin: 'null', ports: [] });
+    expect(dragReports).toEqual([]);
+    port.send(drag);
+    expect(dragReports).toEqual([drag]);
     frame.dispatchEvent(new Event('load'));
     expect(frame.hasAttribute('data-file-drag-ready')).toBe(true);
+    expect(navigationEvents).toBe(1);
+    expect(frameChannel(handle.frame)?.state).toBe('suspended');
+    handle.annotate([]);
+    expect(port.messages.at(-1)?.[0]).toMatchObject({
+      type: 'relic:annotate',
+      marks: [],
+    });
+    port.answerPing();
+    expect(frameChannel(handle.frame)?.state).toBe('bound');
     frame.dispatchEvent(new Event('load'));
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(true);
+    expect(navigationEvents).toBe(2);
+    const replacement = new PortStub();
+    onMessage?.({ source, data: ready, origin: 'null', ports: [replacement] });
     expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
-    onMessage?.({ source, data: { type: 'relic:sandbox-ready' } });
-    expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
+    expect(frameChannel(handle.frame)?.state).toBe('revoked');
+    expect(port.closed).toBe(true);
+    expect(replacement.closed).toBe(true);
+    expect(readyEvents).toBe(1);
+    const count = port.messages.length;
+    handle.post({ type: 'relic:annotate', marks: [] });
+    expect(port.messages).toHaveLength(count);
     handle.dispose();
+  });
+
+  test('an initial load invalidates the earlier ping before the payload is sent', () => {
+    let listener: ((event: unknown) => void) | undefined;
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, callback: (event: unknown) => void) => {
+        if (type === 'message') listener = callback;
+      },
+      removeEventListener: () => {},
+    };
+    const payload = { type: 'relic:render', html: '<p>secret</p>' } as const;
+    const handle = sandboxFrame(
+      view('sandboxed-html', ''),
+      USERCONTENT_ORIGIN,
+      payload
+    );
+    const frame = handle.frame as unknown as ElementStub;
+    const source = {};
+    const port = new PortStub();
+    Object.assign(frame, { contentWindow: source });
+    let readyEvents = 0;
+    let navigationEvents = 0;
+    frame.addEventListener('relic:frame-ready', () => readyEvents++);
+    frame.addEventListener('relic:frame-navigation', () => navigationEvents++);
+    listener?.({
+      source,
+      origin: 'null',
+      data: { type: 'relic:sandbox-ready' },
+      ports: [port],
+    });
+    const firstPing = port.messages[0]?.[0];
+    if (!isFramePing(firstPing)) throw new Error('initial ping missing');
+    frame.dispatchEvent(new Event('load'));
+    const latestPing = port.messages[1]?.[0];
+    if (!isFramePing(latestPing)) throw new Error('load ping missing');
+    expect(latestPing.nonce).toBeGreaterThan(firstPing.nonce);
+    port.send({ type: 'relic:frame-pong', nonce: firstPing.nonce });
+    expect(frameChannel(handle.frame)?.state).toBe('waiting');
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(false);
+    expect(readyEvents).toBe(0);
+    expect(navigationEvents).toBe(1);
+    expect(port.messages).toHaveLength(2);
+    port.answerPing();
+    expect(port.messages[2]).toEqual([payload, []]);
+    expect(frame.hasAttribute('data-file-drag-ready')).toBe(true);
+    expect(readyEvents).toBe(1);
+    handle.dispose();
+  });
+
+  test('renderer roles distinguish authored, document, and comparison frames', () => {
+    const payloads = [
+      [{ type: 'relic:render', html: '' }, 'author'],
+      [{ type: 'relic:render-jsx', code: '' }, 'author'],
+      [
+        {
+          type: 'relic:render-document',
+          format: 'docx',
+          module: '',
+          entries: [],
+        },
+        'docx',
+      ],
+      [
+        {
+          type: 'relic:render-document',
+          format: 'epub',
+          module: '',
+          entries: [],
+        },
+        'epub',
+      ],
+      [
+        {
+          type: 'relic:render-document',
+          format: 'docx',
+          module: '',
+          entries: [],
+          compare: true,
+        },
+        'compare',
+      ],
+    ] as const;
+    for (const [payload, role] of payloads) {
+      const handle = sandboxFrame(
+        view('sandboxed-html', ''),
+        USERCONTENT_ORIGIN,
+        payload
+      );
+      expect(frameChannel(handle.frame)?.role).toBe(role);
+      handle.dispose();
+    }
   });
 
   test('document frame accepts one state only after handshake and disposes pending posts', () => {
     let listener: ((event: unknown) => void) | undefined;
     let removed = false;
-    const messages: unknown[] = [];
+    const port = new PortStub();
     const states: unknown[] = [];
-    const source = { postMessage: (...args: unknown[]) => messages.push(args) };
+    const source = {};
     (globalThis as { window?: unknown }).window = {
       addEventListener: (type: string, callback: (event: unknown) => void) => {
         if (type === 'message') listener = callback;
@@ -521,24 +682,33 @@ describe('the usercontent frame the render routes build', () => {
       (state) => states.push(state)
     );
     Object.assign(handle.frame, { contentWindow: source });
-    const send = (data: unknown, sender: unknown = source) =>
-      listener?.({ source: sender, data });
+    const sendWindow = (
+      data: unknown,
+      sender: unknown = source,
+      ports: PortStub[] = []
+    ) => listener?.({ source: sender, data, origin: 'null', ports });
     const ready = { type: 'relic:document-state', state: 'ready' };
-    send(ready);
-    send(ready, {});
+    sendWindow(ready);
+    sendWindow(ready, {});
     expect(states).toEqual([]);
-    send({ type: 'relic:sandbox-ready' });
-    expect(messages[0]).toEqual([payload, '*', [payload.entries[0][1].buffer]]);
-    send({ ...ready, extra: true });
-    send(ready);
-    send({ type: 'relic:document-state', state: 'failed', reason: 'corrupt' });
+    expect(frameChannel(handle.frame)?.role).toBe('docx');
+    sendWindow({ type: 'relic:sandbox-ready' }, source, [port]);
+    port.answerPing();
+    expect(port.messages[1]).toEqual([payload, [payload.entries[0][1].buffer]]);
+    port.send({ ...ready, extra: true });
+    port.send(ready);
+    port.send({
+      type: 'relic:document-state',
+      state: 'failed',
+      reason: 'corrupt',
+    });
     expect(states).toEqual([ready]);
     handle.dispose();
     expect(removed).toBe(true);
-    const count = messages.length;
-    send({ type: 'relic:sandbox-ready' });
+    const count = port.messages.length;
+    sendWindow({ type: 'relic:sandbox-ready' });
     handle.post({ type: 'another' });
-    expect(messages).toHaveLength(count);
+    expect(port.messages).toHaveLength(count);
     const pending = sandboxFrame(
       view('sandboxed-html', ''),
       USERCONTENT_ORIGIN,
@@ -548,14 +718,15 @@ describe('the usercontent frame the render routes build', () => {
     );
     Object.assign(pending.frame, { contentWindow: source });
     pending.dispose();
-    send({ type: 'relic:sandbox-ready' });
-    expect(messages).toHaveLength(count);
+    sendWindow({ type: 'relic:sandbox-ready' });
+    expect(port.messages).toHaveLength(count);
   });
 
   test('a frame retains complete bounded trees and reports oversized trees unavailable', () => {
     let listener: ((event: unknown) => void) | undefined;
     const received: unknown[] = [];
-    const source = { postMessage: () => {} };
+    const source = {};
+    const port = new PortStub();
     (globalThis as { window?: unknown }).window = {
       addEventListener: (type: string, callback: (event: unknown) => void) => {
         if (type === 'message') listener = callback;
@@ -569,11 +740,16 @@ describe('the usercontent frame the render routes build', () => {
       (tree) => received.push(tree)
     );
     Object.assign(handle.frame, { contentWindow: source });
-    const send = (data: unknown) => listener?.({ source, data });
-    send({ type: 'relic:sandbox-ready' });
+    listener?.({
+      source,
+      data: { type: 'relic:sandbox-ready' },
+      origin: 'null',
+      ports: [port],
+    });
+    port.answerPing();
     const tree = { tag: 'p', text: 'Résumé', attrs: [], children: [] };
-    send({ type: 'relic:tree', tree });
-    send({
+    port.send({ type: 'relic:tree', tree });
+    port.send({
       type: 'relic:tree',
       tree: {
         tag: 'p',
@@ -597,9 +773,6 @@ describe('the usercontent frame the render routes build', () => {
       'requestAnimationFrame'
     );
     Object.assign(globalThis.document, { body: { replaceChildren: () => {} } });
-    (globalThis as { window?: unknown }).window = {
-      parent: { postMessage: (message: unknown) => messages.push(message) },
-    };
     Object.defineProperty(globalThis, 'requestAnimationFrame', {
       configurable: true,
       writable: true,
@@ -632,7 +805,8 @@ describe('the usercontent frame the render routes build', () => {
           () => {
             interactions++;
             return { requestExternalLink() {} } as unknown as FrameInteraction;
-          }
+          },
+          (message) => messages.push(message)
         );
         expect(messages.pop()).toEqual(expected);
         expect(messages).toEqual([]);
@@ -670,9 +844,6 @@ describe('the usercontent frame the render routes build', () => {
     const originalCreate = URL.createObjectURL;
     const originalRevoke = URL.revokeObjectURL;
     Object.assign(globalThis.document, { body: { replaceChildren: () => {} } });
-    (globalThis as { window?: unknown }).window = {
-      parent: { postMessage: (message: unknown) => messages.push(message) },
-    };
     // Base64, as image-identity.test.ts does: the test runtime loads a
     // percent-encoded module that uses member expressions as CommonJS.
     URL.createObjectURL = () =>
@@ -693,6 +864,7 @@ describe('the usercontent frame the render routes build', () => {
           controls.push(enabled);
           return { requestExternalLink() {} } as unknown as FrameInteraction;
         },
+        (message) => messages.push(message),
         options.adopt
       );
       return { messages, controls };
@@ -857,15 +1029,24 @@ export function annotate(snapshot, marks, anchors) {
       view('sandboxed-html', '<p>hi</p>'),
       USERCONTENT_ORIGIN
     );
+    const frame = created.find((element) => element.tagName === 'IFRAME');
+    if (!frame) throw new Error('render frame missing');
+    const source = {};
+    const port = new PortStub();
+    Object.assign(frame, { contentWindow: source });
     for (const listener of listeners) {
       listener({
-        source: undefined,
-        data: {
-          type: 'relic:open-link',
-          href: 'https://example.com/report',
-        },
+        source,
+        data: { type: 'relic:sandbox-ready' },
+        origin: 'null',
+        ports: [port],
       });
     }
+    port.answerPing();
+    port.send({
+      type: 'relic:open-link',
+      href: 'https://example.com/report',
+    });
 
     expect(opened).toEqual([]);
     const childrenOf = (node: unknown): unknown[] =>

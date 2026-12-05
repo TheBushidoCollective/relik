@@ -173,7 +173,12 @@ import {
   isFrameSelectionClearedMessage,
   isFrameSelectionMessage,
 } from './annotate-frame.ts';
-import { FrameHandshake } from './frame-handshake.ts';
+import {
+  bindFrameChannel,
+  createFrameSlot,
+  frameChannel,
+} from './frame-channel.ts';
+import { isFrameFileDragMessage } from './frame-file-drag.ts';
 import { createLinkConfirmBar } from './link-confirm-bar.ts';
 import { type ConfirmPrefs, createConfirmPrefs } from './confirm-prefs.ts';
 import { deleteRememberedStrip, rememberControl } from './confirmation-ui.ts';
@@ -1557,6 +1562,7 @@ type RenderPayload =
   | RenderDocumentMessage;
 interface FrameHandle {
   readonly frame: HTMLIFrameElement;
+  readonly mount: HTMLElement;
   /** The confirmation bar for this frame's link requests. Place it above the frame. */
   readonly linkConfirm: HTMLElement;
   readonly linkRemembered: HTMLElement;
@@ -1572,6 +1578,13 @@ interface FrameHandle {
   annotate(marks: readonly Mark[], anchors?: readonly Anchor[]): void;
   setScroll(position: ScrollPosition): void;
   revealChange(changeId: string, top: number): void;
+}
+
+function postFrame(
+  frame: HTMLIFrameElement | null | undefined,
+  message: object
+): void {
+  if (frame) frameChannel(frame)?.post(message);
 }
 
 /**
@@ -1613,20 +1626,16 @@ export function sandboxFrame(
   frame.className = 'usercontent-frame';
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('referrerpolicy', 'no-referrer');
-  frame.src = `${usercontentOrigin}/sandbox.html`;
   frame.title = `Version ${view.version} of ${visibleLabel(view.filename)}`;
+  frame.src = `${usercontentOrigin}/sandbox.html`;
+  const mount = createFrameSlot(frame);
 
-  // The frame is opaque, so no targetOrigin can name it and '*' is the only
-  // value that reaches it. What limits who receives a post is the handshake: the
-  // payload goes once, to the document that announced itself, and nothing goes
-  // to a frame whose document changed after its first load.
-  const handshake = new FrameHandshake();
+  // The shim transfers a port bound to its own document before the payload is sent.
   let pendingPayload: RenderPayload | undefined = payload;
   let pendingTransfer = transfer;
   let disposed = false;
-  const post = (message: object, transferList: Transferable[] = []): void => {
-    if (disposed || !handshake.canPost()) return;
-    frame.contentWindow?.postMessage(message, '*', transferList);
+  const post = (message: object, transferList?: Transferable[]): void => {
+    if (!disposed) frameChannel(frame)?.post(message, transferList);
   };
 
   // A link the frame asks to open is confirmed by the reader, in host chrome,
@@ -1666,46 +1675,23 @@ export function sandboxFrame(
       : undefined;
   visibility?.observe(frame);
 
-  // The payload is posted once, in reply to the frame's first ready message.
-  // That message comes from the shim's own document, which is listening before
-  // it announces itself, so nothing is lost. Later ready messages, and any load
-  // after the first, post nothing: see FrameHandshake.
+  // Only the bound port delivers messages. It stays with the shim document.
   // One document state and one blocks message per frame. Blocks are taken only
   // once the payload is posted and the document has said it is ready. A second
   // message of either kind is ignored, not counted.
   let documentStateReceived = false;
   let documentReady = false;
   let documentBlocksReceived = false;
-  const onMessage = (event: MessageEvent): void => {
-    if (disposed || event.source !== frame.contentWindow) return;
-    const type = (event.data as { type?: unknown } | null)?.type;
-    if (type === 'relic:sandbox-ready') {
-      if (!handshake.onReady()) return;
-      // The shim installs its file-drag listener before announcing readiness.
-      frame.setAttribute('data-file-drag-ready', '');
-      if (pendingPayload !== undefined) post(pendingPayload, pendingTransfer);
-      pendingPayload = undefined;
-      pendingTransfer = [];
-      reportVisibility();
-      // Announced on this origin too, because marks are posted into the
-      // frame and a post that arrives before the frame is listening is
-      // simply lost. The thread paints once when the conversation loads,
-      // and on a slow frame that paint landed nowhere: the relic showed no
-      // marks at all until some later repaint happened to save it.
-      frame.dispatchEvent(
-        new CustomEvent('relic:frame-ready', { bubbles: true })
-      );
-      return;
-    }
-    if (
-      !documentStateReceived &&
-      handshake.rendered &&
-      handshake.canPost() &&
-      isDocumentStateMessage(event.data)
-    ) {
+  const onMessage = (data: unknown): void => {
+    if (disposed) return;
+    const type =
+      typeof data === 'object' && data !== null && 'type' in data
+        ? data.type
+        : undefined;
+    if (!documentStateReceived && isDocumentStateMessage(data)) {
       documentStateReceived = true;
-      documentReady = event.data.state === 'ready';
-      onDocumentState?.(event.data);
+      documentReady = data.state === 'ready';
+      onDocumentState?.(data);
       return;
     }
     if (type === 'relic:document-blocks') {
@@ -1714,126 +1700,152 @@ export function sandboxFrame(
       if (
         onDocumentBlocks === undefined ||
         !documentReady ||
-        documentBlocksReceived ||
-        !handshake.rendered ||
-        !handshake.canPost()
+        documentBlocksReceived
       ) {
         return;
       }
       documentBlocksReceived = true;
-      onDocumentBlocks(
-        isDocumentBlocksMessage(event.data) ? event.data.blocks : 'invalid'
-      );
+      onDocumentBlocks(isDocumentBlocksMessage(data) ? data.blocks : 'invalid');
       return;
     }
     // Refuse an oversized or malformed snapshot without retaining it. The
     // rendered panes remain available even when their comparison is not.
     if (onTree !== undefined && type === 'relic:tree') {
-      onTree(isTreeMessage(event.data) ? event.data.tree : null);
+      onTree(isTreeMessage(data) ? data.tree : null);
       return;
     }
-    if (isFrameSelectionMessage(event.data)) {
+    if (isFrameSelectionMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-selection', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameSelectionClearedMessage(event.data)) {
+    if (isFrameSelectionClearedMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-selection-cleared', { bubbles: true })
       );
       return;
     }
-    if (isFrameImageMessage(event.data)) {
+    if (isFrameImageMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-image', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameImagePlacementMessage(event.data)) {
+    if (isFrameImagePlacementMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-image-placement', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameMarkHoverMessage(event.data)) {
+    if (isFrameMarkHoverMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-mark-hover', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFramePointMessage(event.data)) {
+    if (isFramePointMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-point', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameRegionMessage(event.data)) {
+    if (isFrameRegionMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-region', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameMarkClickMessage(event.data)) {
+    if (isFrameMarkClickMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-mark-click', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameMarkRectMessage(event.data)) {
+    if (isFrameMarkRectMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-mark-rect', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
-    if (isFrameOpenLinkMessage(event.data)) {
+    if (isFrameOpenLinkMessage(data)) {
       // The frame's request is offered to the reader, never acted on here.
-      const destination = describeLinkRequest(event.data.href);
+      const destination = describeLinkRequest(data.href);
       if (destination !== undefined) linkBar.request(destination);
       return;
     }
-    if (isFrameScrollMessage(event.data)) {
+    if (isFrameScrollMessage(data)) {
       frame.dispatchEvent(
         new CustomEvent('relic:frame-scroll', {
-          detail: event.data,
+          detail: data,
           bubbles: true,
         })
       );
       return;
     }
+    if (isFrameFileDragMessage(data)) {
+      frame.dispatchEvent(
+        new CustomEvent('relic:frame-file-drag', {
+          detail: data,
+          bubbles: true,
+        })
+      );
+    }
   };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('message', onMessage);
-  }
+  const role =
+    payload.type !== 'relic:render-document'
+      ? 'author'
+      : payload.compare
+        ? 'compare'
+        : payload.format;
+  const channel = bindFrameChannel({
+    frame,
+    role,
+    readyType: 'relic:sandbox-ready',
+    onBound: (bound) => {
+      bound.subscribe(onMessage);
+      if (pendingPayload !== undefined)
+        bound.post(pendingPayload, pendingTransfer);
+      pendingPayload = undefined;
+      pendingTransfer = [];
+      frame.setAttribute('data-file-drag-ready', '');
+      reportVisibility();
+      frame.dispatchEvent(
+        new CustomEvent('relic:frame-ready', { bubbles: true })
+      );
+    },
+  });
+  channel.onState((state) => {
+    if (state !== 'revoked') return;
+    frame.removeAttribute('data-file-drag-ready');
+    pendingPayload = undefined;
+    pendingTransfer = [];
+  });
   const onLoad = (): void => {
-    // No payload here. The payload waits for the frame's own ready message, and
-    // a later load means the document changed, which FrameHandshake records.
-    handshake.onLoad();
-    if (handshake.navigated) frame.removeAttribute('data-file-drag-ready');
     frame.dispatchEvent(
       new CustomEvent('relic:frame-navigation', { bubbles: true })
     );
@@ -1842,6 +1854,7 @@ export function sandboxFrame(
 
   return {
     frame,
+    mount,
     linkConfirm: linkBar.element,
     linkRemembered: linkBar.remembered,
     post,
@@ -1852,7 +1865,7 @@ export function sandboxFrame(
       pendingPayload = undefined;
       pendingTransfer = [];
       visibility?.disconnect();
-      window.removeEventListener('message', onMessage);
+      channel.dispose();
       frame.removeEventListener('load', onLoad);
     },
     annotate: (marks, anchors) =>
@@ -1898,7 +1911,7 @@ export function renderSandboxedHtml(
     type: 'relic:render',
     html: decodeText(documentBytes(view)),
   });
-  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
+  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return wrapper;
 }
 
@@ -1931,7 +1944,7 @@ export function renderSandboxedJsx(
   }
 
   const handle = sandboxFrame(view, usercontentOrigin, payload);
-  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
+  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return wrapper;
 }
 
@@ -2145,6 +2158,9 @@ export function reportDocumentState(
     root.removeEventListener('relic-repaint', onRepaint);
   }
   if (accepted) {
+    // A durable marker beside the event, for anything that mounts after the
+    // event has already fired and would otherwise wait for it forever.
+    root.dataset['renderState'] = 'ready';
     root.dispatchEvent(
       new CustomEvent('relic:render-state', {
         detail: 'ready',
@@ -2940,12 +2956,12 @@ function framePane(
 
   const { promise: snapshot, resolve: settle } =
     Promise.withResolvers<TreeNode | null>();
+  const host = document.createElement('div');
+  host.className = 'frame-pane-host';
   const handle = sandboxFrame(view, usercontentOrigin, payload, (reported) =>
     settle(reported)
   );
-  const host = document.createElement('div');
-  host.className = 'frame-pane-host';
-  host.append(handle.linkRemembered, handle.linkConfirm, handle.frame);
+  host.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return {
     element: host,
     snapshot,
@@ -5283,12 +5299,13 @@ export function paintPendingMark(
   if (surface !== undefined)
     invalidateImageMarkRequests(surface, PENDING_MARK_ID);
   if (anchor === null) {
-    host
-      .querySelector<HTMLIFrameElement>('iframe.usercontent-frame')
-      ?.contentWindow?.postMessage(
-        { type: 'relic:clear-mark', id: PENDING_MARK_ID },
-        '*'
-      );
+    postFrame(
+      host.querySelector<HTMLIFrameElement>('iframe.usercontent-frame'),
+      {
+        type: 'relic:clear-mark',
+        id: PENDING_MARK_ID,
+      }
+    );
     return false;
   }
   if (anchor.kind === 'text') {
@@ -5652,12 +5669,13 @@ export function buildMarkControls(deps: MarkDeps): MarkControls {
     hint?.remove();
     hint = undefined;
     removeKeyboardBox();
-    host
-      ?.querySelector<HTMLIFrameElement>('iframe.usercontent-frame')
-      ?.contentWindow?.postMessage(
-        { type: 'relic:arm-pointing', armed: false },
-        '*'
-      );
+    postFrame(
+      host?.querySelector<HTMLIFrameElement>('iframe.usercontent-frame'),
+      {
+        type: 'relic:arm-pointing',
+        armed: false,
+      }
+    );
   };
 
   const cancelAiming = (): void => {
@@ -5775,12 +5793,13 @@ export function buildMarkControls(deps: MarkDeps): MarkControls {
       surface.focus?.();
     }
 
-    surface
-      .querySelector<HTMLIFrameElement>('iframe.usercontent-frame')
-      ?.contentWindow?.postMessage(
-        { type: 'relic:arm-pointing', armed: true },
-        '*'
-      );
+    postFrame(
+      surface.querySelector<HTMLIFrameElement>('iframe.usercontent-frame'),
+      {
+        type: 'relic:arm-pointing',
+        armed: true,
+      }
+    );
   };
 
   /**
@@ -7993,9 +8012,12 @@ export function buildThread(
     host.querySelector('.comment-pins')?.remove();
     markController?.clearMarks();
     structuredViewFor(markHost)?.clearMarks();
-    host
-      .querySelector<HTMLIFrameElement>('iframe.usercontent-frame')
-      ?.contentWindow?.postMessage({ type: 'relic:clear-marks' }, '*');
+    postFrame(
+      host.querySelector<HTMLIFrameElement>('iframe.usercontent-frame'),
+      {
+        type: 'relic:clear-marks',
+      }
+    );
     const pins = document.createElement('div');
     pins.className = 'comment-pins';
     let number = 0;
@@ -8113,12 +8135,13 @@ export function buildThread(
     // The frame owns the marks inside it, so the fact that a comment is
     // settled has to cross the boundary. The whole list every time, because
     // a resolution can be undone.
-    host
-      .querySelector<HTMLIFrameElement>('iframe.usercontent-frame')
-      ?.contentWindow?.postMessage(
-        { type: 'relic:quiet-marks', ids: settled },
-        '*'
-      );
+    postFrame(
+      host.querySelector<HTMLIFrameElement>('iframe.usercontent-frame'),
+      {
+        type: 'relic:quiet-marks',
+        ids: settled,
+      }
+    );
     reconcileHostMarks();
     const projected = projectEarlierOtioFeedback(entries);
     if (markController !== undefined && markBatch !== undefined) {
@@ -8268,7 +8291,7 @@ export function buildThread(
         }
       };
       frame?.addEventListener('relic:frame-mark-rect', onRect);
-      frame?.contentWindow?.postMessage({ type: 'relic:track-mark', id }, '*');
+      postFrame(frame, { type: 'relic:track-mark', id });
     });
   };
 
@@ -8311,9 +8334,8 @@ export function buildThread(
   let rerenderRows: (() => void) | undefined;
   let repaintCardPermissions: (() => void) | undefined;
 
-  const frameWindow = (): Window | null =>
-    host?.querySelector<HTMLIFrameElement>('iframe.usercontent-frame')
-      ?.contentWindow ?? null;
+  const currentFrame = (): HTMLIFrameElement | null =>
+    host?.querySelector<HTMLIFrameElement>('iframe.usercontent-frame') ?? null;
 
   /**
    * Lights one mark and its row, and puts out the last one.
@@ -8332,10 +8354,7 @@ export function buildThread(
     if (activeId !== undefined) pair(activeId, false);
     activeId = id;
     if (id !== undefined) pair(id, true);
-    frameWindow()?.postMessage(
-      { type: 'relic:active-mark', id: id ?? null },
-      '*'
-    );
+    postFrame(currentFrame(), { type: 'relic:active-mark', id: id ?? null });
   };
 
   /**
@@ -8369,7 +8388,7 @@ export function buildThread(
     reanchor = undefined;
     dropComposing();
     setActiveMark(undefined);
-    frameWindow()?.postMessage({ type: 'relic:track-mark', id: null }, '*');
+    postFrame(currentFrame(), { type: 'relic:track-mark', id: null });
     if (returnFocusTarget?.isConnected) {
       const active =
         typeof document === 'undefined' ? null : document.activeElement;
@@ -9169,7 +9188,7 @@ export function buildThread(
     });
     if (sticky) stickyId = id;
     setActiveMark(id);
-    frameWindow()?.postMessage({ type: 'relic:track-mark', id }, '*');
+    postFrame(currentFrame(), { type: 'relic:track-mark', id });
   };
   /**
    * Crossing the gap from a mark into its own card must not close it, and
@@ -9567,10 +9586,10 @@ export function buildThread(
     });
     reanchor = followFn;
 
-    frameWindow()?.postMessage(
-      { type: 'relic:track-mark', id: PENDING_MARK_ID },
-      '*'
-    );
+    postFrame(currentFrame(), {
+      type: 'relic:track-mark',
+      id: PENDING_MARK_ID,
+    });
 
     if (focus) composer.field.focus({ preventScroll: true });
   };
@@ -11923,6 +11942,7 @@ export function renderReady(
           view: viewToShow,
           relicId,
           deps,
+          usercontentOrigin,
           stage,
           onAvailable: (open) => {
             if (disposed || activeView !== viewToShow) return;
@@ -12591,17 +12611,18 @@ export function trackRenderState(
         'iframe.usercontent-frame'
       ) as HTMLIFrameElement | null;
       if (frame) {
-        const onMessage = (event: MessageEvent) => {
+        const channel = frameChannel(frame);
+        const unsubscribe = channel?.subscribe((data) => {
           if (
-            frame.contentWindow &&
-            event.source === frame.contentWindow &&
-            event.data?.type === 'relic:tree'
+            typeof data === 'object' &&
+            data !== null &&
+            'type' in data &&
+            data.type === 'relic:tree'
           ) {
-            window.removeEventListener('message', onMessage);
+            unsubscribe?.();
             setReady();
           }
-        };
-        window.addEventListener('message', onMessage);
+        });
       } else {
         setReady();
       }
@@ -12834,6 +12855,36 @@ const dashboardCovers = new Map<string, string>();
 /** Ids already asked about, so a repaint never asks again. */
 const dashboardCoversAsked = new Set<string>();
 
+/** How the dashboard lays out its reliks: rows, or a gallery of covers. */
+type DashboardLayout = 'list' | 'gallery';
+
+/** Where the dashboard layout this reader last pressed for is kept. */
+const DASHBOARD_LAYOUT_KEY = 'relic:dashboard-layout';
+
+/**
+ * The layout this reader last chose, or the list until they choose.
+ *
+ * A preference like the comparison layout, not a credential: it says how the
+ * reader likes to look at their reliks and nothing about which ones they hold.
+ */
+function readDashboardLayout(): DashboardLayout {
+  try {
+    return preferenceStore()?.getItem(DASHBOARD_LAYOUT_KEY) === 'gallery'
+      ? 'gallery'
+      : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function writeDashboardLayout(layout: DashboardLayout): void {
+  try {
+    preferenceStore()?.setItem(DASHBOARD_LAYOUT_KEY, layout);
+  } catch {
+    // Storage denied or full. The press still holds while the page lives.
+  }
+}
+
 /** When this relik expires, as plain text under its title. */
 function expiryNote(row: DashboardRelicRow): HTMLElement {
   const note = document.createElement('p');
@@ -12955,8 +13006,47 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
   const searchStatus = document.createElement('p');
   searchStatus.className = 'dashboard-search-status';
   searchStatus.setAttribute('role', 'status');
-  searchField.append(searchInput, searchStatus);
-  container.appendChild(searchField);
+  searchField.append(searchInput);
+
+  // List or gallery, for both lists at once. The choice sits on the column
+  // rather than on a list, so every repaint (a keystroke in the search, a
+  // cover arriving, a forgotten key) keeps it without being told.
+  const layoutSwitch = document.createElement('div');
+  layoutSwitch.className = 'dashboard-layout';
+  layoutSwitch.setAttribute('role', 'group');
+  layoutSwitch.setAttribute('aria-label', 'Show reliks as');
+  const layoutButtons: HTMLButtonElement[] = [];
+  const setLayout = (next: DashboardLayout): void => {
+    container.dataset['layout'] = next;
+    for (const candidate of layoutButtons) {
+      candidate.setAttribute(
+        'aria-pressed',
+        String(candidate.dataset['layout'] === next)
+      );
+    }
+  };
+  for (const [value, text, path] of [
+    ['list', 'List', ICONS.rendered],
+    ['gallery', 'Gallery', ICONS.grid],
+  ] as const) {
+    const control = button(text, path, () => {
+      setLayout(value);
+      // Written only for a press, so opening the dashboard never overwrites
+      // what the reader last chose.
+      writeDashboardLayout(value);
+    });
+    control.dataset['layout'] = value;
+    layoutButtons.push(control);
+    layoutSwitch.appendChild(control);
+  }
+  setLayout(readDashboardLayout());
+
+  // The status gets a line of its own under both, so on a narrow column the
+  // switch wraps directly under the field rather than under the status.
+  const toolbar = document.createElement('div');
+  toolbar.className = 'dashboard-toolbar';
+  toolbar.append(searchField, layoutSwitch, searchStatus);
+  container.appendChild(toolbar);
 
   const visibleRows = (
     rows: readonly DashboardRelicRow[]

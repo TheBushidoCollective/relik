@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { type CommentAnchor, deriveCommentKey, encodeKey } from '@relic/format';
 import { contentFromBytes } from '../src/content.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
+import type { FramePort } from '../src/frame-channel.ts';
 import { type CommentCipher, commentCipher } from '../src/comments.ts';
 import {
   buildStageWrap,
@@ -1270,26 +1272,64 @@ describe('a relik that renders in a sandboxed frame', () => {
     // The bridge has already validated and forwarded the frame's message.
     // The author can send the same valid message as the annotation shim.
     (globalThis as { HTMLIFrameElement?: unknown }).HTMLIFrameElement = Node;
+    const frameListeners: Array<(event: unknown) => void> = [];
+    const win = window as unknown as {
+      addEventListener: (
+        type: string,
+        listener: (event: unknown) => void
+      ) => void;
+      removeEventListener: (
+        type: string,
+        listener: (event: unknown) => void
+      ) => void;
+    };
+    win.addEventListener = (type, listener) => {
+      if (type === 'message') frameListeners.push(listener);
+    };
+    win.removeEventListener = () => {};
     try {
       const mounted = await mount(framed);
       const frame = mounted.stage.querySelector('iframe.usercontent-frame');
       expect(frame).not.toBeNull();
       const paints: unknown[] = [];
+      const source = {};
       Object.assign(frame!, {
-        contentWindow: {
-          postMessage: (message: unknown) => {
-            if (
-              typeof message === 'object' &&
-              message !== null &&
-              'type' in message &&
-              message.type === 'relic:paint-mark' &&
-              'mark' in message
-            ) {
-              paints.push(message.mark);
-            }
-          },
+        contentWindow: source,
+        dispatchEvent: (event: Event) => {
+          frame!.dispatch(event.type, {
+            detail: (event as CustomEvent).detail,
+          });
+          return true;
         },
       });
+      const port: FramePort = {
+        onmessage: null,
+        postMessage: (message: unknown) => {
+          if (isFramePing(message)) {
+            port.onmessage?.({
+              data: { type: 'relic:frame-pong', nonce: message.nonce },
+            });
+            return;
+          }
+          if (
+            typeof message === 'object' &&
+            message !== null &&
+            'type' in message &&
+            message.type === 'relic:paint-mark' &&
+            'mark' in message
+          )
+            paints.push(message.mark);
+        },
+        close: () => {},
+      };
+      for (const listener of frameListeners) {
+        listener({
+          source,
+          origin: 'null',
+          data: { type: 'relic:sandbox-ready' },
+          ports: [port],
+        });
+      }
       const first = {
         kind: 'image' as const,
         path: [{ tag: 'img', index: 0 }],

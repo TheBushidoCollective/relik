@@ -6,6 +6,12 @@ import {
   installHighlightCss,
 } from './document-blocks.ts';
 import { DocxLimitError, XmlReadBudget } from './document-xml-budget.ts';
+import { captureDocxMarkSpace } from './frame-docx-marks.ts';
+import {
+  DocxPaginationLimitError,
+  paginateDocx,
+  waitForDocxLayout,
+} from './frame-docx-paginate.ts';
 import type {
   DocumentBlockSnapshot,
   DocumentInput,
@@ -14,6 +20,7 @@ import type {
 } from './frame-document-protocol.ts';
 import { ImageBudget } from './frame-zip-entries.ts';
 import type { Anchor, Mark } from './rendered-tree.ts';
+import { createDocxSigningLayer } from './signing/docx-layer.ts';
 
 const MAX_ELEMENTS = 250_000;
 const MAX_PAGES = 2_000;
@@ -177,11 +184,12 @@ export async function render(
       notice = document.createElement('div');
       notice.setAttribute('role', 'status');
       notice.setAttribute('aria-live', 'polite');
+      notice.setAttribute('data-relic-page-chrome', '');
       notice.style.cssText =
-        'position:fixed;bottom:1rem;left:1rem;z-index:2147483647;' +
-        'max-width:min(32rem,calc(100vw - 2rem));padding:.5rem .75rem;' +
-        'background:#fff;color:#222;border:1px solid #555;font:14px/1.4 sans-serif;';
-      root.insertAdjacentElement('afterend', notice);
+        'max-width:min(48rem,calc(100vw - 2rem));margin:.75rem auto;' +
+        'padding:.5rem .75rem;background:#fff;color:#222;' +
+        'border:1px solid #555;font:14px/1.4 sans-serif;';
+      root.insertAdjacentElement('beforebegin', notice);
     }
     notice.textContent = [...imageNotices].join(' ');
   };
@@ -294,6 +302,41 @@ export async function render(
     }
     if (xmlBudget.omittedEmbeddedContent || omittedMetafile)
       imageNotices.add('Embedded content was not shown.');
+    const layoutReady = await waitForDocxLayout(root);
+    const markSpace = captureDocxMarkSpace(root);
+    const pagination = paginateDocx(root, MAX_ELEMENTS, MAX_PAGES);
+    hooks?.registerMarkSpace?.(
+      pagination.restored || pagination.unmeasurable ? undefined : markSpace
+    );
+    if (!layoutReady)
+      imageNotices.add(
+        'Some fonts or images were not ready when pages were laid out.'
+      );
+    if (pagination.unmeasurable)
+      imageNotices.add(
+        'The document could not be measured for pagination; its content is shown without fixed page heights.'
+      );
+    if (pagination.continued || pagination.defaultPageSize)
+      imageNotices.add(
+        'Page breaks are approximate and may differ from Word. Repeated headers, footers, and page numbers may also differ.'
+      );
+    if (
+      pagination.continued &&
+      root.querySelector('.docx-wrapper > section.docx > ol')
+    )
+      imageNotices.add('Footnotes may appear on a different page.');
+    if (pagination.restored)
+      imageNotices.add(
+        'This document could not be safely divided into pages; its original layout is shown.'
+      );
+    else if (pagination.limited)
+      imageNotices.add(
+        'This document is too complex to paginate completely; remaining content is shown on an extended page.'
+      );
+    else if (pagination.extended)
+      imageNotices.add(
+        'Some content is taller than a page and is shown on an extended page.'
+      );
     const fit = () => {
       for (const page of root.querySelectorAll<HTMLElement>(
         '.docx-wrapper > section.docx'
@@ -348,6 +391,41 @@ export async function render(
     } else {
       hooks?.registerImageIdentities(new Map());
     }
+    if (pagination.count > 0) {
+      let current = 0;
+      let scheduled = false;
+      const reportPage = () => {
+        scheduled = false;
+        if (!root.isConnected) return;
+        const pages = root.querySelectorAll<HTMLElement>(
+          '.docx-wrapper > section.docx'
+        );
+        const reference = window.innerHeight * 0.25;
+        let visible = 1;
+        pages.forEach((page, index) => {
+          if (page.getBoundingClientRect().top <= reference)
+            visible = index + 1;
+        });
+        if (visible !== current) {
+          current = visible;
+          input.post?.({
+            type: 'relic:document-pages',
+            count: pagination.count,
+            current,
+          });
+        }
+      };
+      const schedulePage = () => {
+        if (!scheduled) {
+          scheduled = true;
+          requestAnimationFrame(reportPage);
+        }
+      };
+      window.addEventListener('scroll', schedulePage, { passive: true });
+      window.addEventListener('resize', schedulePage, { passive: true });
+      // The caller posts document-ready after render returns.
+      setTimeout(schedulePage, 0);
+    }
     ready = true;
     showImageNotice();
     return { state: 'ready' };
@@ -356,6 +434,7 @@ export async function render(
     styles?.remove();
     const limited =
       error instanceof DocumentTooLarge ||
+      error instanceof DocxPaginationLimitError ||
       error instanceof DocxLimitError ||
       (typeof error === 'object' &&
         error !== null &&
@@ -381,4 +460,13 @@ export function annotate(
 ): number {
   installHighlightCss(document);
   return annotateBlocks(snapshot, marks, anchors);
+}
+
+/** Create the signing layer only after the document's final pagination. */
+export function createSigningLayer(
+  root: HTMLElement,
+  post: (message: object) => void
+) {
+  const snapshot = blocks(root);
+  return createDocxSigningLayer({ root, snapshot, post });
 }

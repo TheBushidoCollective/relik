@@ -11,9 +11,14 @@ import type * as PdfModule from '../src/pdf.ts';
 let pdfjs: typeof PdfJsModule;
 let pdf: typeof PdfModule;
 let originalDOMMatrix: PropertyDescriptor | undefined;
+let originalPdfWorker: PropertyDescriptor | undefined;
 
 beforeAll(async () => {
   originalDOMMatrix = Object.getOwnPropertyDescriptor(globalThis, 'DOMMatrix');
+  originalPdfWorker = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'pdfjsWorker'
+  );
   // PDF.js constructs an identity matrix at module load, even without a canvas.
   if (typeof globalThis.DOMMatrix === 'undefined') {
     Object.defineProperty(globalThis, 'DOMMatrix', {
@@ -31,6 +36,12 @@ afterAll(() => {
     Object.defineProperty(globalThis, 'DOMMatrix', originalDOMMatrix);
   } else {
     Reflect.deleteProperty(globalThis, 'DOMMatrix');
+  }
+  // A fake worker import publishes its handler globally in the test process.
+  if (originalPdfWorker) {
+    Object.defineProperty(globalThis, 'pdfjsWorker', originalPdfWorker);
+  } else {
+    Reflect.deleteProperty(globalThis, 'pdfjsWorker');
   }
 });
 

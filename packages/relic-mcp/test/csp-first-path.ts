@@ -189,9 +189,12 @@ try { fetch(${JSON.stringify(c.tcp)}, { mode: 'no-cors' }).catch(function () {})
  * named by hash in the CSP.
  */
 const RENDER_JS = `
-addEventListener('message', function (event) {
-  if (event.source !== parent) return;
+var channel = new MessageChannel();
+channel.port1.onmessage = function (event) {
   var data = event.data;
+  if (data && data.type === 'relic:frame-ping') {
+    channel.port1.postMessage({ type: 'relic:frame-pong', nonce: data.nonce }); return;
+  }
   if (!data || data.type !== 'relic:render' || typeof data.html !== 'string') return;
   var doc = new DOMParser().parseFromString(data.html, 'text/html');
   var scripts = doc.querySelectorAll('script');
@@ -202,8 +205,8 @@ addEventListener('message', function (event) {
   }
   document.open();
   document.write('<!doctype html>' + doc.documentElement.outerHTML);
-});
-parent.postMessage({ type: 'relic:sandbox-ready' }, '*');
+};
+parent.postMessage({ type: 'relic:sandbox-ready' }, '*', [channel.port2]);
 `;
 
 const REMOVE_RTC_JS = `
@@ -463,9 +466,9 @@ frame.addEventListener('load', function () { window.__probe.events.push('load');
 addEventListener('message', function (e) {
   var d = e.data;
   if (!d || typeof d !== 'object') return;
-  if (d.type === 'relic:sandbox-ready' && e.source === frame.contentWindow && !sent) {
+  if (d.type === 'relic:sandbox-ready' && e.source === frame.contentWindow && (e.origin === 'null' || (${run.frameAttrs.includes('allow-same-origin')} && e.origin === ${jsStr(frameOrigin)})) && e.ports.length === 1 && !sent) {
     sent = true;
-    frame.contentWindow.postMessage({ type: 'relic:render', html: AUTHOR }, '*');
+    e.ports[0].postMessage({ type: 'relic:render', html: AUTHOR });
     setTimeout(function () { window.__probe.done = true; }, ${run.settle});
   }
   if (d.type === 'probe') { window.__probe.results.push(d.v); window.__probe.events.push('probe:' + (d.v && d.v.k) + ':' + (d.v && d.v.id)); }

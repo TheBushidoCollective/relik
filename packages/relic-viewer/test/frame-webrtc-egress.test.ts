@@ -463,20 +463,24 @@ describe('WebRTC STUN egress headless browser regression', () => {
 <head>
 <script>
   let renderedSent = false;
-  function sendRender(frame) {
-    if (!frame || !frame.contentWindow) return;
+  function sendRender(port) {
     fetch('/get-payload').then(r => r.json()).then(data => {
-      frame.contentWindow.postMessage({
-        type: 'relic:render',
-        html: data.payload
-      }, '*');
+      port.postMessage({ type: 'relic:render', html: data.payload });
     });
   }
 
   window.addEventListener('message', (event) => {
     const frame = document.getElementById('frame');
-    if (event.data && event.data.type === 'relic:sandbox-ready') {
-      sendRender(frame);
+    if (frame && event.source === frame.contentWindow && event.origin === 'null' &&
+        event.data && event.data.type === 'relic:sandbox-ready' && event.ports.length === 1) {
+      const port = event.ports[0];
+      port.onmessage = (message) => {
+        if (message.data && message.data.type === 'relic:tree') {
+          renderedSent = true;
+          fetch('/rendered', { method: 'POST' });
+        }
+      };
+      sendRender(port);
     } else if (event.data && event.data.type === 'vector:report') {
       renderedSent = true;
       fetch('/report', {
@@ -484,7 +488,7 @@ describe('WebRTC STUN egress headless browser regression', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(event.data)
       });
-    } else if (event.data && (event.data.type === 'relic:tree' || event.data.type === 'test:finished')) {
+    } else if (event.data && event.data.type === 'test:finished') {
       renderedSent = true;
       fetch('/rendered', { method: 'POST' });
     }
@@ -494,13 +498,6 @@ describe('WebRTC STUN egress headless browser regression', () => {
 </head>
 <body>
 <iframe id="frame" class="usercontent-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" src="${usercontentOrigin}/sandbox.html"></iframe>
-<script>
-  const frame = document.getElementById('frame');
-  frame.addEventListener('load', () => {
-    sendRender(frame);
-  });
-<` +
-        `/script>
 </body>
 </html>`;
 

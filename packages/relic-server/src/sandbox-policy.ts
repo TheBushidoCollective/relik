@@ -63,3 +63,25 @@ export function sandboxPolicy(serviceOrigin: string, shell: string): string {
     `frame-ancestors ${serviceOrigin}`,
   ].join('; ');
 }
+
+/** The print frame runs only its bundled DOCX renderer, never author scripts. */
+export function docxPrintSandboxPolicy(
+  serviceOrigin: string,
+  shell: string
+): string {
+  return [
+    "default-src 'none'",
+    `script-src '${shimScriptHash(shell)}'`,
+    "style-src 'unsafe-inline'",
+    'img-src data: blob:',
+    'font-src data:',
+    'media-src data: blob:',
+    "worker-src 'none'",
+    "frame-src 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+    'sandbox allow-scripts allow-modals',
+    `frame-ancestors ${serviceOrigin}`,
+  ].join('; ');
+}

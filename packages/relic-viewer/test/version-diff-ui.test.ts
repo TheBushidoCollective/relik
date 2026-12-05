@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { contentFromBytes } from '../src/content.ts';
+import { isFramePing } from '../src/frame-channel-protocol.ts';
 import {
   deriveCommentKey,
   encodeFragment,
@@ -163,6 +164,12 @@ class ElementStub {
     this.listeners[type] = list;
   }
 
+  removeEventListener(type: string, listener: (event?: unknown) => void): void {
+    const held = this.listeners[type];
+    const index = held?.indexOf(listener) ?? -1;
+    if (index >= 0) held?.splice(index, 1);
+  }
+
   click(): void {
     for (const listener of this.listeners['click'] ?? []) {
       listener({ target: this, preventDefault: () => {} });
@@ -172,6 +179,36 @@ class ElementStub {
   dispatchEvent(): boolean {
     return true;
   }
+}
+
+class TestFramePort {
+  onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+  postMessage(message: unknown): void {
+    if (isFramePing(message))
+      this.send({ type: 'relic:frame-pong', nonce: message.nonce });
+  }
+  close(): void {}
+  send(data: unknown): void {
+    this.onmessage?.({ data });
+  }
+}
+
+function bindTestFrame(
+  frame: ElementStub,
+  listeners: readonly ((event: unknown) => void)[]
+): TestFramePort {
+  const source = {};
+  const port = new TestFramePort();
+  Object.assign(frame, { contentWindow: source });
+  for (const listener of listeners) {
+    listener({
+      source,
+      origin: 'null',
+      data: { type: 'relic:sandbox-ready' },
+      ports: [port],
+    });
+  }
+  return port;
 }
 
 const encoder = new TextEncoder();
@@ -1383,9 +1420,6 @@ describe('version comparison affordance', () => {
       throw new Error('comparison frames or status missing');
     const { promise, resolve } = Promise.withResolvers<void>();
     status.onTextChange = () => resolve();
-    const sources = [{ postMessage: () => {} }, { postMessage: () => {} }];
-    Object.assign(frames[0]!, { contentWindow: sources[0] });
-    Object.assign(frames[1]!, { contentWindow: sources[1] });
     const reports = [
       { type: 'relic:tree', tree: null },
       {
@@ -1393,10 +1427,8 @@ describe('version comparison affordance', () => {
         tree: { tag: 'p', text: 'Current', attrs: [], children: [] },
       },
     ];
-    for (let i = 0; i < sources.length; i++) {
-      for (const listener of listeners) {
-        listener({ source: sources[i], data: reports[i] });
-      }
+    for (let i = 0; i < frames.length; i++) {
+      bindTestFrame(frames[i]!, listeners).send(reports[i]);
     }
     await promise;
     expect(status.textContent).toContain('changes are not outlined');
@@ -1980,15 +2012,11 @@ describe('the shell of a comparison', () => {
       [historical, before],
       [current, after],
     ] as const) {
-      const source = { postMessage: () => {} };
-      Object.assign(frame, { contentWindow: source });
-      for (const listener of listeners) {
-        listener({ source, data: { type: 'relic:tree', tree } });
-      }
+      bindTestFrame(frame, listeners).send({ type: 'relic:tree', tree });
     }
   }
 
-  /** A comparison frame, with the messages a test sends it from its window. */
+  /** A comparison frame, with a simulated shim port. */
   function frameUnderTest() {
     const own = { postMessage: () => {} };
     const states: string[] = [];
@@ -2003,8 +2031,23 @@ describe('the shell of a comparison', () => {
       (received) => blocks.push(received)
     );
     Object.assign(handle.frame, { contentWindow: own });
+    const port = new TestFramePort();
     const deliver = (source: unknown, data: unknown): void => {
-      for (const listener of listeners) listener({ source, data });
+      if (
+        source === own &&
+        data !== null &&
+        typeof data === 'object' &&
+        'type' in data &&
+        data.type === 'relic:sandbox-ready'
+      ) {
+        for (const listener of listeners)
+          listener({ source, data, origin: 'null', ports: [port] });
+      } else if (source === own) {
+        port.send(data);
+      } else {
+        for (const listener of listeners)
+          listener({ source, data, origin: 'null', ports: [] });
+      }
     };
     return { own, states, blocks, deliver };
   }

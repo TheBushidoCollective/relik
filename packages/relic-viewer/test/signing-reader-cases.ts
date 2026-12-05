@@ -208,6 +208,7 @@ async function mountCase(input: {
     view,
     relicId: RELIC_ID,
     deps,
+    usercontentOrigin: location.origin,
     stage,
     onAvailable: (open) => {
       if (open) ready.resolve(open);
@@ -227,12 +228,8 @@ async function mountCase(input: {
   };
 }
 
-async function composerCase(built: Built, folderIndex?: number): Promise<void> {
-  const mounted = await mountCase({
-    built,
-    owner: true,
-    ...(folderIndex === undefined ? {} : { folderIndex }),
-  });
+async function composerCase(built: Built): Promise<void> {
+  const mounted = await mountCase({ built, owner: true });
   const ready = Promise.withResolvers<HTMLElement>();
   const observer = new MutationObserver(() => {
     const panel = document.querySelector<HTMLElement>(
@@ -252,29 +249,12 @@ async function composerCase(built: Built, folderIndex?: number): Promise<void> {
   check(addBox, 'missing placement control');
   const placement = addBox.closest<HTMLElement>('section');
   check(placement, 'missing placement section');
-  if (folderIndex !== undefined) {
-    check(placement.hidden, 'folder PDF composer allowed placement');
-    check(
-      !mounted.stage.querySelector('.signing-box-overlay.is-editable'),
-      'folder PDF mounted an editable box layer'
-    );
-    check(
-      panel.textContent?.includes('folder'),
-      'folder placement refusal was not explained'
-    );
-    addBox.click();
-    check(
-      !panel.textContent?.includes('1 box'),
-      'hidden placement control created a folder box'
-    );
-  } else {
-    check(!placement.hidden, 'single PDF composer lost placement');
-    addBox.click();
-    check(
-      panel.textContent?.includes('1 box'),
-      'single PDF placement no longer works'
-    );
-  }
+  check(!placement.hidden, 'single PDF composer lost placement');
+  addBox.click();
+  check(
+    panel.textContent?.includes('1 box'),
+    'single PDF placement no longer works'
+  );
   panel
     .querySelector<HTMLButtonElement>('[aria-label="Close signing"]')
     ?.click();
@@ -466,7 +446,6 @@ export async function signingReaderCases(): Promise<void> {
   );
   await cancellationClosed.promise;
   ownerRefusal.dispose();
-  await composerCase(built, 0);
   await composerCase(built);
 
   const valid = await mountCase({ built, request });
@@ -545,6 +524,43 @@ export async function signingReaderCases(): Promise<void> {
     .querySelector<HTMLButtonElement>('[aria-label="Close signing"]')
     ?.click();
   wrongMarkView.dispose();
+  const withheldWrongMarkView = await mountCase({
+    built,
+    request: {
+      ...wrongMarkRequest,
+      signers: wrongMarkRequest.signers.map((entry, index) =>
+        index === 1 && entry.signature
+          ? {
+              ...entry,
+              signature: {
+                ...entry.signature,
+                opened_receipt: null,
+                opened_receipt_withheld: true,
+              },
+            }
+          : entry
+      ),
+    },
+  });
+  check(
+    !withheldWrongMarkView.stage
+      .querySelector('.signing-lock')
+      ?.textContent?.includes('signed by everyone'),
+    'a withheld receipt allowed an unreadable mark to count as signed'
+  );
+  withheldWrongMarkView.dispose();
+
+  const truncatedRosterView = await mountCase({
+    built,
+    request: { ...request, signers: request.signers.slice(0, 1) },
+  });
+  check(
+    !truncatedRosterView.stage
+      .querySelector('.signing-lock')
+      ?.textContent?.includes('signed by everyone'),
+    'a truncated response roster produced a completion claim'
+  );
+  truncatedRosterView.dispose();
 
   const missing = {
     ...request,
@@ -610,28 +626,16 @@ export async function signingReaderCases(): Promise<void> {
     'pdf',
     'contracts/lease.pdf'
   );
-  const unsupportedView = await mountCase({
+  const v2View = await mountCase({
     built,
     request: v2,
     folderIndex: 0,
   });
   check(
-    !unsupportedView.stage
-      .querySelector('.signing-lock')
-      ?.textContent?.includes('signed by everyone'),
-    'a refused v2 layout produced a completion claim'
+    v2View.stage.querySelector('.signing-box-overlay'),
+    'v2 folder box was not placed on its selected member'
   );
-  unsupportedView.open();
-  const refusal = document.querySelector<HTMLElement>(
-    '[aria-label="Signing request refused"]'
-  );
-  check(refusal, 'signing refusal panel missing');
-  check(
-    refusal?.textContent?.includes('newer version'),
-    'v2 request did not show the upgrade refusal'
-  );
-  refusal.querySelector<HTMLButtonElement>('button')?.click();
-  unsupportedView.dispose();
+  v2View.dispose();
 
   const older = await mountCase({ built, request, version: VERSION + 1 });
   check(

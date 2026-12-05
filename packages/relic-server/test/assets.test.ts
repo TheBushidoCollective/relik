@@ -190,9 +190,16 @@ describe('the sandbox page', () => {
       memoryAssets({
         'sandbox.html': '<!doctype html><title>fixture</title>',
         'SaNdBoX.html': '<!doctype html><title>fixture</title>',
+        'sandbox-document.html': '<!doctype html><title>fixture</title>',
+        'SaNdBoX-document.html': '<!doctype html><title>fixture</title>',
       })
     );
-    for (const path of ['/assets/sandbox.html', '/assets/SaNdBoX.html']) {
+    for (const path of [
+      '/assets/sandbox.html',
+      '/assets/SaNdBoX.html',
+      '/assets/sandbox-document.html',
+      '/assets/SaNdBoX-document.html',
+    ]) {
       for (const method of ['GET', 'HEAD']) {
         const response = await server.fetch(
           new Request(`https://relic.example${path}`, { method })
@@ -200,6 +207,48 @@ describe('the sandbox page', () => {
         expect(response.status).toBe(404);
       }
     }
+  });
+
+  test('serves the separate DOCX print shell only under its own policy', async () => {
+    const script = 'globalThis.printReady = true;';
+    const server = app(
+      memoryAssets({
+        'sandbox.html': '<script type="module">reading()</script>',
+        'sandbox-document.html': `<script type="module">${script}</script>`,
+      })
+    );
+    const reading = await server.fetch(get('/sandbox.html'));
+    const print = await server.fetch(get('/sandbox.html/document'));
+    expect(reading.status).toBe(200);
+    expect(print.status).toBe(200);
+    const readingCsp = reading.headers.get('content-security-policy') ?? '';
+    const printCsp = print.headers.get('content-security-policy') ?? '';
+    const digest = new Bun.CryptoHasher('sha256')
+      .update(script)
+      .digest('base64');
+    expect(readingCsp).toContain('sandbox allow-scripts;');
+    expect(readingCsp).not.toContain('allow-modals');
+    const scriptSrc = printCsp
+      .split(';')
+      .map((directive) => directive.trim())
+      .find((directive) => directive.startsWith('script-src '));
+    expect(scriptSrc).toBe(`script-src 'sha256-${digest}'`);
+    expect(printCsp).toContain('sandbox allow-scripts allow-modals');
+    expect(printCsp).toContain("default-src 'none'");
+    expect(printCsp).toContain("frame-src 'none'");
+    expect(printCsp).toContain("object-src 'none'");
+    expect(printCsp).toContain('frame-ancestors https://relic.example');
+    expect(print.headers.get('cache-control')).toBe('no-store');
+    expect(
+      (await server.fetch(get('/sandbox.html/document/extra'))).status
+    ).toBe(404);
+  });
+
+  test('fails closed when the DOCX print shell is malformed', async () => {
+    const server = app(memoryAssets({ 'sandbox-document.html': '<p>bad</p>' }));
+    expect((await server.fetch(get('/sandbox.html/document'))).status).toBe(
+      500
+    );
   });
 
   test('is served and only the service origin may frame it', async () => {
