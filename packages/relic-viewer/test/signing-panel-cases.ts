@@ -233,7 +233,6 @@ export async function signerCases(): Promise<void> {
   setupPanel.remove();
   for (const [placement, expected] of [
     ['elsewhere', 'Boxes in contracts/lease.pdf'],
-    ['unbound', 'Signature block after the document'],
     ['none', 'Signature block after the document'],
   ] as const) {
     const locationPanel = openSignerPanel({

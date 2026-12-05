@@ -1347,6 +1347,7 @@ async function openAppearance(
   } catch {
     refuse('appearance', 'did not open under this key, relik and version');
   }
+  // Preserve a leading BOM so JSON parsing refuses noncanonical bytes.
   const text = new TextDecoder('utf-8', {
     fatal: true,
     ignoreBOM: true,

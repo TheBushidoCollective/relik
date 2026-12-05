@@ -1,0 +1,4 @@
+[test]
+# Evaluates the viewer sandbox once, on clean globals, before any test file runs.
+# See scripts/test-preload.ts for why the order of the test files must not matter.
+preload = ["./scripts/test-preload.ts"]

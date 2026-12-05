@@ -202,14 +202,14 @@ async function installClaudeCode(options: Options): Promise<void> {
 
   if (options.dryRun) {
     process.stdout.write(
-      `Would add marketplace ${root} and install relic@relic\n`
+      `Would add marketplace ${root} and install relik@relik\n`
     );
     return;
   }
 
   for (const args of [
     ['plugin', 'marketplace', 'add', root],
-    ['plugin', 'install', 'relic@relic'],
+    ['plugin', 'install', 'relik@relik'],
   ]) {
     const result = spawnSync('claude', args, { stdio: 'inherit' });
     if (result.error !== undefined || result.status !== 0) {

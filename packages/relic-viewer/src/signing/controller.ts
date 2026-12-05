@@ -60,6 +60,10 @@ export function signingRefusalMessage(
     return `This request places a signature box beyond the last page. Don't sign it. Ask ${ownerEmail} (claimed) to send the request again.`;
   if (failure === 'signing_owner_mismatch')
     return "This signing request isn't signed by this relik's owner.";
+  if (failure === 'signing_layout_ambiguous')
+    return "This request places signature boxes on a folder PDF without identifying the file. Don't sign it. Ask the owner to send a new request without boxes.";
+  if (failure === 'signing_layout_unsupported')
+    return 'This request was made with a newer version of Relik. Reload the page to view it.';
   return "This signing request could not be verified. Don't sign it.";
 }
 
@@ -758,23 +762,23 @@ export function mountSigning(input: {
         additions.push(print);
       }
     }
-    if (
-      request?.status === 'complete' &&
-      state.locked_versions.includes(request.version)
-    ) {
-      const banner = document.createElement('p');
-      banner.className = 'signing-lock';
-      banner.textContent =
+    if (state.locked_versions?.includes(view.version)) {
+      const allSigned =
         trusted &&
-        request.version === view.version &&
+        request?.version === view.version &&
+        request.status === 'complete' &&
+        request.signers.length > 0 &&
         request.signers.every(
           (entry, index) =>
             entry.index === index && verifiedSignatures.has(index)
-        )
-          ? view.access === 'private'
-            ? `Everyone signed version ${request.version}. The service reports it is locked and can't be deleted.`
-            : `Everyone signed version ${request.version}. The service reports it is locked and can't be republished.`
-          : `The service reports version ${request.version} is locked, but its signatures could not all be verified.`;
+        );
+      const banner = document.createElement('p');
+      banner.className = 'signing-lock';
+      banner.textContent = allSigned
+        ? `Version ${view.version} was signed by everyone. The service reports this version is locked.`
+        : request?.version === view.version
+          ? `The service reports version ${view.version} is locked, but its signatures could not all be verified.`
+          : `The service reports version ${view.version} is locked.`;
       input.stage.prepend(banner);
       additions.push(banner);
     }

@@ -153,7 +153,9 @@ export function openSigningComposer(input: {
   const lead = document.createElement('p');
   lead.className = 'panel-lead';
   lead.textContent =
-    'Pick a signer, then drag on a page to place their box. A signer with no boxes signs in a block after the document.';
+    input.paged === null
+      ? 'Signers sign in a block after the document.'
+      : 'Pick a signer, then drag on a page to place their box. A signer with no boxes signs in a block after the document.';
   const list = document.createElement('div');
   list.className = 'panel-section';
   const listTitle = document.createElement('h3');

@@ -770,8 +770,8 @@ async function completionCases(bytes: Uint8Array, built: Built): Promise<void> {
       );
       check(
         variant.accepted
-          ? banner.includes('Everyone signed')
-          : !banner.includes('Everyone signed'),
+          ? banner.includes('signed by everyone')
+          : !banner.includes('signed by everyone'),
         'lock banner misrepresented signer verification'
       );
       if ('malformed' in variant && variant.malformed) {
@@ -869,7 +869,6 @@ async function folderPrintCases(bytes: Uint8Array): Promise<void> {
     for (const [payload, index, expected] of [
       [bound, 0, 'here'],
       [bound, 1, 'elsewhere'],
-      [cert.request, 0, 'unbound'],
     ] as const) {
       const request = {
         request_id: statement.request_id,
@@ -943,13 +942,6 @@ async function folderPrintCases(bytes: Uint8Array): Promise<void> {
           check(
             statusPanel.textContent?.includes('Boxes in lease.pdf'),
             'completed request did not identify its bound member'
-          );
-        if (expected === 'unbound')
-          check(
-            statusPanel.textContent?.includes(
-              'Signature block after the document'
-            ),
-            'legacy unbound request did not identify its signature block'
           );
         statusPanel.remove();
         const print = [...stage.querySelectorAll('button')].find(

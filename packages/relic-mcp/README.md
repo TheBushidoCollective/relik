@@ -243,6 +243,33 @@ Optional `version` takes a version number (`1`, `2`, ...) to read decisions for 
 
 Decisions are made by a person in the viewer with a passkey; no tool records them, and comment text never creates one. A person's latest record on a version is their current decision.
 
+## Resources
+
+Alongside the tools, the server offers two resources per relik, addressed by id.
+Neither URI carries a key or an https scheme.
+
+| URI | Content |
+|---|---|
+| `relic://<id>` | The current content as text. Reading it spends one of the relik's finite opens. |
+| `relic://<id>/comments` | Every comment on every version, oldest first, as `relic_read_comments` prints it. Spends no open. |
+
+`resources/list` names the reliks this process published or republished, plus
+those published from its working directory in the last 7 days, at most 25. The
+resource templates read any relik published from this machine by id.
+
+Over stdio a client can subscribe, with `subscriptions/listen` or
+`resources/subscribe` on a handshake client, and be told when someone other
+than the publisher adds or edits a comment. The server asks the service for each
+watched relik's comment list every 30 seconds, decrypts it here, and sends
+`notifications/resources/updated` for `relic://<id>/comments`. The notification
+carries counts and never the text. Comments come from anyone holding the link,
+so the text stays behind `resources/read`, under the same untrusted-content
+warning `relic_read_comments` prints. The publisher's own comments never trigger
+one, so an agent's reply does not wake it. A comment left while nothing is
+subscribed is not announced; read the thread to catch up. A republish from this
+process marks `relic://<id>` stale. Over HTTP the resources can be read but not
+subscribed to.
+
 ## Why it runs locally
 
 Encryption has to happen where the plaintext is, so a hosted version of this
@@ -380,6 +407,7 @@ host name, can appear in the published MP4.
 | `RELIC_MCP_HTTP` | `1` to serve Streamable HTTP instead of stdio. |
 | `RELIC_MCP_PORT`, `RELIC_MCP_HOST` | HTTP bind. Defaults to `127.0.0.1:7333`. |
 | `RELIC_MCP_ALLOWED_ORIGINS` | Comma-separated `Origin` allowlist for HTTP. |
+| `RELIC_MCP_POLL_MS` | Gap between polls of the reliks a client is watching for comments. Defaults to 30000, with a floor of 5000. |
 | `RELIC_CHROME_PATH` | Explicit path to Chrome, Chromium, or Edge binary for cover rendering. Set to `none` or `disabled` to skip covers. |
 | `RELIC_OTIO_CHROME_PATH` | Path to a `chrome-headless-shell` build whose file layout matches the r1228 headless shell, for OTIO program rendering on macOS. Unset, the newest one under `~/.omp/owned-shells` is used. Any other file or layout is refused. Full Chrome is never used for programs. Set to `none` or `disabled` to publish OTIO without programs. |
 | `RELIC_PROGRAM_MAX_BYTES` | Lowers the program budget for the whole archive, never raises it. Must be a positive integer. A timeline that does not fit is focus-only with the reason `size-cap-exceeded`. |
@@ -389,10 +417,11 @@ host name, can appear in the published MP4.
 ## Protocol
 
 MCP revision `2026-07-28`, the stateless one: no handshake, no session, no
-`Mcp-Session-Id`. No protocol state is retained between calls; the one thing
-that does outlive a call is the per-machine publish state file described
-above. The handshake-based revisions (`2025-11-25` and earlier) are still
-answered.
+`Mcp-Session-Id`. No protocol state is retained between calls, with one
+exception: over stdio, the streams a client opens with `subscriptions/listen`
+live as long as the connection does. The other thing that outlives a call is the
+per-machine publish state file described above. The handshake-based revisions
+(`2025-11-25` and earlier) are still answered.
 
 Requires Node 18 or newer. Automatic `.otiod` packaging additionally requires
 one of four packaged targets: macOS arm64 or x64 with a 15.0 binary deployment

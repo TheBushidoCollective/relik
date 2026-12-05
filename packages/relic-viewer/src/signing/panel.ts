@@ -182,7 +182,7 @@ export function openSignerPanel(input: {
   const location =
     input.placement === 'elsewhere' && input.layout?.v === 2
       ? `Boxes in ${input.layout.member}`
-      : input.placement === 'unbound' || input.placement === 'none'
+      : input.placement === 'none'
         ? 'Signature block after the document'
         : boxes.length
           ? `${boxes.length} ${boxes.length === 1 ? 'box' : 'boxes'}, pages ${pages}`

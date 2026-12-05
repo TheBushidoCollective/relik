@@ -9,6 +9,7 @@ import {
   contentMac,
   openSigningLayout,
   parseSigningLayout,
+  SigningInputError,
   type SigningCertificate,
   type SigningLayout,
   type SigningRequestJSON,
@@ -100,7 +101,7 @@ export async function* signingContent(
   }
 }
 
-export type SigningPlacement = 'here' | 'elsewhere' | 'unbound' | 'none';
+export type SigningPlacement = 'here' | 'elsewhere' | 'none';
 
 /** Refuse a request before showing its layout unless its complete chain and content match. */
 export async function verifyViewerSigningRequest(input: {
@@ -147,6 +148,26 @@ export async function verifyViewerSigningRequest(input: {
   });
   if (checks.some((check) => !check.ok))
     throw new Error('signing_request_invalid');
+  if (
+    !Array.isArray(request.signers) ||
+    request.signers.length !== statement.signers.length ||
+    request.signers.some((row, index) => {
+      const signed = statement.signers[index];
+      return (
+        row === null ||
+        typeof row !== 'object' ||
+        signed === undefined ||
+        row.index !== index ||
+        row.email !== signed.email ||
+        (row.identity !== null &&
+          (typeof row.identity !== 'object' ||
+            row.identity.identity_id !== signed.identity_id ||
+            row.identity.email !== signed.email))
+      );
+    })
+  ) {
+    throw new Error('signing_request_invalid');
+  }
   if (statement.ciphertext_sha256 !== input.digest)
     throw new Error('signing_digest_mismatch');
   const mac = await contentMac(input.signingKey, signingContent(input.content));
@@ -155,23 +176,6 @@ export async function verifyViewerSigningRequest(input: {
   if (
     request.request_id !== statement.request_id ||
     request.version !== statement.version
-  ) {
-    throw new Error('signing_request_invalid');
-  }
-  if (
-    !Array.isArray(request.signers) ||
-    request.signers.length !== statement.signers.length ||
-    request.signers.some((row, index) => {
-      const signer = statement.signers[index];
-      return (
-        !row ||
-        !signer ||
-        row.index !== index ||
-        row.email !== signer.email ||
-        (row.identity !== null &&
-          row.identity?.identity_id !== signer.identity_id)
-      );
-    })
   ) {
     throw new Error('signing_request_invalid');
   }
@@ -184,13 +188,21 @@ export async function verifyViewerSigningRequest(input: {
       ciphertext: request.request.layout_ciphertext,
       signerCount: statement.signers.length,
     });
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof SigningInputError &&
+      error.what === 'layout' &&
+      error.reason === 'version'
+    )
+      throw new Error('signing_layout_unsupported');
     throw new Error('signing_layout_invalid');
   }
   if (layout.boxes.length === 0)
     return { layout, statement, placement: 'none' };
   if (layout.v === 1 && input.member !== null)
-    return { layout, statement, placement: 'unbound' };
+    throw new Error('signing_layout_ambiguous');
+  if (layout.v === 1 && input.paged !== 'pdf')
+    throw new Error('signing_layout_invalid');
   if (layout.v === 2) {
     if (
       (layout.member === null) !== (input.member === null) ||

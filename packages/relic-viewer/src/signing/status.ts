@@ -44,11 +44,7 @@ export function openSigningStatus(input: {
   lead.className = 'panel-lead';
   lead.textContent = `${input.request.owner.identity.email} (claimed) asked ${input.request.signers.length} people to sign version ${input.request.version}.`;
   body.appendChild(lead);
-  if (
-    input.placement === 'elsewhere' ||
-    input.placement === 'unbound' ||
-    input.placement === 'none'
-  ) {
+  if (input.placement === 'elsewhere' || input.placement === 'none') {
     const location = document.createElement('p');
     location.className = 'signing-summary';
     location.textContent =
