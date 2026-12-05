@@ -141,6 +141,9 @@ function roleFromEnv(): RelicRole {
   return role;
 }
 
+/** Bun's longest idle timeout, in seconds. */
+const SERVER_IDLE_TIMEOUT_SECONDS = 255;
+
 /** Shared by the entry point and loopback integration tests. */
 export function startRelicServer(options: {
   readonly port: number;
@@ -158,6 +161,9 @@ export function startRelicServer(options: {
     if (app === undefined) throw new Error('The service role requires an app');
     return Bun.serve<PresenceSocketData>({
       port: options.port,
+      // Bun closes a connection that sends nothing for 10 s, which Cloud Run
+      // reports as a malformed response. Slow dashboard reads outlast that.
+      idleTimeout: SERVER_IDLE_TIMEOUT_SECONDS,
       fetch: app.fetch,
     });
   }
@@ -167,6 +173,7 @@ export function startRelicServer(options: {
     createErrorReporter({ revision: options.config.revision });
   return Bun.serve<PresenceSocketData>({
     port: options.port,
+    idleTimeout: SERVER_IDLE_TIMEOUT_SECONDS,
     fetch(request, server) {
       const path = new URL(request.url).pathname;
       if (path.startsWith('/api/presence/')) {

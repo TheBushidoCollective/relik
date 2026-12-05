@@ -4,7 +4,10 @@ import {
 } from '@relic/format/signing';
 
 /** Collect a drawn mark in normalized coordinates. The canvas is only a preview. */
-export function createMarkPad(onChange: () => void): {
+export function createMarkPad(
+  onChange: () => void,
+  onStart: () => void
+): {
   readonly element: HTMLElement;
   readonly strokes: () => readonly (readonly number[])[];
   readonly clear: () => void;
@@ -32,6 +35,12 @@ export function createMarkPad(onChange: () => void): {
   function append(event: PointerEvent): void {
     if (active === undefined || points >= SIGNING_MARK_MAX_POINTS) return;
     const [x, y] = point(event);
+    if (
+      active.length >= 2 &&
+      active[active.length - 2] === x &&
+      active[active.length - 1] === y
+    )
+      return;
     const px = x * canvas.width;
     const py = y * canvas.height;
     if (context) {
@@ -48,24 +57,36 @@ export function createMarkPad(onChange: () => void): {
     }
     active.push(x, y);
     points++;
-    onChange();
   }
   canvas.addEventListener('pointerdown', (event) => {
-    if (strokes.length >= SIGNING_MARK_MAX_STROKES) return;
+    if (
+      strokes.length >= SIGNING_MARK_MAX_STROKES ||
+      points >= SIGNING_MARK_MAX_POINTS
+    )
+      return;
     event.preventDefault();
+    onStart();
     active = [];
     strokes.push(active);
-    canvas.setPointerCapture(event.pointerId);
+    try {
+      canvas.setPointerCapture(event.pointerId);
+    } catch {
+      // A pointer that is no longer active cannot be captured. Drawing still works.
+    }
     append(event);
   });
   canvas.addEventListener('pointermove', (event) => {
     if (active !== undefined) append(event);
   });
   const finish = () => {
+    const stroked = active !== undefined;
     active = undefined;
+    // One change per finished stroke, so the panel never reacts to every point.
+    if (stroked) onChange();
   };
   canvas.addEventListener('pointerup', finish);
   canvas.addEventListener('pointercancel', finish);
+  canvas.addEventListener('lostpointercapture', finish);
   return {
     element,
     strokes: () => strokes,
