@@ -258,7 +258,7 @@ if (!chrome) {
       "(document.querySelector('[data-decision-open]').click(), true)"
     );
     await until(
-      "document.querySelector('.decision-body')?.textContent.includes('A decision here applies to every file in version 1.')"
+      "document.querySelector('.decision-body')?.textContent.includes('A decision here applies to every file in version 1.') && document.querySelectorAll('[data-decision-verdict]').length === 2"
     );
     assert.equal(
       await evaluate(
