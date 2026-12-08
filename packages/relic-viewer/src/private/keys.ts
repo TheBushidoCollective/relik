@@ -34,6 +34,7 @@ import {
   type StatementKind,
   statementBytes,
 } from '@relic/format/private';
+import { deriveRememberableKek } from '@relic/format/private';
 import {
   authenticationResponseToJSON,
   ceremonyCode,
@@ -113,6 +114,17 @@ type Signer = (message: Uint8Array) => Promise<Uint8Array>;
 
 /** Key pairs behind each unlocked identity, so a bind can re-encrypt the bundle. */
 const keysByIdentity = new WeakMap<UnlockedIdentity, IdentityKeys>();
+/** The transient, extractable KEK is held only until its identity is collected. */
+const resumeKeks = new WeakMap<UnlockedIdentity, CryptoKey>();
+
+/** Consume the transient KEK from a passkey unlock for encrypted local wrapping. */
+export function takeResumeKek(
+  identity: UnlockedIdentity
+): CryptoKey | undefined {
+  const key = resumeKeks.get(identity);
+  resumeKeks.delete(identity);
+  return key;
+}
 
 class Unlocked implements UnlockedIdentity {
   constructor(
@@ -543,7 +555,8 @@ export function boundBundle(
 export async function unlock(
   deps: ViewerDeps,
   state: IdentityStateJSON,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  remember = false
 ): Promise<UnlockedIdentity> {
   const identity = state.identity;
   if (identity === null) throw new NoIdentityError('identity_required');
@@ -557,13 +570,23 @@ export async function unlock(
     ...(signal === undefined ? {} : { signal }),
   });
   const credentialId = encodeBase64url(assertion.rawId);
-  const keys = await openBundle(
-    assertion.prf,
-    assertion.rawId,
+  const kek = remember
+    ? await deriveRememberableKek(assertion.prf, assertion.rawId)
+    : await deriveKek(assertion.prf, assertion.rawId);
+  const keys = await decryptIdentityBundle(
+    kek,
     boundBundle(identity, credentialId),
-    identity.identity_id
+    identity.identity_id,
+    assertion.rawId
   );
-  return unlockedFrom(keys, identity.identity_id, identity.email, credentialId);
+  const unlocked = await unlockedFrom(
+    keys,
+    identity.identity_id,
+    identity.email,
+    credentialId
+  );
+  if (remember) resumeKeks.set(unlocked, kek);
+  return unlocked;
 }
 
 /**

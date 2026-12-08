@@ -10,6 +10,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 
 import { MAX_CONTENT_READ_BYTES, type RelicContent } from './content.ts';
+import { mountPageKeys } from './page-keys.ts';
 
 const PDF_INITIAL_BYTES = 1024 * 1024;
 const PDF_RANGE_CHUNK_SIZE = 65_536;
@@ -303,6 +304,20 @@ export async function mountPdf(
         throw err;
       }
       if (renderTask === task) renderTask = null;
+    }
+    if (numPages > 1) {
+      mountPageKeys(
+        wrapper,
+        'PDF pages. Use left and right arrow keys to change pages.',
+        (direction) => {
+          const next = currentPage + direction;
+          if (next < 1 || next > numPages) return false;
+          currentPage = next;
+          void renderPage(currentPage).catch(showError);
+          return true;
+        },
+        { pageKeys: true, signal: abort.signal }
+      );
     }
 
     prevBtn.addEventListener(

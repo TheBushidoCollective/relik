@@ -650,6 +650,77 @@ async function wrap(
 }
 
 describe("a private relik: publish, seal and the owner's own read", () => {
+  test('remembered unlock requires current access and survives a new session', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    await sealedPrivateRelic(owner);
+    const path = `/api/relics/${RELIC_ID}/read-resume`;
+    const request = (
+      cookie: string | undefined,
+      credentialId = owner.auth.credentialId,
+      origin = ORIGIN,
+      version = 1
+    ) =>
+      req(path, {
+        ...post({ version, credential_id: credentialId }, cookie),
+        headers: { 'content-type': 'application/json', origin },
+      });
+    const first = await app.fetch(request(owner.cookie));
+    expect(first.status).toBe(200);
+    expect(first.headers.get('cache-control')).toBe('no-store');
+    const firstBody = (await first.json()) as {
+      seed: string;
+      expires_at: string;
+    };
+    expect(decodeBase64url(firstBody.seed)).toHaveLength(32);
+
+    const token = encodeBase64url(randomBytes(32));
+    await store.putSession({
+      tokenHash: hex(
+        new Uint8Array(createHash('sha256').update(token).digest())
+      ),
+      email: owner.email,
+      createdAt: now,
+      expiresAt: now + DAY,
+      via: 'code',
+    });
+    const renewed = await app.fetch(request(`relic_session=${token}`));
+    expect(renewed.status).toBe(200);
+    expect(await renewed.json()).toEqual(firstBody);
+    expect((await app.fetch(request(undefined))).status).toBe(401);
+    expect(
+      (
+        await app.fetch(
+          request(owner.cookie, owner.auth.credentialId, 'https://evil.example')
+        )
+      ).status
+    ).toBe(400);
+    expect((await app.fetch(request(owner.cookie, 'unknown'))).status).toBe(
+      403
+    );
+    expect(
+      (
+        await app.fetch(
+          request(owner.cookie, owner.auth.credentialId, ORIGIN, 2)
+        )
+      ).status
+    ).toBe(409);
+
+    const other = await person('other@example.com');
+    await registerIdentity(other);
+    expect(
+      (await app.fetch(request(other.cookie, other.auth.credentialId))).status
+    ).toBe(403);
+    await store.updatePasskeys(owner.email, (record) => ({
+      ...record,
+      credentials: [],
+    }));
+    expect((await app.fetch(request(owner.cookie))).status).toBe(403);
+    const row = await store.getRelic(RELIC_ID);
+    await store.putRelic({ ...row!, expiresAt: now });
+    expect((await app.fetch(request(owner.cookie))).status).toBe(410);
+  });
+
   test('a pending upload sealed after shortening keeps its original erasure time', async () => {
     class StrictStorage extends MemoryStorage {
       override async setCustomTime(id: string, time: number): Promise<void> {
@@ -930,6 +1001,17 @@ describe('grant, offline re-verification, revocation and key refusal', () => {
       post({ version: 1 }, reader.cookie)
     );
     expect(minted.status).toBe(200);
+    const resume = () =>
+      app.fetch(
+        req(`/api/relics/${RELIC_ID}/read-resume`, {
+          ...post(
+            { version: 1, credential_id: reader.auth.credentialId },
+            reader.cookie
+          ),
+          headers: { 'content-type': 'application/json', origin: ORIGIN },
+        })
+      );
+    expect((await resume()).status).toBe(200);
 
     // Revoke: the reader's wrap is gone, and both key fetch and mint refuse at once.
     const revocation = await attest(owner, 'revoke', RELIC_ID, [
@@ -982,6 +1064,7 @@ describe('grant, offline re-verification, revocation and key refusal', () => {
       post({ version: 1 }, reader.cookie)
     );
     expect(deniedMint.status).toBe(403);
+    expect((await resume()).status).toBe(403);
 
     // The owner's upload grant for the open version re-issues after expiry.
     const reissued = await send(
@@ -1193,6 +1276,17 @@ describe('private gating: comments, shell, cover and republish', () => {
     const response = await app.fetch(req(`/${RELIC_ID}`));
     const html = await response.text();
     expect(html).toContain('data-relic-access="private"');
+    expect(html).not.toContain('data-private-bfcache-reauthorization');
+    const enabled = createApp({
+      store,
+      storage,
+      now: () => now,
+      config: { privateBfcacheReauthorization: true },
+    });
+    const enabledHtml = await (await enabled.fetch(req(`/${RELIC_ID}`))).text();
+    expect(enabledHtml).toContain(
+      'data-private-bfcache-reauthorization="true"'
+    );
     expect(html).toContain('A private relik. Sign in to open it.');
     expect(html).not.toContain('Secret title');
   });

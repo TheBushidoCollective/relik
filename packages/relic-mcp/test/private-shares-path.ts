@@ -27,6 +27,7 @@ import {
   type PrivateShareEnv,
   runPrivateShares,
 } from './private-shares-steps.ts';
+import { runPrivateResume } from './private-resume-steps.ts';
 
 const viewerDist = fileURLToPath(
   new URL('../../relic-viewer/dist/', import.meta.url)
@@ -154,7 +155,27 @@ try {
       console.error(`DEFECT ${id}: ${evidence}`);
     },
   };
-  await runPrivateShares(env);
+  if (process.env['RELIC_PRIVATE_RESUME_ONLY'] === '1') {
+    await runPrivateResume(env);
+  } else {
+    await runPrivateShares(env);
+    const resumeScratch = await mkdtemp(
+      join(tmpdir(), 'relic-private-resume-path-')
+    );
+    try {
+      await runPrivateResume({
+        ...env,
+        scratchDir: resumeScratch,
+        statePath: join(resumeScratch, 'publish-state.json'),
+        owner: 'owner+private-resume@example.test',
+        reader: 'reader+private-resume@example.test',
+        third: 'third+private-resume@example.test',
+        noPrf: 'noprf+private-resume@example.test',
+      });
+    } finally {
+      await rm(resumeScratch, { recursive: true, force: true });
+    }
+  }
   if (defects.length > 0) {
     console.error(`PRIVATE_SHARES_PATH_BLOCKED defects=${defects.join(',')}`);
     process.exitCode = 1;

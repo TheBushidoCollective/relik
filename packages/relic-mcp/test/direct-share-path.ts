@@ -20,6 +20,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sha256Hex } from '@relic/format';
 import {
   decodeBase64url,
   encodeBase64url,
@@ -62,6 +63,7 @@ import {
   poll,
   postGrant,
   problemCode,
+  sessionCookieParams,
   setField,
   signCountTotal,
   stepsOneToThree,
@@ -102,6 +104,7 @@ const defects: string[] = [];
 /** Every request body the service received, for the fragment and key assertions. */
 const requestBodies: string[] = [];
 let serviceCalls = 0;
+let inviteOpenCalls = 0;
 /** Invitation claims as the browser sent them, for the single-use replay in step 5. */
 const claimCalls: Array<{ path: string; body: Json; status: number }> = [];
 const grantStatuses: number[] = [];
@@ -155,7 +158,11 @@ const serviceOrigin = `http://localhost:${service.port}`;
 const storage = new MemoryStorage(`${serviceOrigin}/__storage`);
 
 const appOptions = {
-  config: { serviceOrigin, authRateLimit: { limit: 100, windowSeconds: 3600 } },
+  config: {
+    serviceOrigin,
+    authRateLimit: { limit: 100, windowSeconds: 3600 },
+    privateBfcacheReauthorization: true,
+  },
   store,
   storage,
   now: clock,
@@ -215,6 +222,8 @@ handler = async (request: Request): Promise<Response> => {
       ? undefined
       : new Uint8Array(await request.arrayBuffer());
   if (bytes !== undefined) requestBodies.push(new TextDecoder().decode(bytes));
+  if (request.method === 'POST' && /\/invites\/[^/]+\/open$/.test(url.pathname))
+    inviteOpenCalls++;
   if (request.method === 'POST' && url.pathname.endsWith('/grants/lookup'))
     lookupCalls++;
   if (
@@ -722,16 +731,32 @@ async function clickButton(
   })()`);
 }
 
+/** Open a cold or remembered private reader without racing its resume check. */
+async function openReadable(
+  actor: Actor,
+  url: string,
+  label: string
+): Promise<void> {
+  await goto(actor.browser, url);
+  const state = await poll(label, 25000, async () => {
+    if (
+      await actor.browser.evaluate<boolean>(
+        `document.body.innerText.includes(${JSON.stringify(FILE_NAME)})`
+      )
+    )
+      return 'ready';
+    return (await currentState(actor.browser)) === 'unlock'
+      ? 'unlock'
+      : undefined;
+  });
+  if (state === 'unlock')
+    await click(actor.browser, '[data-action="private-unlock"]');
+  await waitForOpened(actor.browser, label);
+}
+
 /** Opens the owner's signing composer on a private relik. */
 async function openComposer(actor: Actor, relicUrl: string): Promise<void> {
-  await goto(actor.browser, relicUrl);
-  await waitForState(
-    actor.browser,
-    ['unlock'],
-    `${actor.name} composer unlock`
-  );
-  await click(actor.browser, '[data-action="private-unlock"]');
-  await waitForOpened(actor.browser, `${actor.name} composer`);
+  await openReadable(actor, relicUrl, `${actor.name} composer`);
   await actor.browser.waitForSelector('[data-action="open-signing"]', 25000);
   await actor.browser.evaluate<void>(
     `document.querySelector('[data-action="open-signing"]').click()`
@@ -771,10 +796,11 @@ async function signAs(
   relicId: string,
   name: string
 ): Promise<void> {
-  await goto(actor.browser, `${relicUrl}?refresh=${actor.name}-sign`);
-  await waitForState(actor.browser, ['unlock'], `${actor.name} signing unlock`);
-  await click(actor.browser, '[data-action="private-unlock"]');
-  await waitForOpened(actor.browser, `${actor.name} signing`);
+  await openReadable(
+    actor,
+    `${relicUrl}?refresh=${actor.name}-sign`,
+    `${actor.name} signing`
+  );
   await poll(`${actor.name} sign control`, 25000, async () =>
     (await hasButton(actor.browser, 'Sign here')) ? true : undefined
   );
@@ -1293,16 +1319,13 @@ async function run(): Promise<void> {
     // Step 7. The owner seals a later version; the recipient reads it without a new tap.
     await writeFile(docPath, 'Direct share proof document, version three.\n');
     await mcp('relic_republish', { relic_id: relicId, path: docPath });
-    await goto(third.browser, relicUrl);
-    await waitForState(
-      third.browser,
-      ['unlock', 'ready'],
-      'third later version'
+    const beforeLaterVersion = await signCountTotal(third.browser);
+    await openReadable(third, relicUrl, 'third later version');
+    assert.equal(
+      await signCountTotal(third.browser),
+      beforeLaterVersion,
+      'later version asked for a passkey'
     );
-    if ((await currentState(third.browser)) === 'unlock') {
-      await click(third.browser, '[data-action="private-unlock"]');
-    }
-    await waitForOpened(third.browser, 'third');
     const v3Visible = await third.browser.evaluate<boolean>(
       `document.body.innerText.includes('version three')`
     );
@@ -1347,10 +1370,7 @@ async function run(): Promise<void> {
       (grant) => grant.grantee.email === env.third && grant.revoked_at === null
     );
     assert.ok(regranted, 'the revoked reader was not granted again');
-    await goto(third.browser, relicUrl);
-    await waitForState(third.browser, ['unlock'], 'regranted reader unlock');
-    await click(third.browser, '[data-action="private-unlock"]');
-    await waitForOpened(third.browser, 'regranted reader');
+    await openReadable(third, relicUrl, 'regranted reader');
     console.log(
       'DIRECT_STEP_8_REPEAT_AND_REVOKED repeat_api=409_grant_exists wraps_unchanged=true revoked_regrant=201 revoked_reader_opens=current'
     );
@@ -1682,7 +1702,14 @@ async function run(): Promise<void> {
 
     // INVITE_STEP_3. The invitee signs in with a code from the link and reads the file.
     const receiptsBeforeOpen = (await store.listReceipts(relicId)).length;
-    await signInFromLink(invitee, linkOne.url);
+    // Establish the session before navigation so the invitation document is
+    // eligible for the browser's back-forward cache.
+    await invitee.browser.cdp.send(
+      'Network.setCookie',
+      sessionCookieParams(env, inviteeCookie),
+      invitee.browser.sessionId
+    );
+    await goto(invitee.browser, linkOne.url);
     // The ready view replaces the private host, so invite-ready shows as the banner on the file.
     await poll('invitee banner', 25000, async () =>
       (await invitee.browser.evaluate<boolean>(
@@ -1692,6 +1719,63 @@ async function run(): Promise<void> {
         : undefined
     );
     await waitForOpened(invitee.browser, 'invitee');
+    // Simulate the persisted lifecycle event while exercising the real
+    // invitation and session endpoints. This is not a bfcache navigation.
+    const simulateRestore = () =>
+      invitee.browser.evaluate<{
+        hidden: boolean;
+        state: string | null;
+      }>(`(() => {
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        return {
+          hidden: getComputedStyle(document.documentElement).visibility === 'hidden',
+          state: document.querySelector('#relic-private')?.getAttribute('data-private-state') ?? null
+        };
+      })()`);
+    const opensBeforeRestore = inviteOpenCalls;
+    assert.deepEqual(await simulateRestore(), {
+      hidden: true,
+      state: 'resuming',
+    });
+    await waitForOpened(invitee.browser, 'invitation after simulated restore');
+    assert.ok(
+      inviteOpenCalls > opensBeforeRestore,
+      'simulated restore skipped online invitation authorization'
+    );
+
+    const oldInviteToken = (await invitee.browser.getCookies()).find(
+      (cookie) => cookie.name === 'relic_session'
+    )?.value;
+    assert.ok(oldInviteToken);
+    const inviteSessionHash = sha256Hex(
+      new TextEncoder().encode(oldInviteToken)
+    );
+    const inviteSession = await store.getSession(inviteSessionHash);
+    assert.ok(inviteSession);
+    await store.putSession({ ...inviteSession, expiresAt: Date.now() - 1 });
+    await setPresence(invitee, false);
+    assert.deepEqual(await simulateRestore(), {
+      hidden: true,
+      state: 'resuming',
+    });
+    await waitForState(
+      invitee.browser,
+      ['invite-signin'],
+      'expired session after simulated restore'
+    );
+    assert.equal(
+      await invitee.browser.evaluate<boolean>(
+        `!document.body.innerText.includes(${JSON.stringify(FILE_NAME)})`
+      ),
+      true,
+      'simulated restore exposed content after session expiry'
+    );
+    await codeSignInOnPage(invitee);
+    await waitForOpened(invitee.browser, 'invitation after renewed sign-in');
+    console.log(
+      'INVITE_RESTORE_SIMULATED_OK reauthorized=yes expired_session=signin actual_bfcache=not_proven'
+    );
     const hashAfterOpen =
       await invitee.browser.evaluate<string>('location.hash');
     const commentsPresent = await invitee.browser.evaluate<boolean>(
@@ -1760,6 +1844,18 @@ async function run(): Promise<void> {
       claimCalls.find((call) => call.path.endsWith(`/${inviteOne}/claim`))
     );
     assert.equal(claimCall.status, 201, 'the initial claim did not succeed');
+    await waitForState(
+      invitee.browser,
+      ['invite-claimed'],
+      'claimed invitation'
+    );
+    assert.equal(
+      await invitee.browser.evaluate<boolean>(
+        `new URL(location.href).searchParams.has('invite')`
+      ),
+      false,
+      'claimed invitation retained an unrecoverable invite URL'
+    );
     claimTapProbe = undefined;
     assert.notEqual(
       setupTapCount,
@@ -1892,8 +1988,6 @@ async function run(): Promise<void> {
       'replaying the claim changed the winning invitation wraps'
     );
     await goto(invitee.browser, relicUrl);
-    await waitForState(invitee.browser, ['unlock'], 'claimant reopens');
-    await click(invitee.browser, '[data-action="private-unlock"]');
     await waitForOpened(invitee.browser, 'claimant reopens');
     emit(
       105,
@@ -1999,8 +2093,6 @@ async function run(): Promise<void> {
       'confirmed claimant was not included in the new seal'
     );
     await goto(invitee.browser, relicUrl);
-    await waitForState(invitee.browser, ['unlock'], 'confirmed claimant');
-    await click(invitee.browser, '[data-action="private-unlock"]');
     await waitForOpened(invitee.browser, 'confirmed claimant');
     emit(
       107,

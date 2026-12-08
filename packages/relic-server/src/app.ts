@@ -178,6 +178,7 @@ import {
   partyJson,
   type PrivateEnv,
 } from './private/context.ts';
+import { readResumeSeed } from './private/resume.ts';
 import type { AttestPurpose } from '@relic/format/private';
 import type { IdentityRecord } from './store.ts';
 import type { ProblemCode } from './problems.ts';
@@ -1472,6 +1473,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
           return listComments(relicId, request, now, body['publish_token']);
         }
         const session = await sessionOf(request, now);
+        if (third === 'read-resume' && fourth === undefined && post) {
+          requireOwnerOrigin(request);
+          if (session === undefined) return refuse('sign_in_required');
+          const body = await readBoundedJson(request, 'invalid_statement');
+          const result = await readResumeSeed(
+            env,
+            relicId,
+            session.email,
+            body
+          );
+          return Response.json(result, {
+            headers: { 'cache-control': 'no-store' },
+          });
+        }
         if (third === 'requests' && fourth === undefined && post) {
           if (session === undefined) return refuse('sign_in_required');
           const body = await privateBody(request, 'invalid_statement');
@@ -7520,7 +7535,7 @@ async function shell(
         : `data-view="${publishView ? 'publish' : 'dashboard'}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`;
-  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
+  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
 
   const body = `<!doctype html>
 <meta charset="utf-8">
@@ -8610,7 +8625,7 @@ time alone never retires a relik. Deletion still is not erasure, as the
 retention section above says. Each relik can be opened ${config.downloadCap}
 times before the link stops working.
 
-> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own copy of each version's key, encrypted to a key only their passkey can unlock; the service stores those encrypted copies and never the keys. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. It also stores each person's private-share key encrypted under a secret held by their passkey. Private reliks carry no title or cover, always expire, and their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
+> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover, always expire, and their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
 ## Reporting abuse
 

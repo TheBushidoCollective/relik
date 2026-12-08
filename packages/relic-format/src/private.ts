@@ -987,6 +987,25 @@ export async function deriveKek(
   prf: Uint8Array,
   rawCredentialId: Uint8Array
 ): Promise<CryptoKey> {
+  return deriveIdentityKek(prf, rawCredentialId, false);
+}
+
+/**
+ * Derive an extractable KEK solely so the viewer can wrap it for remembered
+ * access. The caller must keep it in memory and persist only its ciphertext.
+ */
+export async function deriveRememberableKek(
+  prf: Uint8Array,
+  rawCredentialId: Uint8Array
+): Promise<CryptoKey> {
+  return deriveIdentityKek(prf, rawCredentialId, true);
+}
+
+async function deriveIdentityKek(
+  prf: Uint8Array,
+  rawCredentialId: Uint8Array,
+  extractable: boolean
+): Promise<CryptoKey> {
   requireLength(prf, 32, 'PRF output');
   if (rawCredentialId.length === 0) {
     throw new RelicFormatError('credential id must not be empty');
@@ -1008,10 +1027,13 @@ export async function deriveKek(
     material,
     256
   );
-  return crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, [
-    'encrypt',
-    'decrypt',
-  ]);
+  return crypto.subtle.importKey(
+    'raw',
+    bits,
+    { name: 'AES-GCM' },
+    extractable,
+    ['encrypt', 'decrypt']
+  );
 }
 
 /**

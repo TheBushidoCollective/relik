@@ -789,6 +789,12 @@ describe('reserved segments beat ids at the router', () => {
     expect(body).toContain(
       'A link whose key does not open a relik stops downloading after the first block'
     );
+    expect(body).toContain(
+      "That key opens the person's identity bundle, which contains decryption and identity-signing material."
+    );
+    expect(body).toContain(
+      "Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked."
+    );
   });
 
   test("/policy opens in the markdown player for a browser, with none of a relik's chrome", async () => {

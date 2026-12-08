@@ -970,12 +970,6 @@ try {
   });
   denyOpenedFor = '';
   await goto(privateReader.browser, `${privateUrl}?refresh=1`);
-  await waitForState(
-    privateReader.browser,
-    ['unlock'],
-    'private reader unlock'
-  );
-  await click(privateReader.browser, '[data-action="private-unlock"]');
   await waitForOpened(privateReader.browser, 'private reader');
   const receipts = await poll('private opened receipt', 15000, async () => {
     const rows = (await store.listReceipts(privateId, 1)).filter(
@@ -999,12 +993,6 @@ try {
   ] as const) {
     if (actor === owner) {
       await goto(owner.browser, `${privateUrl}?refresh=owner`);
-      await waitForState(
-        owner.browser,
-        ['unlock'],
-        'private owner unlock for signing'
-      );
-      await click(owner.browser, '[data-action="private-unlock"]');
       await waitForOpened(owner.browser, 'private owner signing');
     }
     await poll(`${signerName} sign control`, 15000, async () =>

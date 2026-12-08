@@ -208,6 +208,8 @@ if (import.meta.main) {
     usercontentOrigin:
       process.env['RELIC_USERCONTENT_ORIGIN'] ?? 'http://localhost:8081',
     revision: process.env['RELIC_REVISION'] || undefined,
+    privateBfcacheReauthorization:
+      process.env['RELIC_PRIVATE_BFCACHE_REAUTHORIZATION'] === 'true',
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
     ...(process.env['RELIC_TRUSTED_PROXY_HOPS'] !== undefined
       ? { trustedProxyHops: Number(process.env['RELIC_TRUSTED_PROXY_HOPS']) }

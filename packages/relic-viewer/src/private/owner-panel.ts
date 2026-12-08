@@ -242,6 +242,7 @@ export function openAccessPanel(
         'aria-label': 'Close access',
         onclick: () => {
           panel.hidden = true;
+          ctx.onDone?.();
         },
       })
     ),

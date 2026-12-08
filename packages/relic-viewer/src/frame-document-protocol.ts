@@ -32,6 +32,7 @@ export interface EpubBook {
 export interface DocumentInput {
   readonly entries: ReadonlyMap<string, Uint8Array>;
   readonly book?: EpubBook;
+  readonly compare?: boolean;
   readonly post?: (message: object) => void;
   readonly requestExternalLink?: (
     event: MouseEvent,
