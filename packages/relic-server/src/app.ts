@@ -7535,7 +7535,7 @@ async function shell(
         : `data-view="${publishView ? 'publish' : 'dashboard'}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`;
-  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
+  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
 
   const body = `<!doctype html>
 <meta charset="utf-8">

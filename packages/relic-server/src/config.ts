@@ -25,6 +25,8 @@ export interface RelicConfig {
   readonly usercontentOrigin: string;
   /** Source revision embedded by the image build; absent only in development. */
   readonly revision: string | undefined;
+  /** Enable private back-forward cache reauthorization after browser proof. */
+  readonly privateBfcacheReauthorization: boolean;
 
   /** Published cap, on plaintext, verifiable with `ls`. */
   readonly plaintextCapBytes: number;
@@ -248,6 +250,7 @@ export const DEFAULT_CONFIG: RelicConfig = {
   serviceOrigin: 'https://relic.example',
   usercontentOrigin: 'https://relic-usercontent.example',
   revision: undefined,
+  privateBfcacheReauthorization: false,
 
   plaintextCapBytes: PLAINTEXT_CAP_BYTES,
   ciphertextCapBytes: ciphertextCapBytes(),

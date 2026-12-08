@@ -1276,6 +1276,17 @@ describe('private gating: comments, shell, cover and republish', () => {
     const response = await app.fetch(req(`/${RELIC_ID}`));
     const html = await response.text();
     expect(html).toContain('data-relic-access="private"');
+    expect(html).not.toContain('data-private-bfcache-reauthorization');
+    const enabled = createApp({
+      store,
+      storage,
+      now: () => now,
+      config: { privateBfcacheReauthorization: true },
+    });
+    const enabledHtml = await (await enabled.fetch(req(`/${RELIC_ID}`))).text();
+    expect(enabledHtml).toContain(
+      'data-private-bfcache-reauthorization="true"'
+    );
     expect(html).toContain('A private relik. Sign in to open it.');
     expect(html).not.toContain('Secret title');
   });

@@ -212,6 +212,17 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       warmCount,
       'same-version reopen used a passkey'
     );
+    const disabledRestore = await owner.browser.evaluate<string>(`(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      const visibility = document.documentElement.style.visibility;
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      return visibility;
+    })()`);
+    assert.notEqual(
+      disabledRestore,
+      'hidden',
+      'the default-off restore gate ran'
+    );
 
     const beforeCookie = await owner.browser.getCookies();
     const oldToken = beforeCookie.find(

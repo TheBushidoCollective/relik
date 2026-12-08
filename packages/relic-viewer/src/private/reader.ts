@@ -500,9 +500,13 @@ class PrivateReader {
       this.sharePrefill = parseShareFragment(url.hash);
       this.mount.deps.stripFragment?.();
     }
+    const reauthorizeBfcache =
+      document.getElementById('relic-root')?.dataset[
+        'privateBfcacheReauthorization'
+      ] === 'true';
     document.body.replaceChildren(this.host);
     this.wire();
-    if (typeof window !== 'undefined') {
+    if (reauthorizeBfcache && typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => {
         document.documentElement.style.visibility = 'hidden';
       });

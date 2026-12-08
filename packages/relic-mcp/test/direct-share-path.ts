@@ -158,7 +158,11 @@ const serviceOrigin = `http://localhost:${service.port}`;
 const storage = new MemoryStorage(`${serviceOrigin}/__storage`);
 
 const appOptions = {
-  config: { serviceOrigin, authRateLimit: { limit: 100, windowSeconds: 3600 } },
+  config: {
+    serviceOrigin,
+    authRateLimit: { limit: 100, windowSeconds: 3600 },
+    privateBfcacheReauthorization: true,
+  },
   store,
   storage,
   now: clock,
