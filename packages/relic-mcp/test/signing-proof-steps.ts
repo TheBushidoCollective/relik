@@ -575,6 +575,18 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
       ? true
       : undefined
   );
+  // The canvas and signing overlay exist before PDF.js sizes the first page.
+  // Measure only after the renderer has assigned its final page dimensions.
+  await poll('rendered PDF page dimensions', 25000, async () =>
+    (await owner.browser.evaluate<boolean>(`(() => {
+      const canvas = document.querySelector('canvas.relic-page');
+      const indicator = document.querySelector('.pdf-page-indicator');
+      return !!canvas?.style.width && !!canvas?.style.height &&
+        /^Page 1 of \\d+$/.test(indicator?.textContent ?? '');
+    })()`))
+      ? true
+      : undefined
+  );
   const pdfRect = await owner.browser.evaluate<Rect>(`(() => {
     const canvas = document.querySelector('canvas.relic-page');
     canvas.scrollIntoView({block:'start'});
