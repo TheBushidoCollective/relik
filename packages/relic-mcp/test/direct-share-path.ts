@@ -722,16 +722,32 @@ async function clickButton(
   })()`);
 }
 
+/** Open a cold or remembered private reader without racing its resume check. */
+async function openReadable(
+  actor: Actor,
+  url: string,
+  label: string
+): Promise<void> {
+  await goto(actor.browser, url);
+  const state = await poll(label, 25000, async () => {
+    if (
+      await actor.browser.evaluate<boolean>(
+        `document.body.innerText.includes(${JSON.stringify(FILE_NAME)})`
+      )
+    )
+      return 'ready';
+    return (await currentState(actor.browser)) === 'unlock'
+      ? 'unlock'
+      : undefined;
+  });
+  if (state === 'unlock')
+    await click(actor.browser, '[data-action="private-unlock"]');
+  await waitForOpened(actor.browser, label);
+}
+
 /** Opens the owner's signing composer on a private relik. */
 async function openComposer(actor: Actor, relicUrl: string): Promise<void> {
-  await goto(actor.browser, relicUrl);
-  await waitForState(
-    actor.browser,
-    ['unlock'],
-    `${actor.name} composer unlock`
-  );
-  await click(actor.browser, '[data-action="private-unlock"]');
-  await waitForOpened(actor.browser, `${actor.name} composer`);
+  await openReadable(actor, relicUrl, `${actor.name} composer`);
   await actor.browser.waitForSelector('[data-action="open-signing"]', 25000);
   await actor.browser.evaluate<void>(
     `document.querySelector('[data-action="open-signing"]').click()`
@@ -771,10 +787,11 @@ async function signAs(
   relicId: string,
   name: string
 ): Promise<void> {
-  await goto(actor.browser, `${relicUrl}?refresh=${actor.name}-sign`);
-  await waitForState(actor.browser, ['unlock'], `${actor.name} signing unlock`);
-  await click(actor.browser, '[data-action="private-unlock"]');
-  await waitForOpened(actor.browser, `${actor.name} signing`);
+  await openReadable(
+    actor,
+    `${relicUrl}?refresh=${actor.name}-sign`,
+    `${actor.name} signing`
+  );
   await poll(`${actor.name} sign control`, 25000, async () =>
     (await hasButton(actor.browser, 'Sign here')) ? true : undefined
   );
@@ -1293,16 +1310,13 @@ async function run(): Promise<void> {
     // Step 7. The owner seals a later version; the recipient reads it without a new tap.
     await writeFile(docPath, 'Direct share proof document, version three.\n');
     await mcp('relic_republish', { relic_id: relicId, path: docPath });
-    await goto(third.browser, relicUrl);
-    await waitForState(
-      third.browser,
-      ['unlock', 'ready'],
-      'third later version'
+    const beforeLaterVersion = await signCountTotal(third.browser);
+    await openReadable(third, relicUrl, 'third later version');
+    assert.equal(
+      await signCountTotal(third.browser),
+      beforeLaterVersion,
+      'later version asked for a passkey'
     );
-    if ((await currentState(third.browser)) === 'unlock') {
-      await click(third.browser, '[data-action="private-unlock"]');
-    }
-    await waitForOpened(third.browser, 'third');
     const v3Visible = await third.browser.evaluate<boolean>(
       `document.body.innerText.includes('version three')`
     );
@@ -1347,10 +1361,7 @@ async function run(): Promise<void> {
       (grant) => grant.grantee.email === env.third && grant.revoked_at === null
     );
     assert.ok(regranted, 'the revoked reader was not granted again');
-    await goto(third.browser, relicUrl);
-    await waitForState(third.browser, ['unlock'], 'regranted reader unlock');
-    await click(third.browser, '[data-action="private-unlock"]');
-    await waitForOpened(third.browser, 'regranted reader');
+    await openReadable(third, relicUrl, 'regranted reader');
     console.log(
       'DIRECT_STEP_8_REPEAT_AND_REVOKED repeat_api=409_grant_exists wraps_unchanged=true revoked_regrant=201 revoked_reader_opens=current'
     );

@@ -1340,8 +1340,14 @@ async function stepsOneToThree(
   const fragment = relicUrl.includes('#');
   await goto(owner.browser, relicUrl);
   await waitForState(owner.browser, ['unlock'], 'owner unlock');
+  const beforeUnlock = await signCountTotal(owner.browser);
   await click(owner.browser, '[data-action="private-unlock"]');
   await waitForOpened(owner.browser, 'owner');
+  assert.equal(
+    await signCountTotal(owner.browser),
+    beforeUnlock + 1,
+    'the first open did not use the passkey'
+  );
   await checkReadyStrip(env, owner.browser);
   env.receipt(
     3,
@@ -1709,9 +1715,8 @@ async function stepEight(
     `/api/relics/${relicId}/mint`,
     JSON.stringify({ version: previous })
   );
+  const beforeOwnerOpen = await signCountTotal(owner.browser);
   await goto(owner.browser, relicUrl);
-  await waitForState(owner.browser, ['unlock'], 'owner unlock after revoke');
-  await click(owner.browser, '[data-action="private-unlock"]');
   const ownerOpened = await waitForOpened(
     owner.browser,
     'owner after revoke'
@@ -1725,6 +1730,13 @@ async function stepEight(
       return false;
     }
   );
+  if (ownerOpened) {
+    assert.equal(
+      await signCountTotal(owner.browser),
+      beforeOwnerOpen,
+      'reopening the republished version used a passkey'
+    );
+  }
   const agent = await callMcpRaw(env, 'relic_read_comments', {
     relic_id: relicId,
   });
@@ -2097,19 +2109,19 @@ export async function runPrivateFolderRekey(
       `folder seal: ${JSON.stringify(complete.json)}`
     );
     for (const actor of [owner, revoked, survivor]) {
+      const beforeOpen = await signCountTotal(actor.browser);
       await goto(actor.browser, first.relicUrl);
-      await waitForState(
-        actor.browser,
-        ['unlock'],
-        `${actor.name} folder unlock`
-      );
-      await click(actor.browser, '[data-action="private-unlock"]');
       await poll(`${actor.name} folder opened`, 25000, async () =>
         (await actor.browser.evaluate<boolean>(
           `document.body.innerText.includes('Private folder fixture')`
         ))
           ? true
           : undefined
+      );
+      assert.equal(
+        await signCountTotal(actor.browser),
+        beforeOpen,
+        'folder version reopen used a passkey'
       );
     }
     await openPanel(owner, first.relicUrl);
@@ -2243,6 +2255,7 @@ export {
   stepsFourAndFive,
   stepsOneToThree,
   stepSeven,
+  stepEight,
   stringAt,
   submitForm,
   textOf,

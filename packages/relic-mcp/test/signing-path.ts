@@ -999,12 +999,6 @@ try {
   ] as const) {
     if (actor === owner) {
       await goto(owner.browser, `${privateUrl}?refresh=owner`);
-      await waitForState(
-        owner.browser,
-        ['unlock'],
-        'private owner unlock for signing'
-      );
-      await click(owner.browser, '[data-action="private-unlock"]');
       await waitForOpened(owner.browser, 'private owner signing');
     }
     await poll(`${signerName} sign control`, 15000, async () =>

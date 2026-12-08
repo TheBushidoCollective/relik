@@ -2476,7 +2476,7 @@ describe('the owner surfaces are mounted from the reader, lazily', () => {
     expect(views).toHaveLength(0);
 
     press(root, '[data-action="grant-skip"]');
-    expect(stateOf(root)).toBe('unlock');
+    await until(() => stateOf(root) === 'unlock', 'return to the relik');
   });
 
   test('the mail link card offers the relik itself once its request is no longer waiting', async () => {

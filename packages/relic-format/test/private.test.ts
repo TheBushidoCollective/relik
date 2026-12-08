@@ -8,6 +8,7 @@ import {
   decodeBase64url,
   decryptIdentityBundle,
   deriveKek,
+  deriveRememberableKek,
   deviceFingerprint,
   deviceIdOf,
   encodeBase64url,
@@ -997,6 +998,46 @@ describe('version key wraps', () => {
 });
 
 describe('identity bundles', () => {
+  test('rememberable KEK wraps and opens the existing identity bundle', async () => {
+    const prf = new Uint8Array(32).fill(7);
+    const credential = new Uint8Array(32).fill(8);
+    const identity = await generateIdentityKeys();
+    const usual = await deriveKek(prf, credential);
+    const rememberable = await deriveRememberableKek(prf, credential);
+    expect(usual.extractable).toBe(false);
+    expect(rememberable.extractable).toBe(true);
+    const bundle = await encryptIdentityBundle(usual, identity, credential);
+    const wrapping = await crypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['wrapKey', 'unwrapKey']
+    );
+    const nonce = new Uint8Array(12).fill(9);
+    const ciphertext = await crypto.subtle.wrapKey(
+      'raw',
+      rememberable,
+      wrapping,
+      { name: 'AES-GCM', iv: nonce }
+    );
+    const recovered = await crypto.subtle.unwrapKey(
+      'raw',
+      ciphertext,
+      wrapping,
+      { name: 'AES-GCM', iv: nonce },
+      'AES-GCM',
+      false,
+      ['decrypt']
+    );
+    expect(recovered.extractable).toBe(false);
+    const opened = await decryptIdentityBundle(
+      recovered,
+      bundle,
+      identity.identityId,
+      credential
+    );
+    expect(opened.identityId).toBe(identity.identityId);
+  });
+
   test('the KEK for a PRF output and credential ID matches the independent HKDF known answer', async () => {
     const prf = Uint8Array.from({ length: 32 }, (_, i) => i);
     const credId = new Uint8Array(16).fill(0xaa);

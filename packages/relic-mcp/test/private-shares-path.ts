@@ -27,6 +27,7 @@ import {
   type PrivateShareEnv,
   runPrivateShares,
 } from './private-shares-steps.ts';
+import { runPrivateResume } from './private-resume-steps.ts';
 
 const viewerDist = fileURLToPath(
   new URL('../../relic-viewer/dist/', import.meta.url)
@@ -154,7 +155,11 @@ try {
       console.error(`DEFECT ${id}: ${evidence}`);
     },
   };
-  await runPrivateShares(env);
+  if (process.env['RELIC_PRIVATE_RESUME_ONLY'] === '1') {
+    await runPrivateResume(env);
+  } else {
+    await runPrivateShares(env);
+  }
   if (defects.length > 0) {
     console.error(`PRIVATE_SHARES_PATH_BLOCKED defects=${defects.join(',')}`);
     process.exitCode = 1;

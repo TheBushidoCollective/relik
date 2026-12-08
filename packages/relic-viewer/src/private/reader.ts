@@ -82,9 +82,15 @@ import {
   PrivateRequestError,
   nowMs,
   postJson,
+  takeResumeKek,
   type UnlockedIdentity,
 } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
+import {
+  forgetRemembered,
+  rememberIdentity,
+  resumeIdentity,
+} from './resume-store.ts';
 
 export interface PrivateReaderMount {
   readonly relicId: string;
@@ -109,6 +115,7 @@ export interface PrivateReaderMount {
 
 type ReaderStage =
   | 'signin'
+  | 'resuming'
   | 'setup'
   | 'setup-refused'
   | 'replace-offer'
@@ -161,10 +168,17 @@ const STAGES_HTML = `
     </div>
     <details class="disclosure">
       <summary>What Relik records about private reliks</summary>
-      <blockquote>Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your key is stored only encrypted under your passkey. <a href="/policy" target="_blank" rel="noopener">Read the full statement.</a></blockquote>
+      <blockquote>Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your identity key is stored encrypted. This browser can remember an unlock while your account has access. <a href="/policy" target="_blank" rel="noopener">Read the full statement.</a></blockquote>
     </details>
   </div>
 </div>
+<div class="stage" data-for="resuming" hidden>
+  <div class="card">
+    <h1 class="card-title" tabindex="-1">Checking your access</h1>
+    <p>Opening your remembered unlock in this browser.</p>
+  </div>
+</div>
+
 
 <div class="stage" data-for="grant" hidden>
   <div class="card">
@@ -320,6 +334,7 @@ const STAGES_HTML = `
     <h1 class="card-title" tabindex="-1">You have access</h1>
     <p class="card-meta" data-signed-in data-expiry></p>
     <p>Your passkey unlocks your key in this browser. The relik is decrypted here; the key never leaves.</p>
+    <p>This browser can remember the unlock while you're signed in and still have access. Clearing site data removes it. Actions like granting access still need your passkey.</p>
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-unlock">Unlock with passkey</button>
     </div>
@@ -487,6 +502,14 @@ class PrivateReader {
     }
     document.body.replaceChildren(this.host);
     this.wire();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => {
+        document.documentElement.style.visibility = 'hidden';
+      });
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted) window.location.reload();
+      });
+    }
     await this.route();
   }
 
@@ -608,7 +631,7 @@ class PrivateReader {
   }
 
   /** Decides which stage the reader is in, from the session and the service. */
-  async route(): Promise<void> {
+  async route(ignoreOwnerDestination = false): Promise<void> {
     if (this.inviteRef !== undefined) {
       await this.routeInvite();
       return;
@@ -627,6 +650,7 @@ class PrivateReader {
         this.mount.deps
       ).loadIdentityState(this.mount.deps);
       if (this.identityState.identity === null) {
+        void forgetRemembered(this.mount.relicId);
         this.show('setup');
         return;
       }
@@ -637,13 +661,79 @@ class PrivateReader {
         this.show('signin');
         return;
       }
+      if (
+        error instanceof PrivateRequestError &&
+        (error.status === 403 || error.status === 410)
+      ) {
+        void forgetRemembered(this.mount.relicId);
+      }
       this.failure(error);
       return;
     }
-    this.routeAccess(this.access);
+    const access = this.access;
+    if (
+      access.role === 'revoked' ||
+      access.role === 'declined' ||
+      access.role === 'none'
+    ) {
+      void forgetRemembered(this.mount.relicId);
+      this.routeAccess(access);
+      return;
+    }
+    const destination = new URL(this.mount.deps.locationHref).searchParams.get(
+      'access'
+    );
+    if (
+      access.role === 'requested' ||
+      (!ignoreOwnerDestination &&
+        access.role === 'owner' &&
+        (destination === 'requests' ||
+          destination === 'share' ||
+          destination === 'invites'))
+    ) {
+      this.routeAccess(access);
+      return;
+    }
+    await this.resumeAuthorized(() =>
+      this.routeAccess(access, !ignoreOwnerDestination)
+    );
   }
 
-  private routeAccess(access: AccessView): void {
+  private async resumeAuthorized(onMissing: () => void): Promise<void> {
+    const access = this.access;
+    const state = this.identityState;
+    const version =
+      access === undefined ? 0 : Math.max(0, ...access.readableVersions);
+    if (state === undefined || version === 0) {
+      onMissing();
+      return;
+    }
+    this.show('resuming');
+    try {
+      const identity = await resumeIdentity(
+        this.mount.deps,
+        this.mount.relicId,
+        version,
+        state
+      );
+      if (identity === undefined) {
+        onMissing();
+        return;
+      }
+      this.identity = identity;
+      await this.openSealed(identity);
+    } catch (error) {
+      if (
+        error instanceof PrivateRequestError &&
+        (error.status === 403 || error.status === 410)
+      ) {
+        void forgetRemembered(this.mount.relicId);
+      }
+      this.failure(error);
+    }
+  }
+
+  private routeAccess(access: AccessView, prepareOwner = true): void {
     switch (access.role) {
       case 'revoked':
         this.show('revoked');
@@ -662,7 +752,7 @@ class PrivateReader {
       case 'invited':
       case 'recovery':
         this.show('unlock');
-        this.prepareOwner();
+        if (prepareOwner) this.prepareOwner();
         required<HTMLElement>(
           this.stage('unlock'),
           '[data-expiry]'
@@ -1164,26 +1254,28 @@ class PrivateReader {
       this.show('signin');
       return;
     }
+    let identity: UnlockedIdentity | undefined;
     try {
-      const identity = await privateKeysOf(this.mount.deps).unlock(
+      identity = await privateKeysOf(this.mount.deps).unlock(
         this.mount.deps,
-        this.identityState
+        this.identityState,
+        undefined,
+        true
       );
       this.identity = identity;
       await this.openSealed(identity);
     } catch (error) {
       this.failure(error);
+    } finally {
+      if (identity !== undefined) takeResumeKek(identity);
     }
   }
 
   private async openSealed(identity: UnlockedIdentity): Promise<void> {
     const access = this.access;
-    // An invited reader opens only what the claim covers: the newest listed version.
     const target =
-      access?.role === 'invited'
-        ? Math.max(0, ...access.readableVersions)
-        : (access?.sealedVersion ?? null);
-    if (access === undefined || target === null || target <= 0) {
+      access === undefined ? 0 : Math.max(0, ...access.readableVersions);
+    if (target <= 0) {
       this.showDead(deadFromProblem('relic_not_yet_published'));
       return;
     }
@@ -1194,8 +1286,15 @@ class PrivateReader {
       target,
       identity
     );
+    const view = await this.readyView(opened, target, identity);
     void this.recordOpened(opened, target, identity);
-    this.mountReady(await this.readyView(opened, target, identity));
+    void rememberIdentity(
+      this.mount.deps,
+      this.mount.relicId,
+      target,
+      identity
+    ).catch(() => {});
+    this.mountReady(view);
   }
 
   /** Builds the view the shell renders, with keys resolved per version. */
@@ -1543,6 +1642,9 @@ class PrivateReader {
         onChanged: () => {
           void this.refreshRequestCount();
         },
+        onDone: () => {
+          if (!this.detached) void this.route(true);
+        },
       });
     } catch {
       return;
@@ -1572,7 +1674,9 @@ class PrivateReader {
         onChanged: () => {
           void this.refreshRequestCount();
         },
-        onDone: () => this.show('unlock'),
+        onDone: () => {
+          void this.route(true);
+        },
       });
     } catch {
       // The unlock card stays: a failed load must not strand the owner.
@@ -1625,6 +1729,15 @@ class PrivateReader {
         note.textContent =
           'To add a passkey, sign in again with a new code from your email.';
         note.hidden = false;
+        return;
+      }
+      if (
+        error.code === 'relic_expired' ||
+        error.code === 'relic_removed' ||
+        error.code === 'relic_not_found' ||
+        error.code === 'relic_not_yet_published'
+      ) {
+        this.showDead(deadFromProblem(error.code));
         return;
       }
       if (error.code === 'private_access_denied') {
