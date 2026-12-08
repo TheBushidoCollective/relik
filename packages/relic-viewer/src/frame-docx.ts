@@ -20,6 +20,7 @@ import type {
 } from './frame-document-protocol.ts';
 import { ImageBudget } from './frame-zip-entries.ts';
 import type { Anchor, Mark } from './rendered-tree.ts';
+import { mountPageKeys, turnVisiblePage } from './page-keys.ts';
 import { createDocxSigningLayer } from './signing/docx-layer.ts';
 
 const MAX_ELEMENTS = 250_000;
@@ -391,6 +392,25 @@ export async function render(
     } else {
       hooks?.registerImageIdentities(new Map());
     }
+    if (
+      !input.compare &&
+      !pagination.restored &&
+      !pagination.unmeasurable &&
+      pagination.count > 1
+    ) {
+      mountPageKeys(
+        root,
+        'Document pages. Use left and right arrow keys to change pages.',
+        (direction) =>
+          turnVisiblePage(
+            Array.from(
+              root.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx')
+            ),
+            direction
+          )
+      );
+    }
+
     if (pagination.count > 0) {
       let current = 0;
       let scheduled = false;

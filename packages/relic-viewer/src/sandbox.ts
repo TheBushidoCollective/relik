@@ -2758,6 +2758,7 @@ export async function mountDocument(
     frame = module;
     const input = {
       entries: new Map(message.entries),
+      compare: comparing,
       post,
       requestExternalLink: interaction.requestExternalLink,
       ...(message.book === undefined ? {} : { book: message.book }),

@@ -9,6 +9,7 @@ import {
 import type { EpubResources } from './epub-css.ts';
 import { mountEpubChrome } from './epub-chrome.ts';
 import { sanitizeEpubChapter } from './epub-sanitize.ts';
+import { mountPageKeys, turnVisiblePage } from './page-keys.ts';
 import type {
   DocumentBlockSnapshot,
   DocumentInput,
@@ -138,6 +139,36 @@ export async function render(
       };
       resize();
       addEventListener('resize', resize);
+    }
+    if (!input.compare) {
+      const pageNodes =
+        book.layout === 'pre-paginated'
+          ? Array.from(
+              root.querySelectorAll<HTMLElement>('article[data-epub-chapter]')
+            )
+          : book.pageList.flatMap((entry) => {
+              const chapter = chapters.get(entry.path);
+              if (chapter === undefined) return [];
+              const node = document.getElementById(
+                `ep-${chapter}-${entry.fragment ?? ''}`
+              );
+              return node ? [node] : [];
+            });
+      if (pageNodes.length > 1) {
+        mountPageKeys(
+          root,
+          'Book pages. Use left and right arrow keys to change pages.',
+          (direction) =>
+            turnVisiblePage(
+              pageNodes,
+              book.progression === 'rtl'
+                ? direction === 1
+                  ? -1
+                  : 1
+                : direction
+            )
+        );
+      }
     }
     const showFootnote = mountEpubChrome(
       root,
