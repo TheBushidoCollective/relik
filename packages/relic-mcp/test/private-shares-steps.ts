@@ -1211,7 +1211,8 @@ export async function runPrivateShares(
 async function stepsOneToThree(
   env: PrivateShareEnv,
   owner: Actor,
-  docPath: string
+  docPath: string,
+  beforeFirstOpen?: (relicId: string) => Promise<void>
 ): Promise<
   Pick<PrivateShareRun, 'relicId' | 'relicUrl'> & { ownerKeys: OwnerKeys }
 > {
@@ -1338,6 +1339,7 @@ async function stepsOneToThree(
     output.includes(secret)
   );
   const fragment = relicUrl.includes('#');
+  await beforeFirstOpen?.(relicId);
   await goto(owner.browser, relicUrl);
   await waitForState(owner.browser, ['unlock'], 'owner unlock');
   const beforeUnlock = await signCountTotal(owner.browser);
@@ -2138,8 +2140,6 @@ export async function runPrivateFolderRekey(
     const next = await currentVersion(owner.browser, first.relicId);
     assert.equal(next, version + 1);
     await goto(survivor.browser, first.relicUrl);
-    await waitForState(survivor.browser, ['unlock'], 'survivor folder unlock');
-    await click(survivor.browser, '[data-action="private-unlock"]');
     await poll('survivor opens rekeyed folder', 25000, async () =>
       (await survivor.browser.evaluate<boolean>(
         `document.body.innerText.includes('Private folder fixture')`

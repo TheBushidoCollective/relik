@@ -507,10 +507,42 @@ class PrivateReader {
         document.documentElement.style.visibility = 'hidden';
       });
       window.addEventListener('pageshow', (event) => {
-        if (event.persisted) window.location.reload();
+        if (!event.persisted) return;
+        if (this.inviteRef === undefined) {
+          window.location.reload();
+          return;
+        }
+        // The invitation secret is only in this page's memory. Keep the
+        // restored document hidden until its session and invitation are checked.
+        this.show('resuming');
+        void this.route()
+          .catch((error: unknown) => this.failure(error))
+          .finally(() => {
+            document.documentElement.style.visibility = '';
+          });
       });
     }
     await this.route();
+  }
+
+  /** Once claimed, the ordinary keyless link is the recoverable history entry. */
+  private finishInvitation(): void {
+    this.inviteRef = undefined;
+    this.invitation = undefined;
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('invite');
+      url.hash = '';
+      window.history.replaceState(window.history.state, '', url.toString());
+    }
+  }
+
+  /** Forget only the identity established for this session. */
+  private forgetCurrent(): void {
+    const identityId = this.identityState?.identity?.identity_id;
+    if (identityId !== undefined) {
+      void forgetRemembered(this.mount.relicId, identityId).catch(() => {});
+    }
   }
 
   private stage(stage: ReaderStage): HTMLElement {
@@ -645,12 +677,12 @@ class PrivateReader {
       return;
     }
     this.email = session.email;
+    this.identityState = undefined;
     try {
       this.identityState = await privateKeysOf(
         this.mount.deps
       ).loadIdentityState(this.mount.deps);
       if (this.identityState.identity === null) {
-        void forgetRemembered(this.mount.relicId);
         this.show('setup');
         return;
       }
@@ -663,9 +695,12 @@ class PrivateReader {
       }
       if (
         error instanceof PrivateRequestError &&
-        (error.status === 403 || error.status === 410)
+        (error.code === 'private_access_denied' ||
+          error.code === 'relic_removed' ||
+          error.code === 'relic_not_found' ||
+          error.code === 'relic_expired')
       ) {
-        void forgetRemembered(this.mount.relicId);
+        this.forgetCurrent();
       }
       this.failure(error);
       return;
@@ -676,7 +711,7 @@ class PrivateReader {
       access.role === 'declined' ||
       access.role === 'none'
     ) {
-      void forgetRemembered(this.mount.relicId);
+      this.forgetCurrent();
       this.routeAccess(access);
       return;
     }
@@ -699,7 +734,10 @@ class PrivateReader {
     );
   }
 
-  private async resumeAuthorized(onMissing: () => void): Promise<void> {
+  private async resumeAuthorized(
+    onMissing: () => void,
+    allowRefresh = true
+  ): Promise<void> {
     const access = this.access;
     const state = this.identityState;
     const version =
@@ -723,11 +761,62 @@ class PrivateReader {
       this.identity = identity;
       await this.openSealed(identity);
     } catch (error) {
+      if (isUnauthenticated(error)) {
+        this.failure(error);
+        return;
+      }
+      const code =
+        error instanceof PrivateRequestError ||
+        error instanceof VersionUnavailableError
+          ? error.code
+          : undefined;
       if (
-        error instanceof PrivateRequestError &&
-        (error.status === 403 || error.status === 410)
+        allowRefresh &&
+        (code === 'version_deleted' || code === 'private_access_denied')
       ) {
-        void forgetRemembered(this.mount.relicId);
+        try {
+          const refreshed = await loadAccess(
+            this.mount.deps,
+            this.mount.relicId
+          );
+          this.access = refreshed;
+          if (
+            refreshed.role === 'revoked' ||
+            refreshed.role === 'declined' ||
+            refreshed.role === 'none'
+          ) {
+            this.forgetCurrent();
+            this.routeAccess(refreshed);
+            return;
+          }
+          const next = Math.max(0, ...refreshed.readableVersions);
+          if (next > 0 && next !== version) {
+            await this.resumeAuthorized(
+              () => this.routeAccess(refreshed),
+              false
+            );
+            return;
+          }
+          if (next === 0 && code === 'version_deleted') {
+            this.showDead({
+              headline: 'This version is no longer available',
+              detail: 'Ask the owner to share another version.',
+              action: 'none',
+              code: 'version_deleted',
+            });
+            return;
+          }
+        } catch (refreshError) {
+          this.failure(refreshError);
+          return;
+        }
+      }
+      if (
+        code === 'relic_removed' ||
+        code === 'relic_not_found' ||
+        code === 'relic_expired'
+      ) {
+        this.forgetCurrent();
       }
       this.failure(error);
     }
@@ -799,8 +888,7 @@ class PrivateReader {
           state.identity !== null &&
           state.identity.identity_id === open.claimed_by_identity_id
         ) {
-          this.inviteRef = undefined;
-          this.invitation = undefined;
+          this.finishInvitation();
           await this.route();
           return;
         }
@@ -1071,8 +1159,7 @@ class PrivateReader {
       const listed = open.versions.filter(
         (version) => sealed === null || version <= sealed
       );
-      this.inviteRef = undefined;
-      this.invitation = undefined;
+      this.finishInvitation();
       // The invitee reads this to the owner, who checks it before Confirm.
       const plate = this.stage('invite-claimed').querySelector(
         '[data-fingerprint="invitee"]'
@@ -1288,12 +1375,24 @@ class PrivateReader {
     );
     const view = await this.readyView(opened, target, identity);
     void this.recordOpened(opened, target, identity);
-    void rememberIdentity(
-      this.mount.deps,
-      this.mount.relicId,
-      target,
-      identity
-    ).catch(() => {});
+    // Wait for a successful first save before showing the document. Storage
+    // is optional, so a failed or stalled save must still leave it readable.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        rememberIdentity(
+          this.mount.deps,
+          this.mount.relicId,
+          target,
+          identity
+        ).catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 5000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     this.mountReady(view);
   }
 
@@ -1711,6 +1810,16 @@ class PrivateReader {
       this.show('setup');
       return;
     }
+    if (
+      error instanceof VersionUnavailableError &&
+      error.code === 'sign_in_required'
+    ) {
+      this.email = undefined;
+      this.mountSignIn();
+      this.signInCopy(false);
+      this.show('signin');
+      return;
+    }
     if (error instanceof PrivateRequestError) {
       if (error.code === 'ceremony_cancelled') return;
       const ceremony = CEREMONY_COPY[error.code];
@@ -1729,6 +1838,13 @@ class PrivateReader {
         note.textContent =
           'To add a passkey, sign in again with a new code from your email.';
         note.hidden = false;
+        return;
+      }
+      if (error.status === 401) {
+        this.email = undefined;
+        this.mountSignIn();
+        this.signInCopy(false);
+        this.show('signin');
         return;
       }
       if (

@@ -970,12 +970,6 @@ try {
   });
   denyOpenedFor = '';
   await goto(privateReader.browser, `${privateUrl}?refresh=1`);
-  await waitForState(
-    privateReader.browser,
-    ['unlock'],
-    'private reader unlock'
-  );
-  await click(privateReader.browser, '[data-action="private-unlock"]');
   await waitForOpened(privateReader.browser, 'private reader');
   const receipts = await poll('private opened receipt', 15000, async () => {
     const rows = (await store.listReceipts(privateId, 1)).filter(

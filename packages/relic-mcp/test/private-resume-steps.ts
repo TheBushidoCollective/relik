@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { sha256Hex } from '@relic/format';
 import { callMcp } from './decision-proof-steps.ts';
 import {
   click,
@@ -7,14 +8,15 @@ import {
   goto,
   inPage,
   launchActor,
-  nodeSignIn,
   poll,
   sessionCookieParams,
+  setField,
   signCountTotal,
   stepEight,
   stepSeven,
   stepsFourAndFive,
   stepsOneToThree,
+  submitForm,
   waitForOpened,
   waitForState,
   type Actor,
@@ -24,6 +26,7 @@ import {
 /** Runs inside an owned proof browser, against its own origin's IndexedDB. */
 async function cacheOperation(args: {
   relicId: string;
+  identityId: string;
   action: 'inspect' | 'corrupt' | 'delete';
 }): Promise<boolean> {
   const done = Promise.withResolvers<boolean>();
@@ -39,23 +42,26 @@ async function cacheOperation(args: {
       args.action === 'inspect' ? 'readonly' : 'readwrite'
     );
     const store = tx.objectStore('records');
-    const request = store.get(args.relicId);
+    const key = JSON.stringify([args.relicId, args.identityId]);
+    const request = store.get(key);
     let valid = false;
     request.onsuccess = () => {
       const record = request.result as
         | {
+            identityId?: string;
             localKey?: CryptoKey;
             ciphertext?: ArrayBuffer;
           }
         | undefined;
       if (record === undefined) return;
       valid =
+        record.identityId === args.identityId &&
         record.localKey?.extractable === false &&
         record.ciphertext instanceof ArrayBuffer;
       if (args.action === 'corrupt') {
         store.put({ ...record, ciphertext: new Uint8Array([1]).buffer });
       } else if (args.action === 'delete') {
-        store.delete(args.relicId);
+        store.delete(key);
       }
     };
     tx.oncomplete = () => {
@@ -70,6 +76,70 @@ async function cacheOperation(args: {
   return done.promise;
 }
 
+/** Change loopback state immediately before a reader's next authorization. */
+async function interceptResume(
+  actor: Actor,
+  origin: string,
+  relicId: string,
+  change: () => Promise<void>,
+  endpoint: 'read-resume' | 'mint' = 'read-resume'
+): Promise<() => Promise<void>> {
+  let matched = false;
+  let changeError: unknown;
+  const off = actor.browser.cdp.onEvent((event) => {
+    if (
+      event.sessionId !== actor.browser.sessionId ||
+      event.method !== 'Fetch.requestPaused'
+    )
+      return;
+    const params = event.params;
+    if (
+      params === null ||
+      typeof params !== 'object' ||
+      !('requestId' in params) ||
+      typeof params.requestId !== 'string'
+    )
+      return;
+    const requestId = params.requestId;
+    void (async () => {
+      if (!matched) {
+        matched = true;
+        await change();
+      }
+      await actor.browser.cdp.send(
+        'Fetch.continueRequest',
+        { requestId },
+        actor.browser.sessionId
+      );
+    })().catch(async (error: unknown) => {
+      changeError = error;
+      await actor.browser.cdp.send(
+        'Fetch.failRequest',
+        { requestId, errorReason: 'Failed' },
+        actor.browser.sessionId
+      );
+    });
+  });
+  await actor.browser.cdp.send(
+    'Fetch.enable',
+    {
+      patterns: [
+        {
+          urlPattern: `${origin}/api/relics/${relicId}/${endpoint}`,
+          requestStage: 'Request',
+        },
+      ],
+    },
+    actor.browser.sessionId
+  );
+  return async () => {
+    off();
+    await actor.browser.cdp.send('Fetch.disable', {}, actor.browser.sessionId);
+    if (changeError !== undefined) throw changeError;
+    assert.equal(matched, true, `the ${endpoint} request was not intercepted`);
+  };
+}
+
 export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
   assert.ok(env.store, 'private resume proof requires the loopback store');
   const docPath = join(env.scratchDir, FILE_NAME);
@@ -78,18 +148,65 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
   const reader = await launchActor(env, 'reader', env.reader, true);
   let other: Actor | undefined;
   try {
-    const first = await stepsOneToThree(env, owner, docPath);
+    let delayedSaveScript = '';
+    const first = await stepsOneToThree(
+      env,
+      owner,
+      docPath,
+      async (relicId) => {
+        const script = (await owner.browser.cdp.send(
+          'Page.addScriptToEvaluateOnNewDocument',
+          {
+            source: `(() => {
+            window.__resumeDelayCount = 0;
+            const original = window.fetch;
+            window.fetch = function(input, ...rest) {
+              if (String(input).includes(${JSON.stringify(`/api/relics/${relicId}/read-resume`)})) {
+                window.__resumeDelayCount++;
+                return new Promise(resolve => setTimeout(resolve, 600))
+                  .then(() => original.call(this, input, ...rest));
+              }
+              return original.call(this, input, ...rest);
+            };
+          })()`,
+          },
+          owner.browser.sessionId
+        )) as { identifier: string };
+        delayedSaveScript = script.identifier;
+      }
+    );
+    await owner.browser.cdp.send(
+      'Page.removeScriptToEvaluateOnNewDocument',
+      { identifier: delayedSaveScript },
+      owner.browser.sessionId
+    );
+    assert.equal(
+      await owner.browser.evaluate<number>('window.__resumeDelayCount'),
+      1,
+      'the first-open test did not delay the resume seed request'
+    );
     const cache = (action: 'inspect' | 'corrupt' | 'delete') =>
-      inPage(owner.browser, cacheOperation, { relicId: first.relicId, action });
+      inPage(owner.browser, cacheOperation, {
+        relicId: first.relicId,
+        identityId: first.ownerKeys.identityId,
+        action,
+      });
     const waitForCache = () =>
       poll('encrypted resume record', 15000, async () =>
         (await cache('inspect')) ? true : undefined
       );
-    await waitForCache();
 
     const warmCount = await signCountTotal(owner.browser);
     await goto(owner.browser, first.relicUrl);
-    await waitForOpened(owner.browser, 'same-version remembered open');
+    await waitForOpened(
+      owner.browser,
+      'immediate same-version remembered open'
+    );
+    assert.equal(
+      await cache('inspect'),
+      true,
+      'the immediate reopen did not retain the saved resume record'
+    );
     assert.equal(
       await signCountTotal(owner.browser),
       warmCount,
@@ -97,23 +214,138 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     );
 
     const beforeCookie = await owner.browser.getCookies();
-    const newCookie = await nodeSignIn(env, owner.email);
-    assert.notEqual(
-      newCookie.split(';')[0],
-      beforeCookie.find((c) => c.name === 'relic_session') &&
-        `relic_session=${beforeCookie.find((c) => c.name === 'relic_session')?.value}`
+    const oldToken = beforeCookie.find(
+      (c) => c.name === 'relic_session'
+    )?.value;
+    assert.ok(oldToken, 'owner session cookie missing');
+    const tokenHash = sha256Hex(new TextEncoder().encode(oldToken));
+    const oldSession = await env.store.getSession(tokenHash);
+    assert.ok(oldSession, 'owner session row missing');
+    await env.store.putSession({ ...oldSession, expiresAt: Date.now() - 1 });
+    const refused = await fetch(
+      `${env.serviceOrigin}/api/relics/${first.relicId}/access`,
+      { headers: { cookie: `relic_session=${oldToken}` } }
     );
+    assert.equal(refused.status, 401, 'old session remained authorized');
     await owner.browser.cdp.send(
-      'Network.setCookie',
-      sessionCookieParams(env, newCookie),
+      'WebAuthn.setAutomaticPresenceSimulation',
+      { authenticatorId: owner.browser.authenticatorId, enabled: false },
       owner.browser.sessionId
     );
     await goto(owner.browser, first.relicUrl);
+    await waitForState(
+      owner.browser,
+      ['signin'],
+      'expired session requires sign-in',
+      5000
+    ).catch(async (error: unknown) => {
+      const page = await owner.browser.evaluate<string>(
+        `JSON.stringify({state:document.querySelector('#relic-private')?.getAttribute('data-private-state'), text:document.body.innerText.slice(0,700), url:location.href})`
+      );
+      throw new Error(`${String(error)}; page=${page}`);
+    });
+    assert.equal(
+      await cache('inspect'),
+      true,
+      'sign-out erased the saved unlock'
+    );
+    assert.equal(await signCountTotal(owner.browser), warmCount);
+
+    const since = env.mailbox.mark();
+    await setField(owner.browser, '#signin-email', owner.email);
+    await submitForm(owner.browser, '#signin-email-form');
+    const mail = await env.mailbox.await(
+      owner.email,
+      since,
+      (message) => message.code !== undefined,
+      'new browser session sign-in code'
+    );
+    await poll('sign-in code form', 15000, async () =>
+      (await owner.browser.evaluate<boolean>(
+        `!document.querySelector('#signin-code-form').hidden`
+      ))
+        ? true
+        : undefined
+    );
+    await setField(owner.browser, '#signin-code', mail.code ?? '');
+    await submitForm(owner.browser, '#signin-code-form');
     await waitForOpened(owner.browser, 'remembered open after new sign-in');
     assert.equal(
       await signCountTotal(owner.browser),
       warmCount,
       'new sign-in reopened with a passkey'
+    );
+
+    const newToken = (await owner.browser.getCookies()).find(
+      (cookie) => cookie.name === 'relic_session'
+    )?.value;
+    assert.ok(newToken);
+    assert.notEqual(newToken, oldToken, 'browser retained the expired session');
+    const newCookie = `relic_session=${newToken}`;
+    const newHash = sha256Hex(new TextEncoder().encode(newToken));
+    const newSession = await env.store.getSession(newHash);
+    assert.ok(newSession);
+    const stopSessionInterception = await interceptResume(
+      owner,
+      env.serviceOrigin,
+      first.relicId,
+      async () => {
+        await env.store!.putSession({
+          ...newSession,
+          expiresAt: Date.now() - 1,
+        });
+      }
+    );
+    try {
+      await goto(owner.browser, first.relicUrl);
+      await waitForState(
+        owner.browser,
+        ['signin'],
+        'session expires at resume gate'
+      );
+      assert.equal(
+        await cache('inspect'),
+        true,
+        '401 at resume erased the cache'
+      );
+    } finally {
+      await stopSessionInterception();
+      await env.store.putSession(newSession);
+    }
+    await goto(owner.browser, first.relicUrl);
+    await waitForOpened(owner.browser, 'resume after session recovery');
+    assert.equal(await signCountTotal(owner.browser), warmCount);
+
+    const stopMintInterception = await interceptResume(
+      owner,
+      env.serviceOrigin,
+      first.relicId,
+      async () => {
+        await env.store!.putSession({
+          ...newSession,
+          expiresAt: Date.now() - 1,
+        });
+      },
+      'mint'
+    );
+    try {
+      await goto(owner.browser, first.relicUrl);
+      await waitForState(owner.browser, ['signin'], 'session expires at mint');
+      assert.equal(
+        await cache('inspect'),
+        true,
+        '401 at mint erased the cache'
+      );
+    } finally {
+      await stopMintInterception();
+      await env.store.putSession(newSession);
+    }
+    await goto(owner.browser, first.relicUrl);
+    await waitForOpened(owner.browser, 'resume after mint session recovery');
+    await owner.browser.cdp.send(
+      'WebAuthn.setAutomaticPresenceSimulation',
+      { authenticatorId: owner.browser.authenticatorId, enabled: true },
+      owner.browser.sessionId
     );
 
     await owner.browser.cdp.send(
@@ -247,6 +479,7 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     await poll('reader encrypted resume record', 15000, async () =>
       (await inPage(reader.browser, cacheOperation, {
         relicId: first.relicId,
+        identityId: readerIdentity.identityId,
         action: 'inspect',
       }))
         ? true
@@ -291,10 +524,48 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       'reader used a passkey for version 2'
     );
 
+    const beforeDeletion = await env.store.getRelic(first.relicId);
+    assert.ok(beforeDeletion);
+    const stopDeletionInterception = await interceptResume(
+      reader,
+      env.serviceOrigin,
+      first.relicId,
+      async () => {
+        await env.store!.putRelic({
+          ...beforeDeletion,
+          deletedVersions: [...(beforeDeletion.deletedVersions ?? []), 2],
+        });
+      }
+    );
+    try {
+      await goto(reader.browser, first.relicUrl);
+      await poll('older readable version after deletion', 25000, async () =>
+        (await reader.browser.evaluate<boolean>(
+          `document.body.innerText.includes('First private version.')`
+        ))
+          ? true
+          : undefined
+      );
+      assert.equal(
+        await inPage(reader.browser, cacheOperation, {
+          relicId: first.relicId,
+          identityId: readerIdentity.identityId,
+          action: 'inspect',
+        }),
+        true,
+        'a deleted version erased the identity-wide saved unlock'
+      );
+      assert.equal(await signCountTotal(reader.browser), readerCount);
+    } finally {
+      await stopDeletionInterception();
+      await env.store.putRelic(beforeDeletion);
+    }
+
     await stepEight(env, owner, reader, first.relicId, first.relicUrl);
     assert.equal(
       await inPage(reader.browser, cacheOperation, {
         relicId: first.relicId,
+        identityId: readerIdentity.identityId,
         action: 'inspect',
       }),
       true,
@@ -341,7 +612,7 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       'expired relik opened from cache'
     );
     console.log(
-      'PRIVATE_RESUME_OK cold=passkey warm=no-passkey new-session=no-passkey offline=denied new-profile=passkey storage-unavailable=passkey corrupt=passkey missing=passkey new-version=no-passkey revoked=denied expired=denied'
+      'PRIVATE_RESUME_OK cold=passkey delayed-save=complete immediate-reload=no-passkey signed-out=signin gate-401=signin mint-401=signin new-session=no-passkey offline=denied new-profile=passkey storage-unavailable=passkey corrupt=passkey missing=passkey new-version=no-passkey version-deleted=older-version revoked=denied expired=denied'
     );
   } finally {
     await other?.browser.close().catch(() => {});

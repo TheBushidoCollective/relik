@@ -20,6 +20,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sha256Hex } from '@relic/format';
 import {
   decodeBase64url,
   encodeBase64url,
@@ -62,6 +63,7 @@ import {
   poll,
   postGrant,
   problemCode,
+  sessionCookieParams,
   setField,
   signCountTotal,
   stepsOneToThree,
@@ -102,6 +104,7 @@ const defects: string[] = [];
 /** Every request body the service received, for the fragment and key assertions. */
 const requestBodies: string[] = [];
 let serviceCalls = 0;
+let inviteOpenCalls = 0;
 /** Invitation claims as the browser sent them, for the single-use replay in step 5. */
 const claimCalls: Array<{ path: string; body: Json; status: number }> = [];
 const grantStatuses: number[] = [];
@@ -215,6 +218,8 @@ handler = async (request: Request): Promise<Response> => {
       ? undefined
       : new Uint8Array(await request.arrayBuffer());
   if (bytes !== undefined) requestBodies.push(new TextDecoder().decode(bytes));
+  if (request.method === 'POST' && /\/invites\/[^/]+\/open$/.test(url.pathname))
+    inviteOpenCalls++;
   if (request.method === 'POST' && url.pathname.endsWith('/grants/lookup'))
     lookupCalls++;
   if (
@@ -1693,7 +1698,14 @@ async function run(): Promise<void> {
 
     // INVITE_STEP_3. The invitee signs in with a code from the link and reads the file.
     const receiptsBeforeOpen = (await store.listReceipts(relicId)).length;
-    await signInFromLink(invitee, linkOne.url);
+    // Establish the session before navigation so the invitation document is
+    // eligible for the browser's back-forward cache.
+    await invitee.browser.cdp.send(
+      'Network.setCookie',
+      sessionCookieParams(env, inviteeCookie),
+      invitee.browser.sessionId
+    );
+    await goto(invitee.browser, linkOne.url);
     // The ready view replaces the private host, so invite-ready shows as the banner on the file.
     await poll('invitee banner', 25000, async () =>
       (await invitee.browser.evaluate<boolean>(
@@ -1703,6 +1715,63 @@ async function run(): Promise<void> {
         : undefined
     );
     await waitForOpened(invitee.browser, 'invitee');
+    // Simulate the persisted lifecycle event while exercising the real
+    // invitation and session endpoints. This is not a bfcache navigation.
+    const simulateRestore = () =>
+      invitee.browser.evaluate<{
+        hidden: boolean;
+        state: string | null;
+      }>(`(() => {
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        return {
+          hidden: getComputedStyle(document.documentElement).visibility === 'hidden',
+          state: document.querySelector('#relic-private')?.getAttribute('data-private-state') ?? null
+        };
+      })()`);
+    const opensBeforeRestore = inviteOpenCalls;
+    assert.deepEqual(await simulateRestore(), {
+      hidden: true,
+      state: 'resuming',
+    });
+    await waitForOpened(invitee.browser, 'invitation after simulated restore');
+    assert.ok(
+      inviteOpenCalls > opensBeforeRestore,
+      'simulated restore skipped online invitation authorization'
+    );
+
+    const oldInviteToken = (await invitee.browser.getCookies()).find(
+      (cookie) => cookie.name === 'relic_session'
+    )?.value;
+    assert.ok(oldInviteToken);
+    const inviteSessionHash = sha256Hex(
+      new TextEncoder().encode(oldInviteToken)
+    );
+    const inviteSession = await store.getSession(inviteSessionHash);
+    assert.ok(inviteSession);
+    await store.putSession({ ...inviteSession, expiresAt: Date.now() - 1 });
+    await setPresence(invitee, false);
+    assert.deepEqual(await simulateRestore(), {
+      hidden: true,
+      state: 'resuming',
+    });
+    await waitForState(
+      invitee.browser,
+      ['invite-signin'],
+      'expired session after simulated restore'
+    );
+    assert.equal(
+      await invitee.browser.evaluate<boolean>(
+        `!document.body.innerText.includes(${JSON.stringify(FILE_NAME)})`
+      ),
+      true,
+      'simulated restore exposed content after session expiry'
+    );
+    await codeSignInOnPage(invitee);
+    await waitForOpened(invitee.browser, 'invitation after renewed sign-in');
+    console.log(
+      'INVITE_RESTORE_SIMULATED_OK reauthorized=yes expired_session=signin actual_bfcache=not_proven'
+    );
     const hashAfterOpen =
       await invitee.browser.evaluate<string>('location.hash');
     const commentsPresent = await invitee.browser.evaluate<boolean>(
@@ -1771,6 +1840,18 @@ async function run(): Promise<void> {
       claimCalls.find((call) => call.path.endsWith(`/${inviteOne}/claim`))
     );
     assert.equal(claimCall.status, 201, 'the initial claim did not succeed');
+    await waitForState(
+      invitee.browser,
+      ['invite-claimed'],
+      'claimed invitation'
+    );
+    assert.equal(
+      await invitee.browser.evaluate<boolean>(
+        `new URL(location.href).searchParams.has('invite')`
+      ),
+      false,
+      'claimed invitation retained an unrecoverable invite URL'
+    );
     claimTapProbe = undefined;
     assert.notEqual(
       setupTapCount,
@@ -1903,8 +1984,6 @@ async function run(): Promise<void> {
       'replaying the claim changed the winning invitation wraps'
     );
     await goto(invitee.browser, relicUrl);
-    await waitForState(invitee.browser, ['unlock'], 'claimant reopens');
-    await click(invitee.browser, '[data-action="private-unlock"]');
     await waitForOpened(invitee.browser, 'claimant reopens');
     emit(
       105,
@@ -2010,8 +2089,6 @@ async function run(): Promise<void> {
       'confirmed claimant was not included in the new seal'
     );
     await goto(invitee.browser, relicUrl);
-    await waitForState(invitee.browser, ['unlock'], 'confirmed claimant');
-    await click(invitee.browser, '[data-action="private-unlock"]');
     await waitForOpened(invitee.browser, 'confirmed claimant');
     emit(
       107,

@@ -284,8 +284,6 @@ if (!chromePath) {
     const version = await currentVersion(owner.browser, first.relicId);
     assert.equal(version, 2);
     await goto(survivor.browser, first.relicUrl);
-    await waitForState(survivor.browser, ['unlock'], 'survivor after revoke');
-    await click(survivor.browser, '[data-action="private-unlock"]');
     await poll('survivor opens rekeyed markdown', 25000, async () =>
       (await survivor.browser.evaluate<boolean>(
         `document.body.innerText.includes('Private folder end to end')`
@@ -351,12 +349,6 @@ if (!chromePath) {
       await goto(survivor.browser, first.relicUrl);
       await waitForState(
         survivor.browser,
-        ['unlock'],
-        'tampered version unlock'
-      );
-      await click(survivor.browser, '[data-action="private-unlock"]');
-      await waitForState(
-        survivor.browser,
         ['seal-mismatch'],
         'tampered version refused'
       );
@@ -364,8 +356,6 @@ if (!chromePath) {
       storage.put(`${first.relicId}/v${version}`, stored);
     }
     await goto(survivor.browser, first.relicUrl);
-    await waitForState(survivor.browser, ['unlock'], 'restored version unlock');
-    await click(survivor.browser, '[data-action="private-unlock"]');
     await poll('restored version opens', 25000, async () =>
       (await survivor.browser.evaluate<boolean>(
         `document.body.innerText.includes('Private folder end to end')`
@@ -435,12 +425,6 @@ if (!chromePath) {
       'PRIVATE_FOLDER_REPUBLISH version=3 fresh_key=yes files=3 revoked=403'
     );
     await goto(survivor.browser, first.relicUrl);
-    await waitForState(
-      survivor.browser,
-      ['unlock'],
-      'survivor after republish'
-    );
-    await click(survivor.browser, '[data-action="private-unlock"]');
     await poll('survivor opens republished markdown', 25000, async () =>
       (await survivor.browser.evaluate<boolean>(
         `document.body.innerText.includes('Private folder end to end')`

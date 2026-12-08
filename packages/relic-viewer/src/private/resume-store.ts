@@ -24,6 +24,7 @@ interface ResumeRecord {
   readonly localKey: CryptoKey;
   readonly nonce: Uint8Array;
   readonly ciphertext: ArrayBuffer;
+  readonly revision?: string;
 }
 
 /** Storage failure is optional: the reader can still use a passkey. */
@@ -56,18 +57,28 @@ async function database(): Promise<IDBDatabase | undefined> {
   return promise;
 }
 
+function recordKey(relicId: string, identityId: string): string {
+  return JSON.stringify([relicId, identityId]);
+}
+
 async function recordOperation(
   mode: IDBTransactionMode,
-  operation: (store: IDBObjectStore) => IDBRequest
+  operation: (
+    store: IDBObjectStore,
+    setResult: (value: unknown) => void
+  ) => void
 ): Promise<unknown> {
   const db = await database();
   if (db === undefined) return undefined;
   const { promise, resolve } = Promise.withResolvers<unknown>();
   try {
     const tx = db.transaction(STORE, mode);
-    const request = operation(tx.objectStore(STORE));
-    tx.oncomplete = () => resolve(request.result);
+    let result: unknown;
+    tx.oncomplete = () => resolve(result);
     tx.onerror = tx.onabort = () => resolve(undefined);
+    operation(tx.objectStore(STORE), (value) => {
+      result = value;
+    });
   } catch {
     resolve(undefined);
   }
@@ -78,16 +89,37 @@ async function recordOperation(
   }
 }
 
-export async function forgetRemembered(relicId: string): Promise<void> {
-  await recordOperation('readwrite', (store) => store.delete(relicId));
+/** Forget only the currently verified identity's saved unlock. */
+export async function forgetRemembered(
+  relicId: string,
+  identityId: string
+): Promise<void> {
+  await recordOperation('readwrite', (store) => {
+    const current = store.get(recordKey(relicId, identityId));
+    current.onsuccess = () => {
+      if (readField(current.result, 'identityId') === identityId) {
+        store.delete(recordKey(relicId, identityId));
+      }
+    };
+    const legacy = store.get(relicId);
+    legacy.onsuccess = () => {
+      if (readField(legacy.result, 'identityId') === identityId) {
+        store.delete(relicId);
+      }
+    };
+  });
 }
 
-function validRecord(value: unknown, relicId: string): value is ResumeRecord {
+function validRecord(
+  value: unknown,
+  key: string,
+  identityId: string
+): value is ResumeRecord {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Partial<ResumeRecord>;
   return (
-    record.relicId === relicId &&
-    typeof record.identityId === 'string' &&
+    record.relicId === key &&
+    record.identityId === identityId &&
     typeof record.credentialId === 'string' &&
     record.localKey?.type === 'secret' &&
     record.localKey.extractable === false &&
@@ -98,6 +130,62 @@ function validRecord(value: unknown, relicId: string): value is ResumeRecord {
     record.nonce.length === 12 &&
     record.ciphertext instanceof ArrayBuffer
   );
+}
+
+/** Move a legacy record only for its owner, without replacing a newer entry. */
+async function readRecord(
+  relicId: string,
+  identityId: string
+): Promise<unknown> {
+  const key = recordKey(relicId, identityId);
+  return recordOperation('readwrite', (store, setResult) => {
+    const current = store.get(key);
+    current.onsuccess = () => {
+      if (current.result !== undefined) {
+        setResult(current.result);
+        return;
+      }
+      const legacy = store.get(relicId);
+      legacy.onsuccess = () => {
+        const value: unknown = legacy.result;
+        if (readField(value, 'identityId') !== identityId) return;
+        if (!validRecord(value, relicId, identityId)) {
+          store.delete(relicId);
+          return;
+        }
+        const migrated = {
+          ...value,
+          relicId: key,
+          revision: crypto.randomUUID(),
+        };
+        store.put(migrated);
+        store.delete(relicId);
+        setResult(migrated);
+      };
+    };
+  });
+}
+
+/** A stale read must not erase an unlock saved by another tab. */
+async function forgetIfUnchanged(
+  relicId: string,
+  identityId: string,
+  value: unknown
+): Promise<void> {
+  const revision = readField(value, 'revision');
+  if (typeof revision !== 'string') return;
+  const key = recordKey(relicId, identityId);
+  await recordOperation('readwrite', (store) => {
+    const current = store.get(key);
+    current.onsuccess = () => {
+      if (
+        readField(current.result, 'identityId') === identityId &&
+        readField(current.result, 'revision') === revision
+      ) {
+        store.delete(key);
+      }
+    };
+  });
 }
 
 function context(
@@ -133,8 +221,7 @@ async function gateSeed(
   if (
     typeof seed !== 'string' ||
     typeof expires !== 'string' ||
-    !Number.isFinite(Date.parse(expires)) ||
-    Date.parse(expires) <= (deps.now?.() ?? Date.now())
+    !Number.isFinite(Date.parse(expires))
   ) {
     throw new PrivateRequestError('invalid_resume_response', 0);
   }
@@ -194,14 +281,23 @@ export async function rememberIdentity(
     }
   );
   const record: ResumeRecord = {
-    relicId,
+    relicId: recordKey(relicId, identity.identityId),
     identityId: identity.identityId,
     credentialId: identity.credentialId,
     localKey,
     nonce,
     ciphertext,
+    revision: crypto.randomUUID(),
   };
-  await recordOperation('readwrite', (store) => store.put(record));
+  await recordOperation('readwrite', (store) => {
+    store.put(record);
+    const legacy = store.get(relicId);
+    legacy.onsuccess = () => {
+      if (readField(legacy.result, 'identityId') === identity.identityId) {
+        store.delete(relicId);
+      }
+    };
+  });
 }
 
 /** A cached identity is usable only after this version's live access check. */
@@ -211,24 +307,22 @@ export async function resumeIdentity(
   version: number,
   state: IdentityStateJSON
 ): Promise<UnlockedIdentity | undefined> {
-  const value = await recordOperation('readonly', (store) =>
-    store.get(relicId)
-  );
+  const identity = state.identity;
+  if (identity === null) return undefined;
+  const value = await readRecord(relicId, identity.identity_id);
   if (value === undefined) return undefined;
   if (
-    !validRecord(value, relicId) ||
-    state.identity?.identity_id !== value.identityId
-  ) {
-    await forgetRemembered(relicId);
-    return undefined;
-  }
-  const identity = state.identity;
-  if (
+    !validRecord(
+      value,
+      recordKey(relicId, identity.identity_id),
+      identity.identity_id
+    ) ||
+    typeof value.revision !== 'string' ||
     !identity.credentials.some(
       (item) => item.credential_id === value.credentialId
     )
   ) {
-    await forgetRemembered(relicId);
+    await forgetIfUnchanged(relicId, identity.identity_id, value);
     return undefined;
   }
   // Do not turn a network error or server refusal into an offline unlock.
@@ -265,7 +359,7 @@ export async function resumeIdentity(
       value.credentialId
     );
   } catch {
-    await forgetRemembered(relicId);
+    await forgetIfUnchanged(relicId, identity.identity_id, value);
     return undefined;
   }
 }
