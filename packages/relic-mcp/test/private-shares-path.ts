@@ -159,6 +159,22 @@ try {
     await runPrivateResume(env);
   } else {
     await runPrivateShares(env);
+    const resumeScratch = await mkdtemp(
+      join(tmpdir(), 'relic-private-resume-path-')
+    );
+    try {
+      await runPrivateResume({
+        ...env,
+        scratchDir: resumeScratch,
+        statePath: join(resumeScratch, 'publish-state.json'),
+        owner: 'owner+private-resume@example.test',
+        reader: 'reader+private-resume@example.test',
+        third: 'third+private-resume@example.test',
+        noPrf: 'noprf+private-resume@example.test',
+      });
+    } finally {
+      await rm(resumeScratch, { recursive: true, force: true });
+    }
   }
   if (defects.length > 0) {
     console.error(`PRIVATE_SHARES_PATH_BLOCKED defects=${defects.join(',')}`);
