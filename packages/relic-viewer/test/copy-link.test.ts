@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { contentFromBytes } from '../src/content.ts';
-import { encodeFragment, generateKey, parseFragment } from '@relic/format';
+import {
+  encodeFragment,
+  generateKey,
+  parseFragment,
+  withEntry,
+} from '@relic/format';
 import { mnemonicToKey } from '@relic/format/mnemonic';
 import {
   COPY_PANEL_TITLE,
@@ -494,6 +499,58 @@ describe('Copy link panel (Spec C)', () => {
     for (let i = 0; i < 12; i++) {
       expect(lis[i]?.textContent).toBe(words[i]!);
     }
+  });
+
+  test('5b. In a folder the panel links the open file, and the reader can drop the file', async () => {
+    const bar = buildBar(view, 'markdown', {}) as unknown as ElementStub;
+    dom.body.appendChild(bar);
+    const opener = bar.querySelector('[data-action="copy-link"]')!;
+    const entry = 'docs/Read me (v2).md';
+
+    const handle = toggleCopyLinkPanel(
+      shareUrl,
+      opener as unknown as HTMLElement,
+      entry
+    )!;
+    await handle.ready;
+    const panel = handle.element as unknown as ElementStub;
+    const linkValue = panel.querySelector('[data-copy-value="link"]')!;
+
+    const atEntry = withEntry(shareUrl, entry);
+    expect(linkValue.textContent).toBe(atEntry);
+    expect(linkValue.textContent).not.toBe(shareUrl);
+
+    panel.querySelector('[data-copy="link"]')!.fire('click');
+    panel.querySelector('[data-copy="keyless"]')!.fire('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clipboardWrites).toContain(atEntry);
+    expect(clipboardWrites).toContain(withEntry(keylessLink(shareUrl), entry));
+
+    // The key stays the part up to the slash, whatever the file is called.
+    expect(parseFragment(new URL(atEntry).hash)).toMatchObject({ entry });
+
+    const box = panel.querySelector('[data-copy="entry"]')!;
+    Object.assign(box, { checked: false });
+    box.fire('change');
+    expect(linkValue.textContent).toBe(shareUrl);
+    panel.querySelector('[data-copy="link"]')!.fire('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clipboardWrites.at(-1)).toBe(shareUrl);
+  });
+
+  test('5c. A single file offers no file toggle', async () => {
+    const bar = buildBar(view, 'markdown', {}) as unknown as ElementStub;
+    dom.body.appendChild(bar);
+    const opener = bar.querySelector('[data-action="copy-link"]')!;
+    const handle = toggleCopyLinkPanel(
+      shareUrl,
+      opener as unknown as HTMLElement
+    )!;
+    await handle.ready;
+    const panel = handle.element as unknown as ElementStub;
+    expect(panel.querySelector('[data-copy="entry"]')).toBeNull();
   });
 
   test('6. Copy link, Copy without key, and Copy phrase write expected text and toast', async () => {

@@ -6,8 +6,11 @@
  * trailing checksum, because either would put a different character class in
  * the terminal position and reopen the rule in 2.3.
  *
- * The fragment carries exactly two things. A third field takes a version
- * bump.
+ * The fragment carries the key and, optionally, which document of a folder
+ * relik to open (`spec/format.md` 2.4): `#<version-marker><key>/<entry path>`.
+ * The entry path is introduced by `/`, which base64url cannot emit, so the
+ * key's own length and terminal-character rules are untouched. A third field
+ * takes a version bump.
  */
 
 import { MalformedFragmentError, UnknownVersionError } from './errors.ts';
@@ -116,17 +119,136 @@ export function generateKey(): Uint8Array {
   return key;
 }
 
+/** Introduces the entry path. Outside base64url, so it never occurs in a key. */
+export const ENTRY_SEPARATOR = '/';
+
+/**
+ * `encodeURIComponent` leaves `! * . _ ~ ' ( )` alone, and GFM drops
+ * `! * . _ ~` from the end of a bare URL. `!` and `*` are always encoded, the
+ * quote and parentheses too because linkifiers balance them, and `. _ ~` only
+ * where they would end the URL.
+ */
+const GFM_UNESCAPED = /[!*]/g;
+const GFM_TERMINAL_UNESCAPED = /[._~]$/;
+
+function percentEncode(ch: string): string {
+  return `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`;
+}
+
+/**
+ * Encode a manifest entry path as `/seg/seg`, safe to end a pasted URL.
+ *
+ * Each segment is percent-encoded, `!` and `*` are encoded everywhere, and a
+ * final `.`, `_` or `~` is encoded too, so the GFM trailing-punctuation rule
+ * (`spec/format.md` 2.3) holds for the path as it does for the key.
+ */
+export function encodeEntryPath(path: string): string {
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '')) {
+    throw new MalformedFragmentError('entry path has an empty segment');
+  }
+  let encoded = segments
+    .map((segment) =>
+      encodeURIComponent(segment)
+        .replace(GFM_UNESCAPED, percentEncode)
+        .replace(/['()]/g, percentEncode)
+    )
+    .join('/');
+  encoded = encoded.replace(GFM_TERMINAL_UNESCAPED, percentEncode);
+  return ENTRY_SEPARATOR + encoded;
+}
+
+/** Inverse of `encodeEntryPath`. Takes the text from the `/` onward. */
+export function decodeEntryPath(encoded: string): string {
+  if (!encoded.startsWith(ENTRY_SEPARATOR) || encoded.length === 1) {
+    throw new MalformedFragmentError('entry path is empty');
+  }
+  const segments = encoded.slice(1).split('/');
+  const decoded: string[] = [];
+  for (const segment of segments) {
+    if (segment === '') {
+      throw new MalformedFragmentError('entry path has an empty segment');
+    }
+    let text: string;
+    try {
+      text = decodeURIComponent(segment);
+    } catch {
+      throw new MalformedFragmentError(
+        'entry path is not valid percent-encoding'
+      );
+    }
+    // A decoded slash would turn one segment into two.
+    if (text.includes('/')) {
+      throw new MalformedFragmentError('entry path hides a separator');
+    }
+    decoded.push(text);
+  }
+  return decoded.join('/');
+}
+
+/** Split a fragment, with or without its `#`, at the entry separator. */
+function splitEntry(fragment: string): {
+  readonly head: string;
+  readonly tail: string | undefined;
+} {
+  const body = fragment.startsWith('#') ? fragment.slice(1) : fragment;
+  const at = body.indexOf(ENTRY_SEPARATOR);
+  return at === -1
+    ? { head: body, tail: undefined }
+    : { head: body.slice(0, at), tail: body.slice(at) };
+}
+
+/**
+ * The entry path a fragment names, or undefined when it names none or names
+ * one that cannot be decoded. Works on a keyless `#/docs/a.md` as well, which
+ * is what a link copied without its key carries. Never throws: a bad entry
+ * means "open the default", not "refuse the relik".
+ */
+export function entryOfFragment(fragment: string): string | undefined {
+  const { tail } = splitEntry(fragment);
+  if (tail === undefined) return undefined;
+  try {
+    return decodeEntryPath(tail);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The fragment with its entry path removed, keeping a leading `#` if given. */
+export function fragmentWithoutEntry(fragment: string): string {
+  const { head } = splitEntry(fragment);
+  return fragment.startsWith('#') ? `#${head}` : head;
+}
+
+/**
+ * The same URL pointing at one entry of a folder, or at none when `entry` is
+ * undefined. Replaces any entry the URL already names, and works for a link
+ * with a key, without one, and for a private relik's link.
+ */
+export function withEntry(url: string, entry: string | undefined): string {
+  const parsed = new URL(url);
+  const { head } = splitEntry(parsed.hash);
+  parsed.hash = entry === undefined ? head : head + encodeEntryPath(entry);
+  return parsed.toString();
+}
+
 /** Build the fragment, without the leading `#`. */
-export function encodeFragment(key: Uint8Array): string {
+export function encodeFragment(key: Uint8Array, entry?: string): string {
   if (key.length !== KEY_BYTES) {
     throw new MalformedFragmentError(`key must be ${KEY_BYTES} bytes`);
   }
-  return VERSION_MARKER + encodeKey(key);
+  return (
+    VERSION_MARKER +
+    encodeKey(key) +
+    (entry === undefined ? '' : encodeEntryPath(entry))
+  );
 }
 
 export interface ParsedFragment {
   readonly version: number;
   readonly key: Uint8Array;
+  /** The folder entry the link points at, when it names one. */
+  readonly entry?: string;
 }
 
 /**
@@ -137,7 +259,7 @@ export interface ParsedFragment {
  * download cap, no egress.
  */
 export function parseFragment(fragment: string): ParsedFragment {
-  const body = fragment.startsWith('#') ? fragment.slice(1) : fragment;
+  const { head: body, tail } = splitEntry(fragment);
 
   if (body.length === 0) {
     throw new MalformedFragmentError('fragment is empty');
@@ -170,15 +292,20 @@ export function parseFragment(fragment: string): ParsedFragment {
     throw new MalformedFragmentError(`key decoded to ${key.length} bytes`);
   }
 
-  return { version: FORMAT_VERSION, key };
+  return {
+    version: FORMAT_VERSION,
+    key,
+    ...(tail === undefined ? {} : { entry: decodeEntryPath(tail) }),
+  };
 }
 
-/** Assemble the full shareable URL. */
+/** Assemble the full shareable URL, optionally pointing at one folder entry. */
 export function relicUrl(
   origin: string,
   relicId: string,
-  key: Uint8Array
+  key: Uint8Array,
+  entry?: string
 ): string {
   const base = origin.endsWith('/') ? origin.slice(0, -1) : origin;
-  return `${base}/${relicId}#${encodeFragment(key)}`;
+  return `${base}/${relicId}#${encodeFragment(key, entry)}`;
 }
