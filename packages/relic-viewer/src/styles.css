@@ -4286,6 +4286,19 @@ button.diff-chapter-row:focus-visible {
   white-space: normal;
 }
 
+.copy-entry-toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.copy-entry-toggle code {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}
+
 .copy-note {
   margin: 0;
   color: var(--ink-soft);

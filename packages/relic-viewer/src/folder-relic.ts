@@ -56,6 +56,30 @@ export async function entryView(
     documentKind: route.documentKind,
     downgradeNotice: route.notice,
     componentModule: route.componentModule,
+    missingEntry: undefined,
     folder: { ...folder, index },
   };
+}
+
+/**
+ * Open a folder at the file a deep link names, or at the folder's default
+ * when the link names none or names a file this version does not hold. The
+ * second case is marked on the view so the reader is told, rather than
+ * silently shown a different file than the one they were sent.
+ */
+export async function openRequestedEntry(
+  base: ReadyView,
+  requested: string | undefined,
+  signal?: AbortSignal
+): Promise<ReadyView> {
+  const folder = base.folder;
+  if (!folder) throw new RangeError('Not a folder');
+  const found =
+    requested === undefined
+      ? -1
+      : folder.manifest.entries.findIndex((entry) => entry.path === requested);
+  const view = await entryView(base, found >= 0 ? found : folder.index, signal);
+  return requested !== undefined && found < 0
+    ? { ...view, missingEntry: requested }
+    : view;
 }

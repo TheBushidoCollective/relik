@@ -20,7 +20,9 @@ import {
   DecryptFailedError,
   deriveRendererClass,
   encodeFragment,
+  entryOfFragment,
   filenameExtension,
+  fragmentWithoutEntry,
   FORMAT_VERSION,
   INSECURE_ADVICE,
   INSECURE_DETAIL,
@@ -62,8 +64,8 @@ import {
   type RelicContent,
 } from './content.ts';
 import {
-  entryView,
   openFolderRelic,
+  openRequestedEntry,
   type FolderRelic,
 } from './folder-relic.ts';
 import type * as JsxModule from './jsx.ts';
@@ -131,6 +133,8 @@ import type { UnlockedIdentity } from './private/keys.ts';
 export interface ReadyView {
   readonly filename: string;
   readonly folder?: FolderRelic | undefined;
+  /** The deep-link file this folder does not hold, so the default opened. */
+  readonly missingEntry?: string | undefined;
   readonly declaredMimetype: string;
   readonly content: RelicContent;
   /** Present only when the entire text fits the document rendering limit. */
@@ -321,6 +325,14 @@ export interface ViewerDeps {
  * proxy in front of the service produces a link that works from where they got
  * it rather than one pointing at whatever the service calls itself.
  */
+function safeHash(href: string): string {
+  try {
+    return new URL(href).hash;
+  } catch {
+    return '';
+  }
+}
+
 export function shareUrlFor(href: string, fragment: string): string {
   const url = new URL(href);
   url.hash = fragment.startsWith('#') ? fragment.slice(1) : fragment;
@@ -531,6 +543,26 @@ export async function load(
           },
         };
       }
+    } else if (raw.startsWith('#/') || raw.startsWith('/')) {
+      // A link copied without its key still says which file it means. It
+      // holds nothing secret, so it stays in the address bar and a reload
+      // lands on the same file, with the key from the vault.
+      const recalled = deps.keyVault.recall(relicId);
+      if (recalled === undefined) {
+        return {
+          kind: 'dead',
+          dead: {
+            headline: 'This link is missing its key',
+            detail:
+              'This link points at a file but does not carry the key. Enter ' +
+              'the key phrase or the full link below.',
+            action: 'reopen-original-link',
+            code: 'fragment_missing',
+          },
+        };
+      }
+      fragment = recalled + (raw.startsWith('#') ? raw.slice(1) : raw);
+      fromVault = true;
     } else {
       fragment = raw.startsWith('#') ? raw.slice(1) : raw;
       deps.stripFragment?.();
@@ -541,12 +573,20 @@ export async function load(
     fragment = fragment.slice(1);
   }
 
-  const shareUrl = shareUrlFor(deps.locationHref, fragment);
+  // The key travels with an optional entry path (`spec/format.md` 2.4). The
+  // share URL and the vault keep only the key: a retained version or a later
+  // visit opens the folder's default, not whichever file this link named. A
+  // key typed into the entry form has no path, so the one the page was
+  // opened with, still in the address-bar snapshot, applies.
+  const requestedEntry =
+    entryOfFragment(fragment) ?? entryOfFragment(safeHash(deps.locationHref));
+  const keyFragment = fragmentWithoutEntry(fragment);
+  const shareUrl = shareUrlFor(deps.locationHref, keyFragment);
 
   let key: Uint8Array;
   let version: number;
   try {
-    ({ key, version } = parseFragment(fragment));
+    ({ key, version } = parseFragment(keyFragment));
   } catch (error) {
     if (error instanceof UnknownVersionError) {
       return dead(
@@ -705,7 +745,7 @@ export async function load(
     // The decrypt just proved this key. Saving it before routing means a
     // compiler that fails to load cannot cost the reader the key, so a reload
     // recalls it. The label has no renderer yet, and the vault keeps any it holds.
-    deps.keyVault.remember(relicId, fragment, keyExpiry(mintResponse), {
+    deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
       title: entry.filename,
     });
 
@@ -727,8 +767,8 @@ export async function load(
         versionDigest: digest.hex(),
         folder,
       };
-      const view = await entryView(base, folder.index);
-      deps.keyVault.remember(relicId, fragment, keyExpiry(mintResponse), {
+      const view = await openRequestedEntry(base, requestedEntry);
+      deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
         title: envelope.name,
         renderer: view.route,
       });
@@ -736,7 +776,7 @@ export async function load(
     }
     const route = await routeContent(entry.filename, entry.mimetype, content);
 
-    deps.keyVault.remember(relicId, fragment, keyExpiry(mintResponse), {
+    deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
       title: entry.filename,
       renderer: route.route,
     });
@@ -901,7 +941,7 @@ export async function load(
     }
 
     if (error instanceof UnsupportedEnvelopeVersionError) {
-      deps.keyVault.remember(relicId, fragment, keyExpiry(mintResponse), {});
+      deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {});
       return dead(
         'This relik uses a newer format',
         'Reload this page to get the current viewer.',

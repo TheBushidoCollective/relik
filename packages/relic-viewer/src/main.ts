@@ -21,6 +21,7 @@ import {
   LOAD_EXPLANATION,
   LOAD_OPENING,
   parseFragment,
+  withEntry,
   PHASE_DECRYPTING,
   PHASE_FETCHING,
   PHASE_RENDERING,
@@ -71,8 +72,10 @@ import {
   KEY_ENTRY_PROMPT,
   KEYLESS_COPIED_NOTE,
   LINK_COPIED_NOTE,
+  FILE_TOGGLE_LABEL,
   LINK_LABEL,
   LINK_NOTE,
+  LINK_NOTE_FILE,
   PHRASE_COPIED_NOTE,
   PHRASE_FAILED_NOTE,
   PHRASE_LABEL,
@@ -1162,14 +1165,16 @@ export function buildBar(
   // The fragment was stripped from the address bar, so re-sharing has to come
   // from somewhere. This is that affordance, backed by the in-memory key.
   const copyBtn = button('Copy link', ICONS.copy, () => {
+    // In a folder the link opens the file on screen, not the folder's default.
+    const entryPath = view.folder?.manifest.entries[view.folder.index]?.path;
     // A private link holds no key to show, so its copy is the keyless URL.
     if (view.access === 'private') {
-      void copyText(view.shareUrl).then((copied) => {
+      void copyText(withEntry(view.shareUrl, entryPath)).then((copied) => {
         toast(copied ? LINK_COPIED_NOTE : COPY_FAILED_NOTE);
       });
       return;
     }
-    toggleCopyLinkPanel(view.shareUrl, copyBtn);
+    toggleCopyLinkPanel(view.shareUrl, copyBtn, entryPath);
   });
   if (copyBtn.dataset) {
     copyBtn.dataset.action = 'copy-link';
@@ -10747,7 +10752,8 @@ function selectElementText(target: Node): void {
 /** Opens the panel, or closes the open one and returns undefined. */
 export function toggleCopyLinkPanel(
   shareUrl: string,
-  opener: HTMLElement
+  opener: HTMLElement,
+  entryPath?: string
 ): CopyLinkPanelHandle | undefined {
   const existing = document.getElementById(COPY_LINK_PANEL_ID);
   if (existing !== null) {
@@ -10801,32 +10807,53 @@ export function toggleCopyLinkPanel(
   linkValue.className = 'copy-value';
   linkValue.dataset.copyValue = 'link';
 
+  // In a folder the link names the file on screen. The choice to name it is
+  // the reader's: the same link without it opens the folder's default file.
+  let atEntry = entryPath !== undefined;
+  const fullLink = (): string =>
+    withEntry(shareUrl, atEntry ? entryPath : undefined);
+
+  const linkNote = document.createElement('p');
+  linkNote.className = 'copy-note';
+
   const hashIndex = shareUrl.indexOf('#');
   const originAndPath =
     hashIndex === -1 ? shareUrl : shareUrl.slice(0, hashIndex);
-  const fragment = hashIndex === -1 ? '' : shareUrl.slice(hashIndex);
-
   const urlObj = new URL(originAndPath);
   const originSlash = `${urlObj.origin}/`;
   const relicPath = originAndPath.slice(originSlash.length);
 
   const pathSpan = document.createElement('span');
   pathSpan.append(originSlash, document.createElement('wbr'), relicPath);
-  linkValue.appendChild(pathSpan);
 
-  if (fragment.length > 0) {
-    linkValue.appendChild(document.createElement('wbr'));
-    const keySpan = document.createElement('span');
-    keySpan.className = 'copy-link-key';
-    keySpan.textContent = fragment;
-    linkValue.appendChild(keySpan);
-  }
+  const paintLink = (): void => {
+    const url = fullLink();
+    const at = url.indexOf('#');
+    const fragment = at === -1 ? '' : url.slice(at);
+    const slash = fragment.indexOf('/');
+    const keyPart = slash === -1 ? fragment : fragment.slice(0, slash);
+    const filePart = slash === -1 ? '' : fragment.slice(slash);
+    linkValue.replaceChildren(pathSpan);
+    if (keyPart.length > 0) {
+      linkValue.appendChild(document.createElement('wbr'));
+      const keySpan = document.createElement('span');
+      keySpan.className = 'copy-link-key';
+      keySpan.textContent = keyPart;
+      linkValue.appendChild(keySpan);
+    }
+    if (filePart.length > 0) {
+      linkValue.appendChild(document.createElement('wbr'));
+      linkValue.append(filePart);
+    }
+    linkNote.textContent = filePart.length > 0 ? LINK_NOTE_FILE : LINK_NOTE;
+  };
+  paintLink();
 
   const linkActions = document.createElement('div');
   linkActions.className = 'copy-actions';
 
   const copyLinkBtn = button(COPY_LINK_LABEL, ICONS.copy, () => {
-    void copyText(shareUrl).then((copied) => {
+    void copyText(fullLink()).then((copied) => {
       if (copied) {
         toast(LINK_COPIED_NOTE);
       } else {
@@ -10846,7 +10873,10 @@ export function toggleCopyLinkPanel(
   copyKeylessSpan.textContent = COPY_KEYLESS_LABEL;
   copyKeylessBtn.appendChild(copyKeylessSpan);
   copyKeylessBtn.addEventListener('click', () => {
-    const keyless = keylessLink(shareUrl);
+    const keyless = withEntry(
+      keylessLink(shareUrl),
+      atEntry ? entryPath : undefined
+    );
     void copyText(keyless).then((copied) => {
       if (copied) {
         toast(KEYLESS_COPIED_NOTE);
@@ -10859,11 +10889,24 @@ export function toggleCopyLinkPanel(
 
   linkActions.append(copyLinkBtn, copyKeylessBtn);
 
-  const linkNote = document.createElement('p');
-  linkNote.className = 'copy-note';
-  linkNote.textContent = LINK_NOTE;
-
-  linkRow.append(linkLabel, linkValue, linkActions, linkNote);
+  linkRow.append(linkLabel, linkValue);
+  if (entryPath !== undefined) {
+    const toggle = document.createElement('label');
+    toggle.className = 'copy-entry-toggle';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = true;
+    box.dataset.copy = 'entry';
+    box.addEventListener('change', () => {
+      atEntry = box.checked;
+      paintLink();
+    });
+    const name = document.createElement('code');
+    name.textContent = entryPath;
+    toggle.append(box, ` ${FILE_TOGGLE_LABEL}: `, name);
+    linkRow.append(toggle);
+  }
+  linkRow.append(linkActions, linkNote);
 
   // Phrase row
   const phraseRow = document.createElement('div');
@@ -12148,6 +12191,11 @@ export function renderReady(
     window.onpopstate = folderHistoryHandler;
   }
   showSingle(activeView);
+  if (view.missingEntry !== undefined) {
+    toast(
+      `${view.missingEntry} is not in this relik. Showing ${view.folder?.manifest.entries[view.folder.index]?.path ?? 'the first file'} instead.`
+    );
+  }
   if (view.access !== 'private') {
     void readSession(deps)
       .then(async (session) => {

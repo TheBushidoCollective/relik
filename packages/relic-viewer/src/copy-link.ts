@@ -11,6 +11,9 @@ import { parseFragment } from '@relic/format';
 export const COPY_PANEL_TITLE = 'Link and key phrase';
 export const LINK_LABEL = 'Link';
 export const LINK_NOTE = 'Everything after the # is the key.';
+export const LINK_NOTE_FILE =
+  'The key is the part after the # up to the next /. The rest names the file, and stays in the link even when the key is left out.';
+export const FILE_TOGGLE_LABEL = 'Open at this file';
 export const COPY_LINK_LABEL = 'Copy link';
 export const COPY_KEYLESS_LABEL = 'Copy without the key';
 export const PHRASE_LABEL = 'Key phrase';

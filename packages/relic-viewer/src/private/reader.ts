@@ -10,11 +10,12 @@
  */
 
 import {
+  entryOfFragment,
   MalformedContainerError,
   UnsupportedEnvelopeVersionError,
 } from '@relic/format';
 import { openContentStore } from '../content.ts';
-import { entryView, openFolderRelic } from '../folder-relic.ts';
+import { openFolderRelic, openRequestedEntry } from '../folder-relic.ts';
 import { readSession, requestMagicLink } from '../comments.ts';
 import { keylessLink } from '../copy-link.ts';
 import { icon, PrivateApiError, privateApi } from './fingerprint-input.ts';
@@ -1400,6 +1401,15 @@ class PrivateReader {
     this.mountReady(view);
   }
 
+  /**
+   * The file a deep link names, as `#/docs/a.md`. Only a fragment that opens
+   * with `/` counts: a share or invitation fragment is something else.
+   */
+  private requestedEntry(): string | undefined {
+    const hash = new URL(this.mount.deps.locationHref).hash;
+    return hash.startsWith('#/') ? entryOfFragment(hash) : undefined;
+  }
+
   /** Builds the view the shell renders, with keys resolved per version. */
   private async readyView(
     opened: OpenedVersion,
@@ -1443,7 +1453,7 @@ class PrivateReader {
         downgradeNotice: undefined,
         folder,
       };
-      return entryView(base, folder.index);
+      return openRequestedEntry(base, this.requestedEntry());
     }
     const entry = opened.envelope.entries[0];
     if (entry === undefined) throw new InvalidKeyResponseError('envelope');

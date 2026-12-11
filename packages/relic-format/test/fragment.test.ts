@@ -1,9 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import { MalformedFragmentError, UnknownVersionError } from '../src/errors.ts';
 import {
+  decodeEntryPath,
   decodeKey,
+  encodeEntryPath,
   encodeFragment,
   encodeKey,
+  entryOfFragment,
+  fragmentWithoutEntry,
+  withEntry,
   GFM_TRAILING_PUNCTUATION,
   generateKey,
   KEY_BYTES,
@@ -144,6 +149,126 @@ describe('fragment shape', () => {
   test('refuses a character outside base64url', () => {
     const fragment = `${encodeFragment(generateKey()).slice(0, -1)}!`;
     expect(() => parseFragment(fragment)).toThrow(MalformedFragmentError);
+  });
+});
+
+describe('entry path in the fragment', () => {
+  const trimTrailingPunctuation = (url: string): string => {
+    let end = url.length;
+    while (end > 0 && GFM_TRAILING_PUNCTUATION.includes(url[end - 1] as string))
+      end--;
+    return url.slice(0, end);
+  };
+
+  test('round trips through parse, leaving the key untouched', () => {
+    const key = generateKey();
+    const parsed = parseFragment(encodeFragment(key, 'docs/guide/intro.md'));
+    expect([...parsed.key]).toEqual([...key]);
+    expect(parsed.entry).toBe('docs/guide/intro.md');
+  });
+
+  test('a fragment with no path has no entry', () => {
+    expect(parseFragment(encodeFragment(generateKey())).entry).toBeUndefined();
+  });
+
+  test('keeps the key a fixed width and puts the path after a slash', () => {
+    const fragment = encodeFragment(generateKey(), 'a/b.md');
+    expect(fragment.slice(VERSION_MARKER.length + KEY_CHARS)).toBe('/a/b.md');
+  });
+
+  test.each([
+    'plain.md',
+    'dir/sub dir/a b.md',
+    "it's (v2) [final]!.md",
+    'über/ñ.md',
+    'a%20b/c#d?e.md',
+    'ends-with-dot.',
+    'ends_with_underscore_',
+    'ends-with-tilde~',
+    'bang!',
+    'star*',
+    'q?',
+    'colon:',
+    'comma,',
+  ])('round trips %p', (path) => {
+    expect(decodeEntryPath(encodeEntryPath(path))).toBe(path);
+    const key = generateKey();
+    expect(parseFragment(encodeFragment(key, path)).entry).toBe(path);
+  });
+
+  test('a path cannot end a URL in GFM trailing punctuation', () => {
+    for (const path of ['a.', 'a_', 'a~', 'a!', 'a*', 'a?', 'a:', 'a,']) {
+      const url = relicUrl(
+        'https://relics.example',
+        generateRelicId(),
+        generateKey(),
+        path
+      );
+      expect(trimTrailingPunctuation(url)).toBe(url);
+    }
+  });
+
+  test('a path cannot hide a slash, so one segment stays one segment', () => {
+    expect(() => decodeEntryPath('/a%2Fb')).toThrow(MalformedFragmentError);
+  });
+
+  test.each(['/', '/a//b', '/a/', '/%ZZ', 'a/b'])(
+    'refuses malformed entry %p',
+    (encoded) => {
+      expect(() => decodeEntryPath(encoded)).toThrow(MalformedFragmentError);
+    }
+  );
+
+  test('a stray character after the key is still malformed, not an entry', () => {
+    const fragment = `${encodeFragment(generateKey())}x/a.md`;
+    expect(() => parseFragment(fragment)).toThrow(MalformedFragmentError);
+  });
+
+  test('an unknown version is reported before the path is read', () => {
+    expect(() => parseFragment('r9AAAA/%ZZ')).toThrow(UnknownVersionError);
+  });
+
+  test('entryOfFragment reads a keyless link and ignores a bad one', () => {
+    expect(entryOfFragment(`#${encodeEntryPath('data/a.json')}`)).toBe(
+      'data/a.json'
+    );
+    expect(entryOfFragment(encodeFragment(generateKey()))).toBeUndefined();
+    expect(entryOfFragment('#/%ZZ')).toBeUndefined();
+  });
+
+  test('fragmentWithoutEntry leaves the key', () => {
+    const fragment = encodeFragment(generateKey());
+    expect(fragmentWithoutEntry(`${fragment}/a/b.md`)).toBe(fragment);
+    expect(fragmentWithoutEntry(`#${fragment}/a/b.md`)).toBe(`#${fragment}`);
+    expect(fragmentWithoutEntry('#/a/b.md')).toBe('#');
+  });
+
+  test('withEntry names, replaces and removes an entry on any link', () => {
+    const id = generateRelicId();
+    const key = generateKey();
+    const base = relicUrl('https://relics.example', id, key);
+    const named = withEntry(base, 'a/b.md');
+    expect(named).toBe(relicUrl('https://relics.example', id, key, 'a/b.md'));
+    expect(withEntry(named, 'c.md')).toBe(
+      relicUrl('https://relics.example', id, key, 'c.md')
+    );
+    expect(withEntry(named, undefined)).toBe(base);
+    // A link without a key, and a private link with no fragment at all.
+    expect(withEntry(`https://relics.example/${id}`, 'a/b.md')).toBe(
+      `https://relics.example/${id}#/a/b.md`
+    );
+    expect(withEntry(`https://relics.example/${id}#`, undefined)).toBe(
+      `https://relics.example/${id}`
+    );
+  });
+
+  test('relicUrl accepts an entry', () => {
+    const id = generateRelicId();
+    const url = new URL(
+      relicUrl('https://relics.example', id, generateKey(), 'a/b.md')
+    );
+    expect(url.pathname).toBe(`/${id}`);
+    expect(url.hash.endsWith('/a/b.md')).toBe(true);
   });
 });
 

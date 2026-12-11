@@ -79,7 +79,7 @@ For a public relik, the fragment is **`#<version-marker><key>`**: a fixed-width 
 
 A bare key leaves no room for a version marker, so there's no migration path off the first framing choice. For a public relik, content is encrypted once and never re-encrypted, so a framing choice with no migration path is permanent. A private relik's revocation republish encrypts the same plaintext again under a fresh key (3.10), and both kinds share one container, so the framing choice is permanent for both. A separator adds a character that can be mangled and buys nothing against a fixed-width marker.
 
-The fragment of a public relik carries **exactly two things, the marker and the key**. A third field takes a version bump. A private relik has no fragment, so there is nothing for a marker to sit in: its key delivery is versioned by its own labels inside the wrap and the statements (3.17). That is not a format version bump, and the envelope and the container are unchanged.
+The fragment of a public relik carries **the marker and the key**, and nothing else that secures or versions the content. One optional trailer may follow the key: the path of one file in a folder relik (2.6). It is not a field of the framing, since it sits after a separator the key encoding cannot emit, and no reader's decryption depends on it. Any other addition takes a version bump. A private relik has no fragment, so there is nothing for a marker to sit in: its key delivery is versioned by its own labels inside the wrap and the statements (3.17). That is not a format version bump, and the envelope and the container are unchanged.
 
 ### 2.2 The version marker lives in the fragment
 
@@ -105,9 +105,9 @@ Two structural consequences. The version marker is a **prefix**, never a suffix,
 
 ### 2.4 Nothing else goes in the fragment
 
-**Filename and mimetype do not live in the fragment.** It's the only placement keeping them from the operator without a decrypt round trip, and it's still the wrong trade. The fragment crosses every chat channel the link is pasted into, every link shortener a user tries, every abuse report form, and every enterprise link rewriter. Moving the filename out of the operator's view and into that set widens the audience instead of narrowing it, to a set the publisher can't enumerate. The benefit, a name in the taskbar a moment sooner, is worth nearly nothing when decrypting the first record is the very next thing that happens.
+**Filename and mimetype do not live in the fragment.** Putting them there is the only placement keeping them from the operator without a decrypt round trip, and it's still the wrong trade. The fragment crosses every chat channel the link is pasted into, every link shortener a user tries, every abuse report form, and every enterprise link rewriter. Moving the filename out of the operator's view and into that set widens the audience instead of narrowing it, to a set the publisher can't enumerate. The benefit, a name in the taskbar a moment sooner, is worth nearly nothing when decrypting the first record is the very next thing that happens.
 
-The authoritative filename and declared mimetype live in the encrypted envelope header and nowhere else (3.2).
+The authoritative filename and declared mimetype live in the encrypted envelope header and nowhere else (3.2). The one exception is the path of a file inside a folder relik, which a person may choose to put in a link they are sharing (2.6).
 
 ### 2.5 The fragment is stripped from the address bar
 
@@ -120,7 +120,18 @@ Cheapest insurance in the product: a sanitizer bypass, a stray same-origin scrip
 
 What it doesn't do: the URL with its fragment existed before the replace, so this retracts nothing that already read it. Browser history sync, an extension with host permissions reading `window.location.href` at load, and the application the link was clicked from all still saw it. This shrinks the window without closing it.
 
-For a private relik there is nothing to strip. Its URL has no fragment, and the viewer writes none. This section describes public reliks only.
+For a private relik there is nothing to strip, because its link carries no key. The one thing it can carry is an entry path (2.6), which holds nothing secret and stays in the address bar. This section describes public reliks only.
+
+### 2.6 A link to one file of a folder relik
+
+A folder relik (3.20) holds many files, and its link opens the publisher's default. A link can name one instead: **`#<marker><key>/<path>`**, or **`#/<path>`** when copied without the key. A private relik has no key part, so its link is `/{id}#/<path>`.
+
+- **The separator is `/`**, which base64url cannot emit. The key stays the marker and 22 characters before the first `/`, so the marker is still checked first and an unknown version is still refused before anything is fetched, whatever follows. A character after the key that is not `/` is still a malformed fragment.
+- **The path is the manifest entry's canonical path** (3.20), one percent-encoded segment per `/`. `! * ' ( )` are always encoded, and a last `.`, `_` or `~` is encoded too, so the 2.3 rule holds for the whole URL and a pasted link survives GFM autolinking. A decoded segment may not contain `/`, and a segment may not be empty.
+- **The match is exact.** The viewer compares the decoded path against the manifest's paths byte for byte and normalizes nothing. A path that is not in the version being opened opens the folder's default and says so in the page. A path that cannot be decoded is ignored and the default opens. Neither refuses the relik.
+- **The path is advisory and never reaches decryption.** It is not authenticated, selects only which entry of an already-decrypted manifest is shown, and a single-file relik ignores it.
+- **What the viewer keeps is the key alone.** The share link, the key vault, and every retained version carry the folder's own link, so a later version opens at the default, or at the file the reader was already on when it still exists. The path is read once, with the key, and stripped with it (2.5). A link with no key part holds nothing secret and stays in the address bar, so a reload lands on the same file.
+- **The cost is the one 2.4 names.** The file name rides in a link that crosses channels the publisher cannot list, and a keyless link keeps it even though it drops the key. The Copy link panel therefore offers the path as a choice, on by default, and says in the note beside the link that the name stays when the key is left out.
 
 ## 3. The ciphertext container
 
