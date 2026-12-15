@@ -154,10 +154,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'TheBushidoCollective/relik' && (inputs.fixture == 'regression' || (inputs.fixture == '' && vars.ERROR_REPORTS_MODE == 'live' && vars.AUTOFIX_MODE == 'on'))
     runs-on: ubuntu-24.04
     timeout-minutes: 70
-    # autofix-workflow-guard.ts forbids id-token in the test job.
     permissions:
       contents: read
-
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,9 +163,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
-        with:
-          scope: ${{ github.job }}
       - uses: jdx/mise-action@v2
         with:
           cache: false
@@ -193,10 +188,10 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/autofix-safe"
           printf '%s' "$PATCH" | base64 -d > "$RUNNER_TEMP/autofix-safe/patch.diff"
           printf '%s' "$METADATA" | base64 -d > "$RUNNER_TEMP/autofix-safe/metadata.json"
+      # Runs directly: autofix-workflow-guard.ts requires this fixed, cache-free job.
       - name: Verify patch and run targeted replay
         env:
           FIXTURE: ${{ inputs.fixture }}
-        shell: stoop sh {0}
         run: |
           set -euo pipefail
           bun packages/relic-ops/bin/autofix-check-patch.ts verify "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-safe/metadata.json"
@@ -206,9 +201,9 @@ jobs:
           else
             bun packages/relic-ops/bin/autofix-repro.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-result/result.json"
           fi
+      # Runs directly under the same fixed, cache-free job restriction.
       - name: Verify canary proposal as data
         if: inputs.fixture == 'regression'
-        shell: stoop sh {0}
         run: |
           set -euo pipefail
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
