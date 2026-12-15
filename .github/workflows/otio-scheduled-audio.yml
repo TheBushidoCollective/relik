@@ -54,6 +54,8 @@ jobs:
           persist-credentials: false
 
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: ${{ github.job }}
 
       - uses: jdx/mise-action@v2
         with:

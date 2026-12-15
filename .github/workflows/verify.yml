@@ -43,6 +43,8 @@ jobs:
           persist-credentials: false
 
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: ${{ github.job }}
 
       - uses: jdx/mise-action@v2
         with:
@@ -95,6 +97,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      # Docker setup creates temporary inputs used by the following step.
       - name: Verify autofix gateway protocol in sandbox
         run: |
           set -euo pipefail
@@ -115,6 +118,7 @@ jobs:
           python3 packages/relic-ops/test/autofix-launcher-probe.py \
             "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
+      # This replay consumes Docker setup and writes a receipt outside the checkout.
       - name: Verify autofix replay against real container
         run: |
           set -euo pipefail
@@ -346,6 +350,7 @@ jobs:
       # Proof-only three-slot viewer: the production source with one exact landmark pinned
       # to the old fixed ring. Never a product build; the build fails if the landmark is
       # absent or duplicated. The forced run must refuse at the measured high latency.
+      # This creates a temporary viewer used by the following negative control.
       - name: Build three-slot proof viewer
         run: |
           set -euo pipefail
@@ -399,6 +404,8 @@ jobs:
           persist-credentials: false
 
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: ${{ github.job }}
 
       - name: Prepare large relic proof receipt
         run: |
@@ -494,6 +501,8 @@ jobs:
           persist-credentials: false
 
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: ${{ github.job }}
 
       - uses: jdx/mise-action@v2
         with:
@@ -594,6 +603,7 @@ jobs:
           echo "SMOKE_DIR=$SMOKE_DIR" >> "$GITHUB_ENV"
           mkdir -p "$SMOKE_DIR"
 
+      # The Docker image is consumed by the following smoke step.
       - name: Build the deploy image without pushing it
         run: |
           set -euo pipefail
