@@ -43,10 +43,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
+    # Cloud identity providers restrict this repository to main.
+    permissions:
+      contents: read
+      id-token: write
+
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
 
       - uses: jdx/mise-action@v2
         with:
@@ -77,9 +84,11 @@ jobs:
 
       # The path serves real files out of the viewer's dist and runs the MCP bundle.
       - name: Build
+        shell: stoop sh {0}
         run: bun run build
 
       - name: Build MCP bundle
+        shell: stoop sh {0}
         run: bun run --cwd packages/relic-mcp build
 
       - name: Install headless Chrome
@@ -105,6 +114,7 @@ jobs:
         env:
           RELIC_OTIO_SHOTS_DIR: ${{ github.workspace }}/otio-path-shots
           RELIC_OTIO_PATH_SCOPE: scheduled-audio
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           command -v ffmpeg >/dev/null

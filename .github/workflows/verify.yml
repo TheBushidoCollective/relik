@@ -32,10 +32,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
+    # Cloud identity providers restrict this repository to main.
+    permissions:
+      contents: read
+      id-token: write
+
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
 
       - uses: jdx/mise-action@v2
         with:
@@ -59,6 +66,7 @@ jobs:
           command -v xauth
           echo "RELIC_READELF=$(command -v readelf)" >> "$GITHUB_ENV"
       - name: Linux confinement probe
+        shell: stoop sh {0}
         run: |
           set -euo pipefail; unset CC
           node packages/relic-mcp/native/build.mjs --probe --target linux-x64-gnu --output-dir "$RUNNER_TEMP/confinement-probe-linux-x64-gnu"
@@ -68,6 +76,7 @@ jobs:
 
       - name: Validate Terraform
         working-directory: deploy/terraform
+        shell: stoop sh {0}
         run: |
           terraform fmt -check -recursive
           terraform init -backend=false -input=false
@@ -120,18 +129,22 @@ jobs:
           version: "0.8.22"
 
       - name: Lint
+        shell: stoop sh {0}
         run: bun run lint
 
       - name: Typecheck
+        shell: stoop sh {0}
         run: bun run typecheck
 
       # Builds the viewer first, because the asset tests serve real files out
       # of its dist.
       - name: Test
+        shell: stoop sh {0}
         run: bun run test
 
-      # Unwrapped: this workflow does not install stoop; Chrome is the browser under test.
+      # Chrome is the browser under test.
       - name: Signing and document browser paths
+        shell: stoop sh {0}
         run: |
           env -u DISPLAY -u WAYLAND_DISPLAY \
             RELIC_CHROME_PATH="$(command -v google-chrome)" RELIC_REQUIRE_CHROME=1 \
@@ -147,35 +160,49 @@ jobs:
               packages/relic-viewer/test/docx-css-hostile-browser.test.ts
 
       - name: Deploy smoke read-only path
+        shell: stoop sh {0}
         run: bun scripts/deploy-smoke-path.ts
 
       - name: Build MCP bundle
+        shell: stoop sh {0}
         run: bun run --cwd packages/relic-mcp build
 
       - name: Error report path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun run packages/relic-ops/bin/error-report-path.ts --leg all
 
       - name: Cover path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/cover-path.ts
       - name: Notify path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH=none bun packages/relic-mcp/test/notify-path.ts
       - name: Comment path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH=none bun packages/relic-mcp/test/comment-path.ts
       - name: Comment popover path
+        shell: stoop sh {0}
         run: RELIC_POPOVER_CHROME_PATH="$(command -v google-chrome)" env -u DISPLAY -u WAYLAND_DISPLAY bun packages/relic-mcp/test/comment-popover-path.ts
       - name: Suggestions MCP path
+        shell: stoop sh {0}
         run: env -u RELIC_SUGGEST_MAIN_MCP RELIC_CHROME_PATH=none bun packages/relic-mcp/test/suggestions-mcp-path.ts
       - name: Suggested edits browser path
+        shell: stoop sh {0}
         run: env -u RELIC_SUGGEST_MAIN_DIST -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/suggested-edits-path.ts
       - name: Structured formats path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/structured-formats-path.ts
       - name: Spreadsheet path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/spreadsheet-path.ts
       - name: EPUB viewer desktop and mobile path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/epub-viewer-path.ts
       - name: Documents path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/documents-path.ts
       - name: Version comparison path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_COMPARE_PATH_SHOTS=version-compare-path-shots RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/version-compare-path.ts
       - name: Upload version comparison shots
         if: always()
@@ -186,22 +213,28 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: EPUB sanitizer browser regressions
+        shell: stoop sh {0}
         run: |
           test -x "$(command -v google-chrome)"
           env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun test packages/relic-viewer/test/epub-sanitize.test.ts
       - name: Multi-file path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_REQUIRE_CHROME=1 RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/multi-file-path.ts
       - name: Browser publisher options path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/browser-publish-path.ts
       - name: Browser private publisher path
+        shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/browser-private-publish-path.ts
       - name: Suggestion surface browser tests
+        shell: stoop sh {0}
         run: |
           RELIC_REQUIRE_CHROME=1 RELIC_CHROME_PATH="$(command -v google-chrome)" env -u DISPLAY -u WAYLAND_DISPLAY bun test \
             packages/relic-viewer/test/suggest-controller-notebook.test.ts packages/relic-viewer/test/suggestion-lifecycle.test.ts \
             packages/relic-viewer/test/suggestion-surface-browser.test.ts packages/relic-viewer/test/suggestion-swap-browser.test.ts \
             packages/relic-viewer/test/suggestion-swap-thread.test.ts
       - name: Stale service worker path
+        shell: stoop sh {0}
         run: |
           test -x "$(command -v google-chrome)"
           env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun test packages/relic-viewer/test/stale-worker.test.ts
@@ -212,20 +245,28 @@ jobs:
           name: comment-popover-path-shots
           path: comment-popover-path-shots/
       - name: Decision path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/decision-path.ts
       - name: Passkey sign-in path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/passkey-sign-in-path.ts
       - name: Email code sign-in path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/email-code-sign-in-path.ts
       - name: Private shares path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/private-shares-path.ts
       - name: Settings path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/settings-path.ts
       - name: Signing path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/signing-path.ts
       - name: Direct share path
+        shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/direct-share-path.ts
       - name: SVG sandbox browser path
+        shell: stoop sh {0}
         run: RELIC_SVG_PATH_SHOTS=svg-path-shots RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/svg-path.ts
       - name: Upload SVG path shots
         if: always()
@@ -252,6 +293,7 @@ jobs:
 
       - name: Copy link path
         timeout-minutes: 5
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           RELIC_PROOF_CHROME_PATH="$(command -v google-chrome)" \
@@ -259,6 +301,7 @@ jobs:
             bun packages/relic-mcp/test/copy-link-path.ts
 
       - name: OTIO conformance
+        shell: stoop sh {0}
         run: |
           command -v ffmpeg >/dev/null
           command -v ffprobe >/dev/null
@@ -275,6 +318,7 @@ jobs:
         run: mkdir -p "$OTIO_BROWSER_PROOF_DIR"
 
       - name: OTIO browser negative controls
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           RELIC_OTIO_PATH_CLIENT=source \
@@ -286,6 +330,7 @@ jobs:
         env:
           RELIC_OTIO_SHOTS_DIR: ${{ github.workspace }}/otio-path-shots
           RELIC_OTIO_PATH_SCOPE: without-scheduled-audio
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           command -v ffmpeg >/dev/null
@@ -307,6 +352,7 @@ jobs:
           bun packages/relic-mcp/test/proof-viewer-three-slot.ts "$RUNNER_TEMP/relic-viewer-three-slot"
 
       - name: OTIO three-slot forced refusal
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           RELIC_VIEWER_DIST="$RUNNER_TEMP/relic-viewer-three-slot" \
@@ -319,6 +365,7 @@ jobs:
 
 
       - name: Load progress path
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           RELIC_PROOF_CHROME_PATH="$(command -v google-chrome)" \
@@ -343,11 +390,15 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      # Cloud identity providers restrict this repository to main.
+      id-token: write
 
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
 
       - name: Prepare large relic proof receipt
         run: |
@@ -384,6 +435,7 @@ jobs:
           bun install --frozen-lockfile 2>&1 | tee "$LARGE_RELIC_PROOF_DIR/install.log"
 
       - name: Build viewer and MCP bundle
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           unset CC
@@ -391,6 +443,7 @@ jobs:
           bun run --cwd packages/relic-mcp build 2>&1 | tee "$LARGE_RELIC_PROOF_DIR/mcp-build.log"
 
       - name: Exercise the large relic path
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           printf 'Candidate revision: %s\n' "$(git rev-parse HEAD)" | tee "$LARGE_RELIC_PROOF_DIR/large-relic-path.log"
@@ -430,10 +483,17 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
 
+    # Cloud identity providers restrict this repository to main.
+    permissions:
+      contents: read
+      id-token: write
+
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
 
       - uses: jdx/mise-action@v2
         with:
@@ -452,6 +512,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Build MCP bundle for browser controls
+        shell: stoop sh {0}
         run: bun run --cwd packages/relic-mcp build
 
       - name: Prepare OTIO browser proof receipt
@@ -493,6 +554,7 @@ jobs:
       - name: OTIO headless shell smoke
         env:
           RELIC_OTIO_PATH_CLIENT: source
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           : "${RELIC_OTIO_CHROME_PATH:?Playwright headless shell was not resolved}"

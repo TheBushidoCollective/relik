@@ -156,12 +156,17 @@ jobs:
     timeout-minutes: 70
     permissions:
       contents: read
+      # Cloud identity providers restrict this repository to main.
+      id-token: write
+
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
       - uses: jdx/mise-action@v2
         with:
           cache: false
@@ -189,6 +194,7 @@ jobs:
       - name: Verify patch and run targeted replay
         env:
           FIXTURE: ${{ inputs.fixture }}
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           bun packages/relic-ops/bin/autofix-check-patch.ts verify "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-safe/metadata.json"
@@ -200,6 +206,7 @@ jobs:
           fi
       - name: Verify canary proposal as data
         if: inputs.fixture == 'regression'
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
