@@ -75,7 +75,7 @@ export function scrollToFolderFragment(
   target?.scrollIntoView();
 }
 
-function rasterType(bytes: Uint8Array): string | undefined {
+export function rasterType(bytes: Uint8Array): string | undefined {
   if (
     bytes[0] === 0x89 &&
     bytes[1] === 0x50 &&

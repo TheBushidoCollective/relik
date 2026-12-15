@@ -323,6 +323,7 @@ import {
 import { folderTreeView } from './folder-tree-view.ts';
 import { entryView } from './folder-relic.ts';
 import { compareFolderFiles } from './folder-compare.ts';
+import { inlineFolderReferences } from './folder-html.ts';
 import { folderMarkdown, scrollToFolderFragment } from './folder-links.ts';
 import type { FolderRelic } from './folder-relic.ts';
 import { createLifecycle, healStaleShell } from './stale-shell.ts';
@@ -1912,11 +1913,35 @@ export function renderSandboxedHtml(
 ): HTMLElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'doc doc-html';
-  const handle = sandboxFrame(view, usercontentOrigin, {
-    type: 'relic:render',
-    html: decodeText(documentBytes(view)),
-  });
-  wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
+  const text = decodeText(documentBytes(view));
+  const mount = (html: string): void => {
+    const handle = sandboxFrame(view, usercontentOrigin, {
+      type: 'relic:render',
+      html,
+    });
+    wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
+  };
+  const folder = view.folder;
+  if (!folder) {
+    mount(text);
+    return wrapper;
+  }
+  // The frame cannot fetch, so a folder page's pictures and stylesheets are
+  // written into it from the folder before it is shown.
+  const notFetched = (): HTMLElement =>
+    notice(
+      'Files this page links to are not loaded here. Each file in this folder opens on its own.'
+    );
+  void inlineFolderReferences(text, folder).then(
+    (result) => {
+      if (result.unresolved > 0) wrapper.appendChild(notFetched());
+      mount(result.html);
+    },
+    () => {
+      wrapper.appendChild(notFetched());
+      mount(text);
+    }
+  );
   return wrapper;
 }
 
@@ -2238,7 +2263,10 @@ export function buildCurrentStage(
       main.appendChild(root);
       void import('./otio-view.ts')
         .then(({ mountOtioView }) =>
-          mountOtioView(root, { content: view.content, revision: view.version })
+          mountOtioView(root, {
+            content: view.content,
+            revision: view.version,
+          })
         )
         .catch(() => {
           if (root.dataset['disposed'] === 'true') return;
@@ -2291,12 +2319,6 @@ export function buildCurrentStage(
       break;
     }
     case 'sandboxed-html':
-      if (view.folder)
-        main.appendChild(
-          notice(
-            'Files this page links to are not loaded here. Each file in this folder opens on its own.'
-          )
-        );
       main.appendChild(renderSandboxedHtml(view, usercontentOrigin));
       break;
     case 'sandboxed-jsx':

@@ -283,11 +283,13 @@ export async function runFolderStage(
       await wait(
         "document.querySelector('.stage-sandboxed-html iframe')!==null"
       );
+      // The fixture page names only a stylesheet and a picture that are in the
+      // folder, so both are written into the page and there is nothing to warn about.
       assert.equal(
         await evaluate(
           `document.body.innerText.includes('Files this page links to are not loaded here.')`
         ),
-        true
+        false
       );
       // A sandboxed frame is in the page's frame tree when it shares the
       // page's process, and is its own target when the browser isolates it
