@@ -154,10 +154,9 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'TheBushidoCollective/relik' && (inputs.fixture == 'regression' || (inputs.fixture == '' && vars.ERROR_REPORTS_MODE == 'live' && vars.AUTOFIX_MODE == 'on'))
     runs-on: ubuntu-24.04
     timeout-minutes: 70
+    # autofix-workflow-guard.ts forbids id-token in the test job.
     permissions:
       contents: read
-      # Cloud identity providers restrict this repository to main.
-      id-token: write
 
     steps:
       - uses: actions/checkout@v4
@@ -166,7 +165,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
         with:
           scope: ${{ github.job }}
       - uses: jdx/mise-action@v2

@@ -32,17 +32,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
-    # Cloud identity providers restrict this repository to main.
-    permissions:
-      contents: read
-      id-token: write
-
+    # autofix-workflow-guard.ts forbids PR id-token; recordings cannot be attested.
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
         with:
           scope: ${{ github.job }}
 
@@ -393,17 +389,16 @@ jobs:
   large-relic-path:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # autofix-workflow-guard.ts forbids PR id-token; recordings cannot be attested.
     permissions:
       contents: read
-      # Cloud identity providers restrict this repository to main.
-      id-token: write
 
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
         with:
           scope: ${{ github.job }}
 
@@ -449,8 +444,9 @@ jobs:
           bun run --cwd packages/relic-viewer build 2>&1 | tee "$LARGE_RELIC_PROOF_DIR/viewer-build.log"
           bun run --cwd packages/relic-mcp build 2>&1 | tee "$LARGE_RELIC_PROOF_DIR/mcp-build.log"
 
+      # Runs every time: sudo unshare needs privilege elevation blocked by stoop.
+      # https://github.com/jwaldrip/stoop/issues/436
       - name: Exercise the large relic path
-        shell: stoop sh {0}
         run: |
           set -euo pipefail
           printf 'Candidate revision: %s\n' "$(git rev-parse HEAD)" | tee "$LARGE_RELIC_PROOF_DIR/large-relic-path.log"
@@ -490,17 +486,13 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
 
-    # Cloud identity providers restrict this repository to main.
-    permissions:
-      contents: read
-      id-token: write
-
+    # autofix-workflow-guard.ts forbids PR id-token; recordings cannot be attested.
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
         with:
           scope: ${{ github.job }}
 
