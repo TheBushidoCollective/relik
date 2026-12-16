@@ -347,6 +347,57 @@ describe('cover-render', () => {
     expect(discoveries).toBe(1);
   });
 
+  test('refuses a screenshot whose page painted into one corner of the canvas', async () => {
+    // Top-left quarter dark, the rest flat white: what an out-of-process frame
+    // laid out at the wrong scale produced.
+    const stride = 1 + COVER_WIDTH * 3;
+    const raw = new Uint8Array(COVER_HEIGHT * stride).fill(255);
+    for (let y = 0; y < COVER_HEIGHT; y++) {
+      raw[y * stride] = 0;
+      if (y < COVER_HEIGHT / 2) {
+        raw.fill(20, y * stride + 1, y * stride + 1 + (COVER_WIDTH / 2) * 3);
+      }
+    }
+    const misframed = concat(
+      PNG_SIGNATURE,
+      makeIhdr(),
+      makeChunk('IDAT', deflateSync(raw)),
+      makeChunk('IEND', new Uint8Array(0))
+    );
+    const fakeCdp = new FakeCdpConnection(
+      Buffer.from(misframed).toString('base64')
+    );
+    const renderer = chromeCoverRenderer(
+      {
+        chromePath: '/dummy/chrome',
+        ffmpegPath: undefined,
+        assetDir: tempAssetDir,
+        deadlineMs: 10000,
+      },
+      {
+        discoverChrome: async () => ({
+          kind: 'found',
+          path: '/dummy/chrome',
+          source: 'default',
+        }),
+        launchChrome: async () => new FakeRunningChrome(fakeCdp),
+      }
+    );
+
+    const outcome = await renderer({
+      filename: 'page.html',
+      mimetype: 'text/html',
+      rendererClass: 'html',
+      bytes: new TextEncoder().encode('<!doctype html><p>hi</p>'),
+    });
+
+    expect(outcome.status).toBe('skipped');
+    if (outcome.status === 'skipped') {
+      expect(outcome.reason).toBe('render_failed');
+      expect(outcome.detail).toContain('wrong size');
+    }
+  });
+
   test('asserts exact CDP call sequence and returns rendered outcome', async () => {
     const validPng = makeValidPng();
     const fakeCdp = new FakeCdpConnection(
@@ -423,7 +474,7 @@ describe('cover-render', () => {
     expect(fakeCdp.calls[5]?.params).toEqual({
       width: 600,
       height: 315,
-      deviceScaleFactor: 2,
+      deviceScaleFactor: 1,
       mobile: false,
     });
     expect(fakeCdp.calls[6]?.params).toEqual({
@@ -438,6 +489,7 @@ describe('cover-render', () => {
     expect(fakeCdp.calls[10]?.params).toEqual({
       format: 'png',
       captureBeyondViewport: false,
+      clip: { x: 0, y: 0, width: 600, height: 315, scale: 2 },
     });
 
     // Verify close was called
@@ -533,14 +585,17 @@ describe('cover-render', () => {
       (c) => c.method === 'Page.captureScreenshot'
     );
     expect(screenshotCalls.length).toBe(2);
+    const clip = { x: 0, y: 0, width: 600, height: 315, scale: 2 };
     expect(screenshotCalls[0]?.params).toEqual({
       format: 'png',
       captureBeyondViewport: false,
+      clip,
     });
     expect(screenshotCalls[1]?.params).toEqual({
       format: 'jpeg',
       quality: 85,
       captureBeyondViewport: false,
+      clip,
     });
   });
 

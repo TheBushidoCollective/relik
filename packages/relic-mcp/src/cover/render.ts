@@ -10,6 +10,7 @@ import {
   type RunningChrome,
 } from './chrome.ts';
 import { planCover } from './inputs.ts';
+import { findMisframedCover } from './misframe.ts';
 import { executeEncodeLadder } from './raster.ts';
 import { setupVirtualOrigin } from './virtual-origin.ts';
 
@@ -180,13 +181,18 @@ export function chromeCoverRenderer(
           await cdp.send('Page.enable', {}, sessionId);
           await cdp.send('Runtime.enable', {}, sessionId);
 
-          // Device metrics override
+          // Device metrics override. The scale stays at 1 on purpose: Chrome
+          // shrinks an out-of-process frame (the sandboxed document frame) by
+          // the emulated scale factor, so at 2 an HTML or JSX cover paints a
+          // quarter-size card in one corner of a white canvas. The 2x raster
+          // comes from the screenshot clip below, which scales the whole
+          // surface, frame included.
           await cdp.send(
             'Emulation.setDeviceMetricsOverride',
             {
               width: 600,
               height: 315,
-              deviceScaleFactor: 2,
+              deviceScaleFactor: 1,
               mobile: false,
             },
             sessionId
@@ -299,6 +305,7 @@ export function chromeCoverRenderer(
             const params: Record<string, unknown> = {
               format: opts.format,
               captureBeyondViewport: false,
+              clip: { x: 0, y: 0, width: 600, height: 315, scale: 2 },
             };
             if (opts.quality !== undefined) {
               params['quality'] = opts.quality;
@@ -308,7 +315,17 @@ export function chromeCoverRenderer(
               params,
               sessionId
             )) as { data: string };
-            return new Uint8Array(Buffer.from(res.data, 'base64'));
+            const bytes = new Uint8Array(Buffer.from(res.data, 'base64'));
+            // The PNG is always captured first, so this judges every cover.
+            if (opts.format === 'png') {
+              const misframed = findMisframedCover(bytes);
+              if (misframed !== undefined) {
+                throw new Error(
+                  `Cover was laid out at the wrong size: ${misframed}`
+                );
+              }
+            }
+            return bytes;
           };
 
           return await executeEncodeLadder(capture, plan.request.kind);
