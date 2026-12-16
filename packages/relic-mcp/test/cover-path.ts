@@ -43,6 +43,64 @@ const relicMcpBundlePath = fileURLToPath(
   new URL('../dist/relic-mcp.js', import.meta.url)
 );
 
+/** Read one pixel from an 8-bit RGB or RGBA, non-interlaced PNG. */
+function pngPixel(
+  png: Uint8Array,
+  x: number,
+  y: number
+): { r: number; g: number; b: number } {
+  const buf = Buffer.from(png);
+  let width = 0;
+  let height = 0;
+  let channels = 0;
+  const idat: Buffer[] = [];
+  for (let at = 8; at < buf.length; ) {
+    const len = buf.readUInt32BE(at);
+    const type = buf.toString('latin1', at + 4, at + 8);
+    const body = buf.subarray(at + 8, at + 8 + len);
+    if (type === 'IHDR') {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      assert.equal(body[8], 8, 'expected 8-bit PNG');
+      assert.equal(body[12], 0, 'expected non-interlaced PNG');
+      channels = body[9] === 6 ? 4 : body[9] === 2 ? 3 : 0;
+      assert.ok(channels > 0, `unsupported PNG color type ${body[9]}`);
+    } else if (type === 'IDAT') {
+      idat.push(Buffer.from(body));
+    }
+    at += 12 + len;
+  }
+  assert.ok(x < width && y < height, 'pixel outside the PNG');
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  let prev = Buffer.alloc(stride);
+  for (let row = 0; row <= y; row++) {
+    const start = row * (stride + 1);
+    const filter = raw[start] ?? 0;
+    const line = Buffer.from(raw.subarray(start + 1, start + 1 + stride));
+    for (let i = 0; i < stride; i++) {
+      const a = i >= channels ? (line[i - channels] ?? 0) : 0;
+      const b = prev[i] ?? 0;
+      const c = i >= channels ? (prev[i - channels] ?? 0) : 0;
+      let add = 0;
+      if (filter === 1) add = a;
+      else if (filter === 2) add = b;
+      else if (filter === 3) add = (a + b) >> 1;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        add = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      line[i] = ((line[i] ?? 0) + add) & 0xff;
+    }
+    prev = line;
+  }
+  const o = x * channels;
+  return { r: prev[o] ?? 0, g: prev[o + 1] ?? 0, b: prev[o + 2] ?? 0 };
+}
+
 const scratch = await mkdtemp(join(tmpdir(), 'relic-cover-path-'));
 const statePath = join(scratch, 'state.json');
 
@@ -342,7 +400,8 @@ try {
   // 3. page.html with text after load and hostile egress attempts
   const htmlContent = `<!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>Sandboxed Document</title></head>
+<head><meta charset="utf-8"><title>Sandboxed Document</title>
+<style>html,body{margin:0;min-height:100%;background:#161b22;color:#e6edf3}</style></head>
 <body>
 <div id="render-target">Initial</div>
 <script>
@@ -677,6 +736,20 @@ startxref
         valid.ok,
         `raster validation failed for ${fixture.filename}: ${valid.ok ? '' : valid.detail}`
       );
+
+      // A document that paints a dark page edge to edge must fill the whole
+      // cover. A frame laid out at the wrong scale leaves the far corner white.
+      if (
+        fixture.expectedKind === 'html' &&
+        coverType === 'image/png' &&
+        (fixture.filename === 'page.html' || fixture.filename === 'logo.svg')
+      ) {
+        const corner = pngPixel(coverBytes, 1190, 620);
+        assert.ok(
+          corner.r + corner.g + corner.b < 300,
+          `${fixture.filename} cover leaves its far corner light: rgb(${corner.r},${corner.g},${corner.b})`
+        );
+      }
 
       savedArtifacts.set(fixture.filename, {
         bytes: coverBytes,

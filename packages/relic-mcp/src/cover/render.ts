@@ -180,13 +180,18 @@ export function chromeCoverRenderer(
           await cdp.send('Page.enable', {}, sessionId);
           await cdp.send('Runtime.enable', {}, sessionId);
 
-          // Device metrics override
+          // Device metrics override. The scale stays at 1 on purpose: Chrome
+          // shrinks an out-of-process frame (the sandboxed document frame) by
+          // the emulated scale factor, so at 2 an HTML or JSX cover paints a
+          // quarter-size card in one corner of a white canvas. The 2x raster
+          // comes from the screenshot clip below, which scales the whole
+          // surface, frame included.
           await cdp.send(
             'Emulation.setDeviceMetricsOverride',
             {
               width: 600,
               height: 315,
-              deviceScaleFactor: 2,
+              deviceScaleFactor: 1,
               mobile: false,
             },
             sessionId
@@ -299,6 +304,7 @@ export function chromeCoverRenderer(
             const params: Record<string, unknown> = {
               format: opts.format,
               captureBeyondViewport: false,
+              clip: { x: 0, y: 0, width: 600, height: 315, scale: 2 },
             };
             if (opts.quality !== undefined) {
               params['quality'] = opts.quality;

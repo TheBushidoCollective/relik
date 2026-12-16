@@ -423,7 +423,7 @@ describe('cover-render', () => {
     expect(fakeCdp.calls[5]?.params).toEqual({
       width: 600,
       height: 315,
-      deviceScaleFactor: 2,
+      deviceScaleFactor: 1,
       mobile: false,
     });
     expect(fakeCdp.calls[6]?.params).toEqual({
@@ -438,6 +438,7 @@ describe('cover-render', () => {
     expect(fakeCdp.calls[10]?.params).toEqual({
       format: 'png',
       captureBeyondViewport: false,
+      clip: { x: 0, y: 0, width: 600, height: 315, scale: 2 },
     });
 
     // Verify close was called
@@ -533,14 +534,17 @@ describe('cover-render', () => {
       (c) => c.method === 'Page.captureScreenshot'
     );
     expect(screenshotCalls.length).toBe(2);
+    const clip = { x: 0, y: 0, width: 600, height: 315, scale: 2 };
     expect(screenshotCalls[0]?.params).toEqual({
       format: 'png',
       captureBeyondViewport: false,
+      clip,
     });
     expect(screenshotCalls[1]?.params).toEqual({
       format: 'jpeg',
       quality: 85,
       captureBeyondViewport: false,
+      clip,
     });
   });
 
