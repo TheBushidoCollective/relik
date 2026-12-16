@@ -162,9 +162,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
       - uses: jdx/mise-action@v2
         with:
           cache: false
+      # Docker image creation is a side effect consumed by later steps.
       - name: Install trusted dependencies and build sandbox
         run: |
           set -euo pipefail
@@ -186,6 +188,7 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/autofix-safe"
           printf '%s' "$PATCH" | base64 -d > "$RUNNER_TEMP/autofix-safe/patch.diff"
           printf '%s' "$METADATA" | base64 -d > "$RUNNER_TEMP/autofix-safe/metadata.json"
+      # Runs directly: autofix-workflow-guard.ts requires this fixed, cache-free job.
       - name: Verify patch and run targeted replay
         env:
           FIXTURE: ${{ inputs.fixture }}
@@ -198,6 +201,7 @@ jobs:
           else
             bun packages/relic-ops/bin/autofix-repro.ts "$RUNNER_TEMP/autofix-safe/patch.diff" "$RUNNER_TEMP/autofix-result/result.json"
           fi
+      # Runs directly under the same fixed, cache-free job restriction.
       - name: Verify canary proposal as data
         if: inputs.fixture == 'regression'
         run: |

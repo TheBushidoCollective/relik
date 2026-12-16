@@ -43,10 +43,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
+    # autofix-workflow-guard.ts forbids PR id-token; recordings cannot be attested.
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: ${{ github.job }}
 
       - uses: jdx/mise-action@v2
         with:
@@ -77,9 +82,11 @@ jobs:
 
       # The path serves real files out of the viewer's dist and runs the MCP bundle.
       - name: Build
+        shell: stoop sh {0}
         run: bun run build
 
       - name: Build MCP bundle
+        shell: stoop sh {0}
         run: bun run --cwd packages/relic-mcp build
 
       - name: Install headless Chrome
@@ -105,6 +112,7 @@ jobs:
         env:
           RELIC_OTIO_SHOTS_DIR: ${{ github.workspace }}/otio-path-shots
           RELIC_OTIO_PATH_SCOPE: scheduled-audio
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           command -v ffmpeg >/dev/null
