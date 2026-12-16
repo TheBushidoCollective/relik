@@ -10,6 +10,7 @@ import {
   type RunningChrome,
 } from './chrome.ts';
 import { planCover } from './inputs.ts';
+import { findMisframedCover } from './misframe.ts';
 import { executeEncodeLadder } from './raster.ts';
 import { setupVirtualOrigin } from './virtual-origin.ts';
 
@@ -314,7 +315,17 @@ export function chromeCoverRenderer(
               params,
               sessionId
             )) as { data: string };
-            return new Uint8Array(Buffer.from(res.data, 'base64'));
+            const bytes = new Uint8Array(Buffer.from(res.data, 'base64'));
+            // The PNG is always captured first, so this judges every cover.
+            if (opts.format === 'png') {
+              const misframed = findMisframedCover(bytes);
+              if (misframed !== undefined) {
+                throw new Error(
+                  `Cover was laid out at the wrong size: ${misframed}`
+                );
+              }
+            }
+            return bytes;
           };
 
           return await executeEncodeLadder(capture, plan.request.kind);
