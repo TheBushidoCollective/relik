@@ -73,6 +73,20 @@ describe('findMisframedCover', () => {
     expect(findMisframedCover(bad)).toBeDefined();
   });
 
+  test('flags a white page whose header and text were cut off at the quarter boundary', () => {
+    const bad = png((x, y) => {
+      if (x >= W / 2 || y >= H / 2) return WHITE;
+      if (y < 60) return DARK;
+      return x > 40 && x < 300 && y > 200 && y < 315 ? INK : WHITE;
+    });
+    expect(findMisframedCover(bad)).toBeDefined();
+  });
+
+  test('flags a white page whose only ink is a bar along the cut-off bottom', () => {
+    const bad = png((x, y) => (x < W / 2 && y === H / 2 - 1 ? DARK : WHITE));
+    expect(findMisframedCover(bad)).toBeDefined();
+  });
+
   test('flags a card with content in it, so long as its inner edges are hard', () => {
     const bad = png((x, y) => {
       if (x >= W / 2 || y >= H / 2) return WHITE;
@@ -87,6 +101,22 @@ describe('findMisframedCover', () => {
     expect(findMisframedCover(png(paint, 1))).toBeDefined();
     expect(findMisframedCover(png(paint, 2))).toBeDefined();
     expect(findMisframedCover(png(() => DARK, 1))).toBeUndefined();
+  });
+
+  test('flags a cut-off page with a one-pixel border line running past the boundary', () => {
+    const bad = png((x, y) => {
+      if (y === H / 2 && x > 10 && x < W / 2 - 10) return DARK;
+      return x < W / 2 && y < H / 2 ? DARK : WHITE;
+    });
+    expect(findMisframedCover(bad)).toBeDefined();
+  });
+
+  test('passes a page with real content spread across the other quarters', () => {
+    const ok = png((x, y) => {
+      if (x < W / 2 && y < H / 2) return DARK;
+      return y > H / 2 + 50 && y < H / 2 + 150 && x > 100 ? INK : WHITE;
+    });
+    expect(findMisframedCover(ok)).toBeUndefined();
   });
 
   test('passes a page that fills the canvas', () => {

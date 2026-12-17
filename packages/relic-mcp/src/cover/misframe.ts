@@ -7,13 +7,18 @@ import { inflateSync } from 'node:zlib';
  * shows this is refused and the generic card is used instead.
  *
  * The signature is narrow on purpose. The other three quarters must be one
- * single flat colour, and the top-left quarter must end in a hard edge against
- * that colour along nearly the whole length of both of its inner sides. A page
- * that is simply white, or white with text near the corner, has no such edge.
+ * single flat colour, and the page's ink must run into the top-left quarter's
+ * inner edge, where the page was cut off. A page that is simply white, or
+ * white with text near the corner, never reaches that edge. A page that is
+ * white inside the card as well as outside it is still caught, because its
+ * header, image or text is cut off at the quarter boundary.
  */
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const EDGE_SHARE = 0.9;
+/** Pixels of ink on the boundary that mark a cut-off page rather than noise. */
+const MIN_EDGE_INK = 4;
+/** Share of the three outer quarters allowed to differ from their flat colour. */
+const STRAY_INK_SHARE = 0.003;
 
 interface Raster {
   readonly width: number;
@@ -125,27 +130,26 @@ export function findMisframedCover(png: Uint8Array): string | undefined {
     return true;
   };
 
-  // The other three quarters are one flat colour.
+  // The other three quarters are one flat colour, give or take the thin line a
+  // frame border or progress bar leaves a pixel past the quarter boundary.
   const flat = at(width - 1, height - 1);
+  const budget = Math.floor(width * height * 0.75 * STRAY_INK_SHARE);
+  let stray = 0;
   for (let y = 0; y < height; y++) {
     const from = y < halfH ? halfW : 0;
     for (let x = from; x < width; x++) {
-      if (y < halfH && x < halfW) continue;
-      if (!same(at(x, y), flat)) return undefined;
+      if (!same(at(x, y), flat) && ++stray > budget) return undefined;
     }
   }
 
-  // The top-left quarter ends in a hard edge against that colour.
-  let rightEdge = 0;
+  // Ink reaches the top-left quarter's right or bottom edge.
+  let edgeInk = 0;
   for (let y = 0; y < halfH; y++) {
-    if (!same(at(halfW - 1, y), flat)) rightEdge++;
+    if (!same(at(halfW - 1, y), flat)) edgeInk++;
   }
-  let bottomEdge = 0;
   for (let x = 0; x < halfW; x++) {
-    if (!same(at(x, halfH - 1), flat)) bottomEdge++;
+    if (!same(at(x, halfH - 1), flat)) edgeInk++;
   }
-  if (rightEdge / halfH < EDGE_SHARE || bottomEdge / halfW < EDGE_SHARE) {
-    return undefined;
-  }
+  if (edgeInk < MIN_EDGE_INK) return undefined;
   return `the page painted into the top-left ${halfW}x${halfH} of a ${width}x${height} canvas and left the rest one flat colour`;
 }
