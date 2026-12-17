@@ -17,8 +17,8 @@ import { inflateSync } from 'node:zlib';
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 /** Pixels of ink on the boundary that mark a cut-off page rather than noise. */
 const MIN_EDGE_INK = 4;
-/** Share of the three outer quarters allowed to differ from their flat colour. */
-const STRAY_INK_SHARE = 0.003;
+/** Pixels past the quarter boundary where a cut-off line may still show. */
+const BOUNDARY_SLACK = 2;
 
 interface Raster {
   readonly width: number;
@@ -130,15 +130,16 @@ export function findMisframedCover(png: Uint8Array): string | undefined {
     return true;
   };
 
-  // The other three quarters are one flat colour, give or take the thin line a
-  // frame border or progress bar leaves a pixel past the quarter boundary.
+  // The other three quarters are one flat colour, give or take the line a
+  // frame border or progress bar leaves in the two pixels past the boundary.
   const flat = at(width - 1, height - 1);
-  const budget = Math.floor(width * height * 0.75 * STRAY_INK_SHARE);
-  let stray = 0;
   for (let y = 0; y < height; y++) {
     const from = y < halfH ? halfW : 0;
     for (let x = from; x < width; x++) {
-      if (!same(at(x, y), flat) && ++stray > budget) return undefined;
+      if (same(at(x, y), flat)) continue;
+      if (x >= halfW + BOUNDARY_SLACK || y >= halfH + BOUNDARY_SLACK) {
+        return undefined;
+      }
     }
   }
 

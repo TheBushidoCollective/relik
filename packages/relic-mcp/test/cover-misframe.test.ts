@@ -111,6 +111,14 @@ describe('findMisframedCover', () => {
     expect(findMisframedCover(bad)).toBeDefined();
   });
 
+  test('passes a page whose heading runs a little way into the top-right quarter', () => {
+    const ok = png((x, y) => {
+      if (y > 120 && y < 175 && x > 64 && x < 645) return INK;
+      return WHITE;
+    });
+    expect(findMisframedCover(ok)).toBeUndefined();
+  });
+
   test('passes a page with real content spread across the other quarters', () => {
     const ok = png((x, y) => {
       if (x < W / 2 && y < H / 2) return DARK;
