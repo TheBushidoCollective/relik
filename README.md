@@ -1,6 +1,6 @@
 # Relik
 
-[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/jbdskx5cbxece7dxjyscuph7bd.svg)](https://metrics.stoop.build/r/jbdskx5cbxece7dxjyscuph7bd)
+[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/jbdskx5cbxece7dxjyscuph7bd.svg)](https://reports.stoop.build/TheBushidoCollective/relik)
 
 Zero-knowledge publishing for agent output. Your coding agent encrypts a file on your machine, uploads only ciphertext, and hands you a link. For a public relik, the service never receives the key. Private reliks are covered below.
 
