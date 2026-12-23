@@ -31,6 +31,8 @@ module "service" {
     RELIC_OPERATOR_TOKENS    = var.operator_tokens
     RELIC_TRUSTED_PROXY_HOPS = "2"
 
+    RELIC_MINT_LIMIT_EXEMPT_EMAILS = var.mint_limit_exempt_emails
+
     RELIC_MAIL_FROM = var.mail_from
   })
 

@@ -575,6 +575,7 @@ export interface MintLogEntry {
     | 'publishing_ip_match'
     | 'post_publish_window'
     | 'dedup'
+    | 'search'
     | 'refused'
     | undefined;
   readonly consumedCap: boolean;

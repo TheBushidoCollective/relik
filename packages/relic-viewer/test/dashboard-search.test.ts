@@ -41,7 +41,8 @@ function serviceFor(seeds: readonly Seed[]): typeof globalThis.fetch {
   return (async (input: RequestInfo | URL) => {
     const url = String(input);
     for (const entry of seeds) {
-      if (url.endsWith(`/api/relics/${entry.relicId}/mint`)) {
+      // Only a search mint is served, so indexing on the opening budget fails.
+      if (url.endsWith(`/api/relics/${entry.relicId}/mint?purpose=search`)) {
         return Response.json({
           url: `https://storage.example/${entry.relicId}`,
           url_expires_at: new Date(Date.now() + 300_000).toISOString(),
@@ -268,6 +269,6 @@ describe('createContentIndex', () => {
       index.ensure(rows, () => {}),
     ]);
     await index.ensure(rows, () => {});
-    expect(calls.filter((url) => url.endsWith('/mint'))).toHaveLength(1);
+    expect(calls.filter((url) => url.includes('/mint'))).toHaveLength(1);
   });
 });

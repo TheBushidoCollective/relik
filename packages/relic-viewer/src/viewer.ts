@@ -297,6 +297,8 @@ export interface ViewerDeps {
   /** Reads `location.hash` exactly once, then hands it over. */
   readonly takeFragment?: () => string;
   /** Calls `history.replaceState` to drop the fragment from the address bar. */
+  /** Set on the deps content search loads with, so its mints draw their own budget. */
+  readonly mintPurpose?: 'search';
   readonly stripFragment?: () => void;
   readonly locationHref: string;
   readonly keyVault: KeyVault;
@@ -1004,7 +1006,9 @@ export async function mint(
   let response: Response;
   try {
     response = await deps.fetch(
-      `${deps.serviceOrigin}/api/relics/${encodeURIComponent(relicId)}/mint`,
+      `${deps.serviceOrigin}/api/relics/${encodeURIComponent(relicId)}/mint${
+        deps.mintPurpose === 'search' ? '?purpose=search' : ''
+      }`,
       requestedVersion === undefined
         ? { method: 'POST' }
         : {

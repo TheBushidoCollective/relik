@@ -16,6 +16,7 @@ module "relic" {
   kill_switch_engaged        = var.kill_switch_engaged
   operator_tokens            = var.operator_tokens
   mail_from                  = var.mail_from
+  mint_limit_exempt_emails   = var.mint_limit_exempt_emails
 
   depends_on = [google_project_service.relic]
 }
