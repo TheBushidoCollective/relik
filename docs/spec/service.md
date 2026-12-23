@@ -133,6 +133,8 @@ Republish-to-same-URL exists, authorized by a bearer publish token, and the endp
 
 `POST /api/relics/{id}/mint` accepts an optional JSON body with `version`. When present, `version` must be an integer from 1 through the relik's current version, inclusive. Zero, a negative number, a number above the current version, a fractional number, and a value of any other type return `400 invalid_relic_version`. The refusal carries `relic_id`, does not consume the download cap, and is recorded as a refused mint. It is not clamped, because silently serving different bytes from the ones requested would make a version comparison untrustworthy.
 
+`POST /api/relics/{id}/mint?purpose=search` is the dashboard's content search reading a relik. It draws on its own per-IP budget (`searchMintRateLimit`, 3000 per hour), so searching never spends the budget that opens a relik. It consumes no download cap, is not counted as an open, and leaves no dedup entry. It is refused with `413 size_over_cap` for ciphertext over `searchMaxObjectBytes` (5 MiB) and with `403 private_access_denied` for a private relik. A spent download cap refuses it like any other mint. The parameter is unauthenticated, so the size ceiling and the per-IP budget are what limit what it hands out.
+
 ### 1.9 The comment refusals
 
 Comments exist. The endpoints are `GET`, `POST`, and `PATCH /api/relics/{id}/comments/{comment_id}`, plus `DELETE /api/relics/{id}/comments/{comment_id}`. Sign-in lives at `POST /api/auth/request`, `POST /api/auth/code`, and `GET /api/auth/callback`. Section 8 owns the surface; this subsection owns the codes.

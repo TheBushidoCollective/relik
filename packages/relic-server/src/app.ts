@@ -1077,6 +1077,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
       : undefined;
   }
 
+  /** Read only once a caller is already over, so ordinary mints pay nothing. */
+  async function mintLimitExempt(
+    request: Request,
+    now: number
+  ): Promise<boolean> {
+    if (config.mintLimitExemptEmails.length === 0) return false;
+    const session = await sessionOf(request, now);
+    return (
+      session !== undefined &&
+      config.mintLimitExemptEmails.includes(normalizeEmail(session.email))
+    );
+  }
+
   /** A JSON object body, under the route's own malformed-request code. */
   async function privateBody(
     request: Request,
@@ -2928,12 +2941,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
       });
     }
 
+    const forSearch =
+      new URL(request.url).searchParams.get('purpose') === 'search';
     const verdict = limiter.check(
-      rateLimitKey('mint', ip),
-      config.mintRateLimit,
+      rateLimitKey(forSearch ? 'mint-search' : 'mint', ip),
+      forSearch ? config.searchMintRateLimit : config.mintRateLimit,
       now
     );
-    if (!verdict.allowed) {
+    if (!verdict.allowed && !(await mintLimitExempt(request, now))) {
       return logAndRefuse(rawId, ip, now, occurrenceId, 'mint_rate_limited', {
         retry_after_seconds: verdict.retryAfterSeconds,
       });
@@ -2990,6 +3005,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
       );
     }
     if (row.access === 'private') {
+      // Search reads with a link key, which a private relik does not have.
+      if (forSearch) {
+        return logAndRefuse(
+          relicId,
+          ip,
+          now,
+          occurrenceId,
+          'private_access_denied',
+          { relic_id: relicId }
+        );
+      }
       return mintPrivate(relicId, row, body, version, request, now);
     }
 
@@ -3061,6 +3087,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
       );
     }
 
+    if (forSearch && object.length > config.searchMaxObjectBytes) {
+      return logAndRefuse(relicId, ip, now, occurrenceId, 'size_over_cap', {
+        size_limit_bytes: config.searchMaxObjectBytes,
+        size_basis: 'ciphertext',
+      });
+    }
+
     // Clamp to min(url_validity, relic_expiry). Accepting the overhang would
     // extend how long abuse circulates past the deadline the publisher set.
     // A relic with no deadline mints at the full window: there is nothing to
@@ -3115,24 +3148,33 @@ export function createApp(options: AppOptions = {}): RelicApp {
     // counter is the metric, the cap is the cost control. A repeat against a
     // new version is a first look at new content, not a reload, so only a
     // same-version previous entry dedupes.
+    //
+    // A search read is neither: nobody opened anything. Charging it to the cap
+    // let a few hundred searches retire a relik for good, and remembering it
+    // would make the real open that follows look like a reload.
     const isDedup = sameVersion;
     const capRemaining =
-      config.downloadCap - (await store.consumeMint(relicId));
-    await store.rememberMint(relicId, ip, {
-      url,
-      urlExpiresAt,
-      at: now,
-      version,
-    });
+      config.downloadCap -
+      (forSearch ? row.mintsUsed : await store.consumeMint(relicId));
+    if (!forSearch) {
+      await store.rememberMint(relicId, ip, {
+        url,
+        urlExpiresAt,
+        at: now,
+        version,
+      });
+    }
 
     const publishedAt = row.publishedAt ?? row.grantedAt;
-    const dropReason = isDedup
-      ? 'dedup'
-      : ip === row.publishIp
-        ? 'publishing_ip_match'
-        : now - publishedAt < config.postPublishWindowSeconds * 1000
-          ? 'post_publish_window'
-          : undefined;
+    const dropReason = forSearch
+      ? 'search'
+      : isDedup
+        ? 'dedup'
+        : ip === row.publishIp
+          ? 'publishing_ip_match'
+          : now - publishedAt < config.postPublishWindowSeconds * 1000
+            ? 'post_publish_window'
+            : undefined;
 
     await store.appendMintLog({
       relicId,
@@ -3143,7 +3185,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       code: undefined,
       countedAsOpen: dropReason === undefined,
       dropReason,
-      consumedCap: true,
+      consumedCap: !forSearch,
       capRemaining,
       occurrenceId,
     });

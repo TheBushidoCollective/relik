@@ -65,7 +65,23 @@ export interface RelicConfig {
   readonly publishRateLimit: RateLimitConfig;
   readonly errorReportRateLimit: RateLimitConfig;
   readonly errorReportGlobalRateLimit: RateLimitConfig;
+  /**
+   * Mints the dashboard's content search makes, on their own budget so that
+   * searching never spends the one that opens a relik. They consume no
+   * download cap, and the flag asking for this budget is free to send, so
+   * `searchMaxObjectBytes` limits how much each one can hand out.
+   */
+  readonly searchMintRateLimit: RateLimitConfig;
+  /** Largest ciphertext a search mint will sign a URL for. */
+  readonly searchMaxObjectBytes: number;
   readonly mintRateLimit: RateLimitConfig;
+  /**
+   * Signed-in addresses the mint limit does not refuse: the operator, whose
+   * dashboard search reads every relik he holds, one mint each.
+   * Matched against the session cookie, so it follows the person across
+   * networks. Set from the environment, never from this file.
+   */
+  readonly mintLimitExemptEmails: readonly string[];
   /** Sign-in requests per IP. Each one can send mail, so it is the tightest. */
   readonly authRateLimit: RateLimitConfig;
   /**
@@ -270,7 +286,11 @@ export const DEFAULT_CONFIG: RelicConfig = {
   publishRateLimit: { limit: 60, windowSeconds: 3600 },
   errorReportRateLimit: { limit: 30, windowSeconds: 3600 },
   errorReportGlobalRateLimit: { limit: 600, windowSeconds: 3600 },
+  searchMintRateLimit: { limit: 3000, windowSeconds: 3600 },
+  // The viewer indexes at most 4 MiB of plaintext; the rest is framing room.
+  searchMaxObjectBytes: 5 * 1024 * 1024,
   mintRateLimit: { limit: 240, windowSeconds: 3600 },
+  mintLimitExemptEmails: [],
   authRateLimit: { limit: 10, windowSeconds: 3600 },
   notificationRateLimit: { limit: 1, windowSeconds: 10 * 60 },
   shareRateLimit: { limit: 30, windowSeconds: 3600 },

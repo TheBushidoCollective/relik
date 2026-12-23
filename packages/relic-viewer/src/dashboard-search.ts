@@ -177,6 +177,7 @@ export function createContentIndex(deps: ViewerDeps): ContentIndex {
   const indexDeps: ViewerDeps = {
     ...deps,
     keyVault: readOnlyVault(deps.keyVault),
+    mintPurpose: 'search',
     stripFragment: () => {},
     onLargeOpen: async () => false,
   };

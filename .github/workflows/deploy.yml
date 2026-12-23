@@ -114,6 +114,7 @@ jobs:
           TF_VAR_image: ${{ steps.image.outputs.digest }}
           TF_VAR_kill_switch_engaged: ${{ inputs.kill_switch || false }}
           TF_VAR_operator_tokens: ${{ secrets.RELIC_OPERATOR_TOKENS }}
+          TF_VAR_mint_limit_exempt_emails: ${{ secrets.RELIC_MINT_LIMIT_EXEMPT_EMAILS }}
           # Empty until the Resend key has a secret version. Empty is also
           # what keeps the key unmounted, so setting this is the one action
           # that turns mail on.

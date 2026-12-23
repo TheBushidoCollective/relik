@@ -1,5 +1,6 @@
 /** Entry point. Cloud Run supplies PORT. */
 
+import { normalizeEmail } from '@relic/format';
 import { createApp, type RelicApp } from './app.ts';
 import { diskAssets } from './assets.ts';
 import { assertConfig, DEFAULT_CONFIG, type RelicConfig } from './config.ts';
@@ -211,6 +212,10 @@ if (import.meta.main) {
     privateBfcacheReauthorization:
       process.env['RELIC_PRIVATE_BFCACHE_REAUTHORIZATION'] === 'true',
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
+    mintLimitExemptEmails: (process.env['RELIC_MINT_LIMIT_EXEMPT_EMAILS'] ?? '')
+      .split(',')
+      .map(normalizeEmail)
+      .filter((email) => email.length > 0),
     ...(process.env['RELIC_TRUSTED_PROXY_HOPS'] !== undefined
       ? { trustedProxyHops: Number(process.env['RELIC_TRUSTED_PROXY_HOPS']) }
       : {}),

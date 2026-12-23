@@ -2366,6 +2366,89 @@ describe('rate limiting', () => {
     expect((await response.json()).retry_after_seconds).toBeGreaterThan(0);
   });
 
+  test('only a live session for an exempt address passes the spent mint limit', async () => {
+    app = build({
+      config: {
+        mintRateLimit: { limit: 1, windowSeconds: 60 },
+        mintLimitExemptEmails: ['owner@example.com'],
+      },
+    });
+    const { id } = await publish();
+    const signIn = async (token: string, email: string, expiresAt: number) => {
+      await app.store.putSession({
+        tokenHash: await sha256Hex(token),
+        email,
+        createdAt: 0,
+        expiresAt,
+      });
+      return `relic_session=${token}`;
+    };
+    const mintAs = async (cookie?: string) => {
+      const response = await app.fetch(
+        req(`/api/relics/${id}/mint`, {
+          method: 'POST',
+          ip: '203.0.113.9',
+          headers: cookie === undefined ? {} : { cookie },
+        })
+      );
+      return response.status;
+    };
+    const later = Date.now() + 3_600_000;
+    const owner = await signIn('owner-token', 'Owner@Example.com', later);
+    const other = await signIn('other-token', 'reader@example.com', later);
+    const stale = await signIn('stale-token', 'owner@example.com', 1);
+
+    expect(await mintAs()).toBe(200);
+    expect(await mintAs()).toBe(429);
+    expect(await mintAs(other)).toBe(429);
+    expect(await mintAs(stale)).toBe(429);
+    expect(await mintAs(owner)).toBe(200);
+  });
+
+  test('search reads neither spend the opening limit nor the download cap', async () => {
+    app = build({
+      config: {
+        mintRateLimit: { limit: 1, windowSeconds: 60 },
+        searchMintRateLimit: { limit: 2, windowSeconds: 60 },
+        downloadCap: 1,
+      },
+    });
+    const { id } = await publish();
+    const mintFor = (query: string) =>
+      app.fetch(
+        req(`/api/relics/${id}/mint${query}`, {
+          method: 'POST',
+          ip: '203.0.113.11',
+        })
+      );
+
+    const searched = [
+      await mintFor('?purpose=search'),
+      await mintFor('?purpose=search'),
+      await mintFor('?purpose=search'),
+    ];
+    expect(searched.map((response) => response.status)).toEqual([
+      200, 200, 429,
+    ]);
+    expect((await app.store.getRelic(id))?.mintsUsed).toBe(0);
+    expect((await mintFor('')).status).toBe(200);
+  });
+
+  test('a search mint signs nothing larger than the search ceiling', async () => {
+    app = build({ config: { searchMaxObjectBytes: 8 } });
+    const { id } = await publish();
+
+    const searched = await app.fetch(
+      req(`/api/relics/${id}/mint?purpose=search`, { method: 'POST' })
+    );
+    expect(searched.status).toBe(413);
+    expect((await searched.json()).url).toBeUndefined();
+    const opened = await app.fetch(
+      req(`/api/relics/${id}/mint`, { method: 'POST' })
+    );
+    expect(opened.status).toBe(200);
+  });
+
   test('rotating a spoofed leading X-Forwarded-For entry does not bypass rate limiting', async () => {
     app = build({ config: { authRateLimit: { limit: 1, windowSeconds: 60 } } });
     const trustedClientIp = '198.51.100.10';

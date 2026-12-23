@@ -81,6 +81,13 @@ variable "operator_tokens" {
   default     = ""
 }
 
+variable "mint_limit_exempt_emails" {
+  description = "Comma-separated signed-in addresses the mint rate limit does not refuse."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 variable "mail_from" {
   description = <<-EOT
     Envelope sender for outbound mail: the Resend-verified address on the
