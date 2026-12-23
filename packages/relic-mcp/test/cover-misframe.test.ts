@@ -89,6 +89,21 @@ describe('findMisframedCover', () => {
     expect(findMisframedCover(png(() => DARK, 1))).toBeUndefined();
   });
 
+  test('flags a dark card whose light text crosses the cut', () => {
+    const bad = png((x, y) => {
+      if (x >= W / 2 || y >= H / 2) return WHITE;
+      return y > 270 && x > 40 && x < 260 ? WHITE : DARK;
+    });
+    expect(findMisframedCover(bad)).toBeDefined();
+  });
+
+  test('flags a white page whose text is clipped at the middle', () => {
+    const bad = png((x, y) =>
+      x > 40 && x < 360 && y > 290 && y < H / 2 ? INK : WHITE
+    );
+    expect(findMisframedCover(bad)).toBeDefined();
+  });
+
   test('passes a page that fills the canvas', () => {
     expect(findMisframedCover(png(() => DARK))).toBeUndefined();
   });

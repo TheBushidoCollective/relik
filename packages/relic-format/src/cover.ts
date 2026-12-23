@@ -7,6 +7,15 @@ export const COVER_CSS_HEIGHT = 315;
 export const COVER_DEVICE_SCALE = 2;
 export const COVER_CAP_BYTES = 524_288;
 export const COVER_PAGE_PROTOCOL = 1;
+/**
+ * Which capture method drew a cover. Revision 1, sent by no field at all, set
+ * the 2x scale by device emulation, which Chrome does not apply to the
+ * out-of-process frame an HTML or JSX relik renders in: the page landed in one
+ * quarter of the canvas. The service refuses those two kinds from anything
+ * older, because pixels alone cannot tell: a white page painted small has no
+ * edge to find.
+ */
+export const COVER_CAPTURE_REVISION = 2;
 export const COVER_INPUT_PART_BYTES = 16_777_216;
 
 export const COVER_KINDS = [

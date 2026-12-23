@@ -17,6 +17,7 @@ import {
 } from '@relic/format';
 import {
   COVER_CAP_BYTES,
+  COVER_CAPTURE_REVISION,
   COVER_HEIGHT,
   COVER_WIDTH,
   crc32,
@@ -5567,6 +5568,31 @@ describe('cover image upload, serving, and lifecycle', () => {
       expect(body.cover_url).toBe(
         `https://relic.example/${id}/cover/${sha256}.png`
       );
+    });
+
+    test('refuses an HTML or JSX cover from an uploader older than the capture fix', async () => {
+      const { id, grant } = await publish({ rendererClass: 'html' });
+      const upload = (kind: string, revision?: number) =>
+        app.fetch(
+          req(`/api/relics/${id}/cover`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              publish_token: grant.publish_token,
+              version: 1,
+              kind,
+              type: 'image/png',
+              capture_revision: revision,
+              data: toBase64(makeValidPng(2)),
+            }),
+          })
+        );
+
+      expect((await upload('html')).status).toBe(400);
+      expect((await upload('jsx', 1)).status).toBe(400);
+      expect((await app.store.getRelic(id))?.cover).toBeUndefined();
+      expect((await upload('html', COVER_CAPTURE_REVISION)).status).toBe(200);
+      expect((await upload('jsx', COVER_CAPTURE_REVISION)).status).toBe(200);
     });
 
     test('accepts valid JPEG cover and returns 200 with metadata and cover url', async () => {
