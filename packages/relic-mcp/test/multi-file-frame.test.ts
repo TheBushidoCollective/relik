@@ -83,6 +83,19 @@ describe('multi-file HTML entry frame probe', () => {
     }
   });
 
+  test('retries when a navigation destroyed the isolated world', async () => {
+    const { cdp } = fakeFrame({
+      method: 'Runtime.evaluate',
+      code: -32000,
+      message: 'Cannot find context with specified id',
+    });
+    try {
+      expect(await probeHtmlEntryFrame(cdp, 'session', [])).toBe('pending');
+    } finally {
+      cdp.dispose();
+    }
+  });
+
   for (const failure of [
     {
       method: 'Page.createIsolatedWorld',
@@ -98,6 +111,11 @@ describe('multi-file HTML entry frame probe', () => {
       method: 'Page.getFrameTree',
       code: -32602,
       message: 'No frame for given id found',
+    },
+    {
+      method: 'Runtime.evaluate',
+      code: -32000,
+      message: 'Target closed',
     },
   ]) {
     test(`propagates ${failure.method} error ${failure.code}: ${failure.message}`, async () => {

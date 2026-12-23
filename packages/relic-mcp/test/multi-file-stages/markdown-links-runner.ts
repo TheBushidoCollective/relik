@@ -64,16 +64,30 @@ export async function probeHtmlEntryFrame(
     }
     throw error;
   }
-  const result = await cdp.send(
-    'Runtime.evaluate',
-    {
-      contextId: world['executionContextId'],
-      expression: probe,
-      returnByValue: true,
-    },
-    session
-  );
-  return evaluatedTrue(result) ? 'rendered' : 'pending';
+  try {
+    const result = await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: world['executionContextId'],
+        expression: probe,
+        returnByValue: true,
+      },
+      session
+    );
+    return evaluatedTrue(result) ? 'rendered' : 'pending';
+  } catch (error) {
+    // The frame navigated between the two calls and took the world with it.
+    // The next attempt makes a new one.
+    if (
+      error instanceof CdpError &&
+      error.method === 'Runtime.evaluate' &&
+      error.code === -32000 &&
+      error.message === 'Cannot find context with specified id'
+    ) {
+      return 'pending';
+    }
+    throw error;
+  }
 }
 
 export async function runFolderStage(
