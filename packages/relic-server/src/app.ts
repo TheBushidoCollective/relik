@@ -50,6 +50,7 @@ import {
   type CoverKind,
   type CoverType,
   coverExtension,
+  COVER_CAPTURE_REVISION,
   isCoverKind,
   validateCoverRaster,
 } from '@relic/format/cover';
@@ -2852,6 +2853,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
       !(COVER_TYPES as readonly string[]).includes(type)
     ) {
       return refuse('invalid_cover', { cover_validation_failure: 'structure' });
+    }
+
+    const revision = body['capture_revision'];
+    if (
+      (kind === 'html' || kind === 'jsx') &&
+      !(typeof revision === 'number' && revision >= COVER_CAPTURE_REVISION)
+    ) {
+      return refuse('invalid_cover', {
+        cover_validation_failure: 'dimensions',
+        detail:
+          'This uploader is out of date and its HTML previews can render in one corner. Restart relic-mcp, or reload the page.',
+      });
     }
 
     const data = body['data'];

@@ -7,6 +7,7 @@ import {
   sniffModelFormat,
 } from '@relic/format';
 import {
+  COVER_CAPTURE_REVISION,
   COVER_CAP_BYTES,
   COVER_HEIGHT,
   COVER_WIDTH,
@@ -481,6 +482,7 @@ export async function uploadPublishCover(
           version: 1,
           kind: preview.kind,
           type: preview.type,
+          capture_revision: COVER_CAPTURE_REVISION,
           data: base64(bytes),
         }),
       }

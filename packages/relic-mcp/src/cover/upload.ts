@@ -15,6 +15,7 @@ import {
   type CoverReport,
   type CoverType,
   validateCoverRaster,
+  COVER_CAPTURE_REVISION,
 } from '@relic/format/cover';
 
 const inflate = (data: Uint8Array, maxOutputLength: number): Uint8Array =>
@@ -73,6 +74,7 @@ export async function uploadCover(
         version: params.version,
         kind: params.kind,
         type: params.type,
+        capture_revision: COVER_CAPTURE_REVISION,
         data: Buffer.from(params.bytes).toString('base64'),
       }),
       signal: AbortSignal.timeout(30000),

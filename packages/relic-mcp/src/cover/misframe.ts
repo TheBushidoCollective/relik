@@ -6,14 +6,15 @@ import { inflateSync } from 'node:zlib';
  * it. A cover is published for strangers to see in link previews, so one that
  * shows this is refused and the generic card is used instead.
  *
- * The signature is narrow on purpose. The other three quarters must be one
- * single flat colour, and the top-left quarter must end in a hard edge against
- * that colour along nearly the whole length of both of its inner sides. A page
- * that is simply white, or white with text near the corner, has no such edge.
+ * The other three quarters must be one single flat colour, and something in the
+ * top-left quarter must be cut off exactly at its right or bottom inner side. A
+ * dark card shows that as an edge, white text crossing it included; a white
+ * page shows it only as the few clipped glyphs. A correctly framed page that
+ * stops short of the middle touches neither.
  */
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const EDGE_SHARE = 0.9;
+const CUT_SHARE = 0.02;
 
 interface Raster {
   readonly width: number;
@@ -135,7 +136,7 @@ export function findMisframedCover(png: Uint8Array): string | undefined {
     }
   }
 
-  // The top-left quarter ends in a hard edge against that colour.
+  // Something in the top-left quarter is cut off at one of its inner sides.
   let rightEdge = 0;
   for (let y = 0; y < halfH; y++) {
     if (!same(at(halfW - 1, y), flat)) rightEdge++;
@@ -144,7 +145,7 @@ export function findMisframedCover(png: Uint8Array): string | undefined {
   for (let x = 0; x < halfW; x++) {
     if (!same(at(x, halfH - 1), flat)) bottomEdge++;
   }
-  if (rightEdge / halfH < EDGE_SHARE || bottomEdge / halfW < EDGE_SHARE) {
+  if (rightEdge / halfH < CUT_SHARE && bottomEdge / halfW < CUT_SHARE) {
     return undefined;
   }
   return `the page painted into the top-left ${halfW}x${halfH} of a ${width}x${height} canvas and left the rest one flat colour`;
