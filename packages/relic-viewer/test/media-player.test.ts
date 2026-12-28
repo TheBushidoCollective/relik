@@ -232,6 +232,8 @@ class TestNode {
 
 class MediaTestNode extends TestNode {
   duration = 100;
+  playbackRate = 1;
+  defaultPlaybackRate = 1;
   currentTime = 0;
   paused = true;
   muted = false;
@@ -1479,5 +1481,73 @@ describe('custom media player and comment timeline', () => {
         delete proto.requestFullscreen;
       }
     }
+  });
+
+  test('skip buttons and J and L move ten seconds and stop at the ends', () => {
+    const video = new MediaTestNode('video');
+    const player = createMediaPlayer(video as unknown as HTMLMediaElement, {
+      isAudio: false,
+    });
+    const chrome = player.chrome as unknown as TestNode;
+    const back = requireNode(
+      chrome.querySelector('.media-skip-back-btn'),
+      'back'
+    );
+    const forward = requireNode(
+      chrome.querySelector('.media-skip-forward-btn'),
+      'forward'
+    );
+    const scrubber = requireNode(
+      chrome.querySelector('.media-scrubber'),
+      'scrubber'
+    );
+    const press = (key: string): void => {
+      scrubber.dispatchEvent({ type: 'keydown', key, preventDefault() {} });
+    };
+
+    video.currentTime = 50;
+    forward.click();
+    expect(video.currentTime).toBe(60);
+    back.click();
+    expect(video.currentTime).toBe(50);
+    press('l');
+    expect(video.currentTime).toBe(60);
+    press('j');
+    expect(video.currentTime).toBe(50);
+
+    video.currentTime = 4;
+    back.click();
+    expect(video.currentTime).toBe(0);
+    video.currentTime = 97;
+    forward.click();
+    expect(video.currentTime).toBe(100);
+
+    // A recording with no known length must not jump back to the start.
+    video.duration = Number.POSITIVE_INFINITY;
+    video.currentTime = 30;
+    forward.click();
+    expect(video.currentTime).toBe(40);
+  });
+
+  test('the speed control sets the rate and follows changes made elsewhere', () => {
+    const video = new MediaTestNode('video');
+    const player = createMediaPlayer(video as unknown as HTMLMediaElement, {
+      isAudio: false,
+    });
+    const chrome = player.chrome as unknown as TestNode;
+    const select = requireNode(
+      chrome.querySelector('.media-rate-select'),
+      'speed'
+    );
+    expect(select.value).toBe('1');
+
+    select.value = '1.5';
+    select.dispatchEvent({ type: 'change' });
+    expect(video.playbackRate).toBe(1.5);
+    expect(video.defaultPlaybackRate).toBe(1.5);
+
+    video.playbackRate = 0.5;
+    video.dispatchEvent({ type: 'ratechange' });
+    expect(select.value).toBe('0.5');
   });
 });

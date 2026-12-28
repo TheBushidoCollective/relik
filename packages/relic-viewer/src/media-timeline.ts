@@ -98,6 +98,12 @@ export function spanFromDrag(
 export const STEP_SECONDS = 0.1;
 export const COARSE_STEP_SECONDS = 1;
 
+/** How far the skip buttons, and J and L, move the playhead. */
+export const SKIP_SECONDS = 10;
+
+/** The speeds the player offers, slowest first. */
+export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+
 /**
  * Move a span's end by one step, keeping it after the start.
  *

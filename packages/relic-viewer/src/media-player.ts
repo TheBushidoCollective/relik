@@ -26,7 +26,9 @@ import { formatTimecode } from './annotate-time.ts';
 import {
   COARSE_STEP_SECONDS,
   fractionToTime,
+  PLAYBACK_RATES,
   pointerFraction,
+  SKIP_SECONDS,
   STEP_SECONDS,
   spanFromDrag,
   stepSpanEnd,
@@ -44,6 +46,9 @@ interface WebKitFullscreenVideoElement extends HTMLMediaElement {
 const ICONS = {
   play: 'M4 3l9 5-9 5V3z',
   pause: 'M4 3h3v10H4V3zm5 0h3v10H9V3z',
+  skipBack: 'M8 2.5A5.5 5.5 0 1 1 2.5 8H4a4 4 0 1 0 4-4v2.5L4 3.25 8 0v2.5z',
+  skipForward:
+    'M8 2.5A5.5 5.5 0 1 0 13.5 8H12a4 4 0 1 1-4-4v2.5l4-3.25L8 0v2.5z',
   volume:
     'M2 5v6h3l4 4V1L5 5H2zm8.5 3c0-1.8-1-3.3-2.5-4v8c1.5-.7 2.5-2.2 2.5-4z',
   mute: 'M2 5v6h3l4 4V1L5 5H2zm10.5 3l2-2-.7-.7-2 2-2-2-.7.7 2 2-2 2 .7.7 2-2 2 2 .7-.7-2-2z',
@@ -65,6 +70,25 @@ function createSvgIcon(path: string): SVGSVGElement {
   node.setAttribute('d', path);
   svg.appendChild(node);
   return svg;
+}
+
+function createSkipButton(direction: 'back' | 'forward'): HTMLButtonElement {
+  const back = direction === 'back';
+  const label = `${back ? 'Back' : 'Forward'} ${SKIP_SECONDS} seconds`;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `media-btn media-skip-btn media-skip-${direction}-btn`;
+  button.setAttribute('aria-label', label);
+  button.title = `${label} (${back ? 'J' : 'L'})`;
+  const amount = document.createElement('span');
+  amount.className = 'media-skip-amount';
+  amount.setAttribute('aria-hidden', 'true');
+  amount.textContent = String(SKIP_SECONDS);
+  button.append(
+    createSvgIcon(back ? ICONS.skipBack : ICONS.skipForward),
+    amount
+  );
+  return button;
 }
 
 export interface MediaPlayerOptions {
@@ -277,7 +301,7 @@ export function createMediaPlayer(
   const controlsBar = document.createElement('div');
   controlsBar.className = 'media-controls-bar';
 
-  // Left side: Play/Pause and Timecode
+  // Left side: skip back, Play/Pause, skip forward and Timecode
   const leftControls = document.createElement('div');
   leftControls.className = 'media-controls-left';
 
@@ -304,11 +328,25 @@ export function createMediaPlayer(
   durationSpan.textContent = '0:00';
 
   timecode.append(currentSpan, sepSpan, durationSpan);
-  leftControls.append(playBtn, timecode);
+  const skipBackBtn = createSkipButton('back');
+  const skipForwardBtn = createSkipButton('forward');
+  leftControls.append(skipBackBtn, playBtn, skipForwardBtn, timecode);
 
-  // Right side: Mute and Fullscreen (video only)
+  // Right side: Speed, Mute and Fullscreen (video only)
   const rightControls = document.createElement('div');
   rightControls.className = 'media-controls-right';
+
+  const rateSelect = document.createElement('select');
+  rateSelect.className = 'media-rate-select';
+  rateSelect.setAttribute('aria-label', 'Playback speed');
+  rateSelect.title = 'Playback speed';
+  for (const rate of PLAYBACK_RATES) {
+    const option = document.createElement('option');
+    option.value = String(rate);
+    option.textContent = `${rate}×`;
+    rateSelect.appendChild(option);
+  }
+  rightControls.appendChild(rateSelect);
 
   const muteBtn = document.createElement('button');
   muteBtn.type = 'button';
@@ -562,6 +600,17 @@ export function createMediaPlayer(
     media.muted = !media.muted;
   };
 
+  // The default rate too: loading a source resets the rate to it.
+  const chooseRate = (): void => {
+    const rate = Number(rateSelect.value);
+    media.defaultPlaybackRate = rate;
+    media.playbackRate = rate;
+  };
+
+  const updateRateDisplay = (): void => {
+    rateSelect.value = String(media.playbackRate);
+  };
+
   // --------------------------------------------------------------------------
   // Fullscreen and the idle frame
   // --------------------------------------------------------------------------
@@ -670,10 +719,9 @@ export function createMediaPlayer(
     const step = coarse
       ? Math.sign(seconds) * Math.max(magnitude, COARSE_STEP_SECONDS)
       : seconds;
-    const next = Math.max(
-      0,
-      Math.min(Math.max(duration, 0), media.currentTime + step)
-    );
+    // A stream whose length is not known reports none, and has no end to stop at.
+    const end = duration > 0 ? duration : Number.POSITIVE_INFINITY;
+    const next = Math.max(0, Math.min(end, media.currentTime + step));
     media.currentTime = next;
     updateTimeDisplay();
   };
@@ -701,10 +749,18 @@ export function createMediaPlayer(
   });
   media.addEventListener('progress', updateBufferedDisplay);
   media.addEventListener('volumechange', updateMuteState);
+  media.addEventListener('ratechange', updateRateDisplay);
   media.addEventListener('seeking', updateTimeDisplay);
   media.addEventListener('seeked', updateTimeDisplay);
   playBtn.addEventListener('click', togglePlay);
   muteBtn.addEventListener('click', toggleMute);
+  rateSelect.addEventListener('change', chooseRate);
+  skipBackBtn.addEventListener('click', () => {
+    seekRelative(-SKIP_SECONDS, getDuration());
+  });
+  skipForwardBtn.addEventListener('click', () => {
+    seekRelative(SKIP_SECONDS, getDuration());
+  });
   if (fullscreenBtn) {
     fullscreenBtn.addEventListener('click', toggleFullscreen);
     doc.addEventListener('fullscreenchange', onFullscreenChange);
@@ -1066,6 +1122,18 @@ export function createMediaPlayer(
         toggleMute();
         break;
       }
+      case 'j':
+      case 'J': {
+        event.preventDefault();
+        seekRelative(-SKIP_SECONDS, duration);
+        break;
+      }
+      case 'l':
+      case 'L': {
+        event.preventDefault();
+        seekRelative(SKIP_SECONDS, duration);
+        break;
+      }
       case 'f':
       case 'F': {
         if (!isAudio && hasFullscreenSupport()) {
@@ -1118,6 +1186,7 @@ export function createMediaPlayer(
   updateTimeDisplay();
   updatePlayState();
   updateMuteState();
+  updateRateDisplay();
 
   return {
     stage,
@@ -1136,6 +1205,7 @@ export function createMediaPlayer(
         media.removeEventListener('webkitendfullscreen', onFullscreenChange);
         media.removeEventListener('progress', updateBufferedDisplay);
         media.removeEventListener('volumechange', updateMuteState);
+        media.removeEventListener('ratechange', updateRateDisplay);
       }
       if (typeof doc.removeEventListener === 'function') {
         doc.removeEventListener('fullscreenchange', onFullscreenChange);
