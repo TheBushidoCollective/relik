@@ -868,8 +868,25 @@ async function prove(
       }
       throw new Error(`pointing mode did not become ${armed}`);
     };
+    // Closing the sidebar resizes the frame, which learns its size a beat later.
+    // A press that straddles that resize moves in page coordinates and reads as a
+    // drawn box instead of a point, so wait until the frame has taken its size.
+    const settleFrame = async () => {
+      const outer = (await send('Runtime.evaluate', {
+        expression:
+          "document.querySelector('iframe.usercontent-frame').clientWidth",
+        returnByValue: true,
+      })) as { result: { value: number } };
+      await sendFrame('Runtime.callFunctionOn', {
+        objectId: rootObject.object.objectId,
+        functionDeclaration: `function(width){const w=this.ownerDocument.defaultView;return new Promise((done)=>{const check=()=>w.innerWidth===width?w.requestAnimationFrame(()=>w.requestAnimationFrame(done)):w.requestAnimationFrame(check);check();});}`,
+        arguments: [{ value: outer.result.value }],
+        awaitPromise: true,
+      });
+    };
     await waitForPointing(true);
     await clickParent('.thread.is-open .thread-toggle');
+    await settleFrame();
     await clickNoteLink('Read more');
     await waitForParent('window.__epubPoints > 0', 'the pointing event');
     await waitForPointing(false);
