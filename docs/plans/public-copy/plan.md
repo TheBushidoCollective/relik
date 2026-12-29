@@ -337,3 +337,173 @@ Answered by Jason on 2026-12-29. Nothing here is open.
 2. **Abuse takedown of a copy:** the original stays. The operator sees the original's id and decides.
 3. **Rollout:** open to everyone once the post-deploy checks pass. The flag goes from off, to his address for the checks, to `all`, with no counsel gate.
 4. **Cover images:** browser cover rendering is in this version, so private originals can have a custom cover. The contract and slice are in section 10, which replaces the "link originals only" cover rule in 3.3 and the disabled cover control in section 4.
+## 10. Browser cover rendering
+
+**Correction to section 9, question 4.** I wrote that the browser has no cover renderer. That was wrong. `vw/publish-cover.ts` already draws and uploads covers for link reliks published from the web page. This section extends it.
+
+I also tested the missing piece, HTML pages, in headless Chromium 160 and WebKit 26.5 under the viewer's script, style, image and connect rules. Firefox was not tested. The probe ran in `/tmp` and is deleted.
+
+### 10.1 How a cover is made
+
+**Use `generateCoverPreview` (`vw/publish-cover.ts`), fed from the open view.** It already handles the 1200x630 canvas, the PNG then JPEG size ladder, metadata stripping, `validateCoverRaster` and the 512 KiB cap (`COVER_CAP_BYTES`).
+
+New adapter, `vw/public-copy-cover.ts`:
+
+```ts
+renderPublicCopyCover(view: ReadyView, original: {path; kind} | null):
+  Promise<CoverPreviewResult>
+```
+
+- **Single file:** `view.content`, `view.filename`, `view.declaredMimetype`.
+- **Folder:** the manifest's default entry, not the file on screen, because that is what visitors open first.
+- **Link original with a stored cover for this exact version:** fetch that image and reuse it. It is already public and was drawn by real Chrome. It goes through the same upload route, so **drop the server-side cover copy from section 3.3**.
+
+**New HTML step, `vw/publish-cover-html.ts`:**
+
+1. Parse with `DOMParser`, which runs nothing.
+2. Remove `script, noscript, template, iframe, object, embed, base, link, meta`, all comments, `on*` attributes, attribute names that are not valid XML, and illegal control characters.
+3. Serialise with `XMLSerializer` into `<svg width="600" height="315"><foreignObject>`.
+4. Load it as a **`data:` URL**, draw it to the 1200x630 canvas, and pass it to the existing encoder.
+
+| Measured | Result |
+|---|---|
+| `data:` URL, both engines | canvas exports normally |
+| `blob:` URL, both engines | canvas is tainted, so export fails. **Never use it.** |
+| Scripts, remote images, CSS, frames | no request reached the server; a control request did |
+| `:root` variables, `vh`, media queries | correct at 600 px wide, sharp at 2x |
+| Real 1.1 MB page | failed until comments were removed (`--` inside a comment is invalid XML), then matched a true screenshot closely |
+| 12 MB page | drew in under half a second in both engines |
+
+**Limit: the page is drawn before its scripts run.** A second real page looked different because a script normally collapses one panel. This is acceptable only because the owner sees the exact image before approving it.
+
+Return `failed` for a single-colour result (typical of scroll-reveal pages), and `unsupported` when a folder page needs sibling files.
+
+### 10.2 Which classes get a real cover
+
+| Class | relic-mcp (Chrome) | Public copy in the browser |
+|---|---|---|
+| Image, PDF, video | real | real, existing code |
+| Audio | artwork or waveform | waveform only |
+| Archive | file list | file list, existing code |
+| HTML | real, scripts run | **new**, scripts not run |
+| Markdown, code | rendered view | rendered through the new step, using `buildProse` / `buildCodeTable` with `/assets/styles.css` and `cover.css` [INFERENCE: not measured]; falls back to today's plain text lines |
+| JSX | real | **standard card**: nothing exists to draw until its script runs |
+| SVG | through the HTML route | standard card, as on the publish page |
+| Notebook, document, spreadsheet, 3D model, OTIO | standard card | standard card: relic-mcp deliberately keeps their contents off public images |
+| Folder | default entry | default entry, by its class |
+
+- Existing limits stay: 32 MiB source, 40 megapixels, 2 MiB text. Cap HTML at 16 MiB.
+- Put the new classes behind an option, `generateCoverPreview(source, { rich: true })`. The publish page keeps its current behaviour.
+
+**Rejected:**
+- **Screen capture:** it shows a browser permission prompt and records the tab.
+- **Drawing inside the sandboxed frame:** the author's code runs there and could alter the image. It also needs a new channel out of the frame.
+
+### 10.3 Upload contract
+
+**Create** (`POST /api/relics/{origin}/public-copies`): `cover` changes from a boolean to:
+
+```ts
+cover: { kind: CoverKind; type: CoverType; sha256: string; bytes: number } | null
+```
+
+- `body_sha256` already covers the whole body, so the one passkey tap approves that exact image. The statement format does not change.
+- Store it as `publicCopy.cover`.
+- Any change to the cover choice before the tap must redraw and show the image again.
+
+**Upload:** reuse `POST /api/relics/{copy}/cover` and the client's `uploadPublishCover`, with `publish_token` set to the copy token.
+
+- **Order:** ciphertext PUT, then cover, then `complete`. The link never exists without its preview.
+- **Gate:** add `cover` to the default-deny list, but only for a copy with `publicCopy.cover` set and no `destroyedAt`.
+- **Checks:** keep every existing one (720,000-byte body, structure, size, raster validation, version). Add: hash, kind, type and length must equal the attested values. Otherwise return `invalid_public_copy` with `copy_check: 'cover'`.
+- **Repeat:** the same bytes return `200`. Different bytes are refused.
+- **Failure:** retry once if unconfirmed. If it still fails, finish the copy with the standard card and say so.
+
+The owner-only `GET /access` answer for a link original gains `cover: { path, kind, version } | null`.
+
+### 10.4 Deletion and expiry
+
+A cover is **readable pixels**, so destroying the key does not protect it. For copies, `putCover` must do this in order:
+
+1. Write the image with `customTime` set to now. A crash here leaves something the bucket erases about a day later.
+2. Compare-and-swap the row. Refuse if the row is missing or `destroyedAt` is set, and delete the image.
+3. Rewrite the image with `ifGenerationMatch` on the first write and the final `customTime`: the copy's `expiresAt`, or none. If a sweep deleted it in between, this fails and cannot bring it back.
+
+Other rules:
+
+- **`destroyCopy`:** its existing order is right. The row is marked destroyed first, then covers are deleted.
+- **Lifetime changes:** rewrite the image (at most 512 KiB) with the new time, again generation-matched. Unlike the ciphertext, its deadline can move earlier or be cleared.
+- **`deleteCovers`** also rewrites the row, so it must keep `destroyedAt`.
+- **Serving:** `coverRoute` and `coverIndex` go through `resolveCopy`, so a pending or dead copy serves no cover.
+- **Caching:** use `max-age=300` for copies instead of a day. Previews already saved by chat apps cannot be recalled, and the revoke dialog and policy must say so.
+- **Lifecycle rule:** the `cover/` prefix is already in slice 4.
+
+### 10.5 Security policy
+
+No Content-Security-Policy change is needed on either origin.
+
+- **Viewer origin:** `img-src 'self' blob: data:` allows the SVG image. `/publish` is served by the same `shell()` policy, so the PDF worker and media code already run under it.
+- **An SVG loaded as an image** runs no script and loads nothing external. **Never insert the parsed page or the SVG into the viewer's own document.** That origin holds keys and sessions.
+- **Sandboxed frame:** not involved. Its policy, `sandbox` attribute and messages stay as they are.
+
+### 10.6 Mock changes
+
+Replace "Cover is disabled with a reason on private originals" in state 2 with:
+
+1. Off by default: "Link previews use the standard Relik card."
+2. Preparing the preview on this device.
+3. The exact image, with "Anyone can see this image, and preview apps may keep it."
+4. The existing cover of a link relik, labelled as such.
+5. An HTML preview, with "Drawn without the page's scripts, so it may differ from the open page."
+6. Unavailable, with the reason: format, too large, blank until its script runs, or needs other files. The copy can still be made.
+7. Copy made, but the image was not saved.
+
+Also remove "open limit reached" from state 10, since copies now have no open limit.
+
+### 10.7 Slices and file ownership
+
+**Slice 1 is already being edited in the checkout. Send its owner the 10.3 and 10.4 changes now, before the create route settles.**
+
+**Slice 1b: server cover contract** (same owner as slice 1, after it is green)
+- **Files:** `srv/{app,store,gcsstore}.ts`, `srv/private/public-copy.ts`, and their tests.
+- **Non-goals:** link relik covers behave exactly as today.
+- Slice 5 also edits `srv/app.ts`, so it starts after 1b.
+
+**Slice 7: browser rendering** (no dependency; can start now)
+- **Files:** `vw/publish-cover.ts`; new `vw/publish-cover-html.ts` and `vw/public-copy-cover.ts`; `packages/relic-viewer/test/publish-cover.test.ts` and new tests beside it.
+- **Non-goals:** `publish-view.ts`, `main.ts`, `styles.css`, the sandbox frame, relic-mcp.
+
+**Changes to other slices**
+- **Slice 2** adds a `.copy-cover-preview` style, because it owns `styles.css`.
+- **Slice 3** owns the dialog, calls `renderPublicCopyCover` and `uploadPublishCover`, and now also depends on 1b and 7.
+- **Slice 5** updates the policy: the cover text, saved previews, and that a private relik's copy can carry a readable image.
+- **Slice 6** adds the end-to-end checks below.
+
+### 10.8 Acceptance
+
+**Slice 1b**
+- An image whose hash was not attested is refused, and so is any cover for a copy that declared none.
+- A forced interleaving of cover upload against revoke, original delete and takedown, at each of the three writes, leaves no servable cover. Any leftover image carries a past `customTime`.
+- Extending, shortening and clearing the original's lifetime changes the cover's `customTime` to match.
+- Existing cover tests and `cover-path.ts` stay green.
+
+**Slice 7**
+- In real Chromium under the real shell policy, each supported class produces a valid 1200x630 image under 512 KiB.
+- The HTML fixture includes comments containing `--`, odd attribute names, `:root` variables, remote references and scripts. It draws correctly and makes no request, while a control request is seen.
+- A script-only page returns `failed`. JSX, notebook, document, spreadsheet, model and OTIO inputs return `unsupported`.
+- The publish page's results are unchanged.
+- The HTML case is repeated in WebKit.
+
+**End to end (slice 6)**
+1. Make a copy of a private HTML relik with a cover, using one passkey prompt.
+2. Fetch `/{id}` as a preview bot would. `og:image` returns bytes whose hash equals the image shown in the dialog.
+3. Make another copy without a cover and confirm the standard card.
+4. Revoke the first copy. Its cover URL returns 404 and storage holds no image.
+
+**After deploy:** paste one copy's link into a real chat app and look at the preview.
+
+**What would prove this wrong:** Chrome or Safari starts tainting `data:` SVG images. The result must then be the standard card, never a failed copy. Treat Firefox the same way until it is tested.
+
+### 10.9 One choice to confirm
+
+HTML covers are drawn without scripts, and JSX copies get the standard card. If Jason wants either drawn as the live page, that needs a separate change to the sandboxed frame. I recommend shipping this version first, because the owner always sees the image before approving it.

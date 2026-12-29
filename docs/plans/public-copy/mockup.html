@@ -1,0 +1,1141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relik public copies: clickable mock</title>
+<!--
+  A clickable mock of public copies (docs/plans/public-copy/plan.md, section 4,
+  with the changes in section 9). Nothing here talks to a service. Every id,
+  date and address is made up; the documents shown are excerpts of docs/spec.
+
+  The outer page is a review frame: a list of states, a width and a theme. The
+  product sits in the template below and runs in its own frame, so the viewer's
+  real width rules apply. #B2 opens a state; #B2/phone/dark sets width and theme.
+
+  In the product styles, rules above "New for public copies" are the viewer's
+  own. Rules below it are what this feature adds.
+-->
+<style>
+/* The review frame around the mock. None of this is product. */
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); background: #24292a; color: #dfe3e1; font: 0.84rem/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.review { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #111; }
+.review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 0.9rem; border-bottom: 1px solid #3a4143; }
+.review-head p { flex: 1 1 100%; margin: 0; font-weight: 600; }
+.seg { display: inline-flex; border: 1px solid #59625f; }
+button, select { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; }
+.seg button { min-height: 1.9rem; padding: 0 0.55rem; }
+.seg button[aria-pressed="true"] { background: #dfe3e1; color: #1b1f20; }
+#list-toggle { min-height: 1.9rem; padding: 0 0.55rem; border: 1px solid #59625f; }
+#pick { display: none; min-height: 2.75rem; flex: 1 1 100%; min-width: 0; padding: 0 0.5rem; border: 1px solid #59625f; background: #24292a; }
+nav { overflow-y: auto; padding: 0.4rem 0 1.5rem; }
+nav h2 { margin: 0.8rem 0.9rem 0.2rem; font-size: 0.76rem; font-weight: 600; color: #a9b2af; }
+nav button { display: grid; grid-template-columns: 1.7rem 1fr; width: 100%; padding: 0.28rem 0.9rem; text-align: left; }
+nav button span:first-child { font-family: ui-monospace, Menlo, monospace; color: #a9b2af; }
+nav button:hover { background: #323839; }
+nav button[aria-current="true"] { background: #dfe3e1; color: #1b1f20; }
+nav button[aria-current="true"] span { color: inherit; }
+button:focus-visible, select:focus-visible { outline: 2px solid #7fd0c4; outline-offset: -2px; }
+.screen { min-width: 0; min-height: 0; display: grid; place-items: center; overflow: auto; }
+iframe { display: block; width: 100%; height: 100%; border: 0; background: #f1f2f0; }
+body[data-width="phone"] iframe { width: 390px; height: min(844px, 100%); }
+body[data-list="off"] nav { display: none; }
+body[data-list="off"] .review { border: 0; }
+body[data-list="off"] .review-head p { flex: 0 1 auto; margin-right: auto; }
+@media (max-width: 760px) {
+  body, body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .review { border: 0; }
+  nav, #list-toggle, #widths { display: none; }
+  .review-head p { flex: 1 1 0; }
+  .review-head { padding: 0.5rem 0.7rem; }
+  #pick { display: block; }
+  body[data-width="phone"] iframe { width: 100%; height: 100%; }
+}
+</style>
+</head>
+<body data-list="on" data-width="desktop">
+<aside class="review" aria-label="Mock states, not product">
+  <div class="review-head">
+    <p>Public copies mock</p>
+    <div class="seg" id="widths" role="group" aria-label="Width"><button type="button" data-width-to="desktop">Desktop</button><button type="button" data-width-to="phone">Phone</button></div>
+    <div class="seg" role="group" aria-label="Theme"><button type="button" data-theme-to="light">Light</button><button type="button" data-theme-to="dark">Dark</button></div>
+    <button type="button" id="list-toggle">Hide</button>
+    <select id="pick" aria-label="State"></select>
+  </div>
+  <nav aria-label="States"></nav>
+</aside>
+<div class="screen"><iframe title="Relik, mocked"></iframe></div>
+
+<template id="product">
+<style>
+/* Copied from packages/relic-viewer/src/styles.css and folder-tree-view.ts. */
+:root { color-scheme: light; --ground: #f1f2f0; --surface: #fbfbfa; --ink: #16191a; --ink-soft: #5a6163; --rule: #d2d5d2; --rule-strong: #b3b8b4; --patina: #1f6b64; --patina-ink: #0f3b37; --oxide: #8c4a2f; --diff-added: #dfeeea; --diff-added-strong: #a7d6ca; --diff-removed: #f3e5df; --diff-removed-strong: #ddb6a6; --serif: Charter, "Iowan Old Style", "Source Serif Pro", Palatino, "Palatino Linotype", Georgia, serif; --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --bar-height: 3.25rem; }
+:root[data-theme="dark"] { color-scheme: dark; --ground: #101314; --surface: #171b1c; --ink: #e6e9e7; --ink-soft: #969e9d; --rule: #2a3032; --rule-strong: #3b4345; --patina: #4fb3a6; --patina-ink: #a7ded6; --oxide: #c98058; --diff-added: #15332f; --diff-added-strong: #24564e; --diff-removed: #34231d; --diff-removed-strong: #684331; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; padding: 0; height: 100%; }
+body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.55; -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+.relic-row { position: relative; display: flex; flex: 1 1 auto; min-height: 0; }
+.stage-wrap { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; }
+.bar { position: sticky; top: 0; z-index: 10; display: flex; align-items: stretch; gap: 0; flex: none; min-height: var(--bar-height); background: var(--surface); border-bottom: 1px solid var(--rule-strong); }
+.mark { display: flex; align-items: center; padding: 0 1rem; font-family: var(--mono); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.01em; color: var(--ink); border-right: 1px solid var(--rule); white-space: nowrap; }
+.identity { display: flex; flex-direction: column; justify-content: center; gap: 0.1rem; padding: 0.4rem 1rem; min-width: 0; flex: 1; }
+.filename { flex: 0 0 auto; font-size: 0.9rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.accession { font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
+.identity-meta { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
+.identity-meta .accession { min-width: 0; flex: 0 1 auto; }
+.version { position: relative; flex: none; }
+.version-label { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0; padding: 0.05rem 0.35rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink-soft); font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; white-space: nowrap; }
+.version-trigger { cursor: pointer; font: inherit; font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; }
+.version-trigger:hover { border-color: var(--patina); color: var(--patina-ink); }
+.version-trigger:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.version-trigger .icon { width: 10px; height: 10px; }
+.version-short { display: none; }
+.version-list { position: absolute; top: calc(100% + 0.3rem); left: 0; z-index: 20; min-width: 8rem; max-height: 14rem; overflow-y: auto; border: 1px solid var(--rule-strong); background: var(--surface); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.version-option { padding: 0.4rem 0.7rem; color: var(--ink); font-family: var(--mono); font-size: 0.72rem; white-space: nowrap; cursor: pointer; }
+.version-option + .version-option { border-top: 1px solid var(--rule); }
+.version-option:hover { background: var(--ground); color: var(--patina-ink); }
+.version-option:focus { outline: 2px solid var(--patina); outline-offset: -2px; }
+.version-option[aria-selected='true'] { border-left: 3px solid var(--patina); font-weight: 700; }
+.actions { display: flex; align-items: stretch; border-left: 1px solid var(--rule); }
+.action { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0 0.9rem; border: 0; border-right: 1px solid var(--rule); background: transparent; color: var(--ink); font: inherit; font-size: 0.82rem; text-decoration: none; cursor: pointer; white-space: nowrap; }
+.actions .action:last-child { border-right: 0; }
+.action:hover { background: var(--ground); color: var(--patina-ink); }
+.action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.action.primary { background: var(--patina); color: var(--surface); border: 0; padding: 0.55rem 1rem; align-self: flex-start; }
+.action.primary:hover { background: var(--patina-ink); color: var(--surface); }
+.icon { width: 14px; height: 14px; flex: none; fill: currentColor; }
+@media (max-width: 34rem) {
+  .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open, .dashboard-layout) span) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  .action { padding: 0 0.75rem; }
+  .mark { display: none; }
+  .version-long { display: none; }
+  .version-short { display: inline; }
+  .identity { padding: 0.4rem 0.7rem; }
+  .identity-meta { gap: 0.4rem; }
+}
+@media (max-width: 24rem) {
+  .action-comments, .action-relics { display: none; }
+}
+.stage { padding: 2rem 1.25rem 5rem; }
+.doc { max-width: 46rem; margin: 0 auto; }
+.stage-markdown .doc { max-width: 8.5in; }
+.prose { font-family: var(--serif); font-size: 1.06rem; line-height: 1.7; }
+.prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 { font-family: var(--sans); line-height: 1.25; margin: 2rem 0 0.6rem; letter-spacing: -0.01em; }
+.prose h1 { font-size: 1.7rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--rule); }
+.prose h2 { font-size: 1.32rem; }
+.prose h3 { font-size: 1.1rem; }
+.prose p { margin: 0 0 1.1rem; }
+.prose a { color: var(--patina-ink); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.prose blockquote { margin: 1.2rem 0; padding-left: 1rem; border-left: 2px solid var(--rule-strong); color: var(--ink-soft); }
+.prose hr { border: 0; border-top: 1px solid var(--rule); margin: 2rem 0; }
+.prose code { font-family: var(--mono); font-size: 0.86em; background: var(--surface); border: 1px solid var(--rule); padding: 0.05em 0.3em; }
+.prose pre { font-family: var(--mono); font-size: 0.82rem; line-height: 1.6; background: var(--surface); border: 1px solid var(--rule); border-left: 3px solid var(--rule-strong); padding: 0.9rem 1rem; overflow-x: auto; margin: 1.2rem 0; }
+.prose pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+.prose table { border-collapse: collapse; width: 100%; font-family: var(--sans); font-size: 0.88rem; }
+.prose th, .prose td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+.prose th { background: var(--surface); font-weight: 600; }
+.code { display: flex; background: var(--surface); border: 1px solid var(--rule); overflow-x: auto; font-family: var(--mono); font-size: 0.82rem; line-height: 1.6; }
+.card { max-width: 34rem; margin: 3rem auto; padding: 1.75rem; background: var(--surface); border: 1px solid var(--rule); border-top: 3px solid var(--rule-strong); }
+.card-title { font-family: var(--sans); font-size: 1.15rem; font-weight: 600; margin: 0 0 0.35rem; word-break: break-word; }
+.card-note { margin: 1.25rem 0 0; font-size: 0.86rem; color: var(--ink-soft); }
+.stage-dead .card { border-top-color: var(--oxide); }
+.stage-dead .accession { margin-top: 1.25rem; padding-top: 0.75rem; border-top: 1px solid var(--rule); }
+.load-meter { grid-row: 2; position: relative; height: 0.375rem; margin: 1rem 0 0.85rem; overflow: hidden; background: var(--ground); border: 1px solid var(--rule-strong); }
+.load-meter::before { content: ''; position: absolute; inset: 0; background: var(--patina); transform: scaleX(var(--load-fraction, 0)); transform-origin: left center; }
+.load-meter:not([aria-valuenow])::before { background: repeating-linear-gradient( 135deg, var(--rule-strong) 0 1px, transparent 1px 5px ); transform: none; }
+.card-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1.25rem; }
+.card-actions .action { padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); }
+.card-actions .action.primary { border-color: var(--patina); }
+.card-actions .action span { display: inline; }
+@media (prefers-reduced-motion: no-preference) {
+  .load-meter[aria-valuenow]::before { transition: transform 140ms linear; }
+  .load-meter:not([aria-valuenow])::before { width: 30%; background: var(--patina); animation: load-sweep 1.4s ease-in-out infinite; }
+  .load-meter:not([aria-valuenow])::before { right: auto; }
+  @keyframes load-sweep { from { transform: translateX(-100%); } to { transform: translateX(334%); } }
+}
+.comment { padding: 1rem 0; border-top: 1px solid var(--rule); }
+.compose-fine { margin: 0; color: var(--ink-soft); font-size: 0.78rem; line-height: 1.5; }
+.compose-field { display: grid; gap: 0.3rem; }
+.compose-field > span { font-family: var(--sans); font-size: 0.76rem; font-weight: 600; letter-spacing: 0.02em; }
+.compose-input { width: 100%; padding: 0.5rem 0.6rem; background: var(--ground); border: 1px solid var(--rule-strong); color: var(--ink); font: inherit; font-size: 0.9rem; }
+.compose-input:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 2rem); padding: 0.7rem 1rem; background: var(--ink); color: var(--ground); font-size: 0.84rem; border-left: 3px solid var(--patina); z-index: 30; }
+@media (prefers-reduced-motion: no-preference) {
+  .toast { animation: rise 180ms ease-out; }
+  @keyframes rise { from { opacity: 0; transform: translate(-50%, 0.5rem); } }
+}
+.bar .action[data-action="copy-link"][aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); box-shadow: inset 0 -2px 0 var(--patina); }
+.copy-row { display: grid; gap: 0.5rem; }
+.copy-row + .copy-row { padding-top: 1rem; border-top: 1px solid var(--rule); }
+.identity { min-width: 12rem; }
+@media (max-width: 110rem) {
+  .bar .actions > .action.marker > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 88rem) {
+  .bar .actions > .action-relics > span:not([class]), .bar .actions > .action-download > span:not([class]), .bar .actions > .action-report > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 70rem) {
+  .bar .actions > .action > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 52rem) {
+  .identity { min-width: 8rem; padding: 0.4rem 0.7rem; }
+  .identity-meta { gap: 0.4rem; }
+  .mark, .version-long { display: none; }
+  .version-short { display: inline; }
+  .actions .action { padding: 0 0.6rem; }
+}
+.band-more-wrap { position: relative; display: none; }
+.band-more-list { position: absolute; top: calc(100% + 0.3rem); right: 0; left: auto; z-index: 20; width: max-content; min-width: 12rem; max-width: calc(100vw - 1rem); max-height: none; overflow-y: auto; border: 1px solid var(--rule-strong); background: var(--surface); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.bar .band-more-list .action { display: flex; align-items: flex-start; width: 100%; padding: 0.6rem 0.85rem; border: 0; white-space: normal; text-align: left; }
+.band-more-list .action + .action { border-top: 1px solid var(--rule); }
+.band-more-list .action .icon { margin-top: 0.2rem; }
+.band-more-list .action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.action-more[aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); }
+@media (max-width: 34rem) {
+  .identity { min-width: 5.5rem; }
+  .bar .actions > .action.marker, .bar .actions > .action-relics, .bar .actions > .action-download, .bar .actions > .action-report { display: none; }
+  .band-more-wrap { display: flex; }
+}
+.stage-dashboard { display: flex; justify-content: center; align-items: flex-start; padding: 2.5rem 1.5rem 5rem; width: 100%; overflow-y: auto; }
+.dashboard-container { max-width: 48rem; width: 100%; padding-bottom: 2rem; }
+.dashboard-title { font-family: var(--sans); font-size: 1.5rem; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 1.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--rule-strong); color: var(--ink); }
+.dashboard-section { background: var(--surface); border: 1px solid var(--rule); border-top: 3px solid var(--patina); padding: 1.5rem; margin-bottom: 2rem; }
+.dashboard-section-title { font-family: var(--sans); font-size: 1.15rem; font-weight: 600; margin: 0 0 0.35rem; color: var(--ink); }
+.dashboard-section-note { margin: 0 0 1.25rem; font-size: 0.86rem; color: var(--ink-soft); line-height: 1.5; }
+.dashboard-session-info { margin: 0 0 1.25rem; font-size: 0.86rem; color: var(--patina); font-weight: 500; }
+@media (max-width: 34rem) {
+  .action-relics { display: none; }
+  .actions .action { padding: 0 0.6rem; }
+}
+@media (max-width: 24rem) {
+  .actions .action { padding: 0 0.4rem; }
+}
+.stage:has(.text-window) { height: 100%; min-height: 20rem; display: flex; flex-direction: column; }
+.btn { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink); font: inherit; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+.btn:hover { border-color: var(--patina); color: var(--patina-ink); background: var(--ground); }
+.btn.is-small { padding: 0.35rem 0.75rem; font-size: 0.78rem; }
+.btn.is-danger:hover { border-color: var(--oxide); color: var(--oxide); background: var(--diff-removed); }
+.action.danger { background: var(--oxide); color: var(--surface); border: 0; padding: 0.55rem 1rem; }
+.action.danger:hover { background: color-mix(in srgb, var(--oxide) 78%, var(--ink)); color: var(--surface); }
+.card, .dashboard-section { container-type: inline-size; }
+.bar > [data-action="open-access-panel"] .icon { fill: none; }
+.access-panel { position: fixed; top: var(--panel-top, var(--bar-height)); right: 0; z-index: 8; width: min(28rem, 100%); max-height: calc(100dvh - var(--panel-top, var(--bar-height))); overflow-y: auto; overscroll-behavior: contain; background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px double var(--ink); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.panel-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 2.75rem; padding: 0 0.4rem 0 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+.panel-title { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; margin: 0; font-size: 1rem; font-weight: 600; }
+.panel-title .accession { font-weight: 400; }
+.panel-close { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0; border: 0; background: none; color: var(--ink-soft); cursor: pointer; }
+.panel-close:hover { color: var(--patina-ink); background: var(--ground); }
+.panel-close:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.panel-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding: 1.1rem 1.25rem 1.5rem; }
+.panel-lead { margin: 0; font-size: 0.86rem; color: var(--ink-soft); }
+.panel-section { display: grid; gap: 0.6rem; }
+.panel-section > h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; margin: 0; padding-bottom: 0.35rem; border-bottom: 1px solid var(--rule); font-size: 0.78rem; font-family: var(--mono); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+.panel-notice { margin: 0; padding: 0.6rem 0.75rem; font-size: 0.86rem; background: var(--ground); border-left: 3px solid var(--patina); }
+.panel-notice.is-oxide { border-left-color: var(--oxide); }
+.panel-notice p { margin: 0; }
+.panel-notice p + p { margin-top: 0.4rem; }
+fieldset.versions { margin: 0; padding: 0; border: 0; min-width: 0; }
+fieldset.versions legend { padding: 0; margin: 0 0 0.45rem; font-size: 0.86rem; }
+.version-picks { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.pick { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.3rem 0.6rem; border: 1px solid var(--rule-strong); background: var(--surface); font-family: var(--mono); font-size: 0.76rem; cursor: pointer; }
+.pick:has(input:checked) { border-color: var(--patina); color: var(--patina-ink); }
+.pick:has(input:disabled) { cursor: default; }
+.pick:has(input:focus-visible) { outline: 2px solid var(--patina); outline-offset: 1px; }
+.pick input { margin: 0; accent-color: var(--patina); width: 0.9rem; height: 0.9rem; }
+.pick .lock-note { font-family: var(--sans); font-size: 0.7rem; color: var(--ink-soft); }
+.row-list { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+.row-list > li { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem 1rem; padding: 0.7rem 0.25rem; border-bottom: 1px solid var(--rule); }
+.row-main { display: grid; gap: 0.1rem; min-width: 0; }
+.row-main strong { font-weight: 500; font-size: 0.92rem; word-break: break-word; }
+.row-meta { font-size: 0.78rem; color: var(--ink-soft); word-break: break-word; }
+.row-meta.is-mono, .is-mono { font-family: var(--mono); }
+.row-kind { font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-soft); border: 1px solid var(--rule-strong); padding: 0 0.3rem; white-space: nowrap; }
+.row-meta.is-oxide { color: var(--oxide); }
+.row-kind.is-patina { color: var(--patina); border-color: var(--patina); }
+.row-kind.is-oxide { color: var(--oxide); border-color: var(--oxide); }
+.btn.is-oxide { color: var(--oxide); }
+.btn.is-oxide:hover { border-color: var(--oxide); color: var(--oxide); }
+.days { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--ink-soft); }
+.days select { padding: 0.2rem 0.35rem; background: var(--ground); color: var(--ink); border: 1px solid var(--rule-strong); font-family: var(--mono); font-size: 0.78rem; }
+.lifetime { display: grid; gap: 0.35rem; padding: 0.65rem 0.75rem; background: var(--ground); border: 1px solid var(--rule); }
+.access-panel .action.primary:disabled { color: var(--ink-soft); background: var(--ground); box-shadow: inset 0 0 0 1px var(--rule-strong); cursor: default; }
+.access-panel .btn:disabled { color: var(--ink-soft); border-color: var(--rule); background: var(--surface); cursor: default; }
+.link-card { display: grid; gap: 0.5rem; padding: 0.75rem 0.85rem; background: var(--ground); border: 1px solid var(--rule); border-left: 3px solid var(--oxide); }
+.link-card strong { font-weight: 600; font-size: 0.9rem; word-break: break-word; }
+.link-text { margin: 0; padding: 0.45rem 0.55rem; background: var(--surface); border: 1px dashed var(--rule-strong); font-family: var(--mono); font-size: 0.72rem; line-height: 1.45; word-break: break-all; color: var(--ink); user-select: all; }
+.link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.link-actions .btn { text-decoration: none; }
+dialog.sheet { width: min(32rem, calc(100vw - 1.5rem)); max-height: calc(100dvh - 2rem); padding: 0; overflow-y: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px solid var(--oxide); box-shadow: 0 10px 30px rgb(0 0 0 / 28%); }
+dialog.sheet::backdrop { background: rgb(16 19 20 / 45%); }
+.sheet-body { display: grid; gap: 0.9rem; padding: 1.4rem 1.5rem 1.5rem; }
+.sheet-body h2 { margin: 0; font-size: 1.1rem; font-weight: 600; }
+.sheet-body p { margin: 0; }
+.sheet-warning { padding: 0.75rem 0.9rem; background: var(--ground); border-left: 3px solid var(--oxide); font-size: 0.95rem; }
+.sheet-fine { font-size: 0.8rem; color: var(--ink-soft); }
+.sheet-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.25rem; }
+.sheet-actions .btn, .sheet-actions .action { padding: 0.55rem 1rem; }
+.rekey-steps { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+.rekey-steps li { display: grid; grid-template-columns: 1.1rem minmax(0, 1fr); gap: 0.5rem; align-items: center; padding: 0.45rem 0.25rem; border-bottom: 1px solid var(--rule); font-family: var(--mono); font-size: 0.78rem; color: var(--ink-soft); }
+.rekey-steps li .tick { width: 0.9rem; height: 0.9rem; border: 1px solid var(--rule-strong); display: inline-flex; align-items: center; justify-content: center; }
+.rekey-steps li .tick .icon { width: 10px; height: 10px; visibility: hidden; }
+.rekey-steps li[data-step-state="done"] { color: var(--ink); }
+.rekey-steps li[data-step-state="done"] .tick { border-color: var(--patina); color: var(--patina); }
+.rekey-steps li[data-step-state="done"] .tick .icon { visibility: visible; }
+.rekey-steps li[data-step-state="active"] { color: var(--ink); font-weight: 600; background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--patina) 14%, transparent) 0 1px, transparent 1px 6px); }
+.rekey-steps li[data-step-state="active"] .tick { border-color: var(--patina); }
+.rekey-steps li[data-step-state="failed"] { color: var(--oxide); }
+.rekey-steps li[data-step-state="failed"] .tick { border-color: var(--oxide); color: var(--oxide); }
+.rekey-steps li[data-step-state="failed"] .tick .icon { visibility: visible; }
+fieldset.delete-choice { display: grid; gap: 0.5rem; margin: 0; padding: 0; border: 0; min-width: 0; }
+fieldset.delete-choice legend { margin-bottom: 0.4rem; padding: 0; font-weight: 600; font-size: 0.9rem; }
+.radio { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.9rem; cursor: pointer; }
+.radio input { margin: 0.3rem 0 0; accent-color: var(--oxide); }
+.radio:has(input:focus-visible) { outline: 2px solid var(--patina); outline-offset: 2px; }
+.delete-versions { padding-left: 1.5rem; }
+.delete-versions .pick:has(input:checked) { border-color: var(--oxide); color: var(--oxide); }
+.delete-versions .pick input { accent-color: var(--oxide); }
+.dash-outcome { margin: 0.75rem 0 0; font-size: 0.86rem; color: var(--ink-soft); min-height: 1.3em; }
+.dash-outcome.is-ok { color: var(--patina); }
+.dash-outcome.is-bad { color: var(--oxide); }
+.prose a:not([href]) { cursor: help; }
+@media (min-width: 64rem) {
+  body:has(.signing-panel) .relic-row { padding-right: 28rem; }
+}
+.folder-pane{width:280px;flex:0 0 280px;min-width:0;display:flex;flex-direction:column;border-right:1px solid var(--rule);background:var(--surface);color:var(--ink)}
+.folder-heading{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--rule)}
+.folder-heading strong{flex:1}.folder-pane button,.folder-toolbar button{font:inherit;color:inherit;background:transparent;border:0;cursor:pointer}
+.folder-pane button:focus-visible,.folder-toolbar button:focus-visible,.folder-pane input:focus-visible{outline:2px solid var(--patina);outline-offset:-2px}
+.folder-filter{margin:8px;min-height:36px;min-width:0;color:var(--ink);background:var(--ground);border:1px solid var(--rule-strong);padding:4px 8px}
+.folder-tree{position:relative;overflow:auto;flex:1;min-height:0}.folder-spacer{position:relative}.folder-row{position:absolute;left:0;right:0;height:28px;display:flex;align-items:center;gap:6px;width:100%;text-align:left;white-space:nowrap}.folder-row-name{overflow:hidden;text-overflow:ellipsis;flex:1}.folder-row-meta{font-size:11px;color:var(--ink-soft);padding-right:8px}.folder-row[aria-current=true]{background:var(--ground);color:var(--patina);font-weight:600}.folder-toolbar{display:flex;min-width:0;align-items:center;gap:8px;padding:4px 12px;border-bottom:1px solid var(--rule);background:var(--surface)}.folder-breadcrumb{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folder-toggle,.folder-close{display:none}.folder-status{font-size:12px;padding:0 8px}
+@media(max-width:700px){.folder-toggle,.folder-close{display:inline-block;min-height:44px;min-width:44px}.folder-pane{display:none;position:fixed;inset:0;z-index:1000;width:100%;height:100%;border:0}.folder-pane[data-open=true]{display:flex}.folder-heading button{min-height:44px}.folder-filter{min-height:44px}.folder-row{height:44px}.folder-toolbar{min-height:52px}.folder-breadcrumb{direction:rtl;text-align:left}}
+@media(pointer:coarse){.folder-row{height:44px}.folder-heading button{min-height:44px}}
+
+/* ---- New for public copies. Everything above is copied from the viewer. ---- */
+h1:focus, h2:focus { outline: none; }
+.btn:focus-visible, .sheet input:focus-visible, .access-panel input:focus-visible, .stage a:focus-visible, .access-panel a:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.access-panel a, .sheet a, .row-main a { color: var(--patina-ink); text-underline-offset: 2px; }
+.btn[data-waiting], .btn:disabled, .action:disabled { cursor: progress; opacity: 0.7; }
+
+.public-mark { flex: none; margin: 0; padding: 0.05rem 0.35rem; border: 1px solid var(--patina); background: var(--surface); color: var(--patina); font: 0.66rem/1.55 var(--mono); letter-spacing: 0.06em; cursor: pointer; }
+.public-mark:hover, .public-mark[aria-expanded="true"] { background: var(--patina); color: var(--surface); }
+.public-mark:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.public-about { position: absolute; top: calc(100% + 0.3rem); left: 0.75rem; z-index: 20; width: min(21rem, calc(100vw - 1.5rem)); display: grid; gap: 0.5rem; padding: 0.9rem 1rem 1rem; background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px solid var(--patina); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); font-size: 0.86rem; }
+.public-about p { margin: 0; }
+.public-about a { color: var(--patina-ink); text-underline-offset: 2px; }
+.is-copy .identity { position: relative; }
+
+.access-panel input[type="checkbox"] { accent-color: var(--patina); }
+.pc-copy .btn { justify-content: center; }
+.pc-count { letter-spacing: 0; font-weight: 400; }
+.panel-section > .btn { justify-self: start; }
+.panel-section > .dash-outcome { margin: 0; min-height: 0; }
+.pc-copy.pc-copy { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.45rem 0.75rem; padding: 0.85rem 0; }
+.pc-copy .row-meta { grid-column: 1; }
+.pc-link { grid-column: 1 / -1; font-family: var(--mono); font-size: 0.74rem; overflow-wrap: anywhere; }
+.pc-switch { display: flex; align-items: center; gap: 0.5rem; min-height: 1.9rem; font-size: 0.86rem; cursor: pointer; }
+.pc-switch input { flex: none; width: 1rem; height: 1rem; margin: 0; accent-color: var(--patina); }
+.pc-switch[data-waiting] { color: var(--ink-soft); cursor: progress; }
+
+.pc-ledger { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.pc-ledger > div { padding: 0.7rem 0.9rem 0.8rem 0; }
+.pc-ledger > div + div { padding-left: 0.9rem; border-left: 1px solid var(--rule); }
+.pc-ledger h3 { margin: 0 0 0.25rem; font-size: 0.86rem; font-weight: 600; }
+.pc-ledger ul { margin: 0; padding: 0; list-style: none; font-size: 0.86rem; color: var(--ink-soft); }
+.pc-ledger li { padding: 0.12rem 0; overflow-wrap: anywhere; }
+.sheet .sheet-warning { font-size: 0.9rem; }
+.pc-of { font-family: var(--mono); font-size: 0.76rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+.pc-options { display: grid; gap: 0.95rem; margin: 0; padding: 0; border: 0; min-width: 0; }
+.pc-option { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: 0.1rem 0.6rem; }
+.pc-option > input { width: 1rem; height: 1rem; margin: 0.22rem 0 0; accent-color: var(--patina); }
+.pc-option > label { font-size: 0.9rem; font-weight: 600; cursor: pointer; }
+.pc-help { grid-column: 2; margin: 0; font-size: 0.82rem; color: var(--ink-soft); }
+.pc-help.is-bad { color: var(--oxide); }
+.pc-preview { grid-column: 2; margin-top: 0.5rem; border: 1px solid var(--rule-strong); background: var(--ground); }
+.pc-preview img { display: block; width: 100%; height: auto; }
+.pc-listing { display: grid; gap: 0.15rem; padding: 0.75rem 0.9rem; background: var(--ground); border: 1px solid var(--rule); }
+.pc-listing strong { font-size: 0.98rem; font-weight: 600; color: var(--patina-ink); }
+.pc-listing span { font-size: 0.86rem; color: var(--ink-soft); }
+.pc-listing .pc-host { font-family: var(--mono); font-size: 0.72rem; overflow-wrap: anywhere; }
+.is-long .sheet-actions { position: sticky; bottom: 0; margin: 0 -1.5rem -1.5rem; padding: 0.9rem 1.5rem 1.1rem; background: var(--surface); border-top: 1px solid var(--rule); }
+dialog.sheet.is-patina { border-top-color: var(--patina); }
+dialog.sheet.is-patina .link-card { border-left-color: var(--patina); }
+.sheet .load-meter { grid-row: auto; margin: 0; }
+.mock-gap { margin: 0; padding: 0.6rem 0.75rem; border: 2px dashed var(--rule-strong); font-size: 0.82rem; color: var(--ink-soft); }
+.sheet-always { padding-top: 0.7rem; border-top: 1px solid var(--rule); font-size: 0.86rem; font-weight: 600; }
+.sheet-actions .action { border: 1px solid transparent; }
+.sheet .dash-outcome { margin: 0; min-height: 0; }
+.sheet .dash-outcome:empty, .panel-section > .dash-outcome:empty { display: none; }
+.rekey-steps .icon, .btn .icon.is-line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.pc-pct { float: right; font-weight: 400; }
+
+@media (max-width: 34rem) {
+  .sheet-body { padding: 1.15rem 1.1rem 1.25rem; }
+  .sheet-actions .btn, .sheet-actions .action, .panel-section > .btn, .pc-copy .btn { min-height: 2.75rem; justify-content: center; }
+  .sheet-actions > * { flex: 1 1 auto; }
+  .is-long .sheet-actions { margin: 0 -1.1rem -1.25rem; padding: 0.8rem 1.1rem 0.9rem; }
+  .pc-switch { min-height: 2.75rem; }
+  .public-mark { position: relative; }
+  .public-mark::after { content: ''; position: absolute; inset: -0.8rem -0.4rem; }
+}
+
+/* The browser draws this, not Relik. It stands in so the flow can be clicked. */
+dialog.os-prompt { width: min(20rem, calc(100vw - 2rem)); padding: 1.1rem 1.2rem 1.2rem; border: 2px dashed #7d8587; border-radius: 12px; background: #ffffff; color: #1d2122; font: 0.92rem/1.45 system-ui, sans-serif; }
+dialog.os-prompt::backdrop { background: rgb(16 19 20 / 35%); }
+.os-prompt small { display: block; margin-bottom: 0.6rem; color: #545b5d; }
+.os-prompt p { margin: 0 0 1rem; font-weight: 600; }
+.os-prompt div { display: flex; justify-content: flex-end; gap: 0.6rem; }
+.os-prompt button { min-height: 2.75rem; padding: 0 1.1rem; border: 1px solid #b3b8b4; border-radius: 8px; background: #fff; color: #1d2122; font: inherit; cursor: pointer; }
+.os-prompt button:first-child { background: #1d2122; border-color: #1d2122; color: #fff; }
+.os-prompt button:focus-visible { outline: 2px solid #1f6b64; outline-offset: 2px; }
+</style>
+<div id="page" style="display:contents"></div>
+<div id="layer" style="display:contents"></div>
+<script>
+(() => {
+'use strict';
+const DOCS = [
+ {
+  "name": "format.md",
+  "size": 108458,
+  "title": "Relik: the URL, the relik ID, and the ciphertext container",
+  "lead": [
+   "This document fixes the format. It owns the irreversible decisions in specify, because a container format can't be changed after content is encrypted and three cross-document couplings resolve through the ID.",
+   "docs/frame.md and docs/preconditions.md are locked inputs. Nothing here reopens them. Where a decision belongs to shape, it's routed in section 4 with what shape must pick and what becomes specifiable once it does. Everything else is a rule.",
+   "The consequence. Delete-by-ID depends on the ID being in the path. An abuse reporter hands over a URL with the fragment already stripped, so an ID that lived in the fragment would arrive stripped too and the takedown primitive would have nothing to act on.",
+   "The obligation. The ID appears in the viewing origin's own Referer on any outbound request, so that origin sends Referrer-Policy: no-referrer. That's spec-viewer's to implement, named here because this section creates the exposure and restated in section 5 so it travels with the unit that owes it."
+  ],
+  "html": "<h1>Relik: the URL, the relik ID, and the ciphertext container<\/h1><p>This document fixes the format. It owns the irreversible decisions in <code>specify<\/code>, because a container format can't be changed after content is encrypted and three cross-document couplings resolve through the ID.<\/p><p><code>docs/frame.md<\/code> and <code>docs/preconditions.md<\/code> are locked inputs. Nothing here reopens them. Where a decision belongs to <code>shape<\/code>, it's routed in section 4 with what <code>shape<\/code> must pick and what becomes specifiable once it does. Everything else is a rule.<\/p><h2>0. The URL<\/h2><p><strong>The consequence.<\/strong> Delete-by-ID depends on the ID being in the path. An abuse reporter hands over a URL with the fragment already stripped, so an ID that lived in the fragment would arrive stripped too and the takedown primitive would have nothing to act on.<\/p><p><strong>The obligation.<\/strong> The ID appears in the viewing origin's own <code>Referer<\/code> on any outbound request, so that origin sends <code>Referrer-Policy: no-referrer<\/code>. That's <code>spec-viewer<\/code>'s to implement, named here because this section creates the exposure and restated in section 5 so it travels with the unit that owes it.<\/p><p><strong>The private-relic URL.<\/strong> A private relik's link is <code>https://&lt;relic-domain&gt;/{id}<\/code>, with no fragment. There is no key in the URL to leak, and nothing to strip from the address bar (2.5). The ID still sits in the path, so delete-by-ID and the consequence above still hold. The ID alone fetches nothing for a private relik: its mint is gated on an access check (1.2, 3.7). Each reader's copy of each version's key arrives in a wrap (3.17). The private-shares build plan (<code>docs/plans/private-shares/README.md<\/code>, cited here as \"the plan\") replaces the draft's version marker with these rules (plan correction 1 and section 4.7).<\/p><h3>1.1 Alphabet<\/h3><p><strong>Crockford base32, lowercase canonical, case-insensitive on lookup<\/strong> (<a href=\"#\" data-do=\"outside\">Crockford<\/a>).<\/p><p>The trade is bits per character against transcription cost. base64url is 6 bits per character and case-sensitive in a path, so it's the shortest and the least survivable when a human retypes it (<a href=\"#\" data-do=\"outside\">RFC 4648 §5<\/a>). Hex is 4 bits per character, longer than base32 and no more readable. Crockford is 5 bits per character, roughly 20 percent longer than base64url at equal entropy, and it drops <code>i<\/code>, <code>l<\/code>, <code>o<\/code>, and <code>u<\/code>. Somebody reading an ID off a screenshot or over the phone can't turn it into a <em>different valid<\/em> ID by guessing case or confusing <code>1<\/code> with <code>l<\/code>. The ID is the part humans retype, in workflows the product actually has: abuse reports, support tickets, takedown requests, log lines, all arriving with the fragment already stripped. The key stays base64url because a 43-character key isn't worth optimizing for hand transcription, and a key short enough to retype reliably is too short.<\/p><p><strong>Lookup normalizes before comparison. It case-folds and applies Crockford's decode aliases, <code>i<\/code> and <code>l<\/code> to <code>1<\/code> and <code>o<\/code> to <code>0<\/code>. Hyphens are rejected.<\/strong> Crockford also permits hyphens as readability separators and says they \"are ignored during decoding\". Implementing that half faithfully would give every ID unbounded valid spellings and break the fixed-length guard 1.5 leans on. So Relik takes the alias folding and declines the hyphen rule: a hyphen in the path segment is a 404 rather than a character to strip. Relik never emits one, so a publisher pays nothing for it.<\/p><p><strong>There's no canonicalizing redirect, and the reason is arithmetic.<\/strong> Lookup already folds case and aliases, so a redirect to the canonical spelling would spend a round trip reaching an answer the first request already had. The redirect rule that does bite is cross-origin, it belongs to <code>spec-service-surface<\/code>, and it's in section 5.<\/p><p><strong>The ID is opaque and encodes nothing:<\/strong> no timestamp, no shard, no class. The MCP spec puts it directly: \"Handles that encode internal structure invite parsing or guessing; opaque identifiers do not\" (<a href=\"#\" data-do=\"outside\">MCP tools<\/a>). A timestamp prefix would hand publish time to anyone holding the URL and shrink the search space at the same time.<\/p><h3>1.2 Entropy<\/h3><p>Two locked statements point opposite ways and both are true. The preconditions: \"This works precisely because the relik ID is not secret. Only the key is.\" The MCP spec, on handles for unauthenticated servers: one \"is necessarily a bearer token, it should be generated with sufficient entropy (e.g., a UUIDv4) and given a bounded lifetime.\" They reconcile because the ID is a bearer token for fetching <em>ciphertext<\/em>, and ciphertext without the key is inert.<\/p><p><strong>The ID carries full bearer-token entropy. The rule fixed here is that it is unguessable, not merely unique.<\/strong> The cost is URL length and nothing else.<\/p><p>The alternative worth naming is a short ID with all security in the fragment. It costs enumeration: a stranger walking the ID space collects the operator-conceded metadata set (coarse class, approximate size, open timing) on reliks nobody shared with them, and burns per-object download caps and egress doing it. That re-prices a locked decision without routing it, because the frame conceded a coarse content category to <em>the operator<\/em> rather than to the world, and making it world-readable by enumeration is drift dressed as a URL-length preference. Restoring unguessability by adding a separate fetch token to the fragment buys the same property for two secrets, two things that can be truncated, and a failure mode where one lost character yields a 404 the recipient can't tell apart from a decrypt error.<\/p><p><code>shape<\/code> picks the bit count. The floor is the reference point the MCP spec itself names, a UUIDv4, whose randomness is 122 bits. <strong>At Crockford's 5 bits per character, a 122-bit floor is 25 characters, and that number is what 1.5's primary guard rests on.<\/strong><\/p><p><strong><code>spec-service-surface<\/code> inherits this directly.<\/strong> Because the ID is unguessable, an expired relik and a relik that never existed <strong>may be distinguished<\/strong>. Only somebody already holding a valid ID can ask the question, and holding the ID means they were given the link, so the distinction discloses nothing new and turns \"the link is dead\" into an answerable support question. Under a short-ID design it would have been an enumeration oracle and would have had to be suppressed. It isn't.<\/p><h3>1.3 Who generates it<\/h3><p><strong>The publishing client generates the ID before it requests a grant.<\/strong><\/p><p>If <code>shape<\/code> overrides this and puts generation on the server, <strong>the ID must come back in the grant, never in a post-upload confirmation<\/strong>, for the same reason. A grant response arrives before the bytes move. A confirmation arrives after, and it's the message that gets lost.<\/p>"
+ },
+ {
+  "name": "publish.md",
+  "size": 135415,
+  "title": "Relik: the publish contract",
+  "lead": [
+   "What the publishing client exposes to an agent, what it sends the app server, what it does when any leg of the publish fails, and what it tells the publisher about the key it's about to put in a transcript.",
+   "docs/frame.md and docs/preconditions.md are locked inputs. docs/spec/format.md and docs/spec/service.md are siblings whose decisions are inputs here, cited where they bind. Nothing in this document reopens any of them. service.md section 1.6 was written for this unit and is consumed verbatim, never restated with different values, and section 1.7's republish refusals are consumed the same way. Items belonging to shape are routed in section 6, and only those five.",
+   "Relik's publishing client targets MCP protocol revision 2026-07-28. That's the current revision (MCP versioning), and version selection is per request rather than per session: every request declares its revision in _meta, and server/discover is available up front as \"a mandatory RPC that returns the server's supported protocol versions, capabilities, and identity in a single request.\"",
+   "The pin isn't housekeeping. Tool-result semantics are revision-dependent, so a document that doesn't name its revision is ambiguous by construction: structuredContent, outputSchema, and the two-mechanism error model in section 1.6 all take their meaning from a specific revision, and the handshake-based revisions, which the spec bounds as \"2025-11-25 and earlier\", negotiate through an initialize handshake this contract doesn't have (MCP versioning). Every \"the spec says\" in this document means 2026-07-28."
+  ],
+  "html": "<h1>Relik: the publish contract<\/h1><p>What the publishing client exposes to an agent, what it sends the app server, what it does when any leg of the publish fails, and what it tells the publisher about the key it's about to put in a transcript.<\/p><p><code>docs/frame.md<\/code> and <code>docs/preconditions.md<\/code> are locked inputs. <code>docs/spec/format.md<\/code> and <code>docs/spec/service.md<\/code> are siblings whose decisions are inputs here, cited where they bind. Nothing in this document reopens any of them. <code>service.md<\/code> section 1.6 was written for this unit and is consumed verbatim, never restated with different values, and section 1.7's republish refusals are consumed the same way. Items belonging to <code>shape<\/code> are routed in section 6, and only those five.<\/p><h2>0. The protocol revision, pinned<\/h2><p><strong>Relik's publishing client targets MCP protocol revision <code>2026-07-28<\/code>.<\/strong> That's the current revision (<a href=\"#\" data-do=\"outside\">MCP versioning<\/a>), and version selection is per request rather than per session: every request declares its revision in <code>_meta<\/code>, and <code>server/discover<\/code> is available up front as \"a mandatory RPC that returns the server's supported protocol versions, capabilities, and identity in a single request.\"<\/p><p>The pin isn't housekeeping. Tool-result semantics are revision-dependent, so a document that doesn't name its revision is ambiguous by construction: <code>structuredContent<\/code>, <code>outputSchema<\/code>, and the two-mechanism error model in section 1.6 all take their meaning from a specific revision, and the handshake-based revisions, which the spec bounds as \"2025-11-25 and earlier\", negotiate through an <code>initialize<\/code> handshake this contract doesn't have (<a href=\"#\" data-do=\"outside\">MCP versioning<\/a>). Every \"the spec says\" in this document means <code>2026-07-28<\/code>.<\/p><p><strong>The server is a local stdio binary that encrypts in-process<\/strong>, per the locked frame. It returns no script and it exposes no remote MCP surface. That choice determines which client-side timeouts bind (1.5) and which status rules are vacuous but obeyed anyway (2.3).<\/p><h3>1.1 The tool names<\/h3><p><strong>The tools are named <code>relic_publish<\/code>, <code>relic_list<\/code>, <code>relic_show<\/code>, <code>relic_lookup_source<\/code>, <code>relic_republish<\/code>, <code>relic_share<\/code>, <code>relic_read_comments<\/code>, <code>relic_comment<\/code>, <code>relic_edit_comment<\/code>, <code>relic_resolve_comment<\/code>, <code>relic_read_decisions<\/code>, <code>relic_settings<\/code>, <code>relic_request_signatures<\/code>, <code>relic_read_signing<\/code>, <code>relic_cancel_signing<\/code>, <code>relic_verify_certificate<\/code>, <code>relic_describe_client<\/code>, <code>relic_enroll_device<\/code>, <code>relic_confirm_device<\/code>, <code>relic_bind_owner<\/code>, and <code>relic_apply_suggestions<\/code>.<\/strong> There are twenty-one. Each name is stable across releases, and renaming one is a breaking change because saved agent instructions and project prompts reference it by string.<\/p>"
+ },
+ {
+  "name": "service.md",
+  "size": 200561,
+  "title": "Relik: the service surface",
+  "lead": [
+   "What the app server returns, when it returns it, what a relik's life looks like from the server's side, how a takedown works, and what Relik publishes about itself before anybody publishes anything.",
+   "docs/frame.md and docs/preconditions.md are locked inputs. docs/spec/format.md is a sibling and its decisions are inputs here, cited where they bind. Nothing in this document reopens any of them. Items belonging to shape are routed in section 7 with what shape must pick.",
+   "One taxonomy, one set of codes, for every caller. The publishing client and a browser can reach the same endpoint, and a taxonomy that varies by caller is a bug generator.",
+   "This section owns failures the app server originates. A purely local file error, a failure on the client-to-GCS upload leg, and a storage-side refusal have no app-server status, because the server is structurally not in those legs (docs/preconditions.md section 4). Those are spec-publish-contract's codes. Their absence here is deliberate. The twelve cases in 1.1 are this unit's completeness bar; 1.6 adds the grant-time refusals format.md obliges the server to make, which the twelve don't reach and which belong here for the same reason the twelve do. 1.7 adds the republish refusals on the same grounds. 1.8 adds the mint version selector's validation refusal."
+  ],
+  "html": "<h1>Relik: the service surface<\/h1><p>What the app server returns, when it returns it, what a relik's life looks like from the server's side, how a takedown works, and what Relik publishes about itself before anybody publishes anything.<\/p><p><code>docs/frame.md<\/code> and <code>docs/preconditions.md<\/code> are locked inputs. <code>docs/spec/format.md<\/code> is a sibling and its decisions are inputs here, cited where they bind. Nothing in this document reopens any of them. Items belonging to <code>shape<\/code> are routed in section 7 with what <code>shape<\/code> must pick.<\/p><h2>1. The status taxonomy<\/h2><p>One taxonomy, one set of codes, for every caller. The publishing client and a browser can reach the same endpoint, and a taxonomy that varies by caller is a bug generator.<\/p><p>This section owns failures the <strong>app server originates<\/strong>. A purely local file error, a failure on the client-to-GCS upload leg, and a storage-side refusal have no app-server status, because the server is structurally not in those legs (<code>docs/preconditions.md<\/code> section 4). Those are <code>spec-publish-contract<\/code>'s codes. Their absence here is deliberate. The twelve cases in 1.1 are this unit's completeness bar; 1.6 adds the grant-time refusals <code>format.md<\/code> obliges the server to make, which the twelve don't reach and which belong here for the same reason the twelve do. 1.7 adds the republish refusals on the same grounds. 1.8 adds the mint version selector's validation refusal.<\/p><h3>1.1 The twelve cases<\/h3><p>Case 6 is a relik whose publisher took a grant and never uploaded. It gets <code>410<\/code> rather than <code>404<\/code> because the ID is spent against new grants: the server never overwrites and refuses a grant for an ID that already exists (<code>format.md<\/code> 1.4), so no stranger can ever take the id and a fresh publish can never fill it. Exactly one holder can revive it, the publish token's, because a republish needs only the row and a valid token and lands its v2 object at the versioned path (<code>format.md<\/code> 3.12); <code>relic_never_published<\/code> remains the mint answer only while the current version has no bytes. Its own code tells a publishing client that lost its confirmation that the upload never landed, which is a different instruction from \"you mistyped.\"<\/p><p>Case 7 uses <code>413<\/code>, and the honest comparison is against <code>422<\/code>. <code>413<\/code> is defined in terms of the request: it means the server refuses to process \"because the request content is larger than the server is willing or able to process\" (<a href=\"#\" data-do=\"outside\">RFC 9110 §15.5.14<\/a>). The grant request's content is small; what's oversized is the object it declares, so <code>413<\/code> is a stretch on the letter. <code>422<\/code> is the status that fits the letter, and nothing here bans it: it covers the case where the server \"understands the content type of the request content\" and \"the syntax of the request content is correct, but it was unable to process the contained instructions\" (<a href=\"#\" data-do=\"outside\">RFC 9110 §15.5.21<\/a>). A grant declaring an over-cap object is syntactically perfect and semantically unprocessable, which is that sentence exactly.<\/p>"
+ },
+ {
+  "name": "viewer.md",
+  "size": 240665,
+  "title": "Relik: the viewer",
+  "lead": [
+   "This document fixes how the viewer routes, renders, isolates, and what the recipient sees in every state. docs/frame.md and docs/preconditions.md are locked inputs. docs/spec/format.md owns the URL, the relik ID, and the container, and everything it settled is honored here rather than restated or reopened.",
+   "The 2026-11-10 decision in docs/decisions.md supersedes the original 100 MiB publication cap, prefix-only large-text behavior, and whole-file memory tiers described by earlier revisions of this document.",
+   "One framing runs through the whole document and decides most of the hard cases on its own:",
+   "The middle clause is doing real work, and §3.3 is where it earns its keep: a syntax highlighter builds structure out of attacker bytes and stays on the viewing origin anyway, while Markdown can't."
+  ],
+  "html": "<h1>Relik: the viewer<\/h1><p>This document fixes how the viewer routes, renders, isolates, and what the recipient sees in every state. <code>docs/frame.md<\/code> and <code>docs/preconditions.md<\/code> are locked inputs. <code>docs/spec/format.md<\/code> owns the URL, the relik ID, and the container, and everything it settled is honored here rather than restated or reopened.<\/p><p>The 2026-11-10 decision in <code>docs/decisions.md<\/code> supersedes the original 100 MiB publication cap, prefix-only large-text behavior, and whole-file memory tiers described by earlier revisions of this document.<\/p><p>One framing runs through the whole document and decides most of the hard cases on its own:<\/p><p>The middle clause is doing real work, and §3.3 is where it earns its keep: a syntax highlighter builds structure out of attacker bytes and stays on the viewing origin anyway, while Markdown can't.<\/p><h2>1. The four key-disclosure paths<\/h2><p>Each is a case where every component behaves correctly and an unspecified boundary lets the decryption key walk out. They're written as rules, and every subsection below closes exactly one of them.<\/p><h3>1.1 The renderer class never routes<\/h3><p><code>format.md<\/code> §3.6 settled that the container carries no renderer class. While the class now reaches the viewing origin's document <code>&lt;head&gt;<\/code> as Open Graph and Twitter Card metadata for link unfurls, it never routes the viewer, and the viewer has no class to route on and must not ask for one or read it from the document head.<\/p><p>For a private relik the class is not shown in the shell. Its card is the generic private card (6.2), and nothing in the shell names a renderer class (plan 4.13).<\/p><p>The reasoning gets stated here because an earlier version of the recorded knowledge got it backwards and somebody will re-derive it. The class is a publisher assertion. If the viewer routes on it, a publisher declares <code>image<\/code> on an HTML payload and wins inline rendering on the origin holding the fragment, and that content reads <code>location.hash<\/code>. Fragment theft in one step.<\/p><p>What actually protects routing is <code>routeFor<\/code>'s inputs, which are the envelope header inside the AEAD plus a sniff of the decrypted bytes, resolving disagreement to the least privileged tier; the class is not a parameter of that function. A test on the built viewer bundles verifies that the viewer code never reads the card metadata from the DOM.<\/p><p><strong>Publisher-attestation inside the ciphertext does not fix this.<\/strong> Attestation defeats operator forgery. It does nothing about a publisher lying, and the publisher is the threat. A malicious publisher signs an honest-looking lie, and the AEAD tag proves only that the operator didn't alter it.<\/p>"
+ }
+];
+const root = document.documentElement;
+const page = document.getElementById('page');
+const layer = document.getElementById('layer');
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/* Icons: the viewer's own paths. */
+const P = {
+  copy: 'M5 2h7a1 1 0 0 1 1 1v8h-1V3H5V2zM3 4h7a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 1v8h7V5H3z',
+  download: 'M7.5 1h1v7.3l2.6-2.6.7.7L8 10.2 4.2 6.4l.7-.7 2.6 2.6V1zM2 12h12v1H2v-1z',
+  source: 'M5.7 3.3 2 7l3.7 3.7.7-.7L3.4 7l3-3-.7-.7zm4.6 0-.7.7 3 3-3 3 .7.7L14 7l-3.7-3.7z',
+  rendered: 'M2 3h12v1H2V3zm0 3h12v1H2V6zm0 3h8v1H2V9zm0 3h10v1H2v-1z',
+  flag: 'M3 1h1v14H3V1zm2 1h8l-2 3 2 3H5V2z',
+  chevron: 'M3.4 5.7 8 10.3l4.6-4.6-.7-.7L8 8.9 4.1 5l-.7.7z',
+  comment: 'M2 2h12v9H7.5L4 14v-3H2V2zm1 1v7h2v2.1L7.1 10H13V3H3z',
+  grid: 'M2 2h4.5v4.5H2V2zm7.5 0H14v4.5H9.5V2zM2 9.5h4.5V14H2V9.5zm7.5 0H14V14H9.5V9.5z',
+  share: 'M1.5 3h13v10h-13zm1.3 1L8 7.6 13.2 4zM2.5 5.2V12h11V5.2L8 9z',
+  more: 'M2.5 7h2.2v2.2H2.5zm4.4 0h2.2v2.2H6.9zm4.4 0h2.2v2.2h-2.2z',
+  upload: 'M8 1.8l3.8 3.8-.7.7-2.6-2.6V11h-1V3.7L4.9 6.3l-.7-.7L8 1.8zM2 12h12v1H2v-1z',
+};
+const svg = (d) => `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" class="icon"><path d="${d}"/></svg>`;
+const TICK = svg('M3.5 8.5l3 3 6-6.5');
+const USERS = '<svg viewBox="0 0 16 16" aria-hidden="true" class="icon" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6 3.3a2.3 2.3 0 1 1 0 4.6a2.3 2.3 0 1 1 0-4.6z"/><path d="M1.4 13.4c.5-2.5 2.3-3.8 4.6-3.8s4.1 1.3 4.6 3.8"/><path d="M10.6 3.6a2.3 2.3 0 0 1 0 4.1"/><path d="M12.2 9.9c1 .5 1.7 1.7 2 3.6"/></svg>';
+const CROSS = '<svg viewBox="0 0 16 16" aria-hidden="true" class="icon"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg>';
+
+/* Fixtures. Every id, date and address here is made up. The documents are excerpts from docs/spec. */
+const ORIGIN = '4qz8k1m7w0v3c9y2hx6tb5nrgd';
+const LINK_ORIGIN = 'b5w9r2t6kx0n4hq8zc3v7yj1mp';
+const FOLDER_ORIGIN = '7hd3v9q0x5t2m8cz6rk1y4wnbg';
+const NEW_ID = 'e6r0j8y3bq5z1n7xw4k9tc2vmh';
+const EXPIRES = '28 Mar 2027';
+const TODAY = '29 Dec 2026';
+const LIMIT = 20;
+const two = () => [
+  { id: 'm2c7y0d9xk3w5q1v8hb4rz6ntj', version: 3, made: '21 Dec 2026', title: 'Relik container format', indexed: true },
+  { id: '8tf3n6p1zr0v7k2gqx9d5mwy4c', version: 2, made: '12 Dec 2026', title: '', indexed: false },
+];
+const many = () => {
+  const out = two();
+  const base = '3n8kq5x0dz7wv2h9rb6tcy1mjg';
+  for (let i = 0; out.length < LIMIT; i++) {
+    const cut = (i * 7 + 3) % 26;
+    out.push({ id: base.slice(cut) + base.slice(0, cut), version: i < 7 ? 2 : 1, made: `${Math.max(1, 11 - Math.floor(i / 2))} Dec 2026`, title: '', indexed: false });
+  }
+  return out;
+};
+const FILE = { name: 'format.md', size: '108 KB' };
+const FOLDER = { name: 'spec', size: '685 KB' };
+
+/* ================== states ================== */
+const GROUPS = [];
+const STATES = [];
+const group = (title) => GROUPS.push(title);
+const S = (key, title, set) => STATES.push({ key, title, group: GROUPS.length - 1, set });
+const base = () => ({ view: 'original', orig: 'private', folder: false, file: 0, version: 3, copies: two(), offer: true, panel: false, all: false, sheet: null, form: { title: '', cover: false, indexed: false }, cover: 'off', step: 0, pct: 0, fail: null, target: null, owner: false, about: false, scope: 'all', picks: [], said: null, dead: null, made: null, still: false });
+
+group('Settings, Public copies');
+S('A1', 'None yet', { panel: true, copies: [] });
+S('A2', 'Two copies', { panel: true });
+S('A3', 'Limit of 20 reached', { panel: true, copies: many });
+S('A4', 'Feature unavailable', { panel: true, copies: [], offer: false });
+S('A5', 'On a link relik', { panel: true, copies: [], orig: 'link' });
+group('Make a public copy');
+S('B1', 'As it opens, everything off', { panel: true, sheet: 'make' });
+S('B2', 'Title, cover and indexing on', { panel: true, sheet: 'make', cover: 'ready', form: { title: 'Relik container format', cover: true, indexed: true } });
+S('B3', 'Cover being prepared', { panel: true, sheet: 'make', cover: 'busy', form: { title: '', cover: true, indexed: false } });
+S('B4', 'Cover cannot be made', { panel: true, sheet: 'make', cover: 'failed', form: { title: '', cover: true, indexed: false } });
+S('B5', 'A folder', { panel: true, sheet: 'make', folder: true, copies: [] });
+group('Progress');
+S('C1', 'Encrypting', { panel: true, sheet: 'progress', step: 0 });
+S('C2', 'Waiting for the passkey', { panel: true, sheet: 'progress', step: 1 });
+S('C3', 'Uploading', { panel: true, sheet: 'progress', step: 2, pct: 62 });
+S('C4', 'Finishing', { panel: true, sheet: 'progress', step: 3, pct: 100 });
+group('When it fails');
+S('D1', 'Passkey prompt cancelled', { panel: true, sheet: 'make', fail: 'tap' });
+S('D2', 'Upload failed', { panel: true, sheet: 'progress', step: 2, pct: 62, fail: 'upload' });
+S('D3', 'Upload expired', { panel: true, sheet: 'progress', step: 2, pct: 62, fail: 'expired' });
+S('D4', 'Browser cannot hold the file', { panel: true, sheet: 'progress', step: 0, fail: 'memory' });
+S('D5', 'Original removed meanwhile', { panel: true, sheet: 'progress', step: 3, pct: 100, fail: 'gone' });
+group('Done');
+S('E1', 'Link ready', { panel: true, sheet: 'done' });
+group('What a visitor sees');
+S('F1', 'A file', { view: 'copy' });
+S('F2', 'A folder', { view: 'copy', folder: true });
+S('F3', 'What "Public" means', { view: 'copy', about: true });
+group('Owner on the copy');
+S('G1', 'Copy settings', { view: 'copy', owner: true, panel: true });
+S('G2', 'Settings closed', { view: 'copy', owner: true });
+group('Search engines');
+S('H1', 'Confirm, copy has a title', { view: 'copy', owner: true, panel: true, sheet: 'index' });
+S('H2', 'Confirm, copy has no title', { panel: true, sheet: 'index', target: 1 });
+group('Revoke and delete');
+S('I1', 'Confirm revoking', { panel: true, sheet: 'revoke', target: 0 });
+S('I2', 'Revoked', { panel: true, copies: () => two().slice(1), said: 'Revoked. Its link now says it was removed.' });
+S('I3', 'Delete a private original', { panel: 'access', sheet: 'delete' });
+S('I4', 'Delete one version', { panel: 'access', sheet: 'delete', scope: 'versions', picks: [2] });
+S('I5', 'Delete a link relik', { sheet: 'delete', orig: 'link', panel: true });
+group('Pages that no longer open');
+S('J1', 'Removed or revoked', { view: 'dead', dead: 'removed' });
+S('J2', 'Expired', { view: 'dead', dead: 'expired' });
+S('J3', 'Key service unavailable', { view: 'dead', dead: 'key' });
+S('J4', 'Gone, link has no key', { view: 'dead', dead: 'gone' });
+group('Dashboard');
+S('K1', 'Public, Link and Private rows', { view: 'dash' });
+
+let M = base();
+let run = 0;
+const tell = (msg) => { if (parent !== window) parent.postMessage(msg, '*'); };
+const at = (key) => { root.dataset.state = key; tell({ state: key }); };
+function go(key) {
+  const s = STATES.find((x) => x.key === key) || STATES[1];
+  run++;
+  M = base();
+  for (const [k, v] of Object.entries(s.set)) M[k] = typeof v === 'function' ? v() : structuredClone(v);
+  M.still = true;
+  if (M.view === 'copy') M.copies = [{ ...two()[0], indexed: s.key !== 'H1' }];
+  if (M.sheet === 'done') { M.made = { id: NEW_ID, version: 3, made: TODAY, title: '', indexed: false }; M.copies = [M.made, ...M.copies]; }
+  draw();
+  at(s.key);
+}
+
+/* ================== page ================== */
+const src = () => (M.folder ? FOLDER : FILE);
+const doc = () => DOCS[M.folder ? M.file : 0];
+const originId = () => (M.folder ? FOLDER_ORIGIN : M.orig === 'link' ? LINK_ORIGIN : ORIGIN);
+const copyRow = () => M.copies[M.target ?? 0];
+const act = (label, path, cls = '', attrs = '') => `<button type="button" class="action ${cls}" ${attrs}>${svg(path)}<span>${label}</span></button>`;
+const upload = `<button type="button" class="action action-upload" data-do="outside" aria-label="Upload a file">${svg(P.upload)}<span>Upload</span></button>`;
+
+function bar() {
+  const copy = M.view === 'copy';
+  const c = copyRow();
+  const id = copy ? c.id : originId();
+  const name = src().name;
+  const marker = 'Rendered as text, no author code';
+  const meta = copy
+    ? `<button type="button" class="public-mark" data-do="about" aria-expanded="${M.about}" aria-controls="public-about">Public</button>`
+    : `<div class="version"><button type="button" class="version-label version-trigger" data-do="versions" aria-haspopup="listbox" aria-expanded="false" aria-label="Version ${M.version} of 3. Choose a version to view"><span class="version-long">Version ${M.version} of 3</span><span class="version-short" aria-hidden="true">v${M.version}/3</span>${svg(P.chevron)}</button>
+       <div class="version-list" role="listbox" aria-label="Version to view" hidden>${[3, 2, 1].map((v) => `<div class="version-option" role="option" tabindex="0" data-do="version" data-v="${v}" aria-selected="${v === M.version}">Version ${v}${v === 3 ? ', current' : ''}</div>`).join('')}</div></div>`;
+  const about = copy && M.about
+    ? `<div class="public-about" id="public-about" role="note"><p><strong>This is a public copy.</strong> Anyone with this link can read it.</p><p>Relik holds the key to this copy, so Relik can read it too.</p><p><a href="#" data-do="outside">What Relik knows</a></p></div>` : '';
+  return `<header class="bar ${copy ? 'is-copy' : ''}">
+    <div class="mark">relik.link</div>
+    <div class="identity" ${about ? 'style="overflow:visible"' : ''}><div class="filename" title="${esc(name)}">${esc(name)}</div><div class="identity-meta"><div class="accession">${id}</div>${meta}</div>${about}</div>
+    <div class="actions">
+      <a class="action marker" href="#" data-do="outside" aria-label="${marker}" title="${marker}. What Relik knows.">${svg(P.source)}<span>${marker}</span></a>
+      <a class="action action-relics" href="#" data-do="dash" aria-label="Reliks list">${svg(P.grid)}<span>Reliks</span></a>
+      ${copy ? '' : act('Comments', P.comment, 'action-comments', 'data-do="outside"')}
+      ${act('Copy link', P.copy, '', 'data-do="copylink"')}
+      ${copy || M.orig === 'private' ? '' : act('Share', P.share, 'action-share', 'data-do="outside"')}
+      ${act('Download', P.download, 'action-download', 'data-do="download"')}
+      <a class="action action-report" href="#" data-do="outside" title="Report">${svg(P.flag)}<span>Report</span></a>
+      <div class="band-more-wrap"><button type="button" class="action action-more" data-do="more" aria-expanded="false" aria-controls="band-more" title="More">${svg(P.more)}<span>More</span></button>
+        <div class="band-more-list" id="band-more" hidden>
+          <a class="action" href="#" data-do="outside">${svg(P.source)}<span>${marker}</span></a>
+          <a class="action" href="#" data-do="dash">${svg(P.grid)}<span>Reliks</span></a>
+          ${act('Download', P.download, '', 'data-do="download"')}
+          <a class="action" href="#" data-do="outside">${svg(P.flag)}<span>Report</span></a>
+          ${M.folder ? act('Download all', P.download, '', 'data-do="download"') : ''}
+        </div></div>
+      ${upload}
+    </div>
+    ${!copy && M.orig === 'private' ? `<button type="button" class="action" data-do="access" data-action="open-access-panel" aria-expanded="${M.panel === 'access'}">${USERS}<span>Access</span></button>` : ''}
+    ${!copy || M.owner ? `<button type="button" class="action" data-do="settings" data-action="open-settings" aria-expanded="${M.panel === true}">Settings</button>` : ''}
+  </header>`;
+}
+
+function folder() {
+  const h = matchMedia('(max-width: 700px), (pointer: coarse)').matches ? 44 : 28;
+  return `<aside class="folder-pane" aria-label="Files"><div class="folder-heading"><strong>Files</strong><button type="button" class="folder-download" data-do="download">Download all</button><button type="button" class="folder-close" data-do="files-close">Close</button></div>
+    <div class="folder-tree" role="tree" aria-label="Files"><div class="folder-spacer" style="height:${DOCS.length * h}px">${DOCS.map((d, i) => `<button type="button" class="folder-row" role="treeitem" aria-level="1" style="top:${i * h}px;padding-left:8px" title="${d.name}" data-do="file" data-i="${i}" ${i === M.file ? 'aria-current="true"' : ''}><span>${svg(P.rendered)}</span><span class="folder-row-name">${d.name}</span><span class="folder-row-meta">${d.size} B</span></button>`).join('')}</div></div></aside>`;
+}
+
+function stage() {
+  return `${M.folder ? `<div class="folder-toolbar"><button type="button" class="folder-toggle" data-do="files" aria-haspopup="dialog">Files</button><div class="folder-breadcrumb">${FOLDER.name} / ${doc().name}</div></div>` : ''}
+  <div class="relic-row">${M.folder ? folder() : ''}<div class="stage-wrap" tabindex="-1"><main class="stage stage-markdown"><article class="doc prose">${doc().html}</article></main></div></div>`;
+}
+
+const DEAD = {
+  removed: ['This relik was removed', 'It is no longer available. If you believe this was a mistake, you can contact us.', 'report', 'relic_removed'],
+  expired: ['This relik has expired', 'It was set to stop opening on a certain date, and that date has passed. Ask whoever sent you the link for a new one.', '', 'relic_expired'],
+  key: ['This relik could not be opened', 'Relik could not get this copy\u2019s key just now. The link is fine.', 'retry', 'public_key_unavailable'],
+  gone: ['This relik is gone', 'It was removed or it has expired. Ask whoever sent you the link for a new one.', '', ''],
+};
+function deadPage() {
+  const [head, text, action, code] = DEAD[M.dead];
+  return `<header class="bar"><div class="mark">relik.link</div><div class="identity"><div class="filename"></div><div class="identity-meta"><span class="accession">${two()[0].id}</span></div></div><div class="actions">
+      <a class="action" href="#" data-do="outside" aria-label="What Relik knows">${svg(P.source)}<span>What Relik knows</span></a><a class="action" href="#" data-do="outside" aria-label="Report">${svg(P.flag)}<span>Report</span></a>${upload}</div></header>
+    <main class="stage stage-dead"><div class="card"><h1 class="card-title">${head}</h1><p class="card-note">${text}</p>
+      ${action === 'retry' ? `<div class="card-actions">${act('Try again', P.rendered, 'primary', 'data-do="retry-open"')}</div>` : ''}
+      ${action === 'report' ? `<div class="card-actions"><a class="action primary" href="#" data-do="outside">${svg(P.flag)}<span>Report</span></a></div>` : ''}
+      ${code ? `<div class="accession">${code}</div>` : ''}</div></main>`;
+}
+
+function dash() {
+  const row = (kind, id, meta, go_) => `<li><span class="row-main"><a class="is-mono" href="#" data-do="open-row" data-go="${go_}" style="font-family:var(--mono);font-size:0.82rem;word-break:break-all">${id}</a><span class="row-meta">${meta}</span></span><span class="row-kind ${kind === 'Public' ? 'is-patina' : ''}">${kind}</span></li>`;
+  const [a, b] = two();
+  return `<header class="bar"><div class="mark">relik.link</div><div class="identity"><div class="filename">Dashboard</div><div class="identity-meta"><div class="accession">CATALOGUE</div></div></div><div class="actions">${upload}</div></header>
+  <main class="stage stage-dashboard"><div class="dashboard-container"><h1 class="dashboard-title">Relik Dashboard</h1>
+    <section class="dashboard-section" aria-labelledby="owned-title"><h2 class="dashboard-section-title" id="owned-title">Reliks you own</h2>
+      <p class="dashboard-session-info">Signed in as ada@example.com</p>
+      <p class="dashboard-section-note">Owned reliks are listed by catalog number. Open one to see what it is. A public copy or a link relik has its settings in its own Settings.</p>
+      <ul class="row-list" id="owned">
+        ${row('Private', ORIGIN, `v3 \u00b7 2 public copies \u00b7 expires ${EXPIRES}`, 'original')}
+        ${row('Public', a.id, `${a.title} \u00b7 copy of v3 of ${ORIGIN} \u00b7 expires ${EXPIRES}`, 'copy')}
+        ${row('Public', b.id, `Copy of v2 of ${ORIGIN} \u00b7 expires ${EXPIRES}`, 'copy2')}
+        ${row('Link', LINK_ORIGIN, 'v3 \u00b7 never expires', 'link')}
+        ${row('Private', FOLDER_ORIGIN, `v3 \u00b7 1 waiting \u00b7 expires ${EXPIRES}`, 'folder')}
+      </ul></section></div></main>`;
+}
+
+/* ================== settings panel ================== */
+const url = (id) => `relik.link/${id}`;
+const life = () => (M.orig === 'link' ? 'It never expires, like the original.' : `It expires with the original, on ${EXPIRES}.`);
+
+function copyItem(c, i) {
+  return `<li class="pc-copy"><span class="row-main"><strong>Version ${c.version}</strong><span class="row-meta">${c.title ? esc(c.title) : 'No title'} \u00b7 made ${c.made}</span></span>
+    <button type="button" class="btn is-small" data-do="copy-row" data-i="${i}" aria-label="Copy link to the public copy of version ${c.version}">Copy link</button>
+    <a class="pc-link" href="#" data-do="open-copy" data-i="${i}">${url(c.id)}</a>
+    <label class="pc-switch"><input type="checkbox" role="switch" data-do="index" data-i="${i}" ${c.indexed ? 'checked' : ''}> <span>Search engines can list it</span></label>
+    <button type="button" class="btn is-small is-danger" data-do="revoke" data-i="${i}" aria-label="Revoke the public copy of version ${c.version}">Revoke</button></li>`;
+}
+function copiesSection() {
+  const n = M.copies.length;
+  const full = n >= LIMIT;
+  const shown = M.all || n <= 5 ? M.copies : M.copies.slice(0, 3);
+  const lead = M.orig === 'link'
+    ? 'A public copy opens for anyone with its link, with no key in it. This relik and its link stay as they are.'
+    : 'A public copy opens for anyone with its link, with no key or sign-in. This relik stays private.';
+  let offer = `<button type="button" class="btn" data-do="make">Make a public copy of version ${M.version}</button>`;
+  if (!M.offer) offer = '<p class="panel-notice">Public copies aren\u2019t available for your account yet.</p>';
+  else if (full) offer = `<p class="panel-notice is-oxide">This relik has ${LIMIT} public copies, the most it can have. Revoke one to make another.</p>`;
+  return `<div class="panel-body"><section class="panel-section" aria-labelledby="pc-title"><h3 id="pc-title">Public copies${n ? ` <span class="pc-count">${n}</span>` : ''}</h3>
+    <p class="panel-lead">${lead}</p>${offer}
+    <p class="dash-outcome is-ok" role="status" data-said>${M.said ? esc(M.said) : ''}</p>
+    ${n ? `<ul class="row-list">${shown.map(copyItem).join('')}</ul>` : ''}
+    ${shown.length < n ? `<button type="button" class="btn is-small" data-do="show-all">Show all ${n}</button>` : ''}
+  </section></div>`;
+}
+function panel() {
+  if (!M.panel || M.view === 'dash' || M.view === 'dead') return '';
+  const copy = M.view === 'copy';
+  const head = `<div class="panel-head"><h2 class="panel-title" id="settings-title" tabindex="-1">Settings</h2><button type="button" class="panel-close" aria-label="Close settings" data-do="panel-close">\u00d7</button></div>`;
+  if (copy) {
+    const c = copyRow();
+    return `<aside class="access-panel" role="dialog" aria-labelledby="settings-title">${head}<div class="panel-body">
+      <section class="panel-section"><h3>Public copy</h3><p class="panel-lead">A copy of version ${c.version} of <a href="#" data-do="open-original">${ORIGIN}</a>. New versions of the original don\u2019t change it. It expires with the original, on ${EXPIRES}.</p></section>
+      <section class="panel-section"><h3>Search engines</h3><label class="pc-switch"><input type="checkbox" role="switch" data-do="index" data-i="0" ${c.indexed ? 'checked' : ''}> <span>Search engines can list it</span></label><p class="panel-lead">They list the title and description, never the contents.</p><p class="dash-outcome is-ok" role="status" data-said>${M.said ? esc(M.said) : ''}</p></section>
+      <section class="panel-section"><h3>Revoke</h3><p class="panel-lead">The link stops working at once. The original stays as it is.</p><button type="button" class="btn is-danger" data-do="revoke" data-i="0">Revoke this copy</button></section>
+    </div></aside>`;
+  }
+  if (M.panel === 'access') return `<aside class="access-panel" role="dialog" aria-labelledby="settings-title"><div class="panel-head"><h2 class="panel-title" id="settings-title" tabindex="-1">Access <span class="accession">${originId()}</span></h2><button type="button" class="panel-close" aria-label="Close access" data-do="panel-close">\u00d7</button></div>
+    <div class="panel-body">${M.said ? `<p class="panel-notice" role="status">${esc(M.said)}</p>` : ''}<p class="mock-gap">Mock: sharing, requests and readers sit here, unchanged.</p>
+      <section class="panel-section"><h3>Delete</h3><p class="panel-lead">Remove chosen versions or the whole relik, with every reader\u2019s keys for them. It can\u2019t be undone.${M.copies.length ? ' Public copies of them go too.' : ''}</p><button type="button" class="btn is-danger" data-do="delete">Delete versions or the relik</button></section></div></aside>`;
+  const sw = (label, on, note = '') => `<section class="panel-section"><label><input type="checkbox" role="switch" ${on ? 'checked' : ''}> ${label}</label>${note ? `<p class="panel-lead">${note}</p>` : ''}</section>`;
+  const priv = M.orig === 'private';
+  return `<aside class="access-panel" role="dialog" aria-labelledby="settings-title">${head}${copiesSection()}
+    <form class="panel-body" data-form="settings"><p class="panel-lead">Changes apply without publishing a new version.</p>
+      ${sw('Suggested edits', true, 'Turning this off applies when someone opens the relik; a page already open can still send one until it reloads.')}${sw('Comments', true, 'Turning comments off also stops suggestions.')}${sw('Decisions', true)}${sw('Notification emails', true)}
+      <section class="panel-section"><h3>Lifetime</h3><p class="panel-lead">${priv ? `Currently expires ${EXPIRES}.` : 'Currently never expires.'}${M.copies.length ? ' Public copies follow it.' : ''}</p><select aria-label="Lifetime"><option>Keep current lifetime</option>${priv ? '' : '<option>Never expires</option>'}<option>Days from today</option></select></section>
+      <button type="submit" class="btn">Save with passkey</button></form>
+    ${priv ? '' : `<div class="panel-body"><section class="panel-section"><h3>Delete</h3><p class="panel-lead">Remove the encrypted file from storage now, rather than waiting for the lifetime to run out. Everyone with the link loses access. It can\u2019t be undone.${M.copies.length ? ` ${gone(M.copies.length)}` : ''}</p><button type="button" class="btn is-danger" data-do="delete">Delete the relik</button></section></div>`}</aside>`;
+}
+const gone = (n, v) => `${n} public ${n === 1 ? 'copy' : 'copies'}${v ? ` of ${v}` : ''} will also be removed.`;
+
+/* ================== sheets ================== */
+const CARD = { title: 'A Markdown relik', text: 'A Markdown document. Anyone with the link can read it.' };
+const sheet = (cls, body) => `<dialog class="sheet ${cls}" aria-labelledby="sheet-title"><div class="sheet-body">${body}</div></dialog>`;
+const h2 = (t) => `<h2 id="sheet-title" tabindex="-1">${t}</h2>`;
+
+const COVER = {
+  off: ['The first screen, shown in link previews. Relik stores it unencrypted.', ''],
+  busy: ['Preparing the preview on this device.', ''],
+  ready: ['Anyone can see this image without opening the copy. It is uploaded as shown.', ''],
+  failed: ['Could not prepare the preview. Turn this off to use the generic Relik image.', 'is-bad'],
+};
+function coverBlock() {
+  const [text, cls] = COVER[M.cover];
+  return `<input type="checkbox" id="pc-cover" data-do="cover" ${M.form.cover ? 'checked' : ''} aria-describedby="pc-cover-help"><label for="pc-cover">Include a cover image</label><p class="pc-help ${cls}" id="pc-cover-help" role="status">${text}</p>${M.cover === 'ready' ? `<div class="pc-preview"><img src="${coverImage()}" width="1200" height="630" alt="Cover preview: the opening of ${esc(doc().name)}, as it renders"></div>` : ''}`;
+}
+function makeSheet() {
+  const f = src();
+  const priv = M.orig === 'private';
+  return sheet('is-long', `${h2('Make a public copy')}
+    <p class="pc-of">${f.name}, version ${M.version}, ${f.size}</p>
+    <div class="pc-ledger"><div><h3>Becomes public</h3><ul><li>${M.folder ? 'Every file in this version' : 'This version of the file'}</li><li>${M.folder ? `The folder and file names` : `The file name, ${f.name}`}</li></ul></div>
+      <div><h3>Not copied</h3><ul><li>Comments</li><li>Other versions</li><li>Signatures</li></ul></div></div>
+    <p class="sheet-warning">Anyone with the link can read the copy. Relik can read it too, because Relik holds its key. You can revoke the link later, but you can\u2019t recall what people have already downloaded.</p>
+    <form class="pc-options" data-form="make" id="make-form">
+      <label class="compose-field"><span>Public title (optional)</span><input class="compose-input" id="pc-title-input" maxlength="200" autocomplete="off" value="${esc(M.form.title)}" aria-describedby="pc-title-help"><small class="compose-fine" id="pc-title-help">Shown in link previews, before anyone opens the copy.</small></label>
+      <div class="pc-option" data-cover>${coverBlock()}</div>
+      <div class="pc-option"><input type="checkbox" id="pc-index" data-do="form-index" ${M.form.indexed ? 'checked' : ''} aria-describedby="pc-index-help"><label for="pc-index">Let search engines list it</label><p class="pc-help" id="pc-index-help">They list the title and description, never the contents.</p></div>
+    </form>
+    <p class="sheet-fine">${priv ? 'This relik stays private and its key never leaves this browser.' : 'This relik and its link stay as they are.'} ${life().replace('It ', 'The copy ')}</p>
+    <p class="dash-outcome is-bad" role="alert">${M.fail === 'tap' ? 'The passkey prompt was cancelled. Nothing was sent.' : ''}</p>
+    <div class="sheet-actions"><button type="submit" form="make-form" class="action primary" ${M.cover === 'busy' || M.cover === 'failed' ? 'disabled' : ''}>Make it public with passkey</button><button type="button" class="btn" data-do="sheet-close">Cancel</button></div>`);
+}
+
+const FAIL = {
+  upload: ['The upload stopped at 62%. The copy isn\u2019t public.', 'Try again', 'resume'],
+  expired: ['The upload took too long and its time ran out. Starting again makes a new link and needs your passkey once more.', 'Start again', 'restart'],
+  memory: ['This browser could not hold a file this large. Nothing was sent. Try again on a computer with more free memory or disk.', '', ''],
+  gone: ['The original was removed while the copy was being made, so the copy was removed too.', '', ''],
+};
+function progressSheet() {
+  const steps = [`Encrypt version ${M.version} with a new key`, 'Confirm with your passkey', 'Upload the copy', 'Finish'];
+  const fail = FAIL[M.fail];
+  const li = steps.map((t, i) => {
+    const st = i < M.step ? 'done' : i === M.step ? (fail ? 'failed' : 'active') : 'todo';
+    return `<li data-step-state="${st}" ${st === 'active' ? 'aria-current="step"' : ''}><span class="tick">${st === 'failed' ? CROSS : TICK}</span><span>${t}${i === 2 && M.step >= 2 ? `<span class="pc-pct" data-pct>${M.pct}%</span>` : ''}</span></li>`;
+  }).join('');
+  const measured = M.step >= 2;
+  const note = M.step < 2 ? 'Nothing has been sent yet.' : 'Keep this page open until it finishes.';
+  return sheet(fail ? '' : 'is-patina', `${h2(fail ? 'The public copy wasn\u2019t made' : 'Making the public copy')}
+    <p class="pc-of">${src().name}, version ${M.version}, ${src().size}</p>
+    <ol class="rekey-steps">${li}</ol>
+    ${fail ? `<p class="sheet-warning" role="alert">${fail[0]}</p>` : `<div class="load-meter" role="progressbar" aria-label="Progress" ${measured ? `aria-valuenow="${M.pct}" aria-valuemin="0" aria-valuemax="100" style="--load-fraction:${M.pct / 100}"` : ''}></div><p class="sheet-fine">${note}</p>`}
+    <div class="sheet-actions">${fail && fail[1] ? `<button type="button" class="action primary" data-do="${fail[2]}">${fail[1]}</button>` : ''}<button type="button" class="btn" data-do="${fail ? 'sheet-close' : 'stop'}">${fail && !fail[1] ? 'Close' : 'Cancel'}</button></div>`);
+}
+function doneSheet() {
+  const c = M.made;
+  return sheet('is-patina', `${h2('Your public copy is ready')}
+    <div class="link-card"><strong>${esc(c.title || src().name)}</strong><p class="link-text" data-link>https://${url(c.id)}</p><div class="link-actions"><button type="button" class="btn" data-do="copy-made">${svg(P.copy)}Copy link</button><button type="button" class="btn" data-do="open-made">Open it</button></div></div>
+    <p>Anyone with this link can read version ${c.version}. ${c.indexed ? 'Search engines can list it.' : 'Search engines are asked not to list it.'}</p>
+    <p class="sheet-fine">${life()} Revoke it any time in Settings.</p>
+    <div class="sheet-actions"><button type="button" class="btn" data-do="done">Done</button></div>`);
+}
+function indexSheet() {
+  const c = copyRow();
+  return sheet('is-patina', `${h2('Let search engines list this copy?')}
+    <p>Only this title and description are listed. The contents are not.</p>
+    <div class="pc-listing"><span class="pc-host">${url(c.id)}</span><strong>${esc(c.title || CARD.title)}</strong><span>${CARD.text}</span></div>
+    ${c.title ? '' : '<p class="sheet-fine">This copy has no title, so a general one is listed.</p>'}
+    <p class="sheet-fine">You can turn this off again. Search engines may take a while to drop the listing.</p>
+    <div class="sheet-actions"><button type="button" class="action primary" data-do="index-yes">List it with passkey</button><button type="button" class="btn" data-do="sheet-close">Cancel</button></div>`);
+}
+function revokeSheet() {
+  const c = copyRow();
+  return sheet('', `${h2('Revoke this public copy?')}
+    <p class="pc-of">Version ${c.version}, ${url(c.id)}</p>
+    <p class="sheet-warning">The link stops working at once and Relik deletes the copy and its key. People who already downloaded the file still have it.</p>
+    <p class="sheet-fine">The original stays as it is. The storage provider keeps deleted data for 7 days before erasing it, and Relik could still recover the copy in that time.</p>
+    <p class="sheet-always">This can\u2019t be undone, so it always asks.</p>
+    <div class="sheet-actions"><button type="button" class="action danger" data-do="revoke-yes">Revoke with passkey</button><button type="button" class="btn" data-do="sheet-close">Cancel</button></div>`);
+}
+function lost() {
+  const whole = M.orig === 'link' || M.scope === 'all';
+  const hit = whole ? M.copies : M.copies.filter((c) => M.picks.includes(c.version));
+  if (!hit.length) return '';
+  return gone(hit.length, whole ? '' : M.picks.length === 1 ? `version ${M.picks[0]}` : 'those versions');
+}
+function deleteSheet() {
+  const whole = M.scope === 'all';
+  const link = M.orig === 'link';
+  const l = lost();
+  const choice = link ? '' : `<fieldset class="delete-choice"><legend>What to delete</legend>
+      <label class="radio"><input type="radio" name="delete-scope" value="versions" data-do="scope" ${whole ? '' : 'checked'}><span>Chosen versions</span></label>
+      <div class="version-picks delete-versions" role="group" aria-label="Versions to delete">${[1, 2, 3].map((v) => `<label class="pick"><input type="checkbox" data-do="pick" data-v="${v}" ${whole || M.picks.includes(v) ? 'checked' : ''} ${whole || v === 3 ? 'disabled' : ''}>v${v}${v === 3 ? '<span class="lock-note">current, goes only with the whole relik</span>' : ''}</label>`).join('')}</div>
+      <label class="radio"><input type="radio" name="delete-scope" value="all" data-do="scope" ${whole ? 'checked' : ''}><span>The whole relik, every version</span></label></fieldset>`;
+  return sheet('', `${h2('Delete')}${choice}
+    <p class="sheet-warning">${l ? `<strong>${l}</strong> ${l.startsWith('1 ') ? 'Its link stops' : 'Their links stop'} working at once. ` : ''}Deleting removes the encrypted file from storage at once, with every key, seal and comment for what you choose. It can\u2019t be undone.</p>
+    <p class="sheet-fine">One passkey tap covers ${l ? 'what you chose and its public copies' : 'everything you chose'}.</p>
+    <p class="sheet-always">This can\u2019t be undone, so it always asks.</p>
+    <div class="sheet-actions"><button type="button" class="action danger" data-do="delete-yes" ${!whole && !link && !M.picks.length ? 'disabled' : ''}>Delete with passkey</button><button type="button" class="btn" data-do="sheet-close">Cancel</button></div>`);
+}
+const SHEETS = { make: makeSheet, progress: progressSheet, done: doneSheet, index: indexSheet, revoke: revokeSheet, delete: deleteSheet };
+
+/* Paints the opening of the document the way the viewer renders it. */
+const covers = new Map();
+function coverImage() {
+  const d = doc();
+  if (covers.has(d.name)) return covers.get(d.name);
+  const c = document.createElement('canvas');
+  c.width = 1200; c.height = 630;
+  const x = c.getContext('2d');
+  x.fillStyle = '#f1f2f0'; x.fillRect(0, 0, 1200, 630);
+  x.textBaseline = 'top'; x.fillStyle = '#16191a';
+  let y = 60;
+  const lines = (text, font, lead, max) => {
+    x.font = font;
+    let line = '';
+    for (const word of text.split(/\s+/)) {
+      const next = line ? `${line} ${word}` : word;
+      if (x.measureText(next).width > max && line) { x.fillText(line, 72, y); y += lead; line = word; if (y > 640) return; } else line = next;
+    }
+    x.fillText(line, 72, y); y += lead;
+  };
+  lines(d.title, '600 50px system-ui, sans-serif', 62, 1056);
+  y += 12; x.fillStyle = '#d2d5d2'; x.fillRect(72, y, 1056, 2); y += 34; x.fillStyle = '#16191a';
+  for (const p of d.lead) { if (y > 600) break; lines(p, '31px Charter, "Iowan Old Style", Georgia, serif', 50, 1056); y += 22; }
+  covers.set(d.name, c.toDataURL('image/png'));
+  return covers.get(d.name);
+}
+
+/* ================== draw ================== */
+function draw() {
+  const oldPanel = $('.access-panel');
+  const top = oldPanel ? oldPanel.scrollTop : 0;
+  page.innerHTML = M.view === 'dead' ? deadPage() : M.view === 'dash' ? dash() : bar() + stage() + panel();
+  root.style.setProperty('--panel-top', `${$('.bar').offsetHeight}px`);
+  const p = $('.access-panel');
+  if (p) p.scrollTop = top;
+  drawSheet();
+}
+function drawSheet() {
+  const old = $('dialog.sheet');
+  const top = old ? old.scrollTop : 0;
+  const same = old && old.dataset.kind === M.sheet;
+  layer.innerHTML = '';
+  if (!M.sheet) return;
+  layer.innerHTML = SHEETS[M.sheet]();
+  const d = $('dialog.sheet');
+  d.dataset.kind = M.sheet;
+  d.addEventListener('cancel', (e) => { e.preventDefault(); if (M.sheet === 'progress' && !M.fail) stop(); else closeSheet(); });
+  d.showModal();
+  if (same) d.scrollTop = top; else $('h2', d).focus();
+  if (M.sheet === 'progress' && M.step === 1 && !M.fail) askPasskey().then((ok) => { if (ok === null) return; if (ok) { M.still = false; send(); } else { M.sheet = 'make'; M.fail = 'tap'; drawSheet(); at('D1'); } });
+}
+function closeSheet() { M.sheet = null; M.fail = null; drawSheet(); if (M.panel === 'access') { at('I3'); $('[data-do="delete"]').focus(); } else if (M.panel) at(M.view === 'copy' ? 'G1' : listKey()); else $('[data-action="open-settings"]')?.focus(); }
+const listKey = () => (!M.offer ? 'A4' : M.orig === 'link' && !M.copies.length ? 'A5' : !M.copies.length ? 'A1' : M.copies.length >= LIMIT ? 'A3' : 'A2');
+
+function askPasskey() {
+  const mine = run;
+  const { promise, resolve } = Promise.withResolvers();
+  const d = document.createElement('dialog');
+  d.className = 'os-prompt';
+  d.setAttribute('aria-label', 'Browser passkey prompt');
+  d.innerHTML = '<small>Drawn by your browser, not by Relik</small><p>Use your passkey for relik.link?</p><div><button type="button">Continue</button><button type="button">Cancel</button></div>';
+  const end = (ok) => { d.remove(); resolve(mine === run ? ok : null); };
+  const [yes, no] = $$('button', d);
+  yes.onclick = () => end(true);
+  no.onclick = () => end(false);
+  d.addEventListener('cancel', (e) => { e.preventDefault(); end(false); });
+  layer.append(d);
+  d.showModal();
+  yes.focus();
+  return promise;
+}
+async function encrypt() {
+  const mine = ++run;
+  M.still = false; M.fail = null; M.sheet = 'progress'; M.step = 0; M.pct = 0;
+  drawSheet(); at('C1');
+  await wait(1100);
+  if (mine !== run) return;
+  M.step = 1; drawSheet(); at('C2');
+}
+async function send(from = 0) {
+  const mine = ++run;
+  M.fail = null; M.sheet = 'progress'; M.step = 2; M.pct = from;
+  drawSheet(); at('C3');
+  while (M.pct < 100) {
+    await wait(110);
+    if (mine !== run) return;
+    M.pct = Math.min(100, M.pct + 7);
+    const meter = $('.sheet .load-meter');
+    meter.setAttribute('aria-valuenow', M.pct); meter.style.setProperty('--load-fraction', M.pct / 100);
+    $('[data-pct]').textContent = `${M.pct}%`;
+  }
+  M.step = 3; drawSheet(); at('C4');
+  await wait(900);
+  if (mine !== run) return;
+  M.made = { id: NEW_ID, version: M.version, made: TODAY, title: M.form.title.trim(), indexed: M.form.indexed };
+  M.copies = [M.made, ...M.copies.filter((c) => c.id !== NEW_ID)];
+  M.sheet = 'done'; M.said = null; draw(); at('E1');
+}
+function stop() { run++; M.sheet = null; M.fail = null; M.said = 'Cancelled. No public copy was made.'; draw(); at(listKey()); }
+async function setIndex(i, on, control) {
+  const label = control?.closest('.pc-switch');
+  if (label) { label.dataset.waiting = ''; $('span', label).textContent = 'Waiting for your passkey'; control.disabled = true; }
+  const ok = await askPasskey();
+  if (ok === null) return;
+  M.target = M.view === 'copy' ? 0 : null; M.sheet = null;
+  if (ok) { M.copies[i].indexed = on; M.said = on ? 'Search engines can now list it.' : 'Search engines are now asked not to list it.'; }
+  else M.said = null;
+  draw(); at(M.view === 'copy' ? 'G1' : listKey());
+}
+let toastTimer;
+function toast(text) {
+  $('.toast')?.remove();
+  const t = document.createElement('div');
+  t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = text;
+  ($('dialog[open]') || document.body).append(t);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.remove(), 3000);
+}
+function copyText(id) { try { navigator.clipboard?.writeText(`https://${url(id)}`).catch(() => {}); } catch { /* a mock */ } toast('Link copied.'); }
+
+const DO = {
+  outside: () => toast('This control is not part of the mock.'),
+  download: () => toast('Downloads to your device.'),
+  versions(t) { const l = $('.version-list'); l.hidden = !l.hidden; t.setAttribute('aria-expanded', String(!l.hidden)); if (!l.hidden) $('[aria-selected="true"]', l).focus(); },
+  version(t) { M.version = +t.dataset.v; draw(); },
+  more(t) { const l = $('#band-more'); l.hidden = !l.hidden; t.setAttribute('aria-expanded', String(!l.hidden)); },
+  about() { M.about = !M.about; draw(); $('.public-mark').focus(); at(M.owner ? 'G2' : M.about ? 'F3' : M.folder ? 'F2' : 'F1'); },
+  files() { $('.folder-pane').dataset.open = 'true'; $('.folder-close').focus(); },
+  'files-close'() { delete $('.folder-pane').dataset.open; $('.folder-toggle').focus(); },
+  file(t) { M.file = +t.dataset.i; draw(); },
+  dash: () => go('K1'),
+  copylink() { if (M.view === 'copy') copyText(copyRow().id); else if (M.orig === 'private') copyText(originId()); else toast('Opens the Copy link panel, unchanged.'); },
+  access() { M.panel = M.panel === 'access' ? false : 'access'; M.said = null; draw(); if (M.panel) $('#settings-title').focus(); },
+  settings() { M.panel = M.panel !== true; M.about = false; draw(); if (M.panel) $('#settings-title').focus(); at(M.view === 'copy' ? (M.panel ? 'G1' : 'G2') : listKey()); },
+  'panel-close'() { const from = M.panel; M.panel = false; M.said = null; draw(); $(from === 'access' ? '[data-action="open-access-panel"]' : '[data-action="open-settings"]').focus(); if (M.view === 'copy') at('G2'); },
+  'show-all'() { M.all = true; draw(); },
+  make() { M.sheet = 'make'; M.fail = null; M.form = { title: '', cover: false, indexed: false }; M.cover = 'off'; M.said = null; draw(); at(M.folder ? 'B5' : 'B1'); },
+  async cover(t) {
+    const mine = ++run;
+    keepTitle();
+    M.form.cover = t.checked;
+    const paint = () => { $('[data-cover]').innerHTML = coverBlock(); $('.sheet [type="submit"]').disabled = M.cover === 'busy'; };
+    if (!t.checked) { M.cover = 'off'; paint(); $('#pc-cover').focus(); at(M.folder ? 'B5' : 'B1'); return; }
+    M.cover = 'busy'; paint(); $('#pc-cover').focus(); at('B3');
+    await wait(800);
+    if (mine !== run || M.sheet !== 'make') return;
+    M.cover = 'ready'; paint(); $('#pc-cover').focus(); at('B2');
+  },
+  'form-index'(t) { M.form.indexed = t.checked; },
+  'sheet-close': closeSheet,
+  stop,
+  resume: () => send(M.pct),
+  restart: encrypt,
+  'copy-made': () => copyText(M.made.id),
+  'copy-row': (t) => copyText(M.copies[+t.dataset.i].id),
+  'open-made'() { openCopy(M.made); },
+  'open-copy'(t) { openCopy(M.copies[+t.dataset.i]); },
+  done: closeSheet,
+  'open-original'() { go('A2'); },
+  index(t) {
+    const i = +t.dataset.i;
+    M.said = null;
+    if (t.checked) { t.checked = false; M.target = i; M.sheet = 'index'; drawSheet(); at(M.copies[i].title ? 'H1' : 'H2'); }
+    else setIndex(i, false, t);
+  },
+  'index-yes': () => setIndex(M.target ?? 0, true),
+  revoke(t) { M.target = +t.dataset.i; M.sheet = 'revoke'; drawSheet(); at('I1'); },
+  async 'revoke-yes'() {
+    const ok = await askPasskey();
+    if (!ok) return;
+    if (M.view === 'copy') { go('J1'); return; }
+    M.copies.splice(M.target, 1); M.target = null; M.sheet = null; M.said = 'Revoked. Its link now says it was removed.'; draw(); at('I2');
+  },
+  delete() { M.sheet = 'delete'; M.scope = 'all'; M.picks = []; drawSheet(); at(M.orig === 'link' ? 'I5' : 'I3'); },
+  scope(t) { M.scope = t.value; if (t.value === 'all') M.picks = []; drawSheet(); $(`[value="${M.scope}"]`).focus(); at(M.scope === 'all' ? 'I3' : 'I4'); },
+  pick(t) { const v = +t.dataset.v; M.picks = t.checked ? [...M.picks, v].sort() : M.picks.filter((x) => x !== v); drawSheet(); $(`[data-do="pick"][data-v="${v}"]`).focus(); },
+  async 'delete-yes'() {
+    const ok = await askPasskey();
+    if (!ok) return;
+    if (M.scope === 'all' || M.orig === 'link') { go('J1'); return; }
+    const names = M.picks.map((v) => `version ${v}`).join(' and ');
+    const lostNow = lost();
+    M.copies = M.copies.filter((c) => !M.picks.includes(c.version));
+    M.sheet = null; M.said = `Deleted ${names}. Readers can no longer fetch it.${lostNow ? ' Public copies of it are gone too.' : ''}`; draw();
+  },
+  'retry-open'() { go('F1'); },
+  'open-row'(t) {
+    const k = t.dataset.go;
+    if (k === 'copy' || k === 'copy2') { openCopy(two()[k === 'copy' ? 0 : 1]); return; }
+    go(k === 'link' ? 'A5' : k === 'folder' ? 'B5' : 'A2');
+    if (k === 'folder') { M.sheet = null; draw(); at('A1'); }
+  },
+};
+function openCopy(c) { const f = M.folder; run++; M = { ...base(), view: 'copy', owner: true, folder: f, copies: [{ ...c }] }; draw(); at('G2'); }
+function keepTitle() { const i = $('#pc-title-input'); if (i) M.form.title = i.value; }
+
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-do]');
+  if (!t) { if (!e.target.closest('.public-about') && M.about) { M.about = false; draw(); at(M.owner ? 'G2' : 'F1'); } return; }
+  if (t.matches('input')) return;
+  e.preventDefault();
+  DO[t.dataset.do]?.(t);
+});
+document.addEventListener('change', (e) => { const t = e.target; if (t.matches('input[data-do]')) DO[t.dataset.do]?.(t); });
+document.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (e.target.dataset.form === 'make') { keepTitle(); encrypt(); } else toast('This control is not part of the mock.');
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.matches('.version-option')) e.target.click();
+  if (e.key !== 'Escape' || $('dialog[open]')) return;
+  if (M.about) DO.about(); else if ($('.folder-pane[data-open]')) DO['files-close'](); else if (M.panel) DO['panel-close']();
+});
+addEventListener('message', (e) => { if (e.data?.go) go(e.data.go); if (e.data?.theme) root.dataset.theme = e.data.theme; });
+let narrow = innerWidth <= 700;
+addEventListener('resize', () => { if (narrow !== innerWidth <= 700) { narrow = innerWidth <= 700; if (M.folder && !M.sheet) draw(); } });
+go(root.dataset.start || 'A2');
+tell({ index: GROUPS.map((title, i) => ({ title, states: STATES.filter((s) => s.group === i).map(({ key, title: t }) => ({ key, title: t })) })) });
+})();
+</script>
+</template>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  /* #B2 opens a state. #B2/phone/dark also sets the width and theme. */
+  const parts = location.hash.slice(1).split('/');
+  const start = /^[A-K]\d$/.test(parts[0]) ? parts[0] : 'A2';
+  let theme = parts.includes('dark')
+    ? 'dark'
+    : parts.includes('light')
+      ? 'light'
+      : matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+  let width = parts.includes('phone') ? 'phone' : 'desktop';
+  let state = start;
+  const frame = $('iframe');
+  const send = (msg) => frame.contentWindow.postMessage(msg, '*');
+  const nav = $('nav');
+  const pick = $('#pick');
+  function paint() {
+    document.body.dataset.width = width;
+    for (const b of document.querySelectorAll('[data-width-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.widthTo === width));
+    for (const b of document.querySelectorAll('[data-theme-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.themeTo === theme));
+    for (const b of nav.querySelectorAll('button'))
+      b.setAttribute('aria-current', String(b.dataset.key === state));
+    if (pick.options.length) pick.value = state;
+    document.body.dataset.state = state;
+    try {
+      history.replaceState(
+        null,
+        '',
+        `#${state}${width === 'phone' ? '/phone' : ''}${theme === 'dark' ? '/dark' : ''}`
+      );
+    } catch {
+      /* sandboxed */
+    }
+  }
+  addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow) return;
+    if (e.data.index) {
+      for (const g of e.data.index) {
+        const h = document.createElement('h2');
+        h.textContent = g.title;
+        nav.append(h);
+        const og = document.createElement('optgroup');
+        og.label = g.title;
+        for (const s of g.states) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.dataset.key = s.key;
+          for (const t of [s.key, s.title]) {
+            const span = document.createElement('span');
+            span.textContent = t;
+            b.append(span);
+          }
+          b.onclick = () => send({ go: s.key });
+          nav.append(b);
+          og.append(new Option(`${s.key}  ${s.title}`, s.key));
+        }
+        pick.append(og);
+      }
+    }
+    if (e.data.state) state = e.data.state;
+    paint();
+    if (e.data.index)
+      nav
+        .querySelector('[aria-current="true"]')
+        ?.scrollIntoView({ block: 'nearest' });
+  });
+  pick.onchange = () => send({ go: pick.value });
+  for (const b of document.querySelectorAll('[data-width-to]'))
+    b.onclick = () => {
+      width = b.dataset.widthTo;
+      paint();
+    };
+  for (const b of document.querySelectorAll('[data-theme-to]'))
+    b.onclick = () => {
+      theme = b.dataset.themeTo;
+      send({ theme });
+      paint();
+    };
+  $('#list-toggle').onclick = (e) => {
+    const off = document.body.dataset.list !== 'off';
+    document.body.dataset.list = off ? 'off' : 'on';
+    e.currentTarget.textContent = off ? 'Show states' : 'Hide';
+  };
+  addEventListener('hashchange', () => {
+    const k = location.hash.slice(1).split('/')[0];
+    if (k && k !== state) send({ go: k });
+  });
+  paint();
+  frame.srcdoc = `<!doctype html><html lang="en" data-theme="${theme}" data-start="${start}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Relik</title></head><body>${$('#product').innerHTML}</body></html>`;
+})();
+</script>
+</body>
+</html>
