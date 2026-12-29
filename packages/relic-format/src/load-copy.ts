@@ -6,6 +6,10 @@
 export const LOAD_EXPLANATION =
   "The file in this link is decrypted in your browser. The key is in the link and your browser never sends it to Relik's servers.";
 
+/** A public relik has no key in its link: the service holds it. */
+export const LOAD_EXPLANATION_PUBLIC =
+  'This file is decrypted in your browser. It is a public relik, so Relik holds the key and can read it.';
+
 export const LOAD_OPENING = 'Opening\u2026';
 export const PHASE_FETCHING = 'Fetching';
 export const PHASE_DECRYPTING = 'Decrypting';

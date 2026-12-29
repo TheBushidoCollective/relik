@@ -118,7 +118,7 @@ function action(
  * content length is never among them, because the browser derives it from the
  * body itself.
  */
-function xhrUpload(
+export function xhrUpload(
   url: string,
   body: Uint8Array | Blob,
   onProgress: (sent: number, total: number) => void,
@@ -189,9 +189,9 @@ function terms(): HTMLElement {
   const list = el('ul', 'pub-terms');
   for (const line of [
     'This page encrypts your file before it leaves your device. Relik serves the code that encrypts it.',
-    'A public link contains the decryption key. Its title and any preview image you choose can be read without the key.',
-    'To remove a public relik you published here, report it with its ID.',
-    'A public relik published here cannot be updated later. Publishing makes a new link; existing reliks stay as they are.',
+    'The link to a link relik contains the decryption key. Its title and any preview image you choose can be read without the key.',
+    'To remove a link relik you published here, report it with its ID.',
+    'A link relik published here cannot be updated later. Publishing makes a new link; existing reliks stay as they are.',
   ]) {
     list.appendChild(el('li', 'pub-term', line));
   }
@@ -943,7 +943,7 @@ function createPublisher(
           return;
         }
         const image = el('img', '');
-        image.alt = 'Public link preview';
+        image.alt = 'Link preview';
         image.width = 1200;
         image.height = 630;
         image.addEventListener(

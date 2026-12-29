@@ -8186,3 +8186,72 @@ body:has(.signing-panel) canvas.relic-page {
 .signing-panel .panel-section > .btn.is-small {
   justify-self: start;
 }
+
+/* ---------- public copies (docs/plans/public-copy/mockup.html) ---------- */
+
+/* The "Public" mark on a copy's bar, and the note it opens. */
+.public-mark { flex: none; margin: 0; padding: 0.05rem 0.35rem; border: 1px solid var(--patina); background: var(--surface); color: var(--patina); font: 0.66rem/1.55 var(--mono); letter-spacing: 0.06em; cursor: pointer; }
+.public-mark:hover, .public-mark[aria-expanded="true"] { background: var(--patina); color: var(--surface); }
+.public-mark:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.identity:has(> .public-about) { position: relative; }
+.public-about { position: absolute; top: calc(100% + 0.3rem); left: 0.75rem; z-index: 20; width: min(21rem, calc(100vw - 1.5rem)); display: grid; gap: 0.5rem; padding: 0.9rem 1rem 1rem; background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px solid var(--patina); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); font-size: 0.86rem; }
+.public-about[hidden] { display: none; }
+.public-about p { margin: 0; }
+.public-about a { color: var(--patina-ink); text-underline-offset: 2px; }
+
+/* The owner's panel and dialogs. */
+.sheet h2:focus { outline: none; }
+.btn:focus-visible, .sheet input:focus-visible, .access-panel input:focus-visible, .access-panel a:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.access-panel a, .sheet a, .row-main a { color: var(--patina-ink); text-underline-offset: 2px; }
+.access-panel [data-waiting], .sheet [data-waiting] { cursor: progress; opacity: 0.7; }
+.sheet .btn:disabled, .sheet .action:disabled { opacity: 0.7; }
+.access-panel input[type="checkbox"] { accent-color: var(--patina); }
+.pc-copy .btn { justify-content: center; }
+.pc-count { letter-spacing: 0; font-weight: 400; }
+#settings-panel .panel-section > .btn { justify-self: start; }
+#settings-panel .panel-section > .dash-outcome { margin: 0; min-height: 0; }
+.pc-copy.pc-copy { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.45rem 0.75rem; padding: 0.85rem 0; }
+.pc-copy .row-meta { grid-column: 1; }
+.pc-link { grid-column: 1 / -1; font-family: var(--mono); font-size: 0.74rem; overflow-wrap: anywhere; }
+.pc-switch { display: flex; align-items: center; gap: 0.5rem; min-height: 1.9rem; font-size: 0.86rem; cursor: pointer; }
+.pc-switch input { flex: none; width: 1rem; height: 1rem; margin: 0; accent-color: var(--patina); }
+.pc-switch[data-waiting] { color: var(--ink-soft); cursor: progress; }
+.pc-ledger { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.pc-ledger > div { padding: 0.7rem 0.9rem 0.8rem 0; }
+.pc-ledger > div + div { padding-left: 0.9rem; border-left: 1px solid var(--rule); }
+.pc-ledger h3 { margin: 0 0 0.25rem; font-size: 0.86rem; font-weight: 600; }
+.pc-ledger ul { margin: 0; padding: 0; list-style: none; font-size: 0.86rem; color: var(--ink-soft); }
+.pc-ledger li { padding: 0.12rem 0; overflow-wrap: anywhere; }
+.sheet.is-long .sheet-warning, .sheet.is-patina .sheet-warning { font-size: 0.9rem; }
+.pc-of { font-family: var(--mono); font-size: 0.76rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+.pc-options { display: grid; gap: 0.95rem; margin: 0; padding: 0; border: 0; min-width: 0; }
+.pc-option { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: 0.1rem 0.6rem; }
+.pc-option > input { width: 1rem; height: 1rem; margin: 0.22rem 0 0; accent-color: var(--patina); }
+.pc-option > label { font-size: 0.9rem; font-weight: 600; cursor: pointer; }
+.pc-help { grid-column: 2; margin: 0; font-size: 0.82rem; color: var(--ink-soft); }
+.pc-help.is-bad { color: var(--oxide); }
+.pc-preview { grid-column: 2; margin-top: 0.5rem; border: 1px solid var(--rule-strong); background: var(--ground); }
+.pc-preview img { display: block; width: 100%; height: auto; }
+.pc-listing { display: grid; gap: 0.15rem; padding: 0.75rem 0.9rem; background: var(--ground); border: 1px solid var(--rule); }
+.pc-listing strong { font-size: 0.98rem; font-weight: 600; color: var(--patina-ink); }
+.pc-listing span { font-size: 0.86rem; color: var(--ink-soft); }
+.pc-listing .pc-host { font-family: var(--mono); font-size: 0.72rem; overflow-wrap: anywhere; }
+.is-long .sheet-actions { position: sticky; bottom: 0; margin: 0 -1.5rem -1.5rem; padding: 0.9rem 1.5rem 1.1rem; background: var(--surface); border-top: 1px solid var(--rule); }
+dialog.sheet.is-patina { border-top-color: var(--patina); }
+dialog.sheet.is-patina .link-card { border-left-color: var(--patina); }
+.sheet .load-meter { grid-row: auto; margin: 0; }
+.sheet-actions .action { border: 1px solid transparent; }
+.sheet .dash-outcome { margin: 0; min-height: 0; }
+.sheet .dash-outcome:empty, #settings-panel .panel-section > .dash-outcome:empty { display: none; }
+.rekey-steps .icon, .btn .icon.is-line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.pc-pct { float: right; font-weight: 400; }
+
+@media (max-width: 34rem) {
+  .sheet-body { padding: 1.15rem 1.1rem 1.25rem; }
+  .sheet-actions .btn, .sheet-actions .action, #settings-panel .panel-section > .btn, .pc-copy .btn { min-height: 2.75rem; justify-content: center; }
+  .sheet-actions > * { flex: 1 1 auto; }
+  .is-long .sheet-actions { margin: 0 -1.1rem -1.25rem; padding: 0.8rem 1.1rem 0.9rem; }
+  .pc-switch { min-height: 2.75rem; }
+  .public-mark { position: relative; }
+  .public-mark::after { content: ''; position: absolute; inset: -0.8rem -0.4rem; }
+}

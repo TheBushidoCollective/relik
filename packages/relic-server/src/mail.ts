@@ -77,14 +77,14 @@ export function signingNoticeMail(input: {
     input.kind === 'complete'
       ? input.private
         ? 'Open it to download the signing certificate.'
-        : "Proves: each listed passkey approved this exact version after agreeing to sign electronically, and the request came from the owner shown. Doesn't prove: who held the passkey, that the person is who the address suggests, or that the signature is legally binding. On a public relik a passkey is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes."
+        : "Proves: each listed passkey approved this exact version after agreeing to sign electronically, and the request came from the owner shown. Doesn't prove: who held the passkey, that the person is who the address suggests, or that the signature is legally binding. On a link relik a passkey is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes."
       : input.kind === 'cancelled'
         ? 'The signing request was cancelled.'
         : input.kind === 'signed'
           ? 'A signer completed their part of the request.'
           : input.private
             ? 'Open the relik to review and sign it.'
-            : "Open the link the owner sent. Relik never holds the key, so this email can't include it.";
+            : "Open the link the owner sent. Relik never holds this relik's key, so this email can't include it.";
   const details = input.private ? '' : (input.details ?? '');
   const text = `${detail}${details ? `\n\n${details}` : ''}\n\n${input.relicUrl}\n\nStop notifications: ${input.stopUrl}`;
   const html = `<p>${escapeHtml(detail)}</p>${details ? `<p>${escapeHtml(details)}</p>` : ''}<p><a href="${escapeHtml(input.relicUrl)}">Open relik</a></p><p><a href="${escapeHtml(input.stopUrl)}">Stop notifications</a></p>`;
@@ -151,7 +151,7 @@ export function signInMail(link: string, code: string): OutboundMail {
 /**
  * Notification sent to a relic creator when a comment arrives.
  *
- * The service holds ciphertext it cannot read and never holds the key, so this
+ * For the reliks that take comments the service holds ciphertext it cannot read and never holds the key, so this
  * message names the relic title and who commented, but cannot quote the comment
  * or provide a direct decryption link.
  */
@@ -359,7 +359,7 @@ export function commentNoticeMail(p: CommentNoticeMailParams): OutboundMail {
     'Open the link you were given for this relik to read the thread. If you have opened the relik in this browser before, this link works too:',
     p.relicUrl,
     '',
-    'Relik never has the key that decrypts it, so this email cannot include it. If you no longer have your link, ask the person who shared it.',
+    'Relik never has the key that decrypts this relik, so this email cannot include it. If you no longer have your link, ask the person who shared it.',
     '',
     `You are getting this because ${reasonText}. To stop emails about this relik, open:`,
     p.stopUrl,
@@ -373,7 +373,7 @@ export function commentNoticeMail(p: CommentNoticeMailParams): OutboundMail {
     `<p>${safeCommenter} left a comment on ${safeTitle}.</p>`,
     '<p>Open the link you were given for this relik to read the thread. If you have opened the relik in this browser before, this link works too:</p>',
     `<p><a href="${safeRelicUrl}">${safeRelicUrl}</a></p>`,
-    '<p>Relik never has the key that decrypts it, so this email cannot include it. If you no longer have your link, ask the person who shared it.</p>',
+    '<p>Relik never has the key that decrypts this relik, so this email cannot include it. If you no longer have your link, ask the person who shared it.</p>',
     `<p>You are getting this because ${escapeHtml(reasonText)}. To stop emails about this relik, open:</p>`,
     `<p><a href="${safeStopUrl}">${safeStopUrl}</a></p>`,
   ].join('');
@@ -427,7 +427,7 @@ export function changeNoticeMail(p: {
     'Open the link you were given for this relik to read it. If you have opened the relik in this browser before, this link works too:',
     p.relicUrl,
     '',
-    'Relik never has the key that decrypts it, so this email cannot include it. If you no longer have your link, ask the person who shared it.',
+    'Relik never has the key that decrypts this relik, so this email cannot include it. If you no longer have your link, ask the person who shared it.',
     '',
     `You are getting this because ${reasonText}. To stop emails about this relik, open:`,
     p.stopUrl,
@@ -440,7 +440,7 @@ export function changeNoticeMail(p: {
     `<p>${safeTitle} has a new version: version ${p.version}.</p>`,
     '<p>Open the link you were given for this relik to read it. If you have opened the relik in this browser before, this link works too:</p>',
     `<p><a href="${safeRelicUrl}">${safeRelicUrl}</a></p>`,
-    '<p>Relik never has the key that decrypts it, so this email cannot include it. If you no longer have your link, ask the person who shared it.</p>',
+    '<p>Relik never has the key that decrypts this relik, so this email cannot include it. If you no longer have your link, ask the person who shared it.</p>',
     `<p>You are getting this because ${escapeHtml(reasonText)}. To stop emails about this relik, open:</p>`,
     `<p><a href="${safeStopUrl}">${safeStopUrl}</a></p>`,
   ].join('');

@@ -47,6 +47,7 @@ import {
   normalizeIdentityRecord,
   type OptOutRow,
   type OwnedRelicRow,
+  type PublicCopyIndexRow,
   type PasskeyRecord,
   type RelicCover,
   type RelicRow,
@@ -125,18 +126,36 @@ function commentDoc(row: CommentRow): Record<string, unknown> {
 const DAY_MS = 86_400_000;
 
 /**
- * The `customTime` a relic's private objects carry: its expiry. The bucket's
- * lifecycle rule erases an object one day after its `customTime`, so a private
- * relic's objects go one day after it expires. Undefined for a public relic,
- * whose objects never carry one.
+ * A pending copy is dated to its creation, so an abandoned upload is erased
+ * whatever its original's lifetime.
+ *
+ * The `customTime` a relic's private and public-copy objects carry: its
+ * expiry. The bucket's lifecycle rule erases an object one day after its
+ * `customTime`, so those objects go one day after the relic expires. Undefined
+ * for a link relic, whose objects never carry one.
  */
 function customTimeOf(
-  row: Pick<RelicRow, 'access' | 'expiresAt' | 'privateErasureAt'>
+  row: Pick<RelicRow, 'access' | 'expiresAt' | 'privateErasureAt'> &
+    Partial<Pick<RelicRow, 'publicCopy' | 'publishedAt' | 'grantedAt'>>
 ): string | undefined {
-  if (row.access !== 'private' || row.expiresAt === undefined) return undefined;
+  if (
+    row.publicCopy !== undefined &&
+    row.publicCopy.destroyedAt === undefined &&
+    row.publishedAt === undefined &&
+    row.grantedAt !== undefined
+  ) {
+    return new Date(row.grantedAt).toISOString();
+  }
+  if (row.access === undefined || row.expiresAt === undefined) return undefined;
   return new Date(
     Math.max(row.expiresAt, row.privateErasureAt ?? row.expiresAt)
   ).toISOString();
+}
+
+function isoOrNone(epochMillis: number | undefined): string | undefined {
+  return epochMillis === undefined
+    ? undefined
+    : new Date(epochMillis).toISOString();
 }
 
 /**
@@ -368,6 +387,92 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         `gcs put media ${name} returned ${response.status}: ${await response.text()}`
       );
     }
+  }
+
+  /** An object's metadata, or undefined when it does not exist. */
+  async function metadata(name: string): Promise<
+    | {
+        readonly generation: string;
+        readonly contentType?: string;
+        readonly customTime?: string;
+      }
+    | undefined
+  > {
+    const response = await authorized(
+      `${host}/storage/v1/b/${encodeURIComponent(options.bucket)}/o/${encodeURIComponent(name)}`
+    );
+    if (response.status === 404) return undefined;
+    if (!response.ok) {
+      throw new Error(`gcs metadata ${name} returned ${response.status}`);
+    }
+    return (await response.json()) as {
+      generation: string;
+      contentType?: string;
+      customTime?: string;
+    };
+  }
+
+  /**
+   * Writes an image together with its `customTime`, which a media upload
+   * cannot carry. Returns the new generation, or undefined when `generation`
+   * was given and the object is no longer at it.
+   */
+  async function writeImage(
+    name: string,
+    bytes: Uint8Array,
+    contentType: string,
+    customTime: string | undefined,
+    generation?: string
+  ): Promise<string | undefined> {
+    const boundary = `relic-${crypto.randomUUID()}`;
+    const head = [
+      `--${boundary}`,
+      'Content-Type: application/json; charset=UTF-8',
+      '',
+      JSON.stringify({ name, contentType, customTime }),
+      `--${boundary}`,
+      `Content-Type: ${contentType}`,
+      '',
+      '',
+    ].join('\r\n');
+    const body = Buffer.concat([
+      Buffer.from(head),
+      bytes,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const params = new URLSearchParams({ uploadType: 'multipart' });
+    if (generation !== undefined) params.set('ifGenerationMatch', generation);
+    const response = await authorized(
+      `${host}/upload/storage/v1/b/${encodeURIComponent(options.bucket)}/o?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': `multipart/related; boundary=${boundary}`,
+        },
+        body: body as unknown as BodyInit,
+      }
+    );
+    if (
+      generation !== undefined &&
+      (response.status === 412 || response.status === 404)
+    ) {
+      return undefined;
+    }
+    if (!response.ok) {
+      throw new Error(
+        `gcs put image ${name} returned ${response.status}: ${await response.text()}`
+      );
+    }
+    const written: unknown = await response.json();
+    if (
+      typeof written !== 'object' ||
+      written === null ||
+      !('generation' in written) ||
+      typeof written.generation !== 'string'
+    ) {
+      throw new Error(`gcs put image ${name} returned no generation`);
+    }
+    return written.generation;
   }
 
   async function getMedia(name: string): Promise<Uint8Array | undefined> {
@@ -967,6 +1072,141 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         mintsUsed: row.mintsUsed + 1,
       }));
       return updated?.mintsUsed ?? 0;
+    },
+
+    async putPublicCopyIndex(row, expiresAt) {
+      return put(
+        key('public-copy', row.originId, `${row.copyId}.json`),
+        row,
+        '0',
+        isoOrNone(expiresAt)
+      );
+    },
+
+    async listPublicCopies(originId) {
+      return list<PublicCopyIndexRow>(`${key('public-copy', originId)}/`);
+    },
+
+    async deletePublicCopyIndex(originId, copyId) {
+      await remove(key('public-copy', originId, `${copyId}.json`));
+    },
+
+    async setIndexedMarker(id, on, expiresAt) {
+      const name = key('public-indexed', id);
+      if (on) await put(name, {}, undefined, isoOrNone(expiresAt));
+      else await remove(name);
+    },
+
+    async listIndexedMarkers() {
+      const under = `${key('public-indexed')}/`;
+      return (await listObjectNames(under)).map((name) =>
+        name.slice(under.length)
+      );
+    },
+
+    async putCopyCover(id, cover, bytes, now) {
+      const objectName = key('cover', id, cover.sha256);
+      // Dated now first: a crash before the row names this image leaves
+      // something the bucket erases about a day later.
+      const written = await writeImage(
+        objectName,
+        bytes,
+        cover.type,
+        new Date(now).toISOString()
+      );
+
+      const rowName = key('relic', `${id}.json`);
+      for (let attempt = 0; attempt < casAttempts; attempt++) {
+        const current = await get<RelicRow>(rowName);
+        const copy = current?.value.publicCopy;
+        if (
+          current === undefined ||
+          copy === undefined ||
+          copy.destroyedAt !== undefined
+        ) {
+          await remove(objectName);
+          return 'not_found';
+        }
+        if (current.value.version !== cover.version) {
+          await remove(objectName);
+          return 'stale_version';
+        }
+        const next: RelicRow = { ...current.value, cover };
+        if (
+          !(await put(rowName, next, current.generation, customTimeOf(next)))
+        ) {
+          continue;
+        }
+        // Generation-matched, so an image a sweep removed stays removed.
+        const settled = await writeImage(
+          objectName,
+          bytes,
+          cover.type,
+          customTimeOf(next),
+          written
+        );
+        if (settled !== undefined) return 'stored';
+        return (await metadata(objectName)) === undefined
+          ? 'not_found'
+          : 'stored';
+      }
+      await remove(objectName);
+      throw new Error(
+        `gcs relik ${id} lost ${casAttempts} compare-and-swap races; ` +
+          'refusing to write cover derived from stale state'
+      );
+    },
+
+    async syncPublicCopyTimes(ref, expiresAt, only) {
+      const customTime = isoOrNone(expiresAt);
+      const index = key('public-copy', ref.originId, `${ref.copyId}.json`);
+      for (const name of only === 'index'
+        ? [index]
+        : [
+            index,
+            key('owner-relic', ref.ownerIdentityId, `${ref.copyId}.json`),
+            key('public-indexed', ref.copyId),
+          ]) {
+        let settled = false;
+        for (let attempt = 0; attempt < casAttempts && !settled; attempt++) {
+          const current = await get<unknown>(name);
+          settled =
+            current === undefined ||
+            (await put(name, current.value, current.generation, customTime));
+        }
+        if (!settled)
+          throw new Error(`gcs lifetime sync lost races on ${name}`);
+      }
+      // A rewrite, not a patch: an image's deadline may move earlier or clear.
+      for (const name of only === 'index'
+        ? []
+        : await listObjectNames(`${key('cover', ref.copyId)}/`)) {
+        let settled = false;
+        for (let attempt = 0; attempt < casAttempts && !settled; attempt++) {
+          const found = await metadata(name);
+          if (
+            found === undefined ||
+            (found.customTime === undefined
+              ? expiresAt === undefined
+              : Date.parse(found.customTime) === expiresAt)
+          ) {
+            settled = true;
+            break;
+          }
+          const bytes = await getMedia(name);
+          settled =
+            bytes === undefined ||
+            (await writeImage(
+              name,
+              bytes,
+              found.contentType ?? 'application/octet-stream',
+              customTime,
+              found.generation
+            )) !== undefined;
+        }
+        if (!settled)
+          throw new Error(`gcs lifetime sync lost races on ${name}`);
+      }
     },
 
     async getTombstone(id: string): Promise<Tombstone | undefined> {
@@ -2490,9 +2730,10 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       const customTime =
         options === undefined
           ? await privateCustomTime(row.relicId)
-          : row.access === 'private'
-            ? customTimeOf({ access: 'private', expiresAt: options.expiresAt })
-            : undefined;
+          : customTimeOf({
+              access: row.access === 'public' ? undefined : row.access,
+              expiresAt: options.expiresAt,
+            });
       await put(
         key('owner-relic', row.ownerIdentityId, `${row.relicId}.json`),
         row,

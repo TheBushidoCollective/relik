@@ -31,7 +31,9 @@ import {
   isHostedService,
   isRendererClass,
   isStorableTitle,
+  isValidRelicId,
   LOAD_EXPLANATION,
+  LOAD_EXPLANATION_PUBLIC,
   LOAD_OPENING,
   MAX_HEADER_BYTES,
   NOSCRIPT_DETAIL,
@@ -65,7 +67,24 @@ import {
   serverErrorResponse,
 } from './error-report.ts';
 import { type AssetSource, memoryAssets, REGISTER_SW_JS } from './assets.ts';
-import { COVER_ALT, cardCopy } from './card.ts';
+import { COVER_ALT, cardCopy, PUBLIC_COPY_CARD } from './card.ts';
+import type { KeyWrapper } from './key-wrap.ts';
+import {
+  completeCopy,
+  contentKeyOf,
+  listableCopies,
+  raiseCopies,
+  copyRef,
+  createCopy,
+  type DestroyCause,
+  destroyCopy,
+  finishSweep,
+  listCopies,
+  publicCopiesAllowed,
+  setCopySettings,
+  sweepCopies,
+  syncCopies,
+} from './private/public-copy.ts';
 import { assertConfig, DEFAULT_CONFIG, type RelicConfig } from './config.ts';
 import { docxPrintSandboxPolicy, sandboxPolicy } from './sandbox-policy.ts';
 import {
@@ -178,6 +197,7 @@ import {
   liveRelic,
   partyJson,
   type PrivateEnv,
+  resolveCopy,
 } from './private/context.ts';
 import { readResumeSeed } from './private/resume.ts';
 import type { AttestPurpose } from '@relic/format/private';
@@ -239,6 +259,8 @@ export interface AppOptions {
   readonly errorReporter?: ErrorReporter | undefined;
   /** Disable report ingestion on a separately deployed usercontent service. */
   readonly acceptErrorReports?: boolean;
+  /** Wraps public copy keys. Required when anyone may make a copy. */
+  readonly keyWrapper?: KeyWrapper | undefined;
 }
 
 export interface RelicApp {
@@ -253,6 +275,12 @@ export interface RelicApp {
 export function createApp(options: AppOptions = {}): RelicApp {
   const config: RelicConfig = { ...DEFAULT_CONFIG, ...options.config };
   assertConfig(config);
+  if (
+    options.keyWrapper === undefined &&
+    (config.publicCopies === 'all' || config.publicCopies.length > 0)
+  ) {
+    throw new Error('public copies are enabled without a key wrapper');
+  }
 
   const store = options.store ?? new MemoryStore();
   const storage = options.storage ?? new MemoryStorage();
@@ -360,8 +388,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
     if (head === 'robots.txt') {
       // Stops indexing by compliant crawlers. It does not stop fetching, and
-      // no control in this system rests on it.
-      return new Response('User-agent: *\nDisallow: /\n', {
+      // no control in this system rests on it. The only pages allowed are the
+      // public copies whose owner turned indexing on.
+      let allowed = '';
+      try {
+        const marked = (await store.listIndexedMarkers()).filter(
+          isValidRelicId
+        );
+        allowed = (await listableCopies(privateEnv(now), marked))
+          .map((id) => `Allow: /${id}$\n`)
+          .join('');
+      } catch (error) {
+        console.error('relic: indexed marker list failed:', error);
+      }
+      return new Response(`User-agent: *\n${allowed}Disallow: /\n`, {
         headers: { 'content-type': 'text/plain', 'x-robots-tag': 'noindex' },
       });
     }
@@ -738,6 +778,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return refuse('invalid_error_report');
       }
     }
+    const copyResponse = await publicCopyApi(rest, request, ip, now);
+    if (copyResponse !== undefined) return copyResponse;
     const privateResponse = await privateApi(rest, request, url, ip, now);
     if (privateResponse !== undefined) return privateResponse;
 
@@ -964,6 +1006,208 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return new Response('Not found', { status: 404 });
   }
 
+  // --- public copies ------------------------------------------------------
+
+  /**
+   * The public-copy routes, and the one gate on a copy: any relik action not
+   * named here is refused for a `public_copy` row, so a copy inherits nothing
+   * from the link reliks it is not. Returns undefined for what it leaves to
+   * the routes below: `mint` reads the row itself, and revocation, an attested
+   * cover and the operator delete share their handlers with other reliks.
+   */
+  async function publicCopyApi(
+    rest: readonly string[],
+    request: Request,
+    ip: string,
+    now: number
+  ): Promise<Response | undefined> {
+    const [first, second, third, fourth] = rest;
+    if (
+      first !== 'relics' ||
+      second === undefined ||
+      third === undefined ||
+      third === 'mint'
+    ) {
+      return undefined;
+    }
+    let relicId: string;
+    try {
+      relicId = parseRelicId(second);
+    } catch {
+      return undefined;
+    }
+    const post = request.method === 'POST';
+    const get = request.method === 'GET';
+    const only = fourth === undefined;
+    const row = await store.getRelic(relicId);
+
+    if (row?.access === 'public_copy') {
+      if (only && third === 'delete') return undefined;
+      if (
+        only &&
+        third === 'cover' &&
+        row.publicCopy?.cover !== undefined &&
+        row.publicCopy.destroyedAt === undefined
+      ) {
+        return undefined;
+      }
+      if (only && third === 'complete' && post) {
+        return guarded(() => completeCopyRoute(row, request, ip, now));
+      }
+      if (only && third === 'access' && get) {
+        return guarded(() => copyAccessRoute(relicId, request, now));
+      }
+      if (only && third === 'public-settings' && post) {
+        return guarded(async () => {
+          const email = await copyWriter(request, now);
+          const body = await copyBody(request);
+          return Response.json(
+            await setCopySettings(privateEnv(now), {
+              email,
+              copyId: relicId,
+              passkeys: await store.getPasskeys(email),
+              attestation: body['attestation'],
+            })
+          );
+        });
+      }
+      return refuse('public_copy_unsupported', { relic_id: relicId });
+    }
+
+    // The owner's revoke or delete removes the row, and the browser that was
+    // still uploading has to hear that, not that the id never existed. Only a
+    // tombstoned id has its body read, and only within the limit.
+    if (row === undefined && only && third === 'complete' && post) {
+      if ((await store.getTombstone(relicId)) === undefined) return undefined;
+      return guarded(async () => {
+        const limited = completeLimited(ip, now);
+        if (limited !== undefined) return limited;
+        const body = await readBoundedJson(request, 'invalid_public_copy');
+        return refuse(
+          typeof body === 'object' && body !== null && 'copy_token' in body
+            ? 'relic_removed'
+            : 'relic_not_found',
+          { relic_id: relicId }
+        );
+      });
+    }
+
+    if (only && third === 'public-copies' && post) {
+      return guarded(async () => {
+        const email = await copyWriter(request, now);
+        return Response.json(
+          await createCopy(privateEnv(now), {
+            email,
+            originId: relicId,
+            passkeys: await store.getPasskeys(email),
+            body: await copyBody(request),
+            ip,
+          }),
+          { status: 201, headers: { 'cache-control': 'no-store' } }
+        );
+      });
+    }
+    if (only && third === 'public-copies' && get) {
+      return guarded(async () => {
+        const session = await sessionOf(request, now);
+        if (session === undefined) return refuse('sign_in_required');
+        return Response.json({
+          copies: await listCopies(
+            privateEnv(now),
+            normalizeEmail(session.email),
+            relicId
+          ),
+        });
+      });
+    }
+    return undefined;
+  }
+
+  /** The signed-in address behind an owner write to a public copy. */
+  async function copyWriter(request: Request, now: number): Promise<string> {
+    if (config.killSwitchEngaged) {
+      throw new ProblemError('service_paused', { retry_after_seconds: 300 });
+    }
+    requireOwnerOrigin(request);
+    const session = await sessionOf(request, now);
+    if (session === undefined) throw new ProblemError('sign_in_required');
+    return normalizeEmail(session.email);
+  }
+
+  async function copyBody(request: Request): Promise<Record<string, unknown>> {
+    const parsed = await readBoundedJson(request, 'invalid_public_copy');
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      throw new ProblemError('invalid_public_copy', { copy_check: 'shape' });
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  /** The refusal, when this address has spent its completions. */
+  function completeLimited(ip: string, now: number): Response | undefined {
+    const verdict = limiter.check(
+      rateLimitKey('complete', ip),
+      config.publishRateLimit,
+      now
+    );
+    if (verdict.allowed) return undefined;
+    return refuse('publish_rate_limited', {
+      retry_after_seconds: verdict.retryAfterSeconds,
+    });
+  }
+
+  async function completeCopyRoute(
+    row: RelicRow,
+    request: Request,
+    ip: string,
+    now: number
+  ): Promise<Response> {
+    const limited = completeLimited(ip, now);
+    if (limited !== undefined) return limited;
+    const email = await copyWriter(request, now);
+    if ((await store.getTombstone(row.id)) !== undefined) {
+      return refuse('relic_removed', { relic_id: row.id });
+    }
+    return Response.json(
+      await completeCopy(privateEnv(now), {
+        email,
+        row,
+        body: await copyBody(request),
+      }),
+      { headers: { 'cache-control': 'no-store' } }
+    );
+  }
+
+  async function copyAccessRoute(
+    relicId: string,
+    request: Request,
+    now: number
+  ): Promise<Response> {
+    const env = privateEnv(now);
+    const row = await liveRelic(env, relicId);
+    const session = await sessionOf(request, now);
+    const manage =
+      session !== undefined &&
+      (await currentIdentity(env, normalizeEmail(session.email)))
+        ?.identityId === row.ownerIdentityId;
+    return Response.json({
+      access: 'public_copy',
+      relic_id: relicId,
+      manage,
+      // The original's id is the owner's to know and nobody else's.
+      ...(manage && row.publicCopy !== undefined
+        ? {
+            indexed: row.publicCopy.indexed,
+            origin_relic_id: row.publicCopy.originId,
+            origin_version: row.publicCopy.originVersion,
+          }
+        : {}),
+    });
+  }
+
   // --- private shares -----------------------------------------------------
 
   /** The private-share environment, for one request's clock. */
@@ -971,6 +1215,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return {
       store,
       storage,
+      keyWrapper: options.keyWrapper,
       config,
       now,
       sendMail: async (to, mail) => {
@@ -1151,6 +1396,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     'relic_settings',
     'signing_request',
     'signing_cancel',
+    'public_copy',
+    'public_copy_settings',
   ]);
 
   /**
@@ -1240,7 +1487,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
             if (
               purpose === 'relic_settings' ||
               purpose === 'signing_request' ||
-              purpose === 'signing_cancel'
+              purpose === 'signing_cancel' ||
+              purpose === 'public_copy' ||
+              purpose === 'public_copy_settings'
             ) {
               allowedCredentialIds = identity.credentials.map(
                 (binding) => binding.credentialId
@@ -1442,6 +1691,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const row = await liveRelic(env, relicId);
           const session = await sessionOf(request, now);
           if (row.access !== 'private') {
+            const manage =
+              session !== undefined &&
+              row.ownerIdentityId !== undefined &&
+              (await currentIdentity(env, normalizeEmail(session.email)))
+                ?.identityId === row.ownerIdentityId;
             return Response.json({
               access: 'public',
               relic_id: relicId,
@@ -1450,17 +1704,38 @@ export function createApp(options: AppOptions = {}): RelicApp {
                 row.ownerEmail !== undefined &&
                 normalizeEmail(session.email) ===
                   normalizeEmail(row.ownerEmail),
-              manage:
-                session !== undefined &&
-                row.ownerIdentityId !== undefined &&
-                (await currentIdentity(env, normalizeEmail(session.email)))
-                  ?.identityId === row.ownerIdentityId,
+              manage,
               settings: settingsView(row),
+              ...(manage
+                ? {
+                    can_make_public_copy: publicCopiesAllowed(
+                      config,
+                      session.email
+                    ),
+                    cover:
+                      row.cover?.version === row.version
+                        ? {
+                            path: `/${row.id}/cover/${row.cover.sha256}.${coverExtension(row.cover.type)}`,
+                            kind: row.cover.kind,
+                            version: row.cover.version,
+                          }
+                        : null,
+                  }
+                : {}),
             });
           }
           if (session === undefined) return refuse('sign_in_required');
+          const view = await privateAccessView(env, relicId, session.email);
           return Response.json(
-            await privateAccessView(env, relicId, session.email)
+            view.me.role === 'owner'
+              ? {
+                  ...view,
+                  can_make_public_copy: publicCopiesAllowed(
+                    config,
+                    session.email
+                  ),
+                }
+              : view
           );
         }
         if (third === 'complete' && fourth === undefined && post) {
@@ -2639,16 +2914,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number,
     ip: string
   ): Promise<Response> {
-    const verdict = limiter.check(
-      rateLimitKey('complete', ip),
-      config.publishRateLimit,
-      now
-    );
-    if (!verdict.allowed) {
-      return refuse('publish_rate_limited', {
-        retry_after_seconds: verdict.retryAfterSeconds,
-      });
-    }
+    const limited = completeLimited(ip, now);
+    if (limited !== undefined) return limited;
 
     let relicId: string;
     try {
@@ -2827,6 +3094,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (!timingSafeEqual(tokenHash, row.publishTokenHash)) {
       return refuse('invalid_publish_token', { relic_id: relicId });
     }
+    if (row.publicCopy !== undefined) {
+      const copy = await resolveCopy(store, row, now);
+      if (copy.state === 'dead') {
+        if (copy.reason === 'removed') {
+          await finishSweep(privateEnv(now), row);
+        }
+        return refuse(
+          copy.reason === 'expired' ? 'relic_expired' : 'relic_removed',
+          { relic_id: relicId }
+        );
+      }
+    }
 
     const version = body['version'];
     if (
@@ -2913,7 +3192,23 @@ export function createApp(options: AppOptions = {}): RelicApp {
       uploadedAt: now,
     };
 
-    const putResult = await store.putCover(relicId, cover, rasterBytes);
+    // A copy takes exactly the image its owner approved with the passkey.
+    const attested = row.publicCopy?.cover;
+    if (
+      row.publicCopy !== undefined &&
+      (attested === undefined ||
+        attested.sha256 !== sha256 ||
+        attested.kind !== kind ||
+        attested.type !== type ||
+        attested.bytes !== rasterBytes.byteLength)
+    ) {
+      return refuse('invalid_public_copy', { copy_check: 'cover' });
+    }
+
+    const putResult =
+      row.publicCopy === undefined
+        ? await store.putCover(relicId, cover, rasterBytes)
+        : await store.putCopyCover(relicId, cover, rasterBytes, now);
     if (putResult === 'stale_version') {
       return refuse('cover_version_stale', {
         relic_id: relicId,
@@ -2922,7 +3217,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
       });
     }
     if (putResult === 'not_found') {
-      return refuse('relic_not_found', { relic_id: relicId });
+      return refuse(
+        row.publicCopy === undefined ? 'relic_not_found' : 'relic_removed',
+        { relic_id: relicId }
+      );
     }
 
     const ext = coverExtension(cover.type);
@@ -3016,6 +3314,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
         'invalid_relic_version',
         { relic_id: relicId }
       );
+    }
+    if (row.publicCopy !== undefined) {
+      return mintCopy(row, ip, now, occurrenceId, forSearch);
     }
     if (row.access === 'private') {
       // Search reads with a link key, which a private relik does not have.
@@ -3220,6 +3521,136 @@ export function createApp(options: AppOptions = {}): RelicApp {
         },
       },
       { headers: { 'referrer-policy': 'no-referrer' } }
+    );
+  }
+
+  /**
+   * The mint for a public copy: the key travels only with a download URL and
+   * under the same limits. A copy has no open limit, so nothing here consumes
+   * a cap or writes the row.
+   */
+  async function mintCopy(
+    row: RelicRow,
+    ip: string,
+    now: number,
+    occurrenceId: string,
+    forSearch: boolean
+  ): Promise<Response> {
+    const relicId = row.id;
+    const env = privateEnv(now);
+    const deny = (
+      code: ProblemCode,
+      options: ConstructorParameters<typeof ProblemError>[1] = {}
+    ) =>
+      logAndRefuse(relicId, ip, now, occurrenceId, code, {
+        relic_id: relicId,
+        ...options,
+      });
+
+    const removed = () =>
+      deny('relic_removed', { report_url: `${config.serviceOrigin}/abuse` });
+
+    const copy = await resolveCopy(store, row, now);
+    if (copy.state === 'dead') {
+      if (copy.reason === 'expired') return deny('relic_expired');
+      await finishSweep(env, row);
+      return removed();
+    }
+    const name = objectKey(relicId, row.version);
+    const object = await storage.stat(name);
+    if (copy.state === 'pending' || object === undefined) {
+      return deny('relic_not_yet_published', { retry_after_seconds: 5 });
+    }
+    // Not the bytes the owner approved: the upload's name holds something else.
+    const generation = row.publicCopy?.generation;
+    if (generation === undefined || object.generation !== generation) {
+      return removed();
+    }
+    if (forSearch && object.length > config.searchMaxObjectBytes) {
+      return deny('size_over_cap', {
+        size_limit_bytes: config.searchMaxObjectBytes,
+        size_basis: 'ciphertext',
+      });
+    }
+    const validity =
+      copy.expiresAt === undefined
+        ? config.urlValiditySeconds
+        : Math.min(
+            config.urlValiditySeconds,
+            Math.floor((copy.expiresAt - now) / 1000)
+          );
+    if (validity < config.minViableValiditySeconds) {
+      return deny('relic_expired');
+    }
+    let contentKey: string;
+    try {
+      contentKey = await contentKeyOf(env, row);
+    } catch (error) {
+      if (error instanceof ProblemError) return deny(error.code);
+      throw error;
+    }
+    const signed = await storage.signDownload(name, validity, now, generation);
+    const dropReason = forSearch
+      ? 'search'
+      : ip === row.publishIp
+        ? 'publishing_ip_match'
+        : now - (row.publishedAt ?? row.grantedAt) <
+            config.postPublishWindowSeconds * 1000
+          ? 'post_publish_window'
+          : undefined;
+    await store.appendMintLog({
+      relicId,
+      ip,
+      at: now,
+      endpoint: 'mint',
+      outcome: 'granted',
+      code: undefined,
+      countedAsOpen: dropReason === undefined,
+      dropReason,
+      consumedCap: false,
+      capRemaining: config.downloadCap,
+      occurrenceId,
+    });
+    // The body read, storage, KMS and the log all took time: a revoke,
+    // takedown, delete or expiry that crossed them keeps the key.
+    const latest = await store.getRelic(relicId);
+    if (
+      latest === undefined ||
+      (await store.getTombstone(relicId)) !== undefined
+    ) {
+      return removed();
+    }
+    const life = await resolveCopy(store, latest, clock());
+    if (life.state === 'dead') {
+      return life.reason === 'expired' ? deny('relic_expired') : removed();
+    }
+    if (life.expiresAt !== undefined) {
+      if (clock() >= life.expiresAt) return deny('relic_expired');
+      // A lifetime shortened meanwhile: the grant would outlive it.
+      if (signed.expiresAt > life.expiresAt) {
+        return deny('service_paused', { retry_after_seconds: 1 });
+      }
+    }
+    return Response.json(
+      {
+        url: signed.url,
+        url_expires_at: iso(signed.expiresAt),
+        relic_expires_at: relicExpiryIso(life.expiresAt),
+        object_length: object.length,
+        object_crc32c: object.crc32c,
+        mints_remaining: null,
+        version: row.version,
+        current_version: row.version,
+        settings: settingsView({ ...row, expiresAt: life.expiresAt }),
+        signing: { open_version: null, locked_versions: [] },
+        content_key: contentKey,
+      },
+      {
+        headers: {
+          'referrer-policy': 'no-referrer',
+          'cache-control': 'no-store',
+        },
+      }
     );
   }
 
@@ -4123,10 +4554,42 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const reasonClass = (url.searchParams.get('reason') ??
       'abuse') as ReasonClass;
     const reference = url.searchParams.get('reference') ?? undefined;
+    const override = url.searchParams.get('blocklist');
+    const automatic =
+      reasonClass === 'abuse' || reasonClass === 'blocklist_match';
+    const shouldBlocklist =
+      override === 'true' ? true : override === 'false' ? false : automatic;
+
+    // A takedown of a copy destroys its key. The original is not removed: the
+    // operator is told which it is and decides.
+    if (row?.publicCopy !== undefined) {
+      await destroyCopy(privateEnv(now), copyRef(row), {
+        kind: 'operator',
+        operator,
+        reasonClass,
+        reportReference: reference,
+        blocklist: shouldBlocklist,
+      });
+      return Response.json({
+        ...(existing === undefined
+          ? { relic_id: relicId, deleted: true, blocklisted: shouldBlocklist }
+          : { tombstone: existing, already_deleted: true }),
+        ciphertext_hash: row.publicCopy.ciphertextSha256,
+        origin_relic_id: row.publicCopy.originId,
+      });
+    }
 
     // An owner tombstone carries no ciphertext hash: the owner removed the bytes.
     const operatorStone = existing?.kind === 'owner' ? undefined : existing;
     let hash: string | undefined = operatorStone?.ciphertextHash;
+    const cascade: DestroyCause = {
+      kind: 'operator',
+      operator: operatorStone?.operator ?? operator,
+      reasonClass: operatorStone?.reasonClass ?? reasonClass,
+      reportReference: operatorStone?.reportReference ?? reference,
+      blocklist: shouldBlocklist,
+    };
+    let publicCopiesDeleted = 0;
 
     if (existing === undefined) {
       if (row === undefined) {
@@ -4153,6 +4616,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return new Response('Refused: no bytes to hash', { status: 409 });
       }
 
+      publicCopiesDeleted = await sweepCopies(
+        privateEnv(now),
+        relicId,
+        cascade
+      );
       await store.putTombstone({
         id: relicId,
         publishIp: row.publishIp,
@@ -4166,24 +4634,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
         reportReference: reference,
       });
 
-      const override = url.searchParams.get('blocklist');
-      const automatic =
-        reasonClass === 'abuse' || reasonClass === 'blocklist_match';
-      const shouldBlocklist =
-        override === 'true' ? true : override === 'false' ? false : automatic;
       if (shouldBlocklist) {
         for (const versionHash of hashes) await store.blocklist(versionHash);
       }
-    } else {
-      const override = url.searchParams.get('blocklist');
-      const automatic =
-        reasonClass === 'abuse' || reasonClass === 'blocklist_match';
-      const shouldBlocklist =
-        override === 'true' ? true : override === 'false' ? false : automatic;
-      if (shouldBlocklist && hash !== undefined) {
-        await store.blocklist(hash);
-      }
+    } else if (shouldBlocklist && hash !== undefined) {
+      await store.blocklist(hash);
     }
+    // The second sweep, after the tombstone, catches a copy made meanwhile.
+    publicCopiesDeleted += await sweepCopies(privateEnv(now), relicId, cascade);
 
     // Resume every sweep idempotently, whether first run or retrying an existing tombstone
     const maxVersion = row?.version ?? 1;
@@ -4208,16 +4666,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
         await store.deleteOwnedRelic(row.ownerIdentityId, relicId);
       }
     }
-    const override = url.searchParams.get('blocklist');
-    const automatic =
-      reasonClass === 'abuse' || reasonClass === 'blocklist_match';
-    const shouldBlocklist =
-      override === 'true' ? true : override === 'false' ? false : automatic;
 
     if (existing !== undefined) {
       return Response.json({
         tombstone: existing,
         already_deleted: true,
+        public_copies_deleted: publicCopiesDeleted,
         ciphertext_hash: hash,
         comments_deleted: commentsRemoved,
         covers_deleted: coversRemoved,
@@ -4232,6 +4686,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       relic_id: relicId,
       deleted: true,
       blocklisted: shouldBlocklist,
+      public_copies_deleted: publicCopiesDeleted,
       ciphertext_hash: hash,
       comments_deleted: commentsRemoved,
       covers_deleted: coversRemoved,
@@ -5290,7 +5745,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
         ]);
         if (tombstone !== undefined || row === undefined) return;
         if (row.access === 'private') return;
-        if (row.expiresAt !== undefined && now >= row.expiresAt) return;
+        if (row.publicCopy !== undefined) {
+          if ((await resolveCopy(store, row, now)).state !== 'live') return;
+        } else if (row.expiresAt !== undefined && now >= row.expiresAt) return;
         if (row.cover === undefined || row.cover.version !== row.version) {
           return;
         }
@@ -5739,51 +6196,71 @@ export function createApp(options: AppOptions = {}): RelicApp {
       (row.expiresAt === undefined || expiresAt > row.expiresAt)
     )
       await store.extendPrivateLifetime(relicId, expiresAt);
-    const updated = await store.updateRelic(relicId, (cur) => {
-      const current = settingsView(cur);
-      const nextExpiry = 'ttl_days' in changes ? expiresAt : cur.expiresAt;
-      if (
-        (cur.lockedVersions?.length ?? 0) > 0 &&
-        nextExpiry !== undefined &&
-        (cur.expiresAt === undefined || nextExpiry < cur.expiresAt)
-      )
-        throw new ProblemError('version_locked', {
-          locked_version: cur.lockedVersions![0]!,
-        });
-      const privateErasureAt =
-        cur.access === 'private' && nextExpiry !== undefined
-          ? Math.max(
-              cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
-              nextExpiry
-            )
-          : undefined;
-      return {
-        ...cur,
-        settings: {
-          suggestions:
-            (changes['suggestions'] as boolean | undefined) ??
-            current.suggestions,
-          comments:
-            (changes['comments'] as boolean | undefined) ?? current.comments,
-          // The owner's save carries every switch, so an untouched "off" there is
-          // not a choice to close signing, which would refuse a later request.
-          signing:
-            changes['signing'] === undefined ||
-            (by === 'owner' && changes['signing'] === current.signing)
-              ? cur.settings?.signing
-              : (changes['signing'] as boolean),
-          notifications:
-            (changes['notifications'] as boolean | undefined) ??
-            current.notifications,
-        },
-        decisionsOpen:
-          (changes['decisions'] as boolean | undefined) ?? current.decisions,
-        expiresAt: nextExpiry,
-        ...(privateErasureAt === undefined ? {} : { privateErasureAt }),
-        settingsChangedAt: now,
-        settingsChangedBy: by,
-      };
-    });
+    // Public copies are raised first too: the bucket must not erase one that
+    // its original outlives. A change that then fails gives them back the
+    // lifetime the original still has.
+    const restoreCopies = async (error: unknown): Promise<never> => {
+      await syncCopies(privateEnv(now), relicId).catch((failed: unknown) =>
+        console.error('relic: public copy lifetime sync failed:', failed)
+      );
+      throw error;
+    };
+    if (
+      'ttl_days' in changes &&
+      row.expiresAt !== undefined &&
+      (expiresAt === undefined || expiresAt > row.expiresAt)
+    ) {
+      await raiseCopies(privateEnv(now), relicId, expiresAt).catch(
+        restoreCopies
+      );
+    }
+    const updated = await store
+      .updateRelic(relicId, (cur) => {
+        const current = settingsView(cur);
+        const nextExpiry = 'ttl_days' in changes ? expiresAt : cur.expiresAt;
+        if (
+          (cur.lockedVersions?.length ?? 0) > 0 &&
+          nextExpiry !== undefined &&
+          (cur.expiresAt === undefined || nextExpiry < cur.expiresAt)
+        )
+          throw new ProblemError('version_locked', {
+            locked_version: cur.lockedVersions![0]!,
+          });
+        const privateErasureAt =
+          cur.access === 'private' && nextExpiry !== undefined
+            ? Math.max(
+                cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
+                nextExpiry
+              )
+            : undefined;
+        return {
+          ...cur,
+          settings: {
+            suggestions:
+              (changes['suggestions'] as boolean | undefined) ??
+              current.suggestions,
+            comments:
+              (changes['comments'] as boolean | undefined) ?? current.comments,
+            // The owner's save carries every switch, so an untouched "off" there is
+            // not a choice to close signing, which would refuse a later request.
+            signing:
+              changes['signing'] === undefined ||
+              (by === 'owner' && changes['signing'] === current.signing)
+                ? cur.settings?.signing
+                : (changes['signing'] as boolean),
+            notifications:
+              (changes['notifications'] as boolean | undefined) ??
+              current.notifications,
+          },
+          decisionsOpen:
+            (changes['decisions'] as boolean | undefined) ?? current.decisions,
+          expiresAt: nextExpiry,
+          ...(privateErasureAt === undefined ? {} : { privateErasureAt }),
+          settingsChangedAt: now,
+          settingsChangedBy: by,
+        };
+      })
+      .catch(restoreCopies);
     if (updated === undefined)
       throw new ProblemError('relic_not_found', { relic_id: relicId });
     if (updated.access !== 'private' && 'ttl_days' in changes) {
@@ -5804,6 +6281,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
         throw new ProblemError('service_paused', {
           detail:
             'The lifetime was updated, but its storage sweep failed. Retry the same change to finish the sweep.',
+          retry_after_seconds: 300,
+        });
+      }
+    }
+    if ('ttl_days' in changes) {
+      try {
+        await syncCopies(privateEnv(now), relicId);
+      } catch (error) {
+        console.error('relic: public copy lifetime sync failed:', error);
+        throw new ProblemError('service_paused', {
+          detail:
+            'The lifetime was updated, but its public copies were not. Retry the same change to finish.',
           retry_after_seconds: 300,
         });
       }
@@ -7216,7 +7705,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     if (row === undefined) return coverNotFound();
-    if (row.expiresAt !== undefined && now >= row.expiresAt) {
+    if (row.publicCopy !== undefined) {
+      try {
+        const copy = await resolveCopy(store, row, now);
+        if (copy.state !== 'live') return coverNotFound();
+      } catch {
+        return new Response('Service unavailable', {
+          status: 503,
+          headers: { 'cache-control': 'no-store' },
+        });
+      }
+    } else if (row.expiresAt !== undefined && now >= row.expiresAt) {
       return coverNotFound();
     }
     if (row.cover === undefined) return coverNotFound();
@@ -7239,7 +7738,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const headers = {
       'content-type': row.cover.type,
       'content-length': String(bytes.byteLength),
-      'cache-control': 'public, max-age=86400',
+      // A copy's image must stop serving soon after it is revoked.
+      'cache-control': `public, max-age=${row.publicCopy === undefined ? 86400 : 300}`,
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
       'x-robots-tag': 'noindex',
@@ -7494,6 +7994,9 @@ async function shell(
   let storedTitle: string | undefined;
   let storedRendererClass: RendererClass | undefined;
   let storedPrivate = false;
+  let storedCopy = false;
+  let indexed = false;
+  let gone = false;
   let storedCover: RelicCover | undefined;
   let canonicalId: string | undefined;
 
@@ -7506,25 +8009,29 @@ async function shell(
     if (store !== undefined && canonicalId !== undefined) {
       try {
         const tombstone = await store.getTombstone(canonicalId);
-        if (tombstone === undefined) {
-          const row = await store.getRelic(canonicalId);
-          if (row !== undefined && row.access === 'private') {
-            // The regulated profile shows no title, cover or class (plan 4.13).
-            storedPrivate = true;
-          } else if (row !== undefined) {
-            const isExpired =
-              row.expiresAt !== undefined && now >= row.expiresAt;
-            if (!isExpired) {
-              storedRendererClass = row.rendererClass;
-              if (row.title !== undefined && row.title.length > 0) {
-                storedTitle = row.title;
-              }
-              if (
-                row.cover !== undefined &&
-                row.cover.version === row.version
-              ) {
-                storedCover = row.cover;
-              }
+        const row =
+          tombstone === undefined
+            ? await store.getRelic(canonicalId)
+            : undefined;
+        if (row === undefined) {
+          gone = true;
+        } else if (row.access === 'private') {
+          // The regulated profile shows no title, cover or class (plan 4.13).
+          storedPrivate = true;
+        } else {
+          let shown = row.expiresAt === undefined || now < row.expiresAt;
+          if (row.publicCopy !== undefined) {
+            storedCopy = true;
+            shown = (await resolveCopy(store, row, now)).state === 'live';
+            indexed = shown && row.publicCopy.indexed;
+          }
+          if (shown) {
+            storedRendererClass = row.rendererClass;
+            if (row.title !== undefined && row.title.length > 0) {
+              storedTitle = row.title;
+            }
+            if (row.cover !== undefined && row.cover.version === row.version) {
+              storedCover = row.cover;
             }
           }
         }
@@ -7562,7 +8069,11 @@ async function shell(
   const ogImageAlt =
     storedCover !== undefined ? COVER_ALT[storedCover.kind] : CARD_IMAGE_ALT;
   const publishView = typeof target !== 'string' && target.view === 'publish';
-  const card = storedPrivate ? PRIVATE_CARD : cardCopy(storedRendererClass);
+  const card = storedPrivate
+    ? PRIVATE_CARD
+    : storedCopy
+      ? PUBLIC_COPY_CARD
+      : cardCopy(storedRendererClass);
   const cardTitle = publishView
     ? PUBLISH_TITLE
     : (doc?.title ?? storedTitle ?? card.title);
@@ -7595,7 +8106,7 @@ async function shell(
         : `data-view="${publishView ? 'publish' : 'dashboard'}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`;
-  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
+  const rootAttributes = `${baseRootAttributes}${storedCopy ? ' data-relic-access="public-copy"' : ''}${gone ? ' data-relic-state="gone"' : ''}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
 
   const body = `<!doctype html>
 <meta charset="utf-8">
@@ -7642,7 +8153,7 @@ async function shell(
 <div class="load-meter" role="progressbar" aria-labelledby="load-phase"></div>
 <p data-load-transfer></p>
 <p data-load-contents hidden></p>
-<p class="card-note">${escapeHtml(LOAD_EXPLANATION)}</p>
+<p class="card-note">${escapeHtml(storedCopy ? LOAD_EXPLANATION_PUBLIC : LOAD_EXPLANATION)}</p>
 </div>
 </main>
 <noscript>
@@ -7674,7 +8185,8 @@ ${
     headers: {
       'content-type': 'text/html; charset=utf-8',
       'referrer-policy': 'no-referrer',
-      'x-robots-tag': 'noindex',
+      // Only a live public copy whose owner turned indexing on.
+      ...(indexed ? {} : { 'x-robots-tag': 'noindex' }),
       'cache-control': 'no-store',
       'content-security-policy': [
         "default-src 'none'",
@@ -7977,7 +8489,9 @@ export function landingPage(config: RelicConfig): Response {
       <p class="lede">Your agent encrypts the file on your machine and hands you
       one link. Whoever you give the link to opens it in a browser. We keep the
       ciphertext. The key lives in the link, and browsers never send that part
-      to a server.</p>
+      to a server. The one exception is a
+      <a href="/policy">public relik</a>, a copy its owner chooses to make,
+      whose key we hold.</p>
       <p class="say">Add it to Claude Code:</p>
       <pre><code>${
         hosted
@@ -8001,7 +8515,8 @@ claude plugin install relik@relik</code></pre>
       </div>
       <div class="tag-part">
         <code class="tag-url"><span class="u-hash">#</span><span class="u-key">q7Tn-V2x_kLw9Zr4HbYc1sUe8GdPj3MoA6iFtXnQ0aE</span></code>
-        <p>This much never does. It is the key, and the browser keeps it.</p>
+        <p>This much never does. It is the key, and the browser keeps it.
+        A public relik has no such part, because we hold its key.</p>
       </div>
       <figcaption>An example link, not a live one.</figcaption>
     </figure>
@@ -8130,8 +8645,8 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
         <div>
           <h3>We never receive</h3>
           <ul>
-            <li><strong>The key.</strong> It sits after the <code>#</code>, and browsers never send a fragment to a server.</li>
-            <li><strong>The file&rsquo;s contents</strong> in any form we could read.</li>
+            <li><strong>The key.</strong> It sits after the <code>#</code>, and browsers never send a fragment to a server. Public reliks are the exception: we hold their keys.</li>
+            <li><strong>The file&rsquo;s contents</strong> in any form we could read, except for a public relik. Its owner makes it on purpose, we can read it, and its title and cover, if turned on, are readable by anyone. A deleted key stays restorable by us for 7 days.</li>
             <li><strong>The text of a comment.</strong> It is encrypted the way the file is.</li>
             <li><strong>The keys a browser remembers</strong> for reliks it opened. They stay in that browser&rsquo;s local storage.</li>
           </ul>
@@ -8149,7 +8664,8 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
           <h3>The limit, stated plainly</h3>
           <p>The page that decrypts is served by us, so that half
           rests on our intent rather than on something you can verify. The half that is
-          structural is that we never receive the key. The link also passes
+          structural is that we never receive a link or private relik&rsquo;s
+          key; public reliks are the exception. The link also passes
           through your agent, so it is in your transcript, and whoever can read
           that can open the file.</p>
         </div>
@@ -8438,17 +8954,50 @@ on it being readable first.
 
 Your file is encrypted on your machine with a key your machine generates. The
 key lives in the URL fragment, after the \`#\`. **Your browser never sends the
-key to Relik's servers.** That is the correct form of the claim. Saying "the
-key never reaches a server" unqualified would be wrong.
+key to Relik's servers, except for a public relik, described next.** That is the
+correct form of the claim. Saying "the key never reaches a server" unqualified
+would be wrong.
 
 A link whose key does not open a relik stops downloading after the first block,
 so our storage provider and anyone watching the connection can tell the open
 stopped early but never see the key.
 
+## Public reliks: we hold the key, and we can read them
+
+**A public relik is the exception to everything above: the service receives its
+key, stores it, and can read the file.** The owner of a private relik, or of a
+link relik they own, can make one from a single version, in their browser, with
+one passkey tap. Agents and the publishing tool cannot. The browser encrypts that
+version again under a fresh key and sends the key to us. The new link has no
+\`#\`, so anyone who has it can open the file. The original's key never leaves
+the owner's browser, and the copy carries no comments, decisions or signatures.
+
+We store the copy's key encrypted under a key in our cloud key service, and we
+send it to every browser that opens the link. The viewer does not keep it in
+local storage. A public relik has no limit on opens.
+
+**Its cover and title are readable.** Both are off unless the owner turns them
+on. A cover is an unencrypted image of the file, including when the original is
+private, and anyone who fetches the link can see it. Chat apps and other preview
+services may keep a saved preview that we cannot recall. Downloads cannot be
+recalled either.
+
+A public relik asks search engines not to index it unless the owner turns
+indexing on, which lists its title and description, never its content.
+
+The owner can revoke it at any time. Removing or expiring the original, or the
+version the copy was made from, or our taking the original down, removes the copy
+too, and it stops opening at once. Its key is then destroyed: immediately on
+revocation or removal, and after an expiry when storage cleanup erases the
+record. **Neither is immediate erasure.** Storage soft-delete keeps the encrypted
+key and the ciphertext restorable by us for 7 days after deletion.
+
 ## Relik settings
 
 The publisher can change settings with the publish token. A signed-in owner can
-change them with a passkey. An unowned public relik has no owner settings control.
+change them with a passkey. An unowned link relik has no owner settings control.
+A public relik has two controls, both the owner's: search indexing and
+revocation.
 Closing comments stops new reader comments and edits, but the publisher and owner
 can still comment. Suggestions are enforced by the viewer only: an already-open
 page can still send one, and existing suggestions remain visible. Disabling
@@ -8487,6 +9036,7 @@ site data for this origin removes every remembered key.
 - **A title, in the clear.** The publishing tool defaults it to your
   filename. We store it, the relik's page carries it in its metadata, and
   every link preview shows it.
+- **The whole content of a public relik**, because we hold its key.
 - **A cover image, unencrypted.** By default relic-mcp renders the first screen
   of the file on your machine and uploads a 1200x630 preview image. The server
   stores it and serves it at \`/\${id}/cover/\${sha256}.{png|jpg}\` for link previews;
@@ -8501,7 +9051,8 @@ site data for this origin removes every remembered key.
   leaking into unencrypted cover previews.
   STL and OBJ models also use a generic card, rather than exposing geometry in a preview.
 This moves us from knowing nothing to knowing what kind of thing you published
-and roughly how often it was fetched. It is metadata. It is never content.
+and roughly how often it was fetched. It is metadata. It is never content,
+except for a public relik, whose content we can read.
 
 ## The length leak
 
@@ -8521,7 +9072,9 @@ It is the one thing about your relik that anyone who fetches the link can read
 without the key: the chat client drawing a preview, a mail scanner following
 the URL, a crawler that ignores our robots file, and us. **If the name is the
 sensitive part, publish without a title.** The content is unaffected either
-way; it is encrypted before it leaves your machine.
+way; it is encrypted before it leaves your machine. A public relik is the
+exception: its title is off unless the owner turns it on, its card says only
+that it is a public relik, and we can read its content.
 
 The card also names the kind of file, using the coarse renderer class above
 rather than anything finer. **Declining a title does not hide it.** The class is
@@ -8546,23 +9099,25 @@ encrypts and uploads a file you drop on it. So does any other page of this
 site, the homepage included: a file dropped there, or chosen with Upload, opens
 the same publisher in a dialog and starts a new relik, and nothing is sent
 until you confirm it. The file is encrypted by JavaScript in your browser.
-For public reliks, the link holds the key; we cannot recover it. A private
-relik's link has no key, and access requires an authorized passkey. No model
-receives the key through this publishing path.
+For link reliks, the link holds the key; we cannot recover it. A private
+relik's link has no key, and access requires an authorized passkey. A public
+relik is made later from one of these, and we hold its key. No model receives a
+key through this publishing path.
 
 The homepage runs one small script of ours for this. It reads no key and no
 relik, and the publisher it opens is the same code the other pages use.
 
-For public reliks, we receive the coarse class, the tool's name
+For link reliks, we receive the coarse class, the tool's name
 (\`relik-web\`), sizes, and an optional title, which defaults to the filename
 and can be changed or cleared. If you choose a public preview image, the
 image shown before publishing is uploaded unencrypted and can be seen without
-the key. Public reliks published here cannot be updated at the same link,
+the key. Link reliks published here cannot be updated at the same link,
 because the browser does not keep the publish token.
 
 Private publishing requires sign-in and a passkey-bound identity. The service
 stores identity and access metadata and encrypted key wraps, but no plaintext
-title or cover. A private relik always expires.
+title or cover. A private relik always expires. A public relik made from a
+private one can carry a readable title and cover, and we can read its content.
 
 ## Republishing keeps the earlier versions
 
@@ -8573,8 +9128,9 @@ mechanism.
 
 ## Comments, email notices, and sharing
 
-Anyone holding a relik's link can read its comments and add one. Comment
-bodies are encrypted with a key derived from the link, so we cannot read them.
+Anyone holding a link relik's link can read its comments and add one. Comment
+bodies are encrypted with a key derived from the link, so we cannot read them. A
+public relik has no comments and no sharing list.
 We do keep who commented on which relik and when: a commenter is the email address they verified with a sign-in email, by following its link or typing its code, stored in the clear beside each comment. A sign-in email, and every email below, passes the address through our mail provider. A sign-in code works once, only in the browser that asked for it: until it is used or the storage cleanup removes it, which takes about a day, the service keeps it as a hash keyed by a random value that only that browser holds, and for a day it counts code attempts for each address, filed under a hash of the address. A reader who added a passkey can later sign in to the same address with it, and that sends no email.
 
 **When someone comments or a relik gets a new version, we email the people following it.**
@@ -8612,7 +9168,7 @@ relik sends no more emails, and those records stay until it is deleted, like the
 
 When you are signed in and have a relik open, your browser keeps a connection to Relik's presence relay so you can see other readers' cursors and when they are typing. While you are in Suggesting mode with the page in front of you, your browser sends one update a second; otherwise it sends nothing.
 
-Each update is encrypted in your browser with a key derived from the relik's key (the link for a public relik, the version key you were granted for a private one), padded to one fixed size, and passed to the other people in the same room. For a private relik, anyone who has held that version's key, including a reader whose access was later revoked, can join the room and see these updates. The relay never writes an update down and cannot read one: it does not see your cursor, what you type, or the name you entered.
+Each update is encrypted in your browser with a key derived from the relik's key (the link for a link relik, the version key you were granted for a private one), padded to one fixed size, and passed to the other people in the same room. For a private relik, anyone who has held that version's key, including a reader whose access was later revoked, can join the room and see these updates. The relay never writes an update down and cannot read one: it does not see your cursor, what you type, or the name you entered.
 
 What we do see: that a browser at your IP address joined a room, when it connected and left, how many browsers share the room, and when yours is sending updates, which shows when you are suggesting. The room's name is derived from that key and does not name the relik, but we can usually match it to the relik from your IP address and timing. Your browser sends your sign-in cookie with the connection, as with every request to Relik; the relay does not read it. Connection records are kept with our other request logs for ${retention} days.
 
@@ -8622,7 +9178,7 @@ What we do see: that a browser at your IP address joined a room, when it connect
 
 **Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
 
-**Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and holds no key.
+**Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and uses no key. Public reliks, whose keys we do hold, take no decisions.
 
 ## The JavaScript caveat
 
@@ -8683,8 +9239,10 @@ further retention period, and we never promise erasure.
 A relik is kept until it is deleted. The publisher can set a lifetime when
 creating it, and once that lifetime has passed the link is dead; without one,
 time alone never retires a relik. Deletion still is not erasure, as the
-retention section above says. Each relik can be opened ${config.downloadCap}
-times before the link stops working.
+retention section above says. Each link or private relik can be opened
+${config.downloadCap} times before the link stops working. A public relik has no
+open limit, and it lives no longer than its original: it expires when the
+original does and follows changes to the original's lifetime.
 
 > **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover, always expire, and their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
@@ -8692,7 +9250,9 @@ times before the link stops working.
 
 ${config.serviceOrigin}/abuse. We respond within ${config.abuseSlaHours} hours
 of arrival. That measures our responsiveness on reports we receive. It is not
-coverage: we cannot inspect content, so unreported abuse is invisible to us.
+coverage: we cannot inspect the content of link or private reliks, and nothing
+scans public reliks although we hold their keys, so unreported abuse is
+invisible to us.
 `;
 }
 

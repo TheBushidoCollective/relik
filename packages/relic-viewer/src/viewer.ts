@@ -17,6 +17,7 @@
 import {
   ContentTooLargeError,
   contentLengthOf,
+  decodeKey,
   DecryptFailedError,
   deriveRendererClass,
   encodeFragment,
@@ -174,7 +175,7 @@ export interface ReadyView {
    * use goes through `keyFor`, which fetches that version's wrap for this
    * reader.
    */
-  readonly access?: 'private';
+  readonly access?: 'private' | 'public_copy';
   readonly settings?: RelicSettingsJSON | null | undefined;
   readonly manage?: boolean;
   /**
@@ -235,7 +236,10 @@ export interface MintResponse {
   readonly relic_expires_at: string | null;
   readonly object_length: number;
   readonly object_crc32c: string;
-  readonly mints_remaining: number;
+  /** Null on a public copy, which has no open limit. */
+  readonly mints_remaining: number | null;
+  /** Only a public copy's mint carries the key: base64url of 16 bytes. */
+  readonly content_key?: string;
   /** The revision this URL signs. */
   readonly version: number;
   /** The newest revision retained for this relic. */
@@ -299,6 +303,13 @@ export interface ViewerDeps {
   /** Calls `history.replaceState` to drop the fragment from the address bar. */
   /** Set on the deps content search loads with, so its mints draw their own budget. */
   readonly mintPurpose?: 'search';
+  /**
+   * The shell said this page is a public copy. The key comes from the mint,
+   * the link carries none, and nothing about it is ever saved in the vault.
+   */
+  readonly publicCopy?: true;
+  /** The shell found no relik here: removed, expired, or never made. */
+  readonly gone?: true;
   readonly stripFragment?: () => void;
   readonly locationHref: string;
   readonly keyVault: KeyVault;
@@ -327,6 +338,33 @@ export interface ViewerDeps {
  * proxy in front of the service produces a link that works from where they got
  * it rather than one pointing at whatever the service calls itself.
  */
+/** A public copy's vault: its key is never saved, recalled or forgotten. */
+const NO_VAULT: KeyVault = {
+  remember() {},
+  recall: () => undefined,
+  forget() {},
+};
+
+/** A copy is read only: no comments, decisions, signing or sharing. */
+const COPY_VIEW = { access: 'public_copy', viewOnly: true } as const;
+
+/** The shell found nothing here and the link carries no key to try. */
+const GONE: DeadView = {
+  headline: 'This relik is gone',
+  detail:
+    'It was removed or it has expired. Ask whoever sent you the link for a new one.',
+  action: 'none',
+  code: '',
+};
+
+const COPY_EXPIRED: DeadView = {
+  headline: 'This relik has expired',
+  detail:
+    'It was set to stop opening on a certain date, and that date has passed. Ask whoever sent you the link for a new one.',
+  action: 'none',
+  code: 'relic_expired',
+};
+
 function safeHash(href: string): string {
   try {
     return new URL(href).hash;
@@ -512,9 +550,22 @@ export async function load(
 
   let fragment: string;
   let fromVault = false;
+  // A copy's key is never saved: after a revoke it would survive in every
+  // browser that had opened the link.
+  const publicCopy = deps.publicCopy === true;
+  const vault = publicCopy ? NO_VAULT : deps.keyVault;
 
   if (resume !== undefined) {
     fragment = resume.fragment;
+  } else if (publicCopy) {
+    // The key comes with the mint, so the fragment can only name a file.
+    // Anything else is ignored and dropped from the address bar.
+    const raw = deps.takeFragment
+      ? deps.takeFragment()
+      : safeHash(deps.locationHref);
+    const namesFile = raw.startsWith('#/') || raw.startsWith('/');
+    fragment = namesFile ? raw : '';
+    if (!namesFile && raw !== '' && raw !== '#') deps.stripFragment?.();
   } else {
     const raw = deps.takeFragment
       ? deps.takeFragment()
@@ -527,10 +578,12 @@ export async function load(
         })();
 
     if (raw === undefined || raw === '' || raw === '#') {
-      const recalled = deps.keyVault.recall(relicId);
+      const recalled = vault.recall(relicId);
       if (recalled !== undefined) {
         fragment = recalled;
         fromVault = true;
+      } else if (deps.gone) {
+        return { kind: 'dead', dead: GONE };
       } else {
         return {
           kind: 'dead',
@@ -549,8 +602,9 @@ export async function load(
       // A link copied without its key still says which file it means. It
       // holds nothing secret, so it stays in the address bar and a reload
       // lands on the same file, with the key from the vault.
-      const recalled = deps.keyVault.recall(relicId);
+      const recalled = vault.recall(relicId);
       if (recalled === undefined) {
+        if (deps.gone) return { kind: 'dead', dead: GONE };
         return {
           kind: 'dead',
           dead: {
@@ -581,35 +635,42 @@ export async function load(
   // key typed into the entry form has no path, so the one the page was
   // opened with, still in the address-bar snapshot, applies.
   const requestedEntry =
-    entryOfFragment(fragment) ?? entryOfFragment(safeHash(deps.locationHref));
+    entryOfFragment(fragment) ??
+    (publicCopy ? undefined : entryOfFragment(safeHash(deps.locationHref)));
   const keyFragment = fragmentWithoutEntry(fragment);
-  const shareUrl = shareUrlFor(deps.locationHref, keyFragment);
+  const shareUrl = shareUrlFor(
+    deps.locationHref,
+    publicCopy ? '' : keyFragment
+  );
 
-  let key: Uint8Array;
-  let version: number;
-  try {
-    ({ key, version } = parseFragment(keyFragment));
-  } catch (error) {
-    if (error instanceof UnknownVersionError) {
-      return dead(
-        'This relik uses a newer format',
-        'This viewer does not know how to read it. Nothing was fetched.',
-        'none',
-        'unknown_version'
-      );
+  // A copy's key arrives with the mint below and replaces this placeholder.
+  let key: Uint8Array = new Uint8Array();
+  let version: number = FORMAT_VERSION;
+  if (!publicCopy) {
+    try {
+      ({ key, version } = parseFragment(keyFragment));
+    } catch (error) {
+      if (error instanceof UnknownVersionError) {
+        return dead(
+          'This relik uses a newer format',
+          'This viewer does not know how to read it. Nothing was fetched.',
+          'none',
+          'unknown_version'
+        );
+      }
+      if (fromVault) vault.forget(relicId);
+      if (error instanceof MalformedFragmentError) {
+        return dead(
+          'This link looks truncated',
+          'The key in the link is not the right length. Links can lose ' +
+            'characters when they are pasted or wrapped. Ask the sender to ' +
+            'send it again.',
+          'reopen-original-link',
+          'fragment_malformed'
+        );
+      }
+      throw error;
     }
-    if (fromVault) deps.keyVault.forget(relicId);
-    if (error instanceof MalformedFragmentError) {
-      return dead(
-        'This link looks truncated',
-        'The key in the link is not the right length. Links can lose ' +
-          'characters when they are pasted or wrapped. Ask the sender to ' +
-          'send it again.',
-        'reopen-original-link',
-        'fragment_malformed'
-      );
-    }
-    throw error;
   }
 
   let mintResponse: MintResponse;
@@ -622,16 +683,20 @@ export async function load(
     const minted = await mint(relicId, deps, resume?.requestedVersion);
     if ('dead' in minted) {
       if (minted.dead.code !== 'service_unreachable' && fromVault) {
-        deps.keyVault.forget(relicId);
+        vault.forget(relicId);
       }
       return {
         kind: 'dead',
-        dead: minted.dead,
+        dead:
+          publicCopy && minted.dead.code === 'relic_expired'
+            ? COPY_EXPIRED
+            : minted.dead,
         resume: { fragment },
       };
     }
     mintResponse = minted.mint;
   }
+  if (publicCopy) key = decodeKey(mintResponse.content_key ?? '');
   if (
     resume?.requestedVersion !== undefined &&
     mintResponse.version !== resume.requestedVersion
@@ -747,7 +812,7 @@ export async function load(
     // The decrypt just proved this key. Saving it before routing means a
     // compiler that fails to load cannot cost the reader the key, so a reload
     // recalls it. The label has no renderer yet, and the vault keeps any it holds.
-    deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
+    vault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
       title: entry.filename,
     });
 
@@ -768,9 +833,10 @@ export async function load(
         currentVersion: mintResponse.current_version,
         versionDigest: digest.hex(),
         folder,
+        ...(publicCopy ? COPY_VIEW : {}),
       };
       const view = await openRequestedEntry(base, requestedEntry);
-      deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
+      vault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
         title: envelope.name,
         renderer: view.route,
       });
@@ -778,7 +844,7 @@ export async function load(
     }
     const route = await routeContent(entry.filename, entry.mimetype, content);
 
-    deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
+    vault.remember(relicId, keyFragment, keyExpiry(mintResponse), {
       title: entry.filename,
       renderer: route.route,
     });
@@ -800,6 +866,7 @@ export async function load(
         version: mintResponse.version,
         currentVersion: mintResponse.current_version,
         versionDigest: digest.hex(),
+        ...(publicCopy ? COPY_VIEW : {}),
       },
     };
   } catch (error) {
@@ -895,8 +962,13 @@ export async function load(
       };
     }
 
-    if (error instanceof DecryptFailedError && error.recordSeq === 0) {
-      if (fromVault) deps.keyVault.forget(relicId);
+    // A copy has no key to re-enter, so its failure falls through to damaged.
+    if (
+      !publicCopy &&
+      error instanceof DecryptFailedError &&
+      error.recordSeq === 0
+    ) {
+      if (fromVault) vault.forget(relicId);
       return {
         kind: 'dead',
         dead: {
@@ -943,7 +1015,7 @@ export async function load(
     }
 
     if (error instanceof UnsupportedEnvelopeVersionError) {
-      deps.keyVault.remember(relicId, keyFragment, keyExpiry(mintResponse), {});
+      vault.remember(relicId, keyFragment, keyExpiry(mintResponse), {});
       return dead(
         'This relik uses a newer format',
         'Reload this page to get the current viewer.',
@@ -970,7 +1042,7 @@ export async function load(
       );
     }
 
-    if (envelopeFired) {
+    if (envelopeFired || (publicCopy && error instanceof DecryptFailedError)) {
       return {
         kind: 'dead',
         dead: {
@@ -1217,6 +1289,12 @@ export function deadFromProblem(code: string): DeadView {
         'It is no longer available. If you believe this was a mistake, you ' +
           'can contact us.',
         'report'
+      );
+    case 'public_key_unavailable':
+      return view(
+        'This relik could not be opened',
+        'Relik could not get this copy’s key just now. The link is fine.',
+        'retry'
       );
     case 'download_cap_exhausted':
       return view(

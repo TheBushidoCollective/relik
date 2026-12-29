@@ -137,7 +137,7 @@ export function openSigningStatus(input: {
     const legend = document.createElement('p');
     legend.className = 'panel-meta';
     legend.textContent =
-      "Delivered: Relik handed their passkey the key to this version (Relik's record), and only that passkey can open it. Opened: their browser opened and checked this version (signed by them). On a public relik there is no delivered record, only whether the page was opened by a signer.";
+      "Delivered: Relik handed their passkey the key to this version (Relik's record), and only that passkey can open it. Opened: their browser opened and checked this version (signed by them). On a link relik there is no delivered record, only whether the page was opened by a signer.";
     body.appendChild(legend);
     const scope = document.createElement('p');
     scope.className = 'panel-meta';

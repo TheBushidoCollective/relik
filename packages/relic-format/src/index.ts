@@ -44,6 +44,7 @@ export * from './stream.ts';
 export * from './stream-any.ts';
 export * from './supported-formats.ts';
 export * from './share.ts';
+export * from './single-stream.ts';
 export * from './xlsx.ts';
 export * from './xml.ts';
 export * from './zip-write.ts';

@@ -6,6 +6,8 @@ export interface FakeObject {
   readonly generation: number;
   /** Set only by a multipart upload that carried one, as GCS records it. */
   readonly customTime?: string;
+  /** Kept for media written with its type named in the metadata part. */
+  readonly contentType?: string;
   readonly metageneration?: number;
 }
 
@@ -40,6 +42,7 @@ function parseMultipart(
 ): {
   readonly name: string;
   readonly customTime?: string;
+  readonly contentType?: string;
   readonly payload: string;
 } {
   const boundary = /boundary=(.+)$/.exec(contentType)?.[1];
@@ -61,12 +64,16 @@ function parseMultipart(
   const metadata = JSON.parse(parts[0] as string) as {
     name: string;
     customTime?: string;
+    contentType?: string;
   };
   return {
     name: metadata.name,
     ...(metadata.customTime === undefined
       ? {}
       : { customTime: metadata.customTime }),
+    ...(metadata.contentType === undefined
+      ? {}
+      : { contentType: metadata.contentType }),
     payload: parts[1] as string,
   };
 }
@@ -136,13 +143,24 @@ export function fakeGcs(): FakeGcs {
       let name: string;
       let payload: string | Uint8Array;
       let customTime: string | undefined;
+      let mediaType: string | undefined;
       if (uploadType === 'multipart') {
         const contentType =
           new Headers(init?.headers).get('content-type') ?? '';
-        const parsed = parseMultipart(String(init?.body ?? ''), contentType);
+        // A binary body is read byte for byte, and its payload is media.
+        const binary = init?.body instanceof Uint8Array;
+        const parsed = parseMultipart(
+          init?.body instanceof Uint8Array
+            ? Buffer.from(init.body).toString('latin1')
+            : String(init?.body ?? ''),
+          contentType
+        );
         name = parsed.name;
-        payload = parsed.payload;
+        payload = binary
+          ? new Uint8Array(Buffer.from(parsed.payload, 'latin1'))
+          : parsed.payload;
         customTime = parsed.customTime;
+        mediaType = parsed.contentType;
       } else {
         name = url.searchParams.get('name') ?? '';
         payload =
@@ -180,17 +198,32 @@ export function fakeGcs(): FakeGcs {
         }
       }
 
-      if (payload instanceof Uint8Array) {
-        media.set(name, payload);
-        objects.set(name, { body: '', generation: nextGeneration++ });
-      } else {
-        objects.set(name, {
-          body: payload,
-          generation: nextGeneration++,
-          ...(customTime === undefined ? {} : { customTime }),
-        });
-      }
-      return new Response('{}', { status: 200 });
+      const generation = nextGeneration++;
+      if (payload instanceof Uint8Array) media.set(name, payload);
+      objects.set(name, {
+        body: payload instanceof Uint8Array ? '' : payload,
+        generation,
+        ...(customTime === undefined ? {} : { customTime }),
+        ...(mediaType === undefined ? {} : { contentType: mediaType }),
+      });
+      return Response.json({ generation: String(generation) });
+    }
+
+    // A signed XML API read, `/{bucket}/{name}`, at one generation when asked.
+    if (method === 'GET' && !url.pathname.startsWith('/storage/')) {
+      const name = decodeURIComponent(
+        url.pathname.split('/').slice(2).join('/')
+      );
+      const found = objects.get(name);
+      const generation = url.searchParams.get('generation');
+      const bytes = media.get(name);
+      if (
+        found === undefined ||
+        bytes === undefined ||
+        (generation !== null && generation !== String(found.generation))
+      )
+        return new Response('not found', { status: 404 });
+      return new Response(bytes as BodyInit, { status: 200 });
     }
 
     if (method === 'PUT' && !url.pathname.startsWith('/storage/')) {
@@ -264,6 +297,8 @@ export function fakeGcs(): FakeGcs {
         return Response.json({
           name,
           customTime: existing.customTime,
+          contentType: existing.contentType,
+          generation: String(existing.generation),
           metageneration: String(existing.metageneration ?? 1),
         });
       }
@@ -290,7 +325,9 @@ export function fakeGcs(): FakeGcs {
       if (media.has(name)) {
         return new Response(media.get(name) as BodyInit, {
           status: 200,
-          headers: { 'x-goog-generation': '1' },
+          headers: {
+            'x-goog-generation': String(objects.get(name)?.generation ?? 1),
+          },
         });
       }
 

@@ -1,7 +1,7 @@
 # relic-mcp
 
 Publish a file as an encrypted relik and get back a shareable link. The
-encryption key is generated on your machine and is never sent to the service.
+encryption key is generated on your machine and publishing never sends it to the service. The one exception is a public relik: a copy that only the relik's owner can make, in the browser, whose key the service holds, so the service can read it. Its title and cover, if the owner turns them on, are readable by anyone, and a deleted key stays restorable by the operator for 7 days. No MCP tool makes one.
 
 ```bash
 claude mcp add relic -- npx -y relic-mcp@latest
@@ -49,7 +49,8 @@ For any client that takes a JSON config:
    this machine later. See [Republishing](#republishing). Preserves logical
    source identity for `.otiod` directories as the original directory path so
    republishing detects the source across sessions. The service never receives
-   the key or the token plaintext; it keeps only a SHA-256 of the token.
+   the key (a public relik, above, is the exception) or the token plaintext; it
+   keeps only a SHA-256 of the token.
 7. Returns a shareable URL whose fragment holds the decryption key. Fragments
    are never sent to a server by a browser.
 Call the `relic_describe_client` tool and it will tell you all of this itself,
@@ -204,7 +205,7 @@ When a relik has suggestions, handle them as follows:
 4. Call it again with the selected IDs and `write: true` to update the local
    file. It does not post comments or republish. A recorded source mismatch
    requires an explicit `allow_source_mismatch: true` to write.
-5. For a public relik, republish the reviewed file with an `addresses` entry
+5. For a link relik, republish the reviewed file with an `addresses` entry
    for each suggestion being addressed, containing `comment_id`, `note`, and
    `outcome`. Use `accepted`, `superseded`, `declined`, or `deferred` as
    appropriate. Open suggestions need an outcome or resolution; a reader reply
@@ -213,7 +214,7 @@ When a relik has suggestions, handle them as follows:
    `addresses` and `outcome` for each suggestion. Private republish does not
    accept `addresses`; accepted and superseded require a newer version.
 
-For a public relik, `relic_comment` can record `declined` or `deferred` without
+For a link relik, `relic_comment` can record `declined` or `deferred` without
 republishing. Accepted and superseded outcomes are recorded on republish.
 An ordinary comment must not have a suggestion outcome.
 
@@ -391,7 +392,7 @@ host name, can appear in the published MP4.
 | `relic_resolve_comment` | `relic_id`, `comment_id`, `resolved` | Settles or reopens a comment as the publisher. |
 | `relic_enroll_device` | optional `label` | Starts device enrollment and returns the approval URL and fingerprint. |
 | `relic_confirm_device` | `owner_fingerprint` | Confirms an approved device and pins its owner. |
-| `relic_bind_owner` | `relic_id` | Binds the confirmed owner to a published public relik. Publishing, republishing and confirming a device do this automatically, so this retries a failure. |
+| `relic_bind_owner` | `relic_id` | Binds the confirmed owner to a published link relik. Publishing, republishing and confirming a device do this automatically, so this retries a failure. |
 | `relic_read_decisions` | `relic_id`, optional `version` | Read the approval and rejection decisions recorded for a relik. Decisions are made by a person in the viewer confirmed with a passkey; no tool records them, and comment text never creates one. Returns each decision with its verdict, author address, timestamp, and version digest. Pass an integer version (1 or greater) to read decisions for that version, or `"*"` to read across all versions. Defaults to the current version. Works only on the machine that published the relik. |
 | `relic_describe_client` | none | Explains the encryption path. Reads nothing, sends nothing. |
 

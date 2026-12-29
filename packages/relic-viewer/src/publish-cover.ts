@@ -25,8 +25,18 @@ export interface CoverPreviewSource {
   readonly name: string;
   readonly mimetype: string;
   readonly size: number;
+  /** One entry of a folder, whose sibling files a rich cover cannot draw. */
+  readonly folderEntry?: boolean;
   /** Refuses an oversized entry before reading or decompressing it. */
   read(maxBytes: number): Promise<Blob | undefined>;
+}
+
+export interface CoverPreviewOptions {
+  /**
+   * Also draw HTML pages (without their scripts) and the viewer's Markdown and
+   * code views. Off for the publish page.
+   */
+  readonly rich?: boolean;
 }
 
 /** The immutable raster shown to the publisher and sent if they approve it. */
@@ -48,6 +58,7 @@ export type CoverUploadResult =
 // A cover is optional; decline large inputs before reading or expanding them.
 const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+const MAX_HTML_BYTES = 16 * 1024 * 1024;
 const MAX_IMAGE_PIXELS = 40_000_000;
 const MAX_INFLATED_PNG_BYTES = COVER_HEIGHT * (1 + COVER_WIDTH * 4) + 1;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -165,12 +176,21 @@ function restrictedJson(text: string): boolean {
   }
 }
 
+/** SVG stays on the generic card, even when its name does not say so. */
+function isSvg(mimetype: string, head: Uint8Array): boolean {
+  if (/^image\/svg\+xml/i.test(mimetype)) return true;
+  return /^\s*(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE\s+svg[^>]*>\s*)*<svg[\s>/]/i.test(
+    new TextDecoder().decode(head.subarray(0, 4096))
+  );
+}
+
 /**
  * Preview a public cover locally. The caller renders the returned Blob, never
  * the source. Unsupported and failed previews use the service's generic card.
  */
 export async function generateCoverPreview(
-  source: CoverPreviewSource
+  source: CoverPreviewSource,
+  options: CoverPreviewOptions = {}
 ): Promise<CoverPreviewResult> {
   if (!Number.isSafeInteger(source.size) || source.size < 0)
     return { status: 'failed', reason: 'The source size is invalid.' };
@@ -192,28 +212,55 @@ export async function generateCoverPreview(
     const name = source.name.toLowerCase();
     const detected = deriveRendererClass(head, source.name);
     const sniffed = sniffContentClass(head);
+    const page =
+      options.rich === true &&
+      detected === 'html' &&
+      !/\.(?:jsx|tsx|svg|ipynb|otio|otioz|otiod)$/i.test(name) &&
+      !isSvg(source.mimetype, head);
     if (
-      /\.(?:html?|xhtml|jsx|tsx|svg|ipynb|otio|otioz|otiod)$/i.test(name) ||
-      detected === 'html' ||
-      detected === 'jsx' ||
-      detected === 'notebook' ||
-      detected === 'otio' ||
-      detected === 'model' ||
-      sniffed === 'html' ||
-      isRawOtio(head) ||
-      modelFormatFromFilename(name) !== undefined ||
-      modelFormatFromMime(source.mimetype) !== undefined ||
-      sniffModelFormat(head, blob.size) !== undefined
+      !page &&
+      (/\.(?:html?|xhtml|jsx|tsx|svg|ipynb|otio|otioz|otiod)$/i.test(name) ||
+        detected === 'html' ||
+        detected === 'jsx' ||
+        detected === 'notebook' ||
+        detected === 'otio' ||
+        detected === 'model' ||
+        sniffed === 'html' ||
+        isRawOtio(head) ||
+        modelFormatFromFilename(name) !== undefined ||
+        modelFormatFromMime(source.mimetype) !== undefined ||
+        sniffModelFormat(head, blob.size) !== undefined)
     ) {
       return unsupported('This format uses the generic public card.');
     }
+    if (page && blob.size > MAX_HTML_BYTES)
+      return unsupported('This page is too large for a browser cover preview.');
 
-    const output = canvas();
+    let output = canvas();
     let kind: CoverKind;
     const imageFormat =
       imageFormatOf(head) ??
       (head[0] === 0x42 && head[1] === 0x4d ? 'bmp' : undefined);
-    if (imageFormat !== undefined) {
+    if (page) {
+      // The page renderer is split out, like the other heavier cover paths.
+      const { drawPublishPage, needsSiblingFiles } = await import(
+        './publish-cover-html.ts'
+      );
+      const parsed = new DOMParser().parseFromString(
+        await blob.text(),
+        'text/html'
+      );
+      if (source.folderEntry && needsSiblingFiles(parsed))
+        return unsupported(
+          'This page needs other files in its folder to be drawn.'
+        );
+      if (!(await drawPublishPage(parsed, output)))
+        return {
+          status: 'failed',
+          reason: 'This page is blank until its scripts run.',
+        };
+      kind = 'html';
+    } else if (imageFormat !== undefined) {
       // The image helper has no heavyweight decoder dependency.
       if (
         !(await drawPublishImage(
@@ -266,7 +313,17 @@ export async function generateCoverPreview(
         return unsupported('This format uses the generic public card.');
       if (!text.trim()) return unsupported('This file has no text to preview.');
       kind = detected;
-      drawLines(output, text.split(/\r\n|\r|\n/, 16), kind);
+      let drawn = false;
+      if (options.rich) {
+        try {
+          const { drawPublishText } = await import('./publish-cover-html.ts');
+          drawn = await drawPublishText(text, detected, output);
+        } catch {
+          // A browser may have tainted the canvas, so the plain lines get a new one.
+          output = canvas();
+        }
+      }
+      if (!drawn) drawLines(output, text.split(/\r\n|\r|\n/, 16), kind);
     } else {
       return unsupported('This format uses the generic public card.');
     }
@@ -433,6 +490,31 @@ async function encodeRaster(
     if (valid) return new Blob([bytes as BlobPart], { type: candidate.type });
   }
   return undefined;
+}
+
+/**
+ * A stored, already public cover, reused byte for byte when it still passes
+ * the checks an upload must pass.
+ */
+export async function storedCoverPreview(
+  blob: Blob,
+  kind: CoverKind
+): Promise<CoverPreview | undefined> {
+  if (blob.size === 0 || blob.size > COVER_CAP_BYTES) return undefined;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const type = bytes[0] === 0xff ? 'image/jpeg' : 'image/png';
+  const valid =
+    type === 'image/png'
+      ? await validatePng(bytes)
+      : validateCoverRaster(bytes, () => {
+          throw new Error('Unexpected PNG');
+        }).ok;
+  if (!valid) return undefined;
+  return Object.freeze({
+    kind,
+    type,
+    blob: new Blob([bytes], { type }),
+  });
 }
 
 function base64(bytes: Uint8Array): string {

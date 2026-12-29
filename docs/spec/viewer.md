@@ -21,6 +21,15 @@ Each is a case where every component behaves correctly and an unspecified bounda
 3. **A redirect without a fragment hands the key to its target**, with no bug in any component. Closed by 1.7.
 4. **The viewing origin writes the key or the ID down**, into a `Referer`, a console line, storage, or an error report. Closed by 1.8.
 
+**A public relik's key arrives from the service, not the URL (added 2026-12-29).** A public copy (`service.md` section 14) is `/{id}` with no fragment. The shell marks its root `data-relic-access="public-copy"`, live or not, and adds `data-relic-state="gone"` when the relik is tombstoned or has no row. The viewer then behaves as follows:
+
+- **Keyless boot.** It takes `content_key` from the mint and ignores any fragment except a `#/path` file link. It never shows the missing-key state for this relik.
+- **View only.** Comments, decisions, signing and sharing are hidden.
+- **Vault exclusion.** The key is never written to the key vault or local storage, so a revoked key does not survive in a browser. Every open asks the service again, and the refusal at mint names what happened.
+- **Gone with no fragment.** It says the relik was removed or has expired, not that the key is missing.
+
+The rules above still apply to the key once it is in memory: it is not logged, reported or placed in a URL.
+
 ### 1.1 The renderer class never routes
 
 `format.md` §3.6 settled that the container carries no renderer class. While the class now reaches the viewing origin's document `<head>` as Open Graph and Twitter Card metadata for link unfurls, it never routes the viewer, and the viewer has no class to route on and must not ask for one or read it from the document head.
@@ -464,7 +473,7 @@ viewer behavior is separate from it.
 
 ### 6.1 Base load states and version-history substates
 
-This section's first four states describe a public relik, whose key is the fragment. A private relik's URL has no fragment, so item 1 never applies to it, and a private relik is never the missing-key state. Its base states come from the server's access declaration, which the private-state paragraph below names.
+This section's first four states describe a link relik, whose key is the fragment. A private relik's URL has no fragment, so item 1 never applies to it, and a private relik is never the missing-key state. Its base states come from the server's access declaration, which the private-state paragraph below names.
 
 1. **Missing or malformed fragment.** Split by navigation type, which is available from `PerformanceNavigationTiming` (Safari 15+, iOS 15.1+). On `reload` or a `back_forward` that re-executes, the page says the key was stripped from this URL after it opened and points back to the original link. On a fresh `navigate`, it says the link is missing its key. Both are actionable; a single generic message isn't. **When no navigation entry is available, the viewer shows the fresh-`navigate` copy.** The default is chosen, not arbitrary: telling a first-time visitor the key was stripped after their page opened describes a session they never had, while telling a reloading recipient the link is missing its key is less specific and still points at the right remedy. The fallback is the copy that's actionable either way.
 2. **Unknown container version.** Refused before minting, before consuming a download cap, and before any egress, because the version marker is in the fragment (`format.md` §2.2, §3.7). A second refusal happens after the fetch when the envelope version disagrees with the marker, or when `idlen != 0`.
@@ -580,7 +589,7 @@ Everything except the content renders immediately: the branded taskbar, the serv
 
 **The honesty constraint applies hardest here.** "Nobody can read this but you" is an overclaim on the one surface where it does the most damage. The decryption JavaScript is served by the same operator the claim is made against, so it's a claim about operator intent rather than a property a recipient can verify. The copy says what's true: the key stays in the link and this browser, and the recipient's browser never sends it to Relik's servers. For content that renders on the usercontent origin, the viewer carries a compact marker in the header chrome stating that the page runs the author's code, linked to `/policy` where the full isolation guarantees and limits are stated.
 
-**Private reliks.** The key line above describes a public relik. A private relik's link carries no key, so that line does not apply to it. Everything else in this list still renders. The state shown in place of decrypted content comes from the access declaration (6.1, 6.12), and its copy never names a title, because a private relik has none (plan 4.13).
+**Private reliks.** The key line above describes a link relik. A private relik's link carries no key, so that line does not apply to it. Everything else in this list still renders. The state shown in place of decrypted content comes from the access declaration (6.1, 6.12), and its copy never names a title, because a private relik has none (plan 4.13).
 
 ### 6.4 Progress, input, and errors
 
@@ -637,7 +646,7 @@ that path. Entry-less comments and comments whose entry is missing from the
 version appear in a Whole relik group beside each file, with unplaceable
 anchors identified. Tree rows show the count for their own file.
 
-`frame.md` reversed the no-identity non-goal and the reversal is what makes this section possible: accounts exist in exactly one form, a verified email address per commenter, and, for public reliks, the address is the identity. It reversed nothing else at the time. (A separate `/dashboard` route was later added for key backup and listing opened and commented reliks. On 2026-10-06 Jason Waldrip authorised rendering the browser's opened reliks list on the homepage `/` as well, and on 2026-11-05 that list became a header link to `/dashboard`. Until 2026-11-11, nothing in either reversal granted sharing groups, team features, or server-side access permissions. On 2026-11-11 private shares changed that for private reliks only: a passkey-bound identity holding a wrap for a version may read, comment on and decide that version (6.12). Public reliks keep the address-only rule, and no sharing groups or team features were added.)
+`frame.md` reversed the no-identity non-goal and the reversal is what makes this section possible: accounts exist in exactly one form, a verified email address per commenter, and, for link reliks, the address is the identity. It reversed nothing else at the time. (A separate `/dashboard` route was later added for key backup and listing opened and commented reliks. On 2026-10-06 Jason Waldrip authorised rendering the browser's opened reliks list on the homepage `/` as well, and on 2026-11-05 that list became a header link to `/dashboard`. Until 2026-11-11, nothing in either reversal granted sharing groups, team features, or server-side access permissions. On 2026-11-11 private shares changed that for private reliks only: a passkey-bound identity holding a wrap for a version may read, comment on and decide that version (6.12). Public reliks keep the address-only rule, and no sharing groups or team features were added.)
 
 **The thread is in the service-origin chrome and it is not negotiable which side it sits on.** The render frame is network denied, `default-src 'none'` with sandbox exactly `allow-scripts`, so it could not fetch a comment if it tried. The chrome around it can, and it is also the only side of the boundary holding the key the bodies are sealed under.
 
@@ -751,7 +760,7 @@ The frame receives locators and comment IDs, never bodies or keys. Placement ack
 
 **Reading the thread needs no authorization and that is deliberate.** Anyone holding the link can already read the content, and the bodies are ciphertext the server cannot open, so a gate on the read would protect nothing and would turn an unauthenticated reader into somebody who cannot see that a thread exists.
 
-**Private comments are per version, and reading them needs access.** The key rule above is for public reliks. For a private relik each comment is encrypted and decrypted under the comment key of its own version, not under a fragment key (plan correction 10). A private comment read requires a session with access and returns only comments on versions that session can read, so the reading rule above does not hold for private reliks. A private comment write names a version and needs a wrap for it, or the publish token. A row that will not decrypt is shown as undecryptable, as state 4 above says, and is never dropped.
+**Private comments are per version, and reading them needs access.** The key rule above is for link reliks. For a private relik each comment is encrypted and decrypted under the comment key of its own version, not under a fragment key (plan correction 10). A private comment read requires a session with access and returns only comments on versions that session can read, so the reading rule above does not hold for private reliks. A private comment write names a version and needs a wrap for it, or the publish token. A row that will not decrypt is shown as undecryptable, as state 4 above says, and is never dropped.
 
 **Ten states, and every one of them has copy.**
 
@@ -854,7 +863,7 @@ A reader holding the link and decryption key can share a relik from the viewer.
 
 **The disclosure is at the point of sharing.** Before submitting addresses and when reviewing the composed email, the share panel states prominently:
 - Relik never sends this email.
-- For a public relik, the link in it carries the key. A private relik's link carries no key, and each reader it lets in holds their own key.
+- For a link relik, the link in it carries the key. A private relik's link carries no key, and each reader it lets in holds their own key.
 - Relik stores these addresses in the clear to email them when someone comments or a new version is published, each with a stop link.
 - For a private relik, Relik's notices say only that there is activity on the relik. Private mail names no title, and no address other than the recipient's, with one exception: the notice that someone asked for access names the requester and gives their fingerprint (decisions log, 2026-11-24).
 
@@ -982,7 +991,7 @@ A normal private relik's link is `https://<relic-domain>/{id}` with no fragment.
 - the ciphertext SHA-256 equals the sealed digest;
 - the owner identity matches the one pinned for this relik in `localStorage['relic:private-owner:<id>']` at first open (plan section 3, decision 4).
 - the unwrapped key matches the seal's `key_commitment` (`format.md` 3.18). A key that does not match is never used to decrypt, to open comments, or to re-wrap, because HPKE base mode does not authenticate the key it opens.
-The pin is set at first open and never changes. A pin mismatch is a hard refusal in state `owner-changed`, with this copy: "The owner's key for this relik isn't the one you saw when you first opened it. Relik won't open it. Contact the person who shared it." It has no "accept new owner" control. Each seal or wrap check that fails raises `SealMismatchError` and refuses in state `seal-mismatch`, with this copy: "This version doesn't match the owner's signature. Relik won't show it." Those checks are the seal signature, the device certificate, the owner keys, the wrap that does not open, the key commitment, and the ciphertext digest. A reader whose wrap is not addressed to their key is refused in `denied` (`RecipientMissingError`), since they have no key for the version. The record-0 key check of 6.4 describes public reliks and does not apply here. Which state each failure uses is recorded in the code (`reader.ts`), not an open item.
+The pin is set at first open and never changes. A pin mismatch is a hard refusal in state `owner-changed`, with this copy: "The owner's key for this relik isn't the one you saw when you first opened it. Relik won't open it. Contact the person who shared it." It has no "accept new owner" control. Each seal or wrap check that fails raises `SealMismatchError` and refuses in state `seal-mismatch`, with this copy: "This version doesn't match the owner's signature. Relik won't show it." Those checks are the seal signature, the device certificate, the owner keys, the wrap that does not open, the key commitment, and the ciphertext digest. A reader whose wrap is not addressed to their key is refused in `denied` (`RecipientMissingError`), since they have no key for the version. The record-0 key check of 6.4 describes link reliks and does not apply here. Which state each failure uses is recorded in the code (`reader.ts`), not an open item.
 6. **Revoked and denied.** `revoked` and `denied` are named states of plan 4.15. The plan gives no copy for either, so none is quoted here.
 
 **Vault and key exclusion.** A private relik is never written to the local key vault, and the viewer never offers a key phrase for it (plan 4.13). The vault paths of 6.4 and 6.6 do not apply to a private relik. The only key-bearing links for a private relik are the invitation links the owner's Share section shows (3.8 of the plan); the reader's viewer accepts that fragment as an invitation key, holds it in memory, and never persists it or sends it in a request. No private flow sends PRF output, key material or `clientExtensionResults` in a request body (plan 4.4, correction 19).
@@ -1029,9 +1038,9 @@ Deleted versions may leave an active version list smaller than the signed invita
 
 `/publish` serves the shell with `data-view="publish"`. A visitor selects a file and reviews the options before publishing. Local ZIP inspection and cover generation can read file bytes during review. Private setup can request a challenge or sign-in email, but it does not request a publish grant or upload the file before confirmation.
 
-- **A public relik's key is drawn in the page and goes in the returned link.** A private link has no key; an authorized identity receives a key wrap.
+- **A link relik's key is drawn in the page and goes in the returned link.** A private link has no key; an authorized identity receives a key wrap.
 - **The review names what becomes public.** A public title defaults to the original source name and can be changed or cleared. Editing the encrypted filename or toggling ZIP expansion never changes the public title. An optional preview image is generated locally, displayed for approval, and uploaded unencrypted. Private mode sends neither a title nor a cover.
-- **The public publish token is not retained.** It authorizes an approved cover upload during submission and is then discarded. A browser-published public relik cannot be republished at the same link.
+- **The public publish token is not retained.** It authorizes an approved cover upload during submission and is then discarded. A browser-published link relik cannot be republished at the same link.
 - **The source and options are selectable.** The publisher can change the encrypted filename, lifetime, and decisions setting; expand a ZIP as a folder and choose its first entry; or choose a private relik, requiring sign-in and a passkey-bound identity.
 - **The reviewed private owner is pinned.** Private setup shows the owner's email and captures the identity ID. If either changes or the identity disappears, the pending key is discarded and the publisher must set up and review private access again before another click can publish.
 - **Source preparation can be cancelled.** Cancelling a folder review, closing its dialog, or unchecking ZIP expansion stops pending enumeration without showing a source failure.

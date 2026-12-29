@@ -1380,3 +1380,13 @@ The row check and wrap write are not atomic across GCS objects. A write delayed 
 The service and viewer report uncaught errors automatically. The relic-mcp client reports only when its user opts in with `RELIC_ERROR_REPORTS=1`. A strict allowlist excludes content, keys, fragments, relik IDs, email and IP addresses, user file names, URLs, error messages and other free text from reports. Viewer revisions and asset names are checked against the running server; the issue filer checks MCP versions against releases. A hostile client can still choose any valid allowlisted values.
 
 The service writes structured reports to logs, without a GitHub credential. A scheduled filer may publish them as public issues, and an automated agent may propose a fix for a person to review. Report logs are retained for 30 days; a public issue stays until deleted. The report request is still in ordinary request logs with the sender's IP, so it can be matched by time and address. Counts are lower bounds because aggregation flushes on later requests and runs no timers.
+
+## 2026-12-29: Public copies, and the service holds a key for them
+
+This reverses the rule that the operator never holds a decryption key, for one kind of relik only. The owner of a private relik, or of a link relik with a bound owner, can re-encrypt one version in the browser with one passkey tap. The service holds the new key, wrapped by a cloud key service, so `/{id}` opens with no fragment and the operator can read that copy. The original's key never leaves the owner's browser. Agents and the MCP server cannot make copies.
+
+The wire name is `public_copy`; readers see "public relik". The old meaning of "public relik" (the key is in the fragment) is now "link relik" in words people read. Wire values and identifiers are unchanged.
+
+A copy has no open limit: it never consumes the download cap, which would otherwise kill a public page at 200 opens. It opens to everyone once the post-deploy checks pass; until then `RELIC_PUBLIC_COPIES` is off or names one address.
+
+The costs accepted: the operator, and anyone who controls the runtime account or running code, can read a copy. Its title and cover, both off by default, are readable by anyone, and a saved link preview cannot be recalled. Destroying a key is not erasure: storage soft-delete keeps the deleted wrapped key and ciphertext restorable for 7 days. Expiry of a copy refuses at once but erases later, through the bucket lifecycle. Removing or expiring the original removes its copies; a takedown of a copy does not remove the original.

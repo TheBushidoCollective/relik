@@ -2,12 +2,14 @@
  * Hard delete (section 4.7 and 4.13, mock `#delete-dialog`). The owner
  * chooses versions or the whole relic. The delete is attested with the
  * passkey over the exact scope, so the service removes only what was chosen.
- * The current version can only go with the whole relic.
+ * The current version can only go with the whole relic. Public copies of what
+ * is deleted go with it, and the dialog says how many.
  */
 
 import type { PrivateAccessJSON } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import { privateKeysOf } from './ops.ts';
+import { listPublicCopies, type PublicCopyEntry } from './public-copy.ts';
 import {
   h,
   privateApi,
@@ -28,7 +30,7 @@ export interface DeleteDialog {
   readonly element: HTMLDialogElement;
   /**
    * Opens the dialog. With the relik's access record the owner may choose
-   * versions; without one only the whole relik can go, which is all a public
+   * versions; without one only the whole relik can go, which is all a link
    * relik offers.
    */
   open(access?: PrivateAccessJSON): void;
@@ -57,6 +59,11 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
     type: 'radio',
     name: 'delete-scope',
     value: 'all',
+  });
+  const lost = h('p', {
+    class: 'sheet-warning',
+    id: 'delete-copies',
+    hidden: true,
   });
   const confirm = h(
     'button',
@@ -103,6 +110,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       { class: 'sheet-body' },
       h('h2', { id: 'delete-dialog-title', tabindex: '-1' }, 'Delete'),
       choice,
+      lost,
       h(
         'p',
         { class: 'sheet-warning', id: 'delete-warning' },
@@ -125,6 +133,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
 
   let access: PrivateAccessJSON | undefined;
   let wholeOnly = false;
+  let copies: readonly PublicCopyEntry[] = [];
 
   function selectedVersions(): number[] {
     return [
@@ -134,8 +143,37 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       .map((input) => Number(input.dataset.deleteVersion));
   }
 
+  /** How many public copies the current choice removes. */
+  function lostCopies(): number {
+    if (wholeOnly || allRadio.checked) return copies.length;
+    const chosen = selectedVersions();
+    return copies.filter((copy) => chosen.includes(copy.version)).length;
+  }
+
   function sync(): void {
     confirm.disabled = !(allRadio.checked || selectedVersions().length > 0);
+    const count = lostCopies();
+    lost.hidden = count === 0;
+    if (count === 0) return;
+    const chosen = selectedVersions();
+    const of =
+      wholeOnly || allRadio.checked
+        ? ''
+        : chosen.length === 1
+          ? ` of version ${chosen[0]}`
+          : ' of those versions';
+    setChildren(
+      lost,
+      h(
+        'strong',
+        {},
+        `${count} public ${count === 1 ? 'copy' : 'copies'}${of} will also be removed.`
+      ),
+      count === 1
+        ? ' Its link stops working at once. '
+        : ' Their links stop working at once. ',
+      'One passkey tap covers what you chose and its public copies.'
+    );
   }
 
   function render(): void {
@@ -192,6 +230,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
 
   async function run(whole: boolean, chosen: readonly number[]): Promise<void> {
     const restore = waiting(confirm);
+    const removedCopies = lostCopies();
     const at = Date.now();
     try {
       const tapped = await privateKeysOf(ctx.deps).attest(ctx.deps, {
@@ -220,7 +259,12 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       const message = answer.relic_deleted
         ? 'Deleted. The relik, its keys, seals, grants, requests and comments are gone. Its link now says it was removed.'
         : `Deleted ${describeVersions(answer.deleted_versions)}. Readers can no longer fetch it.`;
-      ctx.onSettled(message, answer.relic_deleted);
+      ctx.onSettled(
+        removedCopies === 0
+          ? message
+          : `${message} Public copies of it are gone too.`,
+        answer.relic_deleted
+      );
     } catch (error) {
       restore();
       setChildren(outcome, problemMessage(error));
@@ -238,8 +282,16 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       allRadio.checked = wholeOnly;
       setChildren(outcome, '');
       outcome.className = 'dash-outcome';
+      copies = [];
       render();
       dialog.showModal();
+      // The count is a courtesy line: the service removes copies either way.
+      void listPublicCopies(ctx.deps, ctx.relicId)
+        .then((found) => {
+          copies = found;
+          sync();
+        })
+        .catch(() => {});
     },
   };
 }

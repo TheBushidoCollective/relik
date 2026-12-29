@@ -19,6 +19,7 @@ import {
   CONTENTS_LABEL,
   deriveCommentKey,
   LOAD_EXPLANATION,
+  LOAD_EXPLANATION_PUBLIC,
   LOAD_OPENING,
   parseFragment,
   withEntry,
@@ -567,7 +568,9 @@ function healForRelic(
 ): Promise<boolean> {
   return healStaleShell({
     serviceOrigin: deps.serviceOrigin,
-    recallKey: () => deps.keyVault.recall(relicId),
+    // A copy needs no key to reload: its mint sends it again.
+    recallKey: () =>
+      deps.publicCopy === true ? '' : deps.keyVault.recall(relicId),
     isCurrent,
     fetch: deps.fetch,
   });
@@ -838,6 +841,56 @@ function versionLabels(
  * an earlier version displays that version on its own at full height with its
  * comment thread. Compare mode is entered deliberately through the compare button.
  */
+/** The "Public" mark on a copy's bar, and what it means, on request. */
+function buildPublicMark(): readonly [HTMLElement, HTMLElement] {
+  const mark = document.createElement('button');
+  mark.type = 'button';
+  mark.className = 'public-mark';
+  mark.textContent = 'Public';
+  mark.setAttribute('aria-expanded', 'false');
+  mark.setAttribute('aria-controls', 'public-about');
+
+  const about = document.createElement('div');
+  about.className = 'public-about';
+  about.id = 'public-about';
+  about.setAttribute('role', 'note');
+  about.hidden = true;
+  const lead = document.createElement('p');
+  const strong = document.createElement('strong');
+  strong.textContent = 'This is a public copy.';
+  lead.append(strong, ' Anyone with this link can read it.');
+  const held = document.createElement('p');
+  held.textContent =
+    'Relik holds the key to this copy, so Relik can read it too.';
+  const more = document.createElement('p');
+  const policy = document.createElement('a');
+  policy.href = `${SERVICE_ORIGIN}/policy`;
+  policy.target = '_blank';
+  policy.rel = 'noopener';
+  policy.textContent = 'What Relik knows';
+  more.appendChild(policy);
+  about.append(lead, held, more);
+
+  const onPointer = (event: Event): void => {
+    const target = event.target as Node;
+    if (!about.contains(target) && target !== mark) setOpen(false);
+  };
+  const onKey = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape') return;
+    setOpen(false);
+    mark.focus();
+  };
+  const setOpen = (open: boolean): void => {
+    about.hidden = !open;
+    mark.setAttribute('aria-expanded', String(open));
+    const change = open ? 'addEventListener' : 'removeEventListener';
+    document[change]('pointerdown', onPointer);
+    document[change]('keydown', onKey as EventListener);
+  };
+  mark.addEventListener('click', () => setOpen(about.hidden === true));
+  return [mark, about];
+}
+
 function buildVersionControl(
   view: ReadyView,
   options: BarOptions
@@ -1027,10 +1080,16 @@ export function buildBar(
   accession.textContent = relicId;
   meta.appendChild(accession);
 
+  const publicCopy = view.access === 'public_copy';
   const version = buildVersionControl(view, options);
   if (version !== undefined) meta.appendChild(version);
 
   identity.append(name, meta);
+  if (publicCopy) {
+    const [publicMark, about] = buildPublicMark();
+    meta.appendChild(publicMark);
+    identity.appendChild(about);
+  }
   bar.appendChild(identity);
 
   const actions = document.createElement('div');
@@ -1169,10 +1228,12 @@ export function buildBar(
   const copyBtn = button('Copy link', ICONS.copy, () => {
     // In a folder the link opens the file on screen, not the folder's default.
     const entryPath = view.folder?.manifest.entries[view.folder.index]?.path;
-    // A private link holds no key to show, so its copy is the keyless URL.
-    if (view.access === 'private') {
+    // A private link and a public copy's link hold no key to show, so the copy
+    // is the URL itself.
+    if (view.access !== undefined) {
+      const done = publicCopy ? 'Link copied.' : LINK_COPIED_NOTE;
       void copyText(withEntry(view.shareUrl, entryPath)).then((copied) => {
-        toast(copied ? LINK_COPIED_NOTE : COPY_FAILED_NOTE);
+        toast(copied ? done : COPY_FAILED_NOTE);
       });
       return;
     }
@@ -1182,7 +1243,7 @@ export function buildBar(
     copyBtn.dataset.action = 'copy-link';
   }
   copyBtn.setAttribute('data-action', 'copy-link');
-  copyBtn.setAttribute('aria-haspopup', 'dialog');
+  if (!publicCopy) copyBtn.setAttribute('aria-haspopup', 'dialog');
   const panelOpen =
     typeof document.getElementById === 'function' &&
     document.getElementById(COPY_LINK_PANEL_ID) !== null;
@@ -11828,7 +11889,9 @@ export function renderReady(
             ...(commentCount === undefined ? {} : { commentCount }),
           }),
     });
-    if (activeView.manage && activeView.settings) {
+    // A copy's owner has no settings values to hold: its panel reads its own.
+    const publicCopy = activeView.access === 'public_copy';
+    if (activeView.manage && (publicCopy || activeView.settings)) {
       const control = document.createElement('button');
       control.type = 'button';
       control.className = 'action';
@@ -11836,12 +11899,13 @@ export function renderReady(
       control.dataset['action'] = 'open-settings';
       control.addEventListener('click', () => {
         const settings = activeView.settings;
-        if (!settings) return;
+        if (!publicCopy && !settings) return;
         openSettingsPanel({
           relicId,
           private: activeView.access === 'private',
-          settings,
-          signable: isSignableView(activeView),
+          ...(publicCopy || !settings ? {} : { settings }),
+          signable: !publicCopy && isSignableView(activeView),
+          view: activeView,
           deps,
           onSaved: (next: RelicSettingsJSON) => {
             showSingle({ ...activeView, settings: next });
@@ -12229,6 +12293,12 @@ export function renderReady(
         );
         if (!response.ok || disposed) return;
         const access = (await response.json()) as PublicAccessJSON;
+        if (activeView.access === 'public_copy') {
+          // Only the copy's owner gains anything: the Settings control.
+          if (access.manage === true)
+            showSingle({ ...activeView, manage: true });
+          return;
+        }
         // A reader who owns nothing learns nothing new: redrawing the whole view
         // would discard selection, scroll and half-painted marks for no change.
         if (
@@ -12363,7 +12433,11 @@ export function adoptOrMountPlate(relicId: string): PlateHandles {
 
     const note = document.createElement('p');
     note.className = 'card-note';
-    note.textContent = LOAD_EXPLANATION;
+    note.textContent =
+      document.getElementById('relic-root')?.dataset['relicAccess'] ===
+      'public-copy'
+        ? LOAD_EXPLANATION_PUBLIC
+        : LOAD_EXPLANATION;
 
     card.append(phase, meter, transfer, contents, note);
     plate.appendChild(card);
@@ -12916,7 +12990,7 @@ export function renderDead(
   const code = document.createElement('div');
   code.className = 'accession';
   code.textContent = dead.code;
-  card.appendChild(code);
+  if (dead.code !== '') card.appendChild(code);
 
   main.appendChild(card);
   document.body.appendChild(main);
@@ -13728,12 +13802,22 @@ export async function boot(
     return;
   }
 
+  // What the shell already knows about this id changes how it opens.
+  const openDeps: ViewerDeps = {
+    ...deps,
+    ...(root?.dataset['relicAccess'] === 'public-copy'
+      ? { publicCopy: true as const }
+      : root?.dataset['relicState'] === 'gone'
+        ? { gone: true as const }
+        : {}),
+  };
+
   const runOpen = async (resume?: LoadResume): Promise<void> => {
     const thisOpen = ++openGeneration;
     const plate = adoptOrMountPlate(relicId);
     let state: ViewerState;
     try {
-      state = await load(relicId, deps, (p) => plate.paint(p), resume);
+      state = await load(relicId, openDeps, (p) => plate.paint(p), resume);
     } catch {
       if (thisOpen !== openGeneration) return;
       plate.remove();
@@ -13746,7 +13830,7 @@ export async function boot(
         },
         relicId,
         usercontentOrigin,
-        deps,
+        openDeps,
         undefined,
         () => void runOpen()
       );
@@ -13763,7 +13847,7 @@ export async function boot(
     ) {
       const reloading = await healForRelic(
         relicId,
-        deps,
+        openDeps,
         () => thisOpen === openGeneration
       );
       if (reloading || thisOpen !== openGeneration) return;
@@ -13771,7 +13855,7 @@ export async function boot(
     try {
       if (state.kind === 'ready') {
         plate.remove();
-        renderReady(state.view, relicId, usercontentOrigin, deps);
+        renderReady(state.view, relicId, usercontentOrigin, openDeps);
       } else if (state.kind === 'dead') {
         plate.remove();
         const deadResume = state.resume;
@@ -13779,7 +13863,7 @@ export async function boot(
           state.dead,
           relicId,
           usercontentOrigin,
-          deps,
+          openDeps,
           state.cachedPrefix,
           () => void runOpen(deadResume)
         );
@@ -13796,7 +13880,7 @@ export async function boot(
         },
         relicId,
         usercontentOrigin,
-        deps,
+        openDeps,
         undefined,
         () => void runOpen()
       );

@@ -318,6 +318,33 @@ describe('browser publish covers', () => {
     expect(networkCalls).toEqual([]);
   });
 
+  test('keeps excluded classes on the standard card when rich covers are on', async () => {
+    const cases = [
+      source('component.tsx', 'export default () => <p>hi</p>'),
+      source('notes.ipynb', '{"nbformat":4,"cells":[],"metadata":{}}'),
+      source('timeline.otio', '<!doctype html><p>not a timeline</p>'),
+      source('logo.svg', '<svg><rect /></svg>', 'image/svg+xml'),
+      source('page', '<svg><rect /></svg>'),
+      source('mesh.obj', 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n'),
+      source('huge.html', `<p>${'x'.repeat(16 * 1024 * 1024)}</p>`),
+    ];
+    for (const entry of cases)
+      expect(
+        (await generateCoverPreview(entry, { rich: true })).status,
+        entry.name
+      ).toBe('unsupported');
+    expect(created).toEqual([]);
+  });
+
+  test('falls back to plain text lines when the viewer view cannot be drawn', async () => {
+    const result = await generateCoverPreview(
+      source('report.md', '# Public excerpt\nA line'),
+      { rich: true }
+    );
+    expect(result.status).toBe('ready');
+    expect(lines).toEqual(['# Public excerpt', 'A line']);
+  });
+
   test('refuses oversized sources before reading and passes a bound to eligible reads', async () => {
     let reads = 0;
     const tooLarge: CoverPreviewSource = {

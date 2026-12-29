@@ -53,6 +53,8 @@ export const PURPOSE_KINDS: Readonly<
   device_revoke: ['device_revocation'],
   recovery_designate: ['recovery_designation'],
   owner_publish: ['owner_publish'],
+  public_copy: ['public_copy'],
+  public_copy_settings: ['public_copy_settings'],
 };
 
 /**

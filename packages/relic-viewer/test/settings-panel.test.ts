@@ -35,6 +35,19 @@ class Element {
     this.children.push(...children);
     this.childNodes = this.children;
   }
+  open = false;
+  style = { setProperty() {} };
+  showModal(): void {
+    this.open = true;
+  }
+  close(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatch('close');
+  }
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
   remove(): void {}
   focus(): void {}
   querySelector(selector: string): Element | null {
@@ -59,6 +72,7 @@ class Element {
     this.listeners.get(name)?.({ preventDefault() {} });
   }
 }
+const view = { version: 1 } as never;
 const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
 const settings: RelicSettingsJSON = {
   suggestions: true,
@@ -119,6 +133,7 @@ for (const lifetime of ['keep', 'never', 'days'] as const) {
       private: false,
       settings,
       signable: true,
+      view,
       deps: deps as never,
       onSaved: () => {
         saved = true;
@@ -169,6 +184,7 @@ test('server refusal is shown in plain words', async () => {
     private: false,
     settings,
     signable: true,
+    view,
     deps: deps as never,
     onSaved: () => {
       throw new Error('refusal was treated as a save');
@@ -196,6 +212,7 @@ test('private lifetime refuses a value beyond its limit before attesting', () =>
     private: true,
     settings,
     signable: true,
+    view,
     deps: deps as never,
     onSaved: () => {},
     onDeleted: () => {},
@@ -222,7 +239,7 @@ function deleteButtons(panel: Element): Element[] {
     .filter((node) => node.attributes.get('data-action') === 'delete-relic');
 }
 
-test('a public relik offers the owner a delete, a private one leaves it to its access panel', () => {
+test('a link relik offers the owner a delete, a private one leaves it to its access panel', () => {
   const deps = { privateKeys: { attest: () => {} } };
   const open = (isPrivate: boolean) =>
     openSettingsPanel({
@@ -230,6 +247,7 @@ test('a public relik offers the owner a delete, a private one leaves it to its a
       private: isPrivate,
       settings,
       signable: true,
+      view,
       deps: deps as never,
       onSaved: () => {},
       onDeleted: () => {},
@@ -246,6 +264,7 @@ test('an unsignable relik offers no Signing switch unless one is already on', ()
         private: false,
         settings: { ...settings, signing },
         signable,
+        view,
         deps: {} as never,
         onSaved: () => {},
         onDeleted: () => {},

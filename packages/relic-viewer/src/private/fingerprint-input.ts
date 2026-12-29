@@ -207,6 +207,20 @@ export function problemMessage(error: unknown): string {
         return 'Changes are paused. Try again later.';
       case 'request_limit_reached':
         return 'This relik has too many pending requests.';
+      case 'public_copies_disabled':
+        return 'Public copies aren\u2019t available for your account yet.';
+      case 'public_copy_limit':
+        return 'This relik has 20 public copies, the most it can have. Revoke one to make another.';
+      case 'public_copy_unsupported':
+        return 'A public copy can\u2019t do that.';
+      case 'invalid_public_copy':
+        return 'Relik could not accept that copy. Nothing was made public.';
+      case 'public_key_unavailable':
+        return 'Relik could not get this copy\u2019s key just now. Try again.';
+      case 'relic_removed':
+        return 'This relik was removed.';
+      case 'relic_expired':
+        return 'This relik has expired.';
       case 'private_rate_limited':
         return 'Too many private-share requests. Wait a few minutes and try again.';
       default:

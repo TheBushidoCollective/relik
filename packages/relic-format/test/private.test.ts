@@ -112,6 +112,10 @@ const STATEMENT_SHA256: { readonly [K in StatementKind]: string } = {
     '8b28eacc8c614029e6c3d3d4f496a3a2453a4655f598e4c527ae591fee743f5e',
   owner_publish:
     '9783c6c37e58b0e2cbc853716b9644cb35d7a26d25a38aee1c382013b5cea508',
+  public_copy:
+    '201e8322d80194a8c50a52f6d4c6934c0b5ed2a4ae4c896ec124d6d327f402f9',
+  public_copy_settings:
+    '17307bf5a9d61045b782b3c37b09c59aa526149f8e00fbd8e3364c4c65cd7eac',
   // Computed in Python (hashlib over sorted-key compact JSON), separately from statementBytes.
   relic_settings:
     '2d9e8e4ffc1af00a58b164cd44b11a56157e552add916a82b9bd264bb8b2a783',
@@ -266,6 +270,22 @@ const SAMPLES: { readonly [K in StatementKind]: StatementMap[K] } = {
     body_sha256:
       '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
     challenge_nonce: NONCE_B64,
+    owner_identity_id: H,
+    relic_id: RELIC,
+  },
+  public_copy: {
+    at: 1767225600022,
+    body_sha256: H,
+    ciphertext_sha256: H,
+    copy_id: 'gdk6rpv49hftg5216ev7dejesc',
+    key_commitment: H,
+    owner_identity_id: H,
+    relic_id: RELIC,
+    version: 3,
+  },
+  public_copy_settings: {
+    at: 1767225600023,
+    indexed: true,
     owner_identity_id: H,
     relic_id: RELIC,
   },
@@ -432,7 +452,7 @@ describe('statementBytes', () => {
   test('covers every statement kind in the contract', () => {
     const expected: string[] = Object.keys(STATEMENT_SHA256).sort();
     expect([...STATEMENT_KINDS].map(String).sort()).toEqual(expected);
-    expect(STATEMENT_KINDS.length).toBe(24);
+    expect(STATEMENT_KINDS.length).toBe(26);
   });
 });
 

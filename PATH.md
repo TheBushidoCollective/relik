@@ -371,6 +371,16 @@ RELIC_CHROME_PATH=<isolated-headless-shell> bun packages/relic-mcp/test/browser-
 
 `BROWSER_PRIVATE_PUBLISH_PATH_OK` requires in-place email-code sign-in, a virtual PRF passkey, a displayed owner, and a missing-identity refusal before nonce, grant, or upload. It then requires a fresh private review and click, a sealed version with no public title or cover, a fragmentless link, and an owner open. The path does not prove a second identity's access grant or the production storage preflight.
 
+Public copies have their own loopback path. It needs a fresh viewer build and MCP bundle (`bun run --cwd packages/relic-viewer build`, then `bun run --cwd packages/relic-mcp build`):
+
+```sh
+RELIC_CHROME_PATH=<owned-headless-shell> bun packages/relic-mcp/test/public-copy-path.ts
+```
+
+An owner with a virtual PRF passkey publishes a private HTML file, a private folder and an owned link relik, comments on each, and makes public copies from each one's Settings with exactly one passkey assertion per copy. A signed-out profile downloads every copy and the digests match the originals; no copy's key opens its original's comment. A copy starts with no title, no cover and `noindex`; turning indexing on drops the header and adds the copy to `robots.txt`; an approved cover is served as `og:image` byte for byte as the dialog showed it. Revoke, delete of the original, delete of one version and an operator takedown each leave the copy's page saying it was removed, and the dashboard, delete dialog and access panel name the copies. Success ends with `PUBLIC_COPY_PATH_OK`.
+
+It runs on the memory store, memory object storage and the in-memory key wrapper. Not proven here: Cloud KMS, the bucket's lifecycle rule and `customTime`, the cross-origin upload preflight, expiry erasure, a real chat app's preview, Safari and Firefox.
+
 Steps 8 and 9 use the browser's own drag path (`Input.dispatchDragEvent` with a file on disk) over a relik whose frame is a real cross-origin document, so the drag is routed by the browser rather than dispatched by the script. The frame's origin is `127.0.0.1` against the service's `localhost`. With the shim's drag signal removed, step 8 fails at the curtain, which is the negative control that was run.
 
 Step 10 asserts the homepage names exactly `/assets/landing.js`, and that the dialog it opens is styled although the homepage has none of the viewer's stylesheet (a button with no fill or padding fails). Step 11 uses a real trusted click and Chrome's file-chooser interception (`Page.setInterceptFileChooserDialog`, then `DOM.setFileInputFiles`), because a chooser only opens for a click the browser treats as the visitor's. Step 12 checks the last action of every bar and that its right edge and the page's scroll width fit at 1280, 390 and 320px. The negative control that was run removed the Upload button from the policy page's bar, and step 12 failed there. Steps 10 and 11 wait for the page's `load` event first: the Upload link is in the HTML before the script that arms it, and a drop or click in that gap goes nowhere. The proof raced there until it waited, and passes eight runs in eight with the wait.

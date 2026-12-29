@@ -29,6 +29,7 @@ import type {
   StoredAttestation,
 } from '../store.ts';
 import type { ObjectStorage } from '../storage.ts';
+import type { KeyWrapper } from '../key-wrap.ts';
 
 export const DAY_MS = 86_400_000;
 
@@ -46,6 +47,8 @@ export interface BudgetCharge {
 export interface PrivateEnv {
   readonly store: RelicStore;
   readonly storage: ObjectStorage;
+  /** Absent where public copies are not configured. */
+  readonly keyWrapper?: KeyWrapper | undefined;
   readonly config: RelicConfig;
   /** The request's clock. Every expiry and freshness check reads this. */
   readonly now: number;
@@ -241,10 +244,51 @@ export async function deviceFingerprintOf(
   return deviceFingerprint(record.deviceId);
 }
 
+/** What a public copy row can do right now. */
+export type CopyState =
+  | {
+      readonly state: 'live' | 'pending';
+      /** The original's current deadline, never the copy's mirror of it. */
+      readonly expiresAt: number | undefined;
+    }
+  | { readonly state: 'dead'; readonly reason: 'removed' | 'expired' };
+
+/**
+ * The original is the only authority on a copy's life. Every serving path asks
+ * here, so a stale mirror, a crashed sweep or a lost race cannot serve an
+ * orphan. The caller checks the copy's own tombstone.
+ */
+export async function resolveCopy(
+  store: RelicStore,
+  row: RelicRow,
+  now: number
+): Promise<CopyState> {
+  const removed = { state: 'dead', reason: 'removed' } as const;
+  const copy = row.publicCopy;
+  if (copy === undefined || copy.destroyedAt !== undefined) return removed;
+  if ((await store.getTombstone(copy.originId)) !== undefined) return removed;
+  const origin = await store.getRelic(copy.originId);
+  if (
+    origin === undefined ||
+    origin.ownerIdentityId !== row.ownerIdentityId ||
+    origin.deletedVersions?.includes(copy.originVersion) === true
+  ) {
+    return removed;
+  }
+  if (origin.expiresAt !== undefined && now >= origin.expiresAt) {
+    return { state: 'dead', reason: 'expired' };
+  }
+  return {
+    state: copy.wrappedKey === undefined ? 'pending' : 'live',
+    expiresAt: origin.expiresAt,
+  };
+}
+
 /**
  * The relic's row, after the checks every private route shares: the row
  * exists, it is not removed, and it has not expired. A removed id reads as
- * removed even when the row is gone, because the tombstone survives.
+ * removed even when the row is gone, because the tombstone survives. A public
+ * copy answers with its original's life.
  */
 export async function liveRelic(
   env: PrivateEnv,
@@ -256,6 +300,16 @@ export async function liveRelic(
   const row = await env.store.getRelic(relicId);
   if (row === undefined) {
     throw new ProblemError('relic_not_found', { relic_id: relicId });
+  }
+  if (row.access === 'public_copy') {
+    const copy = await resolveCopy(env.store, row, env.now);
+    if (copy.state === 'dead') {
+      throw new ProblemError(
+        copy.reason === 'expired' ? 'relic_expired' : 'relic_removed',
+        { relic_id: relicId }
+      );
+    }
+    return { ...row, expiresAt: copy.expiresAt };
   }
   if (row.expiresAt !== undefined && env.now >= row.expiresAt) {
     throw new ProblemError('relic_expired', { relic_id: relicId });

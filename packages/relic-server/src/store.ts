@@ -40,6 +40,48 @@ export interface RelicCover {
   readonly uploadedAt: number;
 }
 
+/** What makes a row a public copy. Present exactly when `access` says so. */
+export interface PublicCopyFields {
+  readonly originId: string;
+  readonly originVersion: number;
+  /** Attested by the owner, then verified against the stored object. */
+  readonly ciphertextSha256: string;
+  /** `keyCommitment({relicId: copyId, version: 1, key})`. */
+  readonly keyCommitment: string;
+  /**
+   * The wrapped content key, base64. Absent while the copy is pending and
+   * after it is destroyed. It lives in the row so that destroying it is one
+   * compare-and-swap and a late write cannot bring it back.
+   */
+  readonly wrappedKey?: string | undefined;
+  /**
+   * The object generation `complete` verified. Every read grant names it, so
+   * replaced or restored bytes are never served.
+   */
+  readonly generation?: string | undefined;
+  readonly indexed: boolean;
+  readonly destroyedAt?: number | undefined;
+  /** The one cover image the owner approved. */
+  readonly cover?:
+    | {
+        readonly kind: CoverKind;
+        readonly type: CoverType;
+        readonly sha256: string;
+        readonly bytes: number;
+      }
+    | undefined;
+  readonly attestation: StoredAttestation;
+}
+
+/** `public-copy/{originId}/{copyId}.json`: how an original finds its copies. */
+export interface PublicCopyIndexRow {
+  readonly copyId: string;
+  readonly originId: string;
+  readonly originVersion: number;
+  readonly ownerIdentityId: string;
+  readonly createdAt: number;
+}
+
 export interface RelicRow {
   readonly id: string;
   readonly publishIp: string;
@@ -119,7 +161,8 @@ export interface RelicRow {
   sharesCount?: number | undefined;
   versionDigests?: Readonly<Record<string, string>> | undefined;
   /** Private relics only: the access mode the server declares. Absent on public relics. */
-  readonly access?: 'private' | undefined;
+  readonly access?: 'private' | 'public_copy' | undefined;
+  readonly publicCopy?: PublicCopyFields | undefined;
   readonly ownerIdentityId?: string | undefined;
   /** Latest private lifecycle deadline, which cannot move earlier on shortening. */
   readonly privateErasureAt?: number;
@@ -478,7 +521,7 @@ export interface AccessRequestRow {
 export interface OwnedRelicRow {
   readonly relicId: string;
   readonly ownerIdentityId: string;
-  readonly access: 'public' | 'private';
+  readonly access: 'public' | 'private' | 'public_copy';
   readonly at: number;
 }
 /** One line of the owner's access log. Erased at `retainUntil` by the bucket's lifecycle rule. */
@@ -987,6 +1030,40 @@ export interface RelicStore {
     change: (row: RelicRow) => RelicRow
   ): Promise<RelicRow | undefined>;
   deleteRelicRow(id: string): Promise<void>;
+
+  /**
+   * The cascade index of one original's public copies. Create-only: false
+   * when the copy is already listed. Written before anything else of a copy,
+   * deleted last.
+   */
+  putPublicCopyIndex(
+    row: PublicCopyIndexRow,
+    expiresAt: number | undefined
+  ): Promise<boolean>;
+  listPublicCopies(originId: string): Promise<readonly PublicCopyIndexRow[]>;
+  deletePublicCopyIndex(originId: string, copyId: string): Promise<void>;
+  /** The markers `robots.txt` is built from. */
+  setIndexedMarker(id: string, on: boolean, expiresAt?: number): Promise<void>;
+  listIndexedMarkers(): Promise<readonly string[]>;
+  /**
+   * Stores a public copy's cover. A cover is readable pixels, so it is never
+   * left without a deadline until the row that names it is known to be live.
+   */
+  putCopyCover(
+    id: string,
+    cover: RelicCover,
+    bytes: Uint8Array,
+    now: number
+  ): Promise<'stored' | 'stale_version' | 'not_found'>;
+  /**
+   * Gives a copy's satellite objects its lifetime; undefined clears it.
+   * `'index'` moves only the entry its original finds it by.
+   */
+  syncPublicCopyTimes(
+    ref: PublicCopyIndexRow,
+    expiresAt: number | undefined,
+    only?: 'index'
+  ): Promise<void>;
 
   getIdentity(identityId: string): Promise<IdentityRecord | undefined>;
   /** The current, non-retired identity holding this address. */
@@ -1581,6 +1658,70 @@ export class MemoryStore implements RelicStore {
       row.cover = undefined;
     }
     return count;
+  }
+
+  private readonly publicCopies = new Map<string, PublicCopyIndexRow>();
+  private readonly indexedMarkers = new Set<string>();
+
+  async putPublicCopyIndex(
+    row: PublicCopyIndexRow,
+    _expiresAt: number | undefined
+  ): Promise<boolean> {
+    const key = `${row.originId}/${row.copyId}`;
+    if (this.publicCopies.has(key)) return false;
+    this.publicCopies.set(key, row);
+    return true;
+  }
+
+  async listPublicCopies(
+    originId: string
+  ): Promise<readonly PublicCopyIndexRow[]> {
+    return [...this.publicCopies.values()].filter(
+      (row) => row.originId === originId
+    );
+  }
+
+  async deletePublicCopyIndex(originId: string, copyId: string): Promise<void> {
+    this.publicCopies.delete(`${originId}/${copyId}`);
+  }
+
+  async setIndexedMarker(
+    id: string,
+    on: boolean,
+    _expiresAt?: number
+  ): Promise<void> {
+    if (on) this.indexedMarkers.add(id);
+    else this.indexedMarkers.delete(id);
+  }
+
+  async listIndexedMarkers(): Promise<readonly string[]> {
+    return [...this.indexedMarkers];
+  }
+
+  async putCopyCover(
+    id: string,
+    cover: RelicCover,
+    bytes: Uint8Array,
+    _now: number
+  ): Promise<'stored' | 'stale_version' | 'not_found'> {
+    const row = this.relics.get(id);
+    if (
+      row === undefined ||
+      row.publicCopy === undefined ||
+      row.publicCopy.destroyedAt !== undefined
+    )
+      return 'not_found';
+    if (row.version !== cover.version) return 'stale_version';
+    this.covers.set(id, new Map([[cover.sha256, { bytes, type: cover.type }]]));
+    this.relics.set(id, { ...row, cover });
+    return 'stored';
+  }
+
+  async syncPublicCopyTimes(
+    _ref: PublicCopyIndexRow,
+    _expiresAt: number | undefined
+  ): Promise<void> {
+    // Memory objects do not have lifecycle metadata.
   }
 
   async getTombstone(id: string): Promise<Tombstone | undefined> {
