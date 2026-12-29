@@ -5765,8 +5765,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
             current.suggestions,
           comments:
             (changes['comments'] as boolean | undefined) ?? current.comments,
+          // The owner's save carries every switch, so an untouched "off" there is
+          // not a choice to close signing, which would refuse a later request.
           signing:
-            (changes['signing'] as boolean | undefined) ?? current.signing,
+            changes['signing'] === undefined ||
+            (by === 'owner' && changes['signing'] === current.signing)
+              ? cur.settings?.signing
+              : (changes['signing'] as boolean),
           notifications:
             (changes['notifications'] as boolean | undefined) ??
             current.notifications,
@@ -8448,9 +8453,10 @@ Closing comments stops new reader comments and edits, but the publisher and owne
 can still comment. Suggestions are enforced by the viewer only: an already-open
 page can still send one, and existing suggestions remain visible. Disabling
 notifications stops change and comment activity mail, not access or grant mail.
-Decisions can be opened or closed. The signing setting is stored but does not yet
-enforce signing. Changing the lifetime changes when access ends. Shortening a
-private lifetime does not move its storage erasure earlier.
+Decisions can be opened or closed. Signing is off until the owner turns it on or
+asks for signatures, and turning it off pauses open requests. Changing the
+lifetime changes when access ends. Shortening a private lifetime does not move
+its storage erasure earlier.
 
 When a signed-in reader receives a private relik's version key, Relik records
 the reader's identity, version and time as a delivered receipt. This records

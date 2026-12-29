@@ -1979,6 +1979,7 @@ async function controllerComposerCases(
     versionDigest: '0'.repeat(64),
     keyFor: async () => new Uint8Array(16),
     manage: true,
+    settings: { signing: true },
     shareUrl: `${location.origin}/fixture`,
   } as unknown as ReadyView;
   let sentRequest = Promise.withResolvers<Response>();
@@ -2530,6 +2531,7 @@ async function failedDetachedEditorCase(): Promise<void> {
     versionDigest: '0'.repeat(64),
     keyFor: async () => new Uint8Array(16),
     manage: true,
+    settings: { signing: true },
     shareUrl: `${location.origin}/fixture`,
   } as unknown as ReadyView;
   const deps = {

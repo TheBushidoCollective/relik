@@ -38,6 +38,7 @@ import type {
   RelicSettingsJSON,
 } from '@relic/format/private';
 import { openSettingsPanel } from './private/settings-panel.ts';
+import { isSignableView } from './signing/signable.ts';
 
 import { registerBuiltInAnchorAdapters } from './anchor-adapters.ts';
 import {
@@ -11840,6 +11841,7 @@ export function renderReady(
           relicId,
           private: activeView.access === 'private',
           settings,
+          signable: isSignableView(activeView),
           deps,
           onSaved: (next: RelicSettingsJSON) => {
             showSingle({ ...activeView, settings: next });

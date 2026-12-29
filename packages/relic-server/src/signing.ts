@@ -23,6 +23,7 @@ import {
 } from '@relic/format/signing';
 import { ProblemError } from './problems.ts';
 import { signingNoticeMail } from './mail.ts';
+import { settingsView } from './settings.ts';
 import type {
   RelicRow,
   SessionRow,
@@ -564,8 +565,16 @@ export async function createSigningRequest(
           throw new ProblemError('signing_closed');
         if (current.expiresAt !== undefined && current.expiresAt <= env.now)
           throw new ProblemError('relic_expired', { relic_id: current.id });
+        const settings = settingsView(current);
         return {
           ...current,
+          // Asking for signatures is choosing to turn signing on.
+          settings: {
+            suggestions: settings.suggestions,
+            comments: settings.comments,
+            notifications: settings.notifications,
+            signing: true,
+          },
           signingOpen: {
             requestId: statement.request_id,
             version: statement.version,

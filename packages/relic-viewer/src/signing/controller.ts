@@ -38,6 +38,7 @@ import { openSigningComposer } from './composer.ts';
 import { openSignerPanel } from './panel.ts';
 import { formatSignedAt, type SigningPrintSummary } from './print-summary.ts';
 import { openSigningStatus, signingCancelButton } from './status.ts';
+import { mayRequestSignatures } from './signable.ts';
 export function showPausedSigning(
   signingEnabled: boolean,
   status: string | undefined,
@@ -271,6 +272,7 @@ export function mountSigning(input: {
     if (disposed) return;
     const request =
       state.requests.find((item) => item.status === 'open') ??
+      state.requests.find((item) => item.status !== 'cancelled') ??
       state.requests[0];
     const content = view.folder?.whole ?? view.content;
     const member = view.folder
@@ -288,6 +290,7 @@ export function mountSigning(input: {
     const pin =
       view.access === 'private' ? pinnedOwnerFor(input.relicId) : undefined;
     const owner = view.manage === true;
+    const mayRequest = mayRequestSignatures(view);
     let trusted = false;
     let failure = '';
     let layout: SigningLayout | undefined;
@@ -929,7 +932,8 @@ export function mountSigning(input: {
     }
     function open(): void {
       if (!request) {
-        if (owner) void compose().catch(() => alert('Could not load signing.'));
+        if (mayRequest)
+          void compose().catch(() => alert('Could not load signing.'));
         return;
       }
       if (request.version !== view.version) {
@@ -991,7 +995,7 @@ export function mountSigning(input: {
         ...(signerIndex === undefined && session.kind !== 'verified'
           ? { onSignIn: () => input.onSignIn(refresh) }
           : {}),
-        ...(owner
+        ...(mayRequest
           ? {
               onRequest: () => {
                 void compose().catch(() => alert('Could not load signing.'));
@@ -1012,7 +1016,9 @@ export function mountSigning(input: {
         },
       });
     }
-    if (owner || request) input.onAvailable(open);
+    // A live or finished request keeps its entry so no signer is stranded.
+    if (mayRequest || (request && request.status !== 'cancelled'))
+      input.onAvailable(open);
   })().catch(() => {
     // A server without signing routes leaves the existing document untouched.
   });

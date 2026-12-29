@@ -101,7 +101,8 @@ export interface RelicRow {
   readonly settings?: {
     readonly suggestions: boolean;
     readonly comments: boolean;
-    readonly signing: boolean;
+    /** Unset until the owner chooses, or a signature request turns it on. */
+    readonly signing?: boolean | undefined;
     readonly notifications: boolean;
   };
   readonly settingsChangedAt?: number;

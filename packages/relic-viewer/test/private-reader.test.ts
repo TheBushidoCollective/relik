@@ -1185,6 +1185,7 @@ describe('settings use the identity attestation ceremony', () => {
         relicId,
         private: false,
         settings,
+        signable: true,
         deps,
         onSaved: () => {
           saved = true;

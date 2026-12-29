@@ -7,7 +7,8 @@ export function settingsView(row: RelicRow): RelicSettingsJSON {
     suggestions: row.settings?.suggestions ?? true,
     comments: row.settings?.comments ?? true,
     decisions: row.decisionsOpen ?? false,
-    signing: row.settings?.signing ?? true,
+    // Signing is off until chosen. A request opened before that rule keeps it on.
+    signing: row.settings?.signing ?? row.signingOpen !== undefined,
     notifications: row.settings?.notifications ?? true,
     changed_at:
       row.settingsChangedAt === undefined

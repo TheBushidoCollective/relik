@@ -414,6 +414,21 @@ export function privilegeTier(cls: RendererClass): 0 | 1 | 2 | 3 {
   }
 }
 
+/** Only documents a person would sign: PDF, Word (.docx) and Markdown. */
+export function isSignablePath(path: string): boolean {
+  return /\.(pdf|docx|md|markdown)$/i.test(path);
+}
+
+/** The single-file form of the rule, which also trusts the bytes over the name. */
+export function isSignableFile(content: Uint8Array, filename: string): boolean {
+  const cls = deriveRendererClass(content, filename);
+  return (
+    cls === 'pdf' ||
+    cls === 'markdown' ||
+    (cls === 'document' && !/\.epub$/i.test(filename))
+  );
+}
+
 export function deriveRendererClass(
   content: Uint8Array,
   filename: string
