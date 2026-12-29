@@ -24,6 +24,7 @@ import { MemoryStorage } from '@relic/server/src/storage.ts';
 import { MemoryStore } from '@relic/server/src/store.ts';
 import { discoverChrome } from '../src/cover/chrome.ts';
 import { launchProofBrowser } from './decision-proof-steps.ts';
+import { seedSession } from './enrolled-device.ts';
 
 const viewerDist =
   process.env['RELIC_PUBLISH_VIEWER_DIST'] ??
@@ -61,6 +62,7 @@ const app = createApp({
   config: {
     serviceOrigin,
     usercontentOrigin: `http://127.0.0.1:${service.port}`,
+    publishIdentity: 'required',
   },
   store,
   storage,
@@ -172,7 +174,39 @@ const dropFile = (name: string, text: string, size?: number): Promise<void> =>
 const apiRequests = (): Seen[] =>
   seen.filter((request) => new URL(request.url).pathname.startsWith('/api/'));
 
+/**
+ * Before a publish is confirmed the page asks only who is signed in, and
+ * nothing it sends names the file.
+ */
+const assertNothingSent = (label: string, ...names: string[]): void => {
+  for (const request of apiRequests()) {
+    const path = new URL(request.url).pathname;
+    assert.ok(
+      path.startsWith('/api/auth/') || path === '/api/identity',
+      `${label}: ${request.method} ${path}`
+    );
+    for (const name of names)
+      assert.ok(
+        !request.url.includes(name) && !request.body.includes(name),
+        `${label}: ${request.method} ${path} names ${name}`
+      );
+  }
+};
+
 try {
+  const publisher = 'web-publisher@example.test';
+  await browser.cdp.send(
+    'Network.setCookie',
+    {
+      name: 'relic_session',
+      value: await seedSession(store, publisher),
+      url: serviceOrigin,
+      httpOnly: true,
+      sameSite: 'Lax',
+    },
+    browser.sessionId
+  );
+
   // 1. The page is the publish view and carries the terms before anything is dropped.
   await goto(`${serviceOrigin}/publish`);
   await browser.waitForSelector('.pub-drop');
@@ -203,11 +237,16 @@ try {
     'dropped-notes.md',
     'editing the encrypted name must not change the public title'
   );
-  assert.equal(apiRequests().length, 0, 'a drop must not contact the service');
-  console.log('PUBLISH_STEP_2_REVIEW title=filename api_requests=0');
+  await waitForText(`Publishing as ${publisher}`);
+  assertNothingSent(
+    'a drop must not send the file',
+    'dropped-notes',
+    'private-internal-name'
+  );
+  console.log('PUBLISH_STEP_2_REVIEW title=filename requests=sign_in_only');
 
   // 3. Publishing runs challenge, grant, the PUT and complete, and hands back a link.
-  await browser.clickSelector('.pub-row .action.primary');
+  await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
   await browser.waitForSelector('.pub-link');
   const link = await browser.evaluate<string>(
     `document.querySelector('.pub-link').value`
@@ -239,6 +278,7 @@ try {
   const row = await store.getRelic(relicId);
   assert.equal(row?.title, 'dropped-notes.md');
   assert.equal(row?.publishingClient, 'relik-web');
+  assert.equal(row?.ownerAddress, publisher);
   const stored = await storage.read(relicId);
   assert.ok(stored && stored.length > 0);
   assert.ok(
@@ -264,7 +304,7 @@ try {
   await browser.evaluate<void>(
     `(() => { const t = document.querySelector('.pub-title'); t.value = ''; t.dispatchEvent(new Event('input', { bubbles: true })); })()`
   );
-  await browser.clickSelector('.pub-row .action.primary');
+  await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
   await browser.waitForSelector('.pub-link');
   for (const request of seen) {
     assert.ok(
@@ -289,7 +329,7 @@ try {
   seen.length = 0;
   await dropFile('huge.bin', 'x', 101 * 1024 * 1024);
   await browser.waitForSelector('.pub-title');
-  await browser.clickSelector('.pub-row .action.primary');
+  await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
   await browser.waitForSelector('.notice');
   const oversize = await browser.evaluate<string>(
     `document.querySelector('.notice').innerText`
@@ -318,11 +358,7 @@ try {
     document.querySelector('.pub-drop').dispatchEvent(event);
   })()`);
   await waitForText('Opens first: README.md');
-  assert.equal(
-    apiRequests().length,
-    0,
-    'a folder review must not contact the service'
-  );
+  assertNothingSent('a folder review must not send the files', 'README.md');
   await browser.clickSelector('.pub-row .action:not(.primary)');
   await browser.waitForSelector('.pub-drop');
   await browser.evaluate<void>(`(() => {
@@ -398,7 +434,7 @@ try {
     false,
     'cancelled directory enumeration must not report a failure'
   );
-  assert.equal(apiRequests().length, 0);
+  assertNothingSent('a cancelled review must not send the files', 'README.md');
   console.log(
     'PUBLISH_REVIEW_SAFETY title=original zip_cancel=ok directory_cancel=ok'
   );
@@ -441,12 +477,10 @@ try {
     true,
     'the curtain outlived the drop'
   );
-  assert.equal(
-    apiRequests().length,
-    0,
-    'a drop over a relik must not contact the service'
+  assertNothingSent('a drop over a relik must not send the file', 'second.md');
+  await browser.clickSelector(
+    'dialog.pub-dialog .pub-row .action.primary:not(:disabled)'
   );
-  await browser.clickSelector('dialog.pub-dialog .pub-row .action.primary');
   await browser.waitForSelector('dialog.pub-dialog .pub-link');
   const second = new URL(
     await browser.evaluate<string>(
@@ -479,7 +513,7 @@ try {
     await browser.waitForSelector('.pub-drop');
     await dropFile(name, html);
     await browser.waitForSelector('.pub-title');
-    await browser.clickSelector('.pub-row .action.primary');
+    await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
     await browser.waitForSelector('.pub-link');
     await goto(
       await browser.evaluate<string>(
@@ -781,11 +815,7 @@ try {
   await waitInPage('dialog.pub-dialog .pub-title');
   assert.equal(await dialogTitle(), 'home-drop.md');
   await shot('dialog-on-homepage');
-  assert.equal(
-    apiRequests().length,
-    0,
-    'a drop on the homepage sent something'
-  );
+  assertNothingSent('a drop on the homepage sent the file', 'home-drop');
   // The homepage has none of the viewer's stylesheet, so a dialog that looks
   // like a button only does because the base sheet came with it.
   const homeButton = await browser.evaluate<{
@@ -805,7 +835,9 @@ try {
     '0px',
     'the dialog button has no padding'
   );
-  await browser.clickSelector('dialog.pub-dialog .pub-row .action.primary');
+  await browser.clickSelector(
+    'dialog.pub-dialog .pub-row .action.primary:not(:disabled)'
+  );
   await waitInPage('dialog.pub-dialog .pub-link');
   const homeLink = new URL(
     await browser.evaluate<string>(
@@ -972,7 +1004,7 @@ try {
     decisions.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
   const beforePublish = Date.now();
-  await browser.clickSelector('.pub-row .action.primary');
+  await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
   await browser.waitForSelector('.pub-link');
   const optionsLink = await browser.evaluate<string>(
     `document.querySelector('.pub-link').value`
@@ -1027,7 +1059,9 @@ try {
     const digest = await crypto.subtle.digest('SHA-256', ctx.getImageData(0, 0, canvas.width, canvas.height).data);
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   })()`);
-  await browser.clickSelector('dialog.pub-dialog .pub-row .action.primary');
+  await browser.clickSelector(
+    'dialog.pub-dialog .pub-row .action.primary:not(:disabled)'
+  );
   await browser.waitForSelector('dialog.pub-dialog .pub-link');
   const coverLink = await browser.evaluate<string>(
     `document.querySelector('dialog.pub-dialog .pub-link').value`

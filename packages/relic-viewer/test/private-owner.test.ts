@@ -780,7 +780,8 @@ describe('device approval', () => {
     const { deviceApprovalSection } = await import('../src/private/devices.ts');
     const section = deviceApprovalSection('enrollment-1', {
       deps: deps as never,
-      state: { identity: null, passkeys: [] } as never,
+      // Approval signs with the owner's key, so there is one to approve with.
+      state: { identity: {}, passkeys: [] } as never,
       onChanged: () => {},
     });
     await waitUntil(

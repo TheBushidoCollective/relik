@@ -143,6 +143,7 @@ standard `.otioz` archives for native in-browser timeline viewing while
 preserving the directory path as source identity; arbitrary directories are
 refused. `relic_describe_client` explains what the client does with your file
 without reading it or contacting anything.
+
 Publishing needs a verified owner once the service requires it, and the hosted
 service will. A machine needs one approval, once:
 
@@ -157,7 +158,6 @@ hosts need an approved device file, supplied through `RELIC_DEVICE_KEYS`. The
 service stores the verified address or identity of who published each new relik.
 On your own deployment, `RELIC_PUBLISH_IDENTITY` is `off` by default and
 `required` enforces this.
-
 
 It also exposes `relic_republish`, which posts a new version of a file to an
 existing relik's URL. It takes the relik id and a path (with an optional

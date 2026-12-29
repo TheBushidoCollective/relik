@@ -126,8 +126,8 @@ Republish-to-same-URL exists, authorized by a bearer publish token, and the endp
 | Non-boolean `notify` or malformed `share_verifier` | `400` | `invalid_publish_metadata` |
 | No usable publisher evidence, flag `required` | `401` | `publish_identity_required` |
 | Bad device evidence, flag `required` | existing device statuses | `device_not_found`, `device_revoked`, `invalid_device` |
-| The device's owner identity is retired | `403` | `device_revoked`, `device_check: 'owner_replaced'` |
-| Valid token, relik owned by someone else | `403` | `owner_required` |
+| The device's owner identity is retired, flag `required` | `403` | `device_revoked`, `device_check: 'owner_replaced'` |
+| Valid token, relik owned by someone else, flag `required` | `403` | `owner_required` |
 
 With a valid token and device identity D: an owner of D is allowed; an unowned relik is allowed and bound to D; an `ownerAddress` equal to D's address binds D and clears it; a retired identity at D's address is rebound for a link relik and refused with `owner_required` for a private one; anyone else gets `owner_required`. The bind happens inside the version compare-and-swap. A grant or republish response adds `owner: {email, managed} | null`, plus `owner_check` when evidence was presented but unusable with the flag `off`.
 

@@ -399,8 +399,9 @@ a verified owner. This path runs the built MCP bundle and headless Chrome agains
 such a server: unsigned grants and republishes are refused with no state change,
 a new person enrolls a machine through the browser and publishes, an old
 ownerless relik binds on republish while a second owner is refused, and a web
-publish by email code is claimed once a passkey exists. The other publishing
-paths seed an approved device and also run with the requirement on.
+publish by email code is claimed once a passkey exists. It ends with
+`OWNED_PUBLISH_PATH_OK`. The browser publish, private publish, private shares and
+settings paths also run with the requirement on.
 
 ## Acceptance command
 

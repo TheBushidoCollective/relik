@@ -35,6 +35,7 @@ import {
   type Actor,
   type PrivateShareEnv,
 } from './private-shares-steps.ts';
+import { seedEnrolledDevice } from './enrolled-device.ts';
 
 const scratch = await mkdtemp(join(tmpdir(), 'relic-settings-path-'));
 const statePath = join(scratch, 'state.json');
@@ -62,8 +63,16 @@ const server = Bun.serve({
 const origin = `http://localhost:${server.port}`;
 const storage = new MemoryStorage(`${origin}/__storage`);
 const mails: CapturedMail[] = [];
+const config = {
+  serviceOrigin: origin,
+  publishIdentity: 'required' as const,
+  // One mail per reader per relik per window would hide whether a later
+  // republish sent nothing because notifications are off. A device signs with
+  // the real time, so the server clock cannot be moved past the window.
+  notificationRateLimit: { limit: 1000, windowSeconds: 600 },
+};
 const options = {
-  config: { serviceOrigin: origin },
+  config,
   store,
   storage,
   assets: diskAssets(viewer),
@@ -86,7 +95,7 @@ const options = {
 const apps = [createApp(options), createApp(options)];
 const pausedApp = createApp({
   ...options,
-  config: { serviceOrigin: origin, killSwitchEngaged: true },
+  config: { ...config, killSwitchEngaged: true },
 });
 let pauseNextSettings = false;
 let pausedRequest: Request | undefined;
@@ -179,6 +188,15 @@ const env: PrivateShareEnv = {
 const actors: Actor[] = [];
 
 try {
+  // The link relik is published by a machine that is already enrolled. Its
+  // keys are removed again before the settings owner enrolls this machine.
+  const keysPath = join(scratch, 'device-keys.json');
+  await seedEnrolledDevice({
+    store,
+    origin,
+    keysPath,
+    email: 'publisher+settings@example.test',
+  });
   const file = join(scratch, 'settings.txt');
   await Bun.write(file, 'Settings path proof\n');
   const published = await mcp('relic_publish', {
@@ -250,7 +268,6 @@ try {
     assert.equal(settled.status, 200, await settled.clone().text());
   }
   console.log('02_COMMENTS_REOPENED reader=201 instance=b');
-  clock += 15 * 60_000;
   await Bun.write(file, 'Settings path proof version two\n');
   const baseline = mails.length;
   await mcp('relic_republish', {
@@ -264,7 +281,6 @@ try {
     'positive control: follower received no change notice'
   );
   await mcp('relic_settings', { relic_id: id, notifications: false });
-  clock += 15 * 60_000;
   await Bun.write(file, 'Settings path proof version three\n');
   const disabled = mails.length;
   await mcp('relic_republish', {
@@ -278,7 +294,7 @@ try {
       .length,
     0
   );
-  clock = Date.now();
+  await rm(keysPath);
   const owner = await launchActor(env, 'owner', env.owner, true);
   actors.push(owner);
   const privateFile = join(scratch, 'private-proof.md');

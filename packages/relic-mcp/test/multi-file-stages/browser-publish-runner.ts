@@ -19,6 +19,7 @@ import {
   findHeadlessShell,
 } from '../../../relic-viewer/test/headless-shell.ts';
 import { launchProofBrowser } from '../decision-proof-steps.ts';
+import { seedSession } from '../enrolled-device.ts';
 
 type ZipFile = {
   name: string | Buffer;
@@ -103,12 +104,13 @@ export async function runBrowserPublishStage(
   });
   const origin = `http://localhost:${service.port}`;
   const storage = new MemoryStorage(`${origin}/__storage`);
+  const store = new MemoryStore();
   const app = createApp({
     config: {
       serviceOrigin: origin,
       usercontentOrigin: `http://127.0.0.1:${service.port}`,
     },
-    store: new MemoryStore(),
+    store,
     storage,
     assets: diskAssets(
       new URL('../../../relic-viewer/dist/', import.meta.url).pathname
@@ -179,7 +181,7 @@ export async function runBrowserPublishStage(
     expected: Record<string, string>
   ): Promise<string> => {
     assert.equal(apiCalls, 0, 'preflight made a request');
-    await browser.clickSelector('.pub-row .action.primary');
+    await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
     await browser.waitForSelector('.pub-link');
     assert.ok(apiCalls > 0, 'the counter sees the publisher own calls');
     const link = await browser.evaluate<string>(
@@ -205,6 +207,18 @@ export async function runBrowserPublishStage(
     return link;
   };
   try {
+    // The page publishes only for a signed-in person.
+    await browser.cdp.send(
+      'Network.setCookie',
+      {
+        name: 'relic_session',
+        value: await seedSession(store, 'folder-publisher@example.test'),
+        url: origin,
+        httpOnly: true,
+        sameSite: 'Lax',
+      },
+      browser.sessionId
+    );
     await browser.cdp.send(
       'Emulation.setDeviceMetricsOverride',
       { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false },
@@ -252,7 +266,7 @@ export async function runBrowserPublishStage(
       assert.equal(apiCalls, 0);
       await browser.clickSelector('.pub-expand');
       await browser.waitForSelector('.pub-title');
-      await browser.clickSelector('.pub-row .action.primary');
+      await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
       await browser.waitForSelector('.pub-link');
       const opaqueLink = await browser.evaluate<string>(
         `document.querySelector('.pub-link').value`
@@ -351,7 +365,7 @@ export async function runBrowserPublishStage(
         ),
         false
       );
-      await browser.clickSelector('.pub-row .action.primary');
+      await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
       await browser.waitForSelector('.pub-link');
       const docxUrl = new URL(
         await browser.evaluate<string>(
@@ -448,7 +462,7 @@ export async function runBrowserPublishStage(
         await drop(largeRoot);
         await waitText('1 file included');
         assert.equal(apiCalls, 0);
-        await browser.clickSelector('.pub-row .action.primary');
+        await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
         await browser.waitForSelector('.pub-link', 120000);
         const largeUrl = new URL(
           await browser.evaluate<string>(
