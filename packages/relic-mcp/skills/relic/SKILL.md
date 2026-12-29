@@ -226,7 +226,7 @@ relic_share(relic_id: "0a2c...", emails: ["ada@example.com", "grace@example.com"
 
 `relic_share` registers the addresses with the service so each recipient receives an email notice whenever someone comments or a new version is republished. It composes a ready-to-send share email containing the full URL and key, and returns both the email text and a `mailto:` link.
 
-Draft the email in the user's own mailbox (or hand over the `mailto:` link if there is no mail tool available) and let them send it. Relik never sends the share email, because the share link carries the key in its fragment, and the service must never receive the key.
+Draft the email in the user's own mailbox (or hand over the `mailto:` link if there is no mail tool available) and let them send it. Relik never sends the share email, because the share link carries the key in its fragment, and the service must never receive the key. (The one exception is a public relik, a copy its owner makes in the browser, whose key the service holds; you cannot make one.)
 
 Addresses are stored by the service in the clear, linked to the relik id. When you republish, the service automatically sends a change notice to each commenter and shared address, unless you pass `notify: false`. When a new comment is posted, the service emails everyone on the relik's list (commenters, shared addresses, and the owner address) except the comment's author, naming the commenter's address (or "The publisher"). Relik sends at most one email per person per relik per 10 minutes, and one stop link stops every email about that relik.
 
@@ -317,7 +317,7 @@ When handling suggestions:
 4. Repeat with `write: true` to write the selected edits to the local file.
    This neither posts a comment nor republishes. A recorded source identity
    mismatch requires `allow_source_mismatch: true` to write.
-5. For a public relik, republish the reviewed file with an `addresses` entry
+5. For a link relik, republish the reviewed file with an `addresses` entry
    for each suggestion being addressed: `comment_id`, a `note`, and an
    `outcome` of `accepted`, `superseded`, `declined`, or `deferred`. The
    proposed addresses can inform that choice. Open suggestions require an
@@ -330,7 +330,7 @@ For a folder relik, pass the source directory to `relic_apply_suggestions`.
 Each selected suggestion applies to its own `entry`. Review the per-file
 results; ZIP sources cannot be written back.
 
-On public reliks, `relic_comment` can record `declined` or `deferred` without
+On link reliks, `relic_comment` can record `declined` or `deferred` without
 republishing. Record `accepted` and `superseded` on republish. Do not attach an
 outcome to an ordinary comment.
 ## Decisions
@@ -364,8 +364,9 @@ later: returning a usable link is the product, and a usable link contains the
 key.
 
 So the honest framing for the user is: zero-knowledge holds against whoever
-runs Relik. It does not hold against their model provider, or anyone who can
-read their session history. If the content should not be in a transcript at
+runs Relik, unless the owner later makes a public relik (a browser copy whose
+key Relik holds and can read). It does not hold against their model provider, or
+anyone who can read their session history. If the content should not be in a transcript at
 all, it should not go through an agent.
 
 Also worth one line, unprompted, the first time in a session:

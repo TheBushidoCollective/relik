@@ -665,6 +665,10 @@ export async function ownedAndShared(
         sealed_version: null,
         expires_at: copy.expiresAt === undefined ? null : iso(copy.expiresAt),
         pending_requests: 0,
+        // Owner-only listing, so the original's id stays with its owner.
+        origin_relic_id: row.publicCopy.originId,
+        origin_version: row.publicCopy.originVersion,
+        title: row.title ?? null,
       };
     }
     const pending = (await env.store.listAccessRequests(row.id)).filter(

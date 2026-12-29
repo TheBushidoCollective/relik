@@ -1186,6 +1186,7 @@ describe('settings use the identity attestation ceremony', () => {
         private: false,
         settings,
         signable: true,
+        view: { version: 1 } as never,
         deps,
         onSaved: () => {
           saved = true;

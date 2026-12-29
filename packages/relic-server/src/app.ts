@@ -33,6 +33,7 @@ import {
   isStorableTitle,
   isValidRelicId,
   LOAD_EXPLANATION,
+  LOAD_EXPLANATION_PUBLIC,
   LOAD_OPENING,
   MAX_HEADER_BYTES,
   NOSCRIPT_DETAIL,
@@ -8117,7 +8118,7 @@ async function shell(
 <div class="load-meter" role="progressbar" aria-labelledby="load-phase"></div>
 <p data-load-transfer></p>
 <p data-load-contents hidden></p>
-<p class="card-note">${escapeHtml(LOAD_EXPLANATION)}</p>
+<p class="card-note">${escapeHtml(storedCopy ? LOAD_EXPLANATION_PUBLIC : LOAD_EXPLANATION)}</p>
 </div>
 </main>
 <noscript>
@@ -8453,7 +8454,9 @@ export function landingPage(config: RelicConfig): Response {
       <p class="lede">Your agent encrypts the file on your machine and hands you
       one link. Whoever you give the link to opens it in a browser. We keep the
       ciphertext. The key lives in the link, and browsers never send that part
-      to a server.</p>
+      to a server. The one exception is a
+      <a href="/policy">public relik</a>, a copy its owner chooses to make,
+      whose key we hold.</p>
       <p class="say">Add it to Claude Code:</p>
       <pre><code>${
         hosted
@@ -8477,7 +8480,8 @@ claude plugin install relik@relik</code></pre>
       </div>
       <div class="tag-part">
         <code class="tag-url"><span class="u-hash">#</span><span class="u-key">q7Tn-V2x_kLw9Zr4HbYc1sUe8GdPj3MoA6iFtXnQ0aE</span></code>
-        <p>This much never does. It is the key, and the browser keeps it.</p>
+        <p>This much never does. It is the key, and the browser keeps it.
+        A public relik has no such part, because we hold its key.</p>
       </div>
       <figcaption>An example link, not a live one.</figcaption>
     </figure>
@@ -8606,8 +8610,8 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
         <div>
           <h3>We never receive</h3>
           <ul>
-            <li><strong>The key.</strong> It sits after the <code>#</code>, and browsers never send a fragment to a server.</li>
-            <li><strong>The file&rsquo;s contents</strong> in any form we could read.</li>
+            <li><strong>The key.</strong> It sits after the <code>#</code>, and browsers never send a fragment to a server. Public reliks are the exception: we hold their keys.</li>
+            <li><strong>The file&rsquo;s contents</strong> in any form we could read, except for a public relik. Its owner makes it on purpose, we can read it, and its title and cover, if turned on, are readable by anyone. A deleted key stays restorable by us for 7 days.</li>
             <li><strong>The text of a comment.</strong> It is encrypted the way the file is.</li>
             <li><strong>The keys a browser remembers</strong> for reliks it opened. They stay in that browser&rsquo;s local storage.</li>
           </ul>
@@ -8625,7 +8629,8 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
           <h3>The limit, stated plainly</h3>
           <p>The page that decrypts is served by us, so that half
           rests on our intent rather than on something you can verify. The half that is
-          structural is that we never receive the key. The link also passes
+          structural is that we never receive a link or private relik&rsquo;s
+          key; public reliks are the exception. The link also passes
           through your agent, so it is in your transcript, and whoever can read
           that can open the file.</p>
         </div>
@@ -8914,17 +8919,50 @@ on it being readable first.
 
 Your file is encrypted on your machine with a key your machine generates. The
 key lives in the URL fragment, after the \`#\`. **Your browser never sends the
-key to Relik's servers.** That is the correct form of the claim. Saying "the
-key never reaches a server" unqualified would be wrong.
+key to Relik's servers, except for a public relik, described next.** That is the
+correct form of the claim. Saying "the key never reaches a server" unqualified
+would be wrong.
 
 A link whose key does not open a relik stops downloading after the first block,
 so our storage provider and anyone watching the connection can tell the open
 stopped early but never see the key.
 
+## Public reliks: we hold the key, and we can read them
+
+**A public relik is the exception to everything above: the service receives its
+key, stores it, and can read the file.** The owner of a private relik, or of a
+link relik they own, can make one from a single version, in their browser, with
+one passkey tap. Agents and the publishing tool cannot. The browser encrypts that
+version again under a fresh key and sends the key to us. The new link has no
+\`#\`, so anyone who has it can open the file. The original's key never leaves
+the owner's browser, and the copy carries no comments, decisions or signatures.
+
+We store the copy's key encrypted under a key in our cloud key service, and we
+send it to every browser that opens the link. The viewer does not keep it in
+local storage. A public relik has no limit on opens.
+
+**Its cover and title are readable.** Both are off unless the owner turns them
+on. A cover is an unencrypted image of the file, including when the original is
+private, and anyone who fetches the link can see it. Chat apps and other preview
+services may keep a saved preview that we cannot recall. Downloads cannot be
+recalled either.
+
+A public relik asks search engines not to index it unless the owner turns
+indexing on, which lists its title and description, never its content.
+
+The owner can revoke it at any time. Removing or expiring the original, or the
+version the copy was made from, or our taking the original down, removes the copy
+too, and it stops opening at once. Its key is then destroyed: immediately on
+revocation or removal, and after an expiry when storage cleanup erases the
+record. **Neither is immediate erasure.** Storage soft-delete keeps the encrypted
+key and the ciphertext restorable by us for 7 days after deletion.
+
 ## Relik settings
 
 The publisher can change settings with the publish token. A signed-in owner can
-change them with a passkey. An unowned public relik has no owner settings control.
+change them with a passkey. An unowned link relik has no owner settings control.
+A public relik has two controls, both the owner's: search indexing and
+revocation.
 Closing comments stops new reader comments and edits, but the publisher and owner
 can still comment. Suggestions are enforced by the viewer only: an already-open
 page can still send one, and existing suggestions remain visible. Disabling
@@ -8963,6 +9001,7 @@ site data for this origin removes every remembered key.
 - **A title, in the clear.** The publishing tool defaults it to your
   filename. We store it, the relik's page carries it in its metadata, and
   every link preview shows it.
+- **The whole content of a public relik**, because we hold its key.
 - **A cover image, unencrypted.** By default relic-mcp renders the first screen
   of the file on your machine and uploads a 1200x630 preview image. The server
   stores it and serves it at \`/\${id}/cover/\${sha256}.{png|jpg}\` for link previews;
@@ -8977,7 +9016,8 @@ site data for this origin removes every remembered key.
   leaking into unencrypted cover previews.
   STL and OBJ models also use a generic card, rather than exposing geometry in a preview.
 This moves us from knowing nothing to knowing what kind of thing you published
-and roughly how often it was fetched. It is metadata. It is never content.
+and roughly how often it was fetched. It is metadata. It is never content,
+except for a public relik, whose content we can read.
 
 ## The length leak
 
@@ -8997,7 +9037,9 @@ It is the one thing about your relik that anyone who fetches the link can read
 without the key: the chat client drawing a preview, a mail scanner following
 the URL, a crawler that ignores our robots file, and us. **If the name is the
 sensitive part, publish without a title.** The content is unaffected either
-way; it is encrypted before it leaves your machine.
+way; it is encrypted before it leaves your machine. A public relik is the
+exception: its title is off unless the owner turns it on, its card says only
+that it is a public relik, and we can read its content.
 
 The card also names the kind of file, using the coarse renderer class above
 rather than anything finer. **Declining a title does not hide it.** The class is
@@ -9022,23 +9064,25 @@ encrypts and uploads a file you drop on it. So does any other page of this
 site, the homepage included: a file dropped there, or chosen with Upload, opens
 the same publisher in a dialog and starts a new relik, and nothing is sent
 until you confirm it. The file is encrypted by JavaScript in your browser.
-For public reliks, the link holds the key; we cannot recover it. A private
-relik's link has no key, and access requires an authorized passkey. No model
-receives the key through this publishing path.
+For link reliks, the link holds the key; we cannot recover it. A private
+relik's link has no key, and access requires an authorized passkey. A public
+relik is made later from one of these, and we hold its key. No model receives a
+key through this publishing path.
 
 The homepage runs one small script of ours for this. It reads no key and no
 relik, and the publisher it opens is the same code the other pages use.
 
-For public reliks, we receive the coarse class, the tool's name
+For link reliks, we receive the coarse class, the tool's name
 (\`relik-web\`), sizes, and an optional title, which defaults to the filename
 and can be changed or cleared. If you choose a public preview image, the
 image shown before publishing is uploaded unencrypted and can be seen without
-the key. Public reliks published here cannot be updated at the same link,
+the key. Link reliks published here cannot be updated at the same link,
 because the browser does not keep the publish token.
 
 Private publishing requires sign-in and a passkey-bound identity. The service
 stores identity and access metadata and encrypted key wraps, but no plaintext
-title or cover. A private relik always expires.
+title or cover. A private relik always expires. A public relik made from a
+private one can carry a readable title and cover, and we can read its content.
 
 ## Republishing keeps the earlier versions
 
@@ -9049,8 +9093,9 @@ mechanism.
 
 ## Comments, email notices, and sharing
 
-Anyone holding a relik's link can read its comments and add one. Comment
-bodies are encrypted with a key derived from the link, so we cannot read them.
+Anyone holding a link relik's link can read its comments and add one. Comment
+bodies are encrypted with a key derived from the link, so we cannot read them. A
+public relik has no comments and no sharing list.
 We do keep who commented on which relik and when: a commenter is the email address they verified with a sign-in email, by following its link or typing its code, stored in the clear beside each comment. A sign-in email, and every email below, passes the address through our mail provider. A sign-in code works once, only in the browser that asked for it: until it is used or the storage cleanup removes it, which takes about a day, the service keeps it as a hash keyed by a random value that only that browser holds, and for a day it counts code attempts for each address, filed under a hash of the address. A reader who added a passkey can later sign in to the same address with it, and that sends no email.
 
 **When someone comments or a relik gets a new version, we email the people following it.**
@@ -9088,7 +9133,7 @@ relik sends no more emails, and those records stay until it is deleted, like the
 
 When you are signed in and have a relik open, your browser keeps a connection to Relik's presence relay so you can see other readers' cursors and when they are typing. While you are in Suggesting mode with the page in front of you, your browser sends one update a second; otherwise it sends nothing.
 
-Each update is encrypted in your browser with a key derived from the relik's key (the link for a public relik, the version key you were granted for a private one), padded to one fixed size, and passed to the other people in the same room. For a private relik, anyone who has held that version's key, including a reader whose access was later revoked, can join the room and see these updates. The relay never writes an update down and cannot read one: it does not see your cursor, what you type, or the name you entered.
+Each update is encrypted in your browser with a key derived from the relik's key (the link for a link relik, the version key you were granted for a private one), padded to one fixed size, and passed to the other people in the same room. For a private relik, anyone who has held that version's key, including a reader whose access was later revoked, can join the room and see these updates. The relay never writes an update down and cannot read one: it does not see your cursor, what you type, or the name you entered.
 
 What we do see: that a browser at your IP address joined a room, when it connected and left, how many browsers share the room, and when yours is sending updates, which shows when you are suggesting. The room's name is derived from that key and does not name the relik, but we can usually match it to the relik from your IP address and timing. Your browser sends your sign-in cookie with the connection, as with every request to Relik; the relay does not read it. Connection records are kept with our other request logs for ${retention} days.
 
@@ -9098,7 +9143,7 @@ What we do see: that a browser at your IP address joined a room, when it connect
 
 **Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
 
-**Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and holds no key.
+**Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and uses no key. Public reliks, whose keys we do hold, take no decisions.
 
 ## The JavaScript caveat
 
@@ -9159,8 +9204,10 @@ further retention period, and we never promise erasure.
 A relik is kept until it is deleted. The publisher can set a lifetime when
 creating it, and once that lifetime has passed the link is dead; without one,
 time alone never retires a relik. Deletion still is not erasure, as the
-retention section above says. Each relik can be opened ${config.downloadCap}
-times before the link stops working.
+retention section above says. Each link or private relik can be opened
+${config.downloadCap} times before the link stops working. A public relik has no
+open limit, and it lives no longer than its original: it expires when the
+original does and follows changes to the original's lifetime.
 
 > **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover, always expire, and their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
@@ -9168,7 +9215,9 @@ times before the link stops working.
 
 ${config.serviceOrigin}/abuse. We respond within ${config.abuseSlaHours} hours
 of arrival. That measures our responsiveness on reports we receive. It is not
-coverage: we cannot inspect content, so unreported abuse is invisible to us.
+coverage: we cannot inspect the content of link or private reliks, and nothing
+scans public reliks although we hold their keys, so unreported abuse is
+invisible to us.
 `;
 }
 

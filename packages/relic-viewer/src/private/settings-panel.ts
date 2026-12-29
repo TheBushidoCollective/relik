@@ -1,22 +1,86 @@
 import type { RelicSettingsJSON } from '@relic/format/private';
-import type { ViewerDeps } from '../viewer.ts';
+import type { ReadyView, ViewerDeps } from '../viewer.ts';
 import { createDeleteDialog } from './delete.ts';
-import { h, privateApi, problemMessage, waiting } from './fingerprint-input.ts';
+import {
+  h,
+  privateApi,
+  problemMessage,
+  setChildren,
+  waiting,
+} from './fingerprint-input.ts';
 import { nowMs } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
+import {
+  publicCopiesSection,
+  publicCopyOwnerSections,
+} from './public-copy-panel.ts';
 
 export function openSettingsPanel(options: {
   relicId: string;
   private: boolean;
-  settings: RelicSettingsJSON;
+  /** Absent for a public copy, which has no settings of its own. */
+  settings?: RelicSettingsJSON;
   /** Whether this relik holds a document that can be signed. */
   signable: boolean;
+  /** The open version: what a public copy would copy. */
+  view: ReadyView;
   deps: ViewerDeps;
   onSaved(settings: RelicSettingsJSON): void;
-  /** The owner deleted the whole relik from this panel. */
+  /** The owner deleted the whole relik, or revoked this copy, from here. */
   onDeleted(): void;
 }): HTMLElement {
-  const { relicId, deps } = options;
+  const { relicId, deps, view } = options;
+  const panel = h(
+    'aside',
+    {
+      class: 'access-panel',
+      role: 'dialog',
+      'aria-labelledby': 'settings-title',
+      id: 'settings-panel',
+    },
+    h(
+      'div',
+      { class: 'panel-head' },
+      h(
+        'h2',
+        { class: 'panel-title', id: 'settings-title', tabindex: '-1' },
+        'Settings'
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'panel-close',
+          'aria-label': 'Close settings',
+          onclick: () => panel.remove(),
+        },
+        '\u00d7'
+      )
+    )
+  );
+  const show = (): HTMLElement => {
+    document.body.append(panel);
+    panel.querySelector<HTMLElement>('#settings-title')?.focus();
+    return panel;
+  };
+  if (view.access === 'public_copy') {
+    panel.append(
+      publicCopyOwnerSections({
+        relicId,
+        view,
+        deps,
+        onRevoked: () => {
+          panel.remove();
+          options.onDeleted();
+        },
+      })
+    );
+    return show();
+  }
+  if (options.settings === undefined) {
+    throw new Error('a relik has settings');
+  }
+  let settings = options.settings;
   const checks = {
     suggestions: h('input', { type: 'checkbox', role: 'switch' }),
     comments: h('input', { type: 'checkbox', role: 'switch' }),
@@ -25,7 +89,7 @@ export function openSettingsPanel(options: {
     notifications: h('input', { type: 'checkbox', role: 'switch' }),
   };
   for (const key of Object.keys(checks) as (keyof typeof checks)[]) {
-    checks[key].checked = options.settings[key];
+    checks[key].checked = settings[key];
   }
   const mode = h(
     'select',
@@ -68,33 +132,41 @@ export function openSettingsPanel(options: {
           options.onDeleted();
         },
       });
-  const panel = h(
-    'aside',
-    {
-      class: 'access-panel',
-      role: 'dialog',
-      'aria-labelledby': 'settings-title',
-      id: 'settings-panel',
+  const lifetimeLead = h('p', { class: 'panel-lead' });
+  const deleteLead = h('p', { class: 'panel-lead' });
+  let copies = 0;
+  /** The two lines that change when the relik has public copies. */
+  const paintLeads = (): void => {
+    const currently =
+      settings.expires_at === null
+        ? 'Currently never expires.'
+        : `Currently expires ${settings.expires_at}.`;
+    setChildren(
+      lifetimeLead,
+      copies > 0 ? `${currently} Public copies follow it.` : currently
+    );
+    const removes =
+      'Remove the encrypted file from storage now, rather than waiting for the lifetime to run out. Everyone with the link loses access. It can\u2019t be undone.';
+    setChildren(
+      deleteLead,
+      copies > 0
+        ? `${removes} ${copies} public ${copies === 1 ? 'copy' : 'copies'} will also be removed.`
+        : removes
+    );
+  };
+  paintLeads();
+  const copiesSection = publicCopiesSection({
+    relicId,
+    view,
+    deps,
+    link: !options.private,
+    expiresAt: () => settings.expires_at,
+    onCopies: (count) => {
+      copies = count;
+      paintLeads();
     },
-    h(
-      'div',
-      { class: 'panel-head' },
-      h(
-        'h2',
-        { class: 'panel-title', id: 'settings-title', tabindex: '-1' },
-        'Settings'
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'panel-close',
-          'aria-label': 'Close settings',
-          onclick: () => panel.remove(),
-        },
-        '×'
-      )
-    ),
+  });
+  const rows: HTMLElement[] = [
     h(
       'form',
       { class: 'panel-body' },
@@ -114,8 +186,7 @@ export function openSettingsPanel(options: {
       )
         // Unsignable relics offer no switch, unless one is on and can be closed.
         .filter(
-          ([key]) =>
-            key !== 'signing' || options.signable || options.settings.signing
+          ([key]) => key !== 'signing' || options.signable || settings.signing
         )
         .map(([key, label]) =>
           h(
@@ -142,13 +213,7 @@ export function openSettingsPanel(options: {
         'section',
         { class: 'panel-section' },
         h('h3', {}, 'Lifetime'),
-        h(
-          'p',
-          { class: 'panel-lead' },
-          options.settings.expires_at === null
-            ? 'Currently never expires.'
-            : `Currently expires ${options.settings.expires_at}.`
-        ),
+        lifetimeLead,
         mode,
         days,
         h(
@@ -162,36 +227,33 @@ export function openSettingsPanel(options: {
       save,
       notice
     ),
-    ...(remove === undefined
-      ? []
-      : [
+  ];
+  if (remove !== undefined) {
+    rows.push(
+      h(
+        'div',
+        { class: 'panel-body' },
+        h(
+          'section',
+          { class: 'panel-section' },
+          h('h3', {}, 'Delete'),
+          deleteLead,
           h(
-            'div',
-            { class: 'panel-body' },
-            h(
-              'section',
-              { class: 'panel-section' },
-              h('h3', {}, 'Delete'),
-              h(
-                'p',
-                { class: 'panel-lead' },
-                'Remove the encrypted file from storage now, rather than waiting for the lifetime to run out. Everyone with the link loses access. It can\u2019t be undone.'
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'btn is-danger',
-                  'data-action': 'delete-relic',
-                  onclick: () => remove.open(),
-                },
-                'Delete the relik'
-              )
-            )
-          ),
-          remove.element,
-        ])
-  );
+            'button',
+            {
+              type: 'button',
+              class: 'btn is-danger',
+              'data-action': 'delete-relic',
+              onclick: () => remove.open(),
+            },
+            'Delete the relik'
+          )
+        )
+      ),
+      remove.element
+    );
+  }
+  panel.append(copiesSection, ...rows);
   panel.querySelector('form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const value = Number(days.value);
@@ -234,6 +296,8 @@ export function openSettingsPanel(options: {
           `/api/relics/${encodeURIComponent(relicId)}/settings`,
           { attestation: tapped.bundle }
         );
+        settings = result.settings;
+        paintLeads();
         options.onSaved(result.settings);
         document.body.append(panel);
         notice.textContent = 'Saved. Changed just now.';
@@ -246,7 +310,5 @@ export function openSettingsPanel(options: {
       }
     })();
   });
-  document.body.append(panel);
-  panel.querySelector<HTMLElement>('#settings-title')?.focus();
-  return panel;
+  return show();
 }

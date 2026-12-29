@@ -116,6 +116,7 @@ export const ERROR_CLASSES = Object.freeze([
   'IsoEditGateFailure',
   'OtioVideoTimingScanFailure',
   'PublishFailure',
+  'PublicCopyFailure',
   'DownloadFailure',
   'LargeOpenCancelled',
   'ChangedDuringOpen',

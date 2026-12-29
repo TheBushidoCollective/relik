@@ -6,11 +6,13 @@ This document fixes the format. It owns the irreversible decisions in `specify`,
 
 ## 0. The URL
 
-The shape is locked for public reliks: `https://<relic-domain>/{id}#{secret}`. The ID sits in the path, the secret sits in the fragment. This document doesn't reopen it. It records one consequence and one obligation.
+The shape is locked for link reliks: `https://<relic-domain>/{id}#{secret}`. The ID sits in the path, the secret sits in the fragment. This document doesn't reopen it. It records one consequence and one obligation.
 
 **The consequence.** Delete-by-ID depends on the ID being in the path. An abuse reporter hands over a URL with the fragment already stripped, so an ID that lived in the fragment would arrive stripped too and the takedown primitive would have nothing to act on.
 
 **The obligation.** The ID appears in the viewing origin's own `Referer` on any outbound request, so that origin sends `Referrer-Policy: no-referrer`. That's `spec-viewer`'s to implement, named here because this section creates the exposure and restated in section 5 so it travels with the unit that owes it.
+
+**The public-relik URL (added 2026-12-29).** A public relik (a public copy of one version, `service.md` section 14) is `https://<relic-domain>/{id}`, with no fragment. It is the one case where the service holds a content key: the ID alone opens it, because the mint returns `content_key` (`service.md` 2.1).
 
 **The private-relic URL.** A private relik's link is `https://<relic-domain>/{id}`, with no fragment. There is no key in the URL to leak, and nothing to strip from the address bar (2.5). The ID still sits in the path, so delete-by-ID and the consequence above still hold. The ID alone fetches nothing for a private relik: its mint is gated on an access check (1.2, 3.7). Each reader's copy of each version's key arrives in a wrap (3.17). The private-shares build plan (`docs/plans/private-shares/README.md`, cited here as "the plan") replaces the draft's version marker with these rules (plan correction 1 and section 4.7).
 
@@ -32,7 +34,7 @@ The trade is bits per character against transcription cost. base64url is 6 bits 
 
 Two locked statements point opposite ways and both are true. The preconditions: "This works precisely because the relik ID is not secret. Only the key is." The MCP spec, on handles for unauthenticated servers: one "is necessarily a bearer token, it should be generated with sufficient entropy (e.g., a UUIDv4) and given a bounded lifetime." They reconcile because the ID is a bearer token for fetching *ciphertext*, and ciphertext without the key is inert.
 
-That reconciliation holds for public reliks. A private relik's ID is a locator, not a bearer token for fetching ciphertext: a private mint is refused unless the caller's identity holds a wrap for a sealed, undeleted version, or the caller presents the publish token (plan correction 11 and section 4.7). The entropy rule below still applies to a private relik's ID, but holding the ID no longer lets anyone read the relik.
+That reconciliation holds for link reliks. A private relik's ID is a locator, not a bearer token for fetching ciphertext: a private mint is refused unless the caller's identity holds a wrap for a sealed, undeleted version, or the caller presents the publish token (plan correction 11 and section 4.7). The entropy rule below still applies to a private relik's ID, but holding the ID no longer lets anyone read the relik.
 
 **The ID carries full bearer-token entropy. The rule fixed here is that it is unguessable, not merely unique.** The cost is URL length and nothing else.
 
@@ -46,7 +48,7 @@ The alternative worth naming is a short ID with all security in the fragment. It
 
 **The publishing client generates the ID before it requests a grant.**
 
-That eliminates the worst failure in the system, a relik that exists, is fetchable, and has no owner who can name it. Owning the ID and the key before anything leaves the machine lets the client reconstruct the full URL from state it already holds (for a public relik, the URL that carries its key in the fragment), so an upload that succeeds while its confirmation is lost still yields a link the publisher can share and can hand to the operator for deletion.
+That eliminates the worst failure in the system, a relik that exists, is fetchable, and has no owner who can name it. Owning the ID and the key before anything leaves the machine lets the client reconstruct the full URL from state it already holds (for a link relik, the URL that carries its key in the fragment), so an upload that succeeds while its confirmation is lost still yields a link the publisher can share and can hand to the operator for deletion.
 
 If `shape` overrides this and puts generation on the server, **the ID must come back in the grant, never in a post-upload confirmation**, for the same reason. A grant response arrives before the bytes move. A confirmation arrives after, and it's the message that gets lost.
 
@@ -75,11 +77,11 @@ Two operating rules follow. The table is append-only, and **appending a word aft
 
 ### 2.1 Structured, minimally
 
-For a public relik, the fragment is **`#<version-marker><key>`**: a fixed-width version marker followed immediately by the encoded key, no separator.
+For a link relik, the fragment is **`#<version-marker><key>`**: a fixed-width version marker followed immediately by the encoded key, no separator.
 
-A bare key leaves no room for a version marker, so there's no migration path off the first framing choice. For a public relik, content is encrypted once and never re-encrypted, so a framing choice with no migration path is permanent. A private relik's revocation republish encrypts the same plaintext again under a fresh key (3.10), and both kinds share one container, so the framing choice is permanent for both. A separator adds a character that can be mangled and buys nothing against a fixed-width marker.
+A bare key leaves no room for a version marker, so there's no migration path off the first framing choice. For a link relik, content is encrypted once and never re-encrypted, so a framing choice with no migration path is permanent. A private relik's revocation republish encrypts the same plaintext again under a fresh key (3.10), and both kinds share one container, so the framing choice is permanent for both. A separator adds a character that can be mangled and buys nothing against a fixed-width marker.
 
-The fragment of a public relik carries **the marker and the key**, and nothing else that secures or versions the content. One optional trailer may follow the key: the path of one file in a folder relik (2.6). It is not a field of the framing, since it sits after a separator the key encoding cannot emit, and no reader's decryption depends on it. Any other addition takes a version bump. A private relik has no fragment, so there is nothing for a marker to sit in: its key delivery is versioned by its own labels inside the wrap and the statements (3.17). That is not a format version bump, and the envelope and the container are unchanged.
+The fragment of a link relik carries **the marker and the key**, and nothing else that secures or versions the content. One optional trailer may follow the key: the path of one file in a folder relik (2.6). It is not a field of the framing, since it sits after a separator the key encoding cannot emit, and no reader's decryption depends on it. Any other addition takes a version bump. A link relik has no fragment either: its container is an ordinary one under a fresh key, which the service returns at mint. A private relik has no fragment, so there is nothing for a marker to sit in: its key delivery is versioned by its own labels inside the wrap and the statements (3.17). That is not a format version bump, and the envelope and the container are unchanged.
 
 ### 2.2 The version marker lives in the fragment
 
@@ -120,7 +122,7 @@ Cheapest insurance in the product: a sanitizer bypass, a stray same-origin scrip
 
 What it doesn't do: the URL with its fragment existed before the replace, so this retracts nothing that already read it. Browser history sync, an extension with host permissions reading `window.location.href` at load, and the application the link was clicked from all still saw it. This shrinks the window without closing it.
 
-For a private relik there is nothing to strip, because its link carries no key. The one thing it can carry is an entry path (2.6), which holds nothing secret and stays in the address bar. This section describes public reliks only.
+For a private relik there is nothing to strip, because its link carries no key. The one thing it can carry is an entry path (2.6), which holds nothing secret and stays in the address bar. This section describes link reliks only.
 
 ### 2.6 A link to one file of a folder relik
 
@@ -181,7 +183,7 @@ Salt and record size are necessarily operator-visible, which is benign: the salt
 
 **`keyid` is unused. `idlen` MUST be 0, and a container with `idlen != 0` MUST be refused after the fetch.** The refusal point is forced, because the header sits in the object's first bytes and nothing can be checked until they arrive. Same shape and same cost as 3.7's second refusal: the mint and the egress are already spent, and the viewer stops before decrypting anything.
 
-It's a plaintext free-text field sitting next to ciphertext, and RFC 8188 says it "SHOULD be a UTF-8-encoded string," which is exactly the invitation somebody accepts when they need somewhere to put a filename. Every legitimate use is already placed: a public relik's version is in its fragment, a private relik's version is in its wrap labels (3.17), and each key is named by its relik and version, so nothing needs identifying. The cost of the hard invariant is that using `keyid` later takes a version bump, which is the migration path 2.2 bought.
+It's a plaintext free-text field sitting next to ciphertext, and RFC 8188 says it "SHOULD be a UTF-8-encoded string," which is exactly the invitation somebody accepts when they need somewhere to put a filename. Every legitimate use is already placed: a link relik's version is in its fragment, a private relik's version is in its wrap labels (3.17), and each key is named by its relik and version, so nothing needs identifying. The cost of the hard invariant is that using `keyid` later takes a version bump, which is the migration path 2.2 bought.
 
 ### 3.5 The header is not authenticated
 
@@ -238,7 +240,7 @@ An envelope v2 folder can contain only empty files. Its content is still nonempt
 
 **Every relik gets a fresh key from the publishing machine's CSPRNG.** RFC 8188 §4.3 requires it structurally: the framing uses a fixed nonce progression, so "a new content-encryption key is needed for every application of the content coding."
 
-**For a public relik, the unit of freshness is the relik, not the version.** A republished version encrypts new plaintext under the same relik key, because the shared URL carries that key and a version that needed a new fragment would be a new relik. That is safe because the RFC's requirement is a fresh *content-encryption* key per application of the coding, not a fresh input key: every object draws a fresh random salt, HKDF derives a new content-encryption key from it, and the fixed nonce progression restarts per object against a key it has never been used with.
+**For a link relik, the unit of freshness is the relik, not the version.** A republished version encrypts new plaintext under the same relik key, because the shared URL carries that key and a version that needed a new fragment would be a new relik. That is safe because the RFC's requirement is a fresh *content-encryption* key per application of the coding, not a fresh input key: every object draws a fresh random salt, HKDF derives a new content-encryption key from it, and the fixed nonce progression restarts per object against a key it has never been used with.
 
 **For a private relik the unit is the version.** Each version has its own 16-octet content key, drawn fresh from the publishing machine's CSPRNG, and that version's object and wraps are written under it. A revocation republish opens the next version under a fresh key rather than reusing the old one (plan section 4.12), so only the remaining readers, who receive wraps for it, can open it. The per-object salt and the per-object nonce progression argue the same way as above. The key reaches each reader only inside a wrap (3.17), never in a URL.
 
@@ -248,6 +250,8 @@ Two consequences, and the second is a boundary:
 - **An honest double-publish of the same file produces entirely different ciphertext, so the ciphertext-hash blocklist can never catch it.** That's a property of the design rather than a bug to fix, and the blocklist was already budgeted as a speed bump.
 
 **Convergent encryption is drift routing back to `frame`, not a permitted optimization.** Deriving the key from the plaintext would make the blocklist work and, in the same stroke, let the operator confirm two users published the same file and test whether any given file is on the service. That trades the zero-knowledge property for an abuse control, which is a `frame` decision. Nobody settles it in `shape` or `build`.
+
+**A public copy is a fresh key too.** The owner's browser decrypts one version and encrypts it again under a new random 16-byte key with new salt, so no key, nonce sequence or ciphertext is shared with the original. The service receives that key when the copy completes. The original's key is never sent.
 
 ### 3.11 The cap's referent
 
@@ -261,12 +265,12 @@ The failure that prevents is specific. Framing adds known overhead, so a plainte
 
 Republish-to-same-URL exists, so a relik id names a sequence of objects rather than one. The layout rule: **version 1's ciphertext stays at the existing path `{ciphertext_prefix}/{id}`, and versions 2 and up live at `{ciphertext_prefix}/{id}/v{n}`.**
 
-This is a layout rule rather than a migration because production already holds objects at the un-suffixed path and they must keep resolving. Re-pointing version 1 to a suffixed path would orphan every link already shared, which is the one failure this document exists to prevent: for a public relik, content is encrypted once under a key the URL carries forever, so the URL is the product and cannot be broken retroactively. A private relik's link carries no key, but a mint still resolves its ID to these paths, so the rule holds for private reliks too.
+This is a layout rule rather than a migration because production already holds objects at the un-suffixed path and they must keep resolving. Re-pointing version 1 to a suffixed path would orphan every link already shared, which is the one failure this document exists to prevent: for a link relik, content is encrypted once under a key the URL carries forever, so the URL is the product and cannot be broken retroactively. A private relik's link carries no key, but a mint still resolves its ID to these paths, so the rule holds for private reliks too.
 
 Four consequences:
 
 - **Each version path gets its own existence refusal.** A grant or a republish targeting `{id}/v{n}` is refused if that path already holds an object, which is 1.4 applied per version. No path is ever overwritten, at any version, including by the relik's own publisher.
-- **Opening a relik serves the current version of a public relik, and there is no way to request an older one.** The version number on the row picks the object, and no endpoint accepts a version selector. Serving history would multiply servable egress per id for nothing the recipient asked for. A private relik is different: a reader opens a sealed version their identity holds a wrap for. The owner chooses the versions a grant covers, so that can be an older version (3.17, plan 4.7).
+- **Opening a relik serves the current version of a link relik, and there is no way to request an older one.** The version number on the row picks the object, and no endpoint accepts a version selector. Serving history would multiply servable egress per id for nothing the recipient asked for. A private relik is different: a reader opens a sealed version their identity holds a wrap for. The owner chooses the versions a grant covers, so that can be an older version (3.17, plan 4.7).
 - **The per-object download cap counts opens per relik id across all versions**, so the egress ceiling per id keeps its meaning under republishing. What versions multiply is stored bytes, never servable mints.
 - **A delete removes every version's object**, v1 through current, and the tombstone refuses any future version (`spec-service-surface` section 4). Takedown is terminal across versions by construction: the refusal keys on the id, and no version number is an argument against it.
 
@@ -276,9 +280,9 @@ For a private relik, each version also has a seal and a set of wraps, stored at 
 
 ### 3.13 Comment encryption
 
-Comments are content, and a comment about content the operator cannot read, stored in the clear, hands the operator exactly what this document exists to deny. So a comment body is encrypted by whoever writes it, under a key only a holder of the relik's key can derive. For a public relik that key is the fragment key, so only a holder of the link can derive it. For a private relik the key is per version, as described below.
+Comments are content, and a comment about content the operator cannot read, stored in the clear, hands the operator exactly what this document exists to deny. So a comment body is encrypted by whoever writes it, under a key only a holder of the relik's key can derive. For a link relik that key is the fragment key, so only a holder of the link can derive it. For a private relik the key is per version, as described below.
 
-**For a public relik, the fragment does not change, and neither does the container.** 2.1 fixes the fragment at the marker and the key, and says a third field takes a version bump, so there is no room for a separate comment secret and none is invented. What there is room for is another HKDF label. **The comment key is `HKDF-SHA256(ikm = the 16 raw fragment key bytes, salt = zero-length, info = "relic/comments/v1", L = 16)`.**
+**For a link relik, the fragment does not change, and neither does the container.** 2.1 fixes the fragment at the marker and the key, and says a third field takes a version bump, so there is no room for a separate comment secret and none is invented. What there is room for is another HKDF label. **The comment key is `HKDF-SHA256(ikm = the 16 raw fragment key bytes, salt = zero-length, info = "relic/comments/v1", L = 16)`.**
 
 The comment derivation uses a separate HKDF label and leaves the fragment, framing and envelope unchanged. It derives an independent key from the same input material, like RFC 8188's distinct content-key and nonce labels. Existing reliks remain readable without deriving a comment key.
 
@@ -337,9 +341,9 @@ The comment key, ciphertext framing, 8192-character ciphertext cap, and format v
 
 ### 3.14 Share proof
 
-**This section describes public reliks.** A private relik's share and decision calls carry no `share_proof`: the server replaces that check with an access check (plan 4.7), and a private relik registers no `share_verifier`. The verifier and proof below do not apply to a private relik.
+**This section describes link reliks.** A private relik's share and decision calls carry no `share_proof`: the server replaces that check with an access check (plan 4.7), and a private relik registers no `share_verifier`. The verifier and proof below do not apply to a private relik.
 
-A reader can enroll addresses in a relik's change notices from the web viewer, and only a holder of the key may do that. The service never sees the key, so it cannot check possession directly. What it can check is a value only a key holder can compute: the publisher's client registers the SHA-256 of a key-derived proof when it publishes or republishes, and a reader presents the proof itself when sharing. The service compares hashes and learns the proof, which decrypts nothing.
+A reader can enroll addresses in a relik's change notices from the web viewer, and only a holder of the key may do that. The service never sees a link relik's key (public reliks, whose keys it holds, take no notices), so it cannot check possession directly. What it can check is a value only a key holder can compute: the publisher's client registers the SHA-256 of a key-derived proof when it publishes or republishes, and a reader presents the proof itself when sharing. The service compares hashes and learns the proof, which decrypts nothing.
 
 **The derivation is HKDF-SHA256, zero salt, info `relic/share-proof/v1`, 32 bytes.** In code:
 `deriveShareProof(keyBytes)` imports the raw 16-byte fragment key as HKDF key material, passes a zero-length salt and the info string `relic/share-proof/v1`, and expands to 256 bits (32 bytes).
@@ -441,7 +445,9 @@ Each bound passkey has its own bundle, and a bundle opens only under that passke
 | `grant`, `revocation`, `republish`, `delete`, `device_cert`, `device_revocation`, `recovery_designation` | the owner's identity | yes |
 | `invite` | the owner's identity | yes, under the grant purpose |
 | `invite_claim` | the claimant's identity | no |
-| `relic_settings` | the owner's identity, on a private or a public relik | yes |
+| `relic_settings` | the owner's identity, on a private or a link relik | yes |
+| `public_copy` | the owner's identity, on a private or an owned link relik | yes |
+| `public_copy_settings` | the owner's identity, on a public relik | yes |
 | `signing_request`, `signing_cancel` | An owner identity (browser, passkey attested), or an owner device (relic-mcp, not attested) | Yes for an identity, no for a device |
 | `signature` | Private: the signer's identity. Public: nobody (`identity_signature` is `''`) | Always |
 | `open_receipt` | The reader's identity | No |
@@ -451,6 +457,8 @@ Each bound passkey has its own bundle, and a bundle opens only under that passke
 The field list for each kind is `StatementMap` in `private.ts`. Strict parsing refuses an extra field, a missing field, or a wrong type, and the known-answer fixtures freeze the bytes (3.18).
 
 **Attestation.** A WebAuthn-attested action is verified against a challenge the server issues. The server issues a random 32-byte nonce that expires, and the challenge is `attestationChallenge(nonce, statements)`: the SHA-256 of `UTF8("relic-attest/v1") || 0x00 || nonce || SHA-256(statementBytes_1) || ... || SHA-256(statementBytes_n)`, with the statements in request order and n at least 1. Its base64url is the WebAuthn challenge. The server refuses any statement whose `at` is more than 300 seconds from its clock. The service stores each owner action's full assertion with its statements, so a stored grant can be re-verified from the stored bytes alone (plan decision 3).
+
+`public_copy` states `at`, `body_sha256` (the create body without its attestation), `ciphertext_sha256`, `copy_id`, `key_commitment`, `owner_identity_id`, `relic_id` (the original) and `version`. `public_copy_settings` states `at`, `indexed`, `owner_identity_id` and `relic_id` (the copy). Revoking a public relik reuses the `delete` statement with `versions: 'all'` on the copy. The purposes `public_copy` and `public_copy_settings` cover the statement kinds of the same names.
 
 The attestation purposes `relic_settings`, `signing_request`, `signing_cancel`, and `sign` cover the corresponding statement kinds `relic_settings`, `signing_request`, `signing_cancel`, and `signature`, respectively. The `sign` nonce is issued by the signing options route, not the general attestation nonce route.
 
@@ -469,13 +477,14 @@ The crypto parameters, the HPKE implementation rules, and the identifiers and fi
 | Use | Primitive | Parameters |
 |---|---|---|
 | Content | RFC 8188 `aes128gcm`, unchanged | 16-byte key: per relik (public), per version (private) |
-| Comment key | HKDF-SHA256, unchanged | ikm = that version's key (for a public relik, the fragment key), salt empty, info `relic/comments/v1`, 16 bytes |
+| Comment key | HKDF-SHA256, unchanged | ikm = that version's key (for a link relik, the fragment key), salt empty, info `relic/comments/v1`, 16 bytes |
 | Wrap | HPKE RFC 9180 base mode | KEM 0x0010 DHKEM(P-256, HKDF-SHA256), KDF 0x0001 HKDF-SHA256, AEAD 0x0001 AES-128-GCM; info = UTF8(`relic/wrap/v1`) ‖ 0x00 ‖ UTF8(relicId, 26 bytes) ‖ u32be(version); aad = recipient kemKeyId (32 raw bytes); pt = 16-byte version key; `enc` 65 bytes; `ct` 32 bytes |
 | PRF salt | WebAuthn PRF `eval.first` | UTF8(`relic/identity-prf/v1`); the browser hashes it with the `WebAuthn PRF` prefix |
 | Identity KEK | HKDF-SHA256 | ikm = PRF output (32 bytes), salt = raw credential id bytes, info = UTF8(`relic/identity-kek/v1`), 32 bytes, used as an AES-256-GCM key |
 | Key commitment | HKDF-SHA256 | ikm = the 16-byte version key, salt = empty, info = UTF8(`relic/key-commit/v1`) ‖ 0x00 ‖ UTF8(relicId, 26 bytes) ‖ u32be(version), 32 bytes, lowercase hex in the seal. HPKE base mode does not authenticate the key it opens, so an opener compares this value with the signed seal before it uses the key. |
 | Identity bundle | AES-256-GCM | 12-byte random nonce; aad = UTF8(`relic/identity-bundle/v1`) ‖ 0x00 ‖ identityId (32 raw bytes) ‖ raw credential id; pt = UTF8(canonicalJson(`{"kem":{"d","x","y"},"sig":{"d","x","y"},"v":1}`)); stored as base64url(nonce ‖ ciphertext) |
 | Statement signature | ECDSA P-256, SHA-256 | IEEE P1363 `r ‖ s`, 64 bytes, base64url; over `statementBytes` |
+| Public-copy key wrap | Cloud KMS symmetric encrypt (server side) | pt = 16-byte copy key; aad = UTF8(`relic/public-copy-key/v1`) ‖ 0x00 ‖ UTF8(copyId, 26 bytes) ‖ u32be(1), so a wrapped key moved to another row does not open. The copy's key commitment uses the Key commitment row with `relicId` = copyId and `version` = 1. |
 | Attestation challenge | SHA-256 | UTF8(`relic-attest/v1`) ‖ 0x00 ‖ nonce (32 bytes) ‖ SHA-256(statementBytes₁) ‖ … ‖ SHA-256(statementBytesₙ), n ≥ 1, in request order; base64url is the WebAuthn challenge |
 
 HPKE implementation notes, normative:
@@ -537,7 +546,7 @@ An entry source may be an in-memory byte array or an asynchronous chunk source w
 
 A signature is a passkey assertion over one exact version. This section defines what a signature commits to, the request that asks for it, and the certificate that gathers the evidence. The code is `packages/relic-format/src/signing.ts` (`@relic/format/signing`) and `packages/relic-format/src/webauthn-verify.ts`. The service and relic-mcp verify with the same code, and the viewer runs it in the browser.
 
-**Keys.** Every key comes from the content key, which is the 16-byte fragment key of a public relik or the version key of a private one. Each is HKDF-SHA256 with an empty salt:
+**Keys.** Every key comes from the content key, which is the 16-byte fragment key of a link relik or the version key of a private one. Each is HKDF-SHA256 with an empty salt:
 
 - `signingKey = HKDF(ikm = content key, info = "relic/signing/v1", 32 bytes)`.
 - The content MAC key is `HKDF(ikm = signingKey, info = "relic/signing/content-mac/v1", 32 bytes)`.
@@ -559,8 +568,8 @@ A box names a signer index, a page from 1 to 10,000, and a rectangle in unit coo
 
 **Statements.** Four kinds join the statement table of 3.17. Each is strictly parsed and signed over the bytes of 3.17.
 
-- `signing_request` names the relik and version, `ciphertext_sha256`, `content_mac`, `layout_sha256`, the owner, the signers, the order (`parallel` or `sequential`), `require_opened`, and `signer_id` (the owner identity, or the owner device that signed the request). `layout_sha256` is the SHA-256 of the sealed layout's UTF-8 text. `request_id` is exactly 16 bytes. There are 1 to 20 signers, with no duplicate address after normalization. Either every signer carries an identity (a private relik) or none does (a public relik), and `require_opened` needs identities.
-- `signature` answers one request. It names the request by `request_sha256` (the SHA-256 of the request's statement bytes), the signer index, the signer address, and the signer's identity, which is null on a public relik. It carries `mark_sha256`, the SHA-256 of the sealed mark's text, and `opened_receipt_sha256`, which is set only when the request requires an opened receipt. Its `consent` is `relic/sign-consent/v1`, whose text is fixed in `SIGN_CONSENT_TEXT`.
+- `signing_request` names the relik and version, `ciphertext_sha256`, `content_mac`, `layout_sha256`, the owner, the signers, the order (`parallel` or `sequential`), `require_opened`, and `signer_id` (the owner identity, or the owner device that signed the request). `layout_sha256` is the SHA-256 of the sealed layout's UTF-8 text. `request_id` is exactly 16 bytes. There are 1 to 20 signers, with no duplicate address after normalization. Either every signer carries an identity (a private relik) or none does (a link relik), and `require_opened` needs identities.
+- `signature` answers one request. It names the request by `request_sha256` (the SHA-256 of the request's statement bytes), the signer index, the signer address, and the signer's identity, which is null on a link relik. It carries `mark_sha256`, the SHA-256 of the sealed mark's text, and `opened_receipt_sha256`, which is set only when the request requires an opened receipt. Its `consent` is `relic/sign-consent/v1`, whose text is fixed in `SIGN_CONSENT_TEXT`.
 - `open_receipt` is a reader's identity statement that its browser decrypted and checked the named version.
 
 **The passkey challenge.** A passkey answers `attestationChallenge(nonce, [statement bytes])` as defined in 3.17, the same construction used for attested owner actions. The nonce is 32 bytes and single-use, which the service enforces against its stored nonces.
@@ -581,7 +590,7 @@ A box names a signer index, a page from 1 to 10,000, and a rectangle in unit coo
 | `signature_binding` | The signature names this relik, version, digests, request and signer, and its `request_sha256` is the hash of the request. |
 | `mark_hash` | The sealed mark hashes to `mark_sha256`. |
 | `signature_webauthn` | The signer's passkey assertion answers the signature's challenge. |
-| `signature_identity` | On a private relik the signer's identity is the one pinned for that signer and its key signed the statement. On a public relik the identity signature is empty. |
+| `signature_identity` | On a private relik the signer's identity is the one pinned for that signer and its key signed the statement. On a link relik the identity signature is empty. |
 | `opened_receipt` | When one is required, the receipt parses, names the signer's identity, verifies under it, and hashes to `opened_receipt_sha256`. |
 | `order` | On a sequential request, no signer's time precedes the time of the signer before. |
 | `appearance` | Only when a signing key is given: the layout and every mark open under it. |
@@ -610,11 +619,11 @@ Six items, and only these six. Each names what `shape` picks and what becomes sp
 ## 5. What the sibling units inherit
 
 - **`spec-service-surface`:** the ID is unguessable (1.2), so an expired relik **may** be distinguished from one that never existed. Reserved paths (1.5) beat IDs at the router, the table is append-only, and appends compare normalized forms. The length-leak disclosure (3.8) belongs in the published statement. Two rules about redirects. **The first splits on where the redirect lands, not on whether the origin changes.** Leaving the service, an explicit, possibly empty, fragment in `Location` is **mandatory**: a fragment-less `Location` inherits the original request's fragment, and RFC 9110 §17.11 scopes its remedy to ensuring that "redirects to other sites include a (possibly empty) fragment component in order to block that inheritance" ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html)). The case that matters is the service origin redirecting to the usercontent origin, which would hand the key to the one origin the two-domain split exists to keep it from, along with any CDN or load-balancer redirect the application doesn't author that lands off the service domain, which is the one nobody audits. Staying inside the service, the fragment is **deliberately omitted** so inheritance carries the key through, and that gets said out loud because a blanket MUST reads as forbidding it. That half covers legacy or renamed paths, trailing-slash normalization, apex to `www`, and HTTP to HTTPS; the last two change origin without leaving Relik, and an empty fragment on any of them is a deleted key and a recipient on the "missing its key" screen. **The test is the destination's trust boundary, not its origin tuple.** The preferred form is that no inside-the-service redirect exists on the relik path at all, with HSTS preload on both registrable domains moving the scheme upgrade into the user agent. Second, because 1.1 issues no canonicalizing redirect, a relik is served on every accepted spelling of its ID. Cache keys, per-object download-cap accounting, and log correlation all normalize before keying, or they fragment across spellings and the cap stops being a cap.
-- **`spec-service-surface`, on versions:** for a public relik, the mint serves the current version against the layout in 3.12, the per-object cap counts across versions, delete removes every version, and the republish endpoint's refusals (missing or wrong token, tombstone outranking a valid token) are that document's 1.7. A private mint serves a sealed version the caller holds a wrap for (3.12, 3.17).
-- **`spec-viewer`:** for a public relik the fragment is stripped via `history.replaceState` (2.5), which obliges a copy-link affordance and a dead-page state after reload. The viewing origin sends `Referrer-Policy: no-referrer` (section 0). The class never routes (3.6), and the declared-versus-sniffed disagreement rule runs against the envelope header's declared mimetype and filename (3.6). Unknown versions refuse in both places for a public relik (3.7). A private relik refuses by its declared access and mint gating instead (3.7), and `idlen != 0` refuses after the fetch (3.4). A decrypt failure doesn't mean "wrong key" (3.5).
+- **`spec-service-surface`, on versions:** for a link relik, the mint serves the current version against the layout in 3.12, the per-object cap counts across versions, delete removes every version, and the republish endpoint's refusals (missing or wrong token, tombstone outranking a valid token) are that document's 1.7. A private mint serves a sealed version the caller holds a wrap for (3.12, 3.17).
+- **`spec-viewer`:** for a link relik the fragment is stripped via `history.replaceState` (2.5), which obliges a copy-link affordance and a dead-page state after reload. The viewing origin sends `Referrer-Policy: no-referrer` (section 0). The class never routes (3.6), and the declared-versus-sniffed disagreement rule runs against the envelope header's declared mimetype and filename (3.6). Unknown versions refuse in both places for a link relik (3.7). A private relik refuses by its declared access and mint gating instead (3.7), and `idlen != 0` refuses after the fetch (3.4). A decrypt failure doesn't mean "wrong key" (3.5).
 - **`spec-publish-contract`:** the client generates the ID and the key independently before requesting a grant (1.3), the server validates and refuses on collision (1.4), and **nothing finer than the eleven-value class, the client name, the optional publisher-declared plaintext title, and the cover raster (rendered by default and declined with `cover: false`, or generic for `otio` and `model`) crosses to the server** (3.2). The class does cross, it is telemetry item 1 in the frame, and the metric's second clause is computed from it.
-- **`spec-publish-contract`, on republish:** public reliks keep the persisted relik key and take a fresh salt (3.10), and private reliks take a fresh content key per version (3.10, 3.17). The publish token crosses once in the first grant response while the server keeps only its hash, and the durable key-plus-token state that makes republish possible is that contract's to specify.
-- **Every unit, on comments (3.13):** the comment key is derived from the relik's key bytes under `relic/comments/v1`: the fragment's for a public relik, and that version's content key for a private one. The envelope is `nonce(12) || AES-128-GCM` over two-field JSON in unpadded base64url, the caps are 4096 and 64 bytes of UTF-8 enforced by `@relic/format` before encryption, and unknown fields are refused. **The fragment and the container are unchanged, so nothing here is a format version bump.** What each sibling inherits from that: the service stores an opaque base64url string it cannot read and must not validate as anything but base64url; the viewer and the publishing client both derive the key from the key they already hold, which is the fragment for a public relik and the unwrapped version key for a private one; and any surface listing comments reports a decrypt failure rather than dropping the row, because a shortened list reads as agreement.
+- **`spec-publish-contract`, on republish:** link reliks keep the persisted relik key and take a fresh salt (3.10), and private reliks take a fresh content key per version (3.10, 3.17). The publish token crosses once in the first grant response while the server keeps only its hash, and the durable key-plus-token state that makes republish possible is that contract's to specify.
+- **Every unit, on comments (3.13):** the comment key is derived from the relik's key bytes under `relic/comments/v1`: the fragment's for a link relik, and that version's content key for a private one. The envelope is `nonce(12) || AES-128-GCM` over two-field JSON in unpadded base64url, the caps are 4096 and 64 bytes of UTF-8 enforced by `@relic/format` before encryption, and unknown fields are refused. **The fragment and the container are unchanged, so nothing here is a format version bump.** What each sibling inherits from that: the service stores an opaque base64url string it cannot read and must not validate as anything but base64url; the viewer and the publishing client both derive the key from the key they already hold, which is the fragment for a link relik and the unwrapped version key for a private one; and any surface listing comments reports a decrypt failure rather than dropping the row, because a shortened list reads as agreement.
 - **`spec-service-surface`, on private relics:** the server stores wraps, seals, grants, requests and an access log, and never a key. A private mint, key fetch, comment and decision is gated on an access check, not on possession of the ID (1.2, 3.7, 3.13, 3.14). Revocation stops serving the revoked identity at once and deletes its wraps for every version (plan 4.12). Expiry of a private relik is read-time: the server stops serving at expiry. One day after expiry the bucket removes the live objects (plan decision 7, `docs/design/storage.md` section 7.2). Deleted copies stay restorable under the bucket's soft-delete retention, whose value the repository does not set. Private ciphertext is therefore removed from live storage, not immediately and permanently erased.
 - **`spec-viewer`, on private relics:** the viewer boots on the access mode the server declares, never mints a private relik without an access check, and runs the verification in 3.17 before it shows any version. It never writes a private relik's keys to the key vault and never offers a key-bearing link. It sends the service neither PRF output nor key bytes (plan 4.13, 4.15 and correction 19).
 - **`spec-publish-contract`, on private relics:** a private publish and a private republish each use a fresh content key per version (3.10). A private publish carries device authorization over a `private_publish` statement. A revocation republish is authorized by the owner's identity and not by the publish token (plan correction 12 and 4.16). A private relik sends no title and no cover (plan 4.7).

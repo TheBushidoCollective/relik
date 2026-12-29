@@ -2,19 +2,25 @@
 
 [![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/jbdskx5cbxece7dxjyscuph7bd.svg)](https://reports.stoop.build/TheBushidoCollective/relik)
 
-Zero-knowledge publishing for agent output. Your coding agent encrypts a file on your machine, uploads only ciphertext, and hands you a link. For a public relik, the service never receives the key. Private reliks are covered below.
+Zero-knowledge publishing for agent output. Your coding agent encrypts a file on your machine, uploads only ciphertext, and hands you a link. For a link relik and a private relik, the service never receives the key. Public reliks are the exception: the service holds their keys and can read them. Both private and public reliks are covered below.
 
-A public relik's link carries its key in the fragment:
+A link relik's link carries its key in the fragment:
 
 ```
 https://relik.link/{id}#{secret}
 ```
 
-For a public relik, the fragment is never sent to a server, so the operator holds ciphertext and nothing that opens it. A recipient's browser fetches the ciphertext, decrypts it locally, and renders it by type.
+For a link relik, the fragment is never sent to a server, so the operator holds ciphertext and nothing that opens it. A recipient's browser fetches the ciphertext, decrypts it locally, and renders it by type.
+
+## Public reliks
+
+The owner of a private relik, or of a link relik they own, can make a public copy of one version in the browser, with one passkey tap. The result is a public relik: `https://relik.link/{id}`, which opens for anyone, signed out, with no fragment. The browser re-encrypts the version under a fresh key and sends that key to the service, which stores it wrapped by a cloud key service and hands it to every browser that opens the link. **The operator can read a public relik.** The original's key never leaves the owner's browser, so the original, its comments and its signatures stay unreadable.
+
+A public relik's title and cover are off unless the owner turns them on, and both are readable without the key. It asks search engines not to index it unless the owner turns indexing on. It has no limit on opens and takes no comments, decisions, signing or republishing. The owner can revoke it, and removing, expiring or taking down the original (or that version) removes it, after which it stops opening. Storage soft-delete keeps the deleted wrapped key and ciphertext restorable by the operator for 7 days, so this is not immediate erasure. Agents and the MCP server cannot make public copies.
 
 ## Private reliks
 
-A private relik's link has no fragment: `https://relik.link/{id}`. Each version's content key is wrapped separately to each reader's identity, and each wrap opens only with that reader's passkey. The owner is emailed who asked, with their fingerprint and a link, and grants access per relik with one passkey tap. Revoking a reader stops the service serving them at once, and the current content is republished under a fresh key. Private reliks carry no title or cover, always expire, send generic notification mail (the access request email names the requester), and keep an access log. Their trade is stated plainly: the service holds requesters' and grantees' email addresses, their public keys, signed grant and revocation records, and the access log, so the operator learns who was let in and when. The operator still cannot read the content. Expired private reliks are removed from live storage one day after expiry, but deleted copies stay restorable by the operator under the bucket's soft-delete retention, so this is not immediate permanent erasure. Private mode needs a passkey whose provider supports the WebAuthn PRF extension. The disclosure in [`docs/spec/service.md`](docs/spec/service.md) section 5 has the full statement.
+A private relik's link has no fragment: `https://relik.link/{id}`. Each version's content key is wrapped separately to each reader's identity, and each wrap opens only with that reader's passkey. The owner is emailed who asked, with their fingerprint and a link, and grants access per relik with one passkey tap. Revoking a reader stops the service serving them at once, and the current content is republished under a fresh key. Private reliks carry no title or cover, always expire, send generic notification mail (the access request email names the requester), and keep an access log. Their trade is stated plainly: the service holds requesters' and grantees' email addresses, their public keys, signed grant and revocation records, and the access log, so the operator learns who was let in and when. The operator still cannot read the content, unless the owner makes a public copy of a version, which the operator can read. Expired private reliks are removed from live storage one day after expiry, but deleted copies stay restorable by the operator under the bucket's soft-delete retention, so this is not immediate permanent erasure. Private mode needs a passkey whose provider supports the WebAuthn PRF extension. The disclosure in [`docs/spec/service.md`](docs/spec/service.md) section 5 has the full statement.
 
 ## What is honest about the claim
 
@@ -25,9 +31,9 @@ JavaScript tomorrow. This is a statement about operator intent, not a property
 a recipient can verify. Anyone claiming otherwise for a service of this shape
 is overclaiming.
 
-For a public relik, the publish tool returns the full URL including the fragment, because handing you a usable link is the product. **The key therefore enters your model's context and your session transcript on every public publish.** Zero-knowledge holds against the Relik operator. It does not hold against your model provider or whoever stores your transcripts, and that is structural rather than a defect on a schedule. A private relik's publish output carries no key. Its device keys stay on this machine, in the Secure Enclave where it is available and in an owner-only file otherwise.
+For a link relik, the publish tool returns the full URL including the fragment, because handing you a usable link is the product. **The key therefore enters your model's context and your session transcript on every link publish.** Zero-knowledge holds against the Relik operator. It does not hold against your model provider or whoever stores your transcripts, and that is structural rather than a defect on a schedule. A private relik's publish output carries no key. Its device keys stay on this machine, in the Secure Enclave where it is available and in an owner-only file otherwise.
 
-Drop a file on `/publish`, the homepage or a relik page, or use Upload in the top bar. Before publishing, choose the encrypted filename, lifetime and decision settings; ZIP files can be expanded into folders. For a public relik, the title and an optional preview image are unencrypted. For a private relik, the link holds no key and access requires an authorized passkey. Public reliks published in the browser cannot be republished at the same link because the browser does not keep the publish token.
+Drop a file on `/publish`, the homepage or a relik page, or use Upload in the top bar. Before publishing, choose the encrypted filename, lifetime and decision settings; ZIP files can be expanded into folders. For a link relik, the title and an optional preview image are unencrypted. For a private relik, the link holds no key and access requires an authorized passkey. Link reliks published in the browser cannot be republished at the same link because the browser does not keep the publish token.
 
 The browser holds decrypted content in a browser-managed Blob. The browser
 may keep that plaintext in memory or temporary disk, and the operating system
@@ -47,7 +53,8 @@ alongside the opaque sandbox, not an architectural impossibility. Future browser
 APIs or parser entry points could reopen egress channels before we patch them,
 and the containment costs relik capabilities: nested frames and workers in HTML
 and JSX reliks are denied. The sandbox keeps rendered content away from the
-decryption key, which never leaves the link and your browser. The isolation is
+decryption key. For a link relik that key never leaves the link and your
+browser; a public relik's key comes from the service. The isolation is
 about network reach, not safety: the code runs in your browser, can use your
 CPU, and can render whatever it wants. The viewer says so on the page before the
 content renders, and so does `/policy`.

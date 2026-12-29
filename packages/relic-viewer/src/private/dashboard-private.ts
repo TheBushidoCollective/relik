@@ -41,6 +41,12 @@ const DISCLOSURE_BODY =
 
 interface OwnedRelic {
   readonly relic_id: string;
+  /** `public` is a link relik on the wire. */
+  readonly access?: 'public' | 'private' | 'public_copy';
+  /** For a public copy: what it was made from. */
+  readonly origin_relic_id?: string;
+  readonly origin_version?: number;
+  readonly title?: string | null;
   readonly current_version: number;
   readonly sealed_version: number | null;
   /** Null for a relik with no lifetime. */
@@ -365,6 +371,12 @@ async function relicSections(
     missing === 1
       ? `1 version of 1 relik can\u2019t be read by ${holderName} yet.`
       : `${missing} versions of ${gaps.length} relik${gaps.length === 1 ? '' : 's'} can\u2019t be read by ${holderName} yet.`;
+  const copiesOf = new Map<string, number>();
+  for (const { origin_relic_id: origin } of answer.owned) {
+    if (origin !== undefined) {
+      copiesOf.set(origin, (copiesOf.get(origin) ?? 0) + 1);
+    }
+  }
   return [
     h(
       'section',
@@ -377,7 +389,7 @@ async function relicSections(
       h(
         'p',
         { class: 'dashboard-section-note' },
-        'Owned reliks are listed by catalog number. Open one to see what it is. A public relik you own has its delete and lifetime settings in its own Settings.'
+        'Owned reliks are listed by catalog number. Open one to see what it is. A public copy or a link relik has its settings in its own Settings.'
       ),
       coverageUnavailable
         ? h(
@@ -398,7 +410,9 @@ async function relicSections(
       h(
         'ul',
         { class: 'row-list', id: 'owned' },
-        ...answer.owned.map((relic) => ownedRow(relic))
+        ...answer.owned.map((relic) =>
+          ownedRow(relic, copiesOf.get(relic.relic_id) ?? 0)
+        )
       )
     ),
     h(
@@ -418,11 +432,26 @@ async function relicSections(
   ];
 }
 
-function ownedRow(relic: OwnedRelic): HTMLElement {
+function ownedRow(relic: OwnedRelic, copies: number): HTMLElement {
+  const kind =
+    relic.access === 'public_copy'
+      ? 'Public'
+      : relic.access === 'public'
+        ? 'Link'
+        : 'Private';
+  const copyCount =
+    copies > 0
+      ? ` \u00b7 ${copies} public ${copies === 1 ? 'copy' : 'copies'}`
+      : '';
   const waiting =
     relic.pending_requests > 0
       ? ` \u00b7 ${relic.pending_requests} waiting`
       : '';
+  let meta = `v${relic.current_version}${copyCount}${waiting}`;
+  if (kind === 'Public' && relic.origin_relic_id !== undefined) {
+    const of = `copy of v${relic.origin_version} of ${relic.origin_relic_id}`;
+    meta = relic.title ? `${relic.title} \u00b7 ${of}` : `C${of.slice(1)}`;
+  }
   return h(
     'li',
     {},
@@ -441,8 +470,13 @@ function ownedRow(relic: OwnedRelic): HTMLElement {
       h(
         'span',
         { class: 'row-meta' },
-        `v${relic.current_version}${waiting} \u00b7 ${expiryText(relic.expires_at)}`
+        `${meta} \u00b7 ${expiryText(relic.expires_at)}`
       )
+    ),
+    h(
+      'span',
+      { class: kind === 'Public' ? 'row-kind is-patina' : 'row-kind' },
+      kind
     )
   );
 }

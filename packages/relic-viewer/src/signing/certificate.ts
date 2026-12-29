@@ -93,7 +93,7 @@ export async function openSigningCertificate(input: {
   limitationsTitle.textContent = "What this doesn't prove";
   const limitationsText = document.createElement('p');
   limitationsText.textContent =
-    "Doesn't prove: who held the passkey, that the person is who the address suggests, or that the signature is legally binding. On a public relik a passkey is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes.";
+    "Doesn't prove: who held the passkey, that the person is who the address suggests, or that the signature is legally binding. On a link relik a passkey is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes.";
   limitations.append(limitationsTitle, limitationsText);
   explanation.append(proves, limitations);
   body.appendChild(explanation);

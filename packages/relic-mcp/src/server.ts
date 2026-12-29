@@ -284,7 +284,7 @@ export const REPUBLISH_DISCIPLINE_DISCLOSURE =
   'live is refused locally, before any request: it would tell recipients to ' +
   'look again at what they are already reading. Change the file rather than ' +
   'retrying.' +
-  ' Before publishing a public relik, it reads comments on every version. ' +
+  ' Before publishing a link relik, it reads comments on every version. ' +
   'Ordinary comments can be handled by a reply, a resolution, or an ' +
   'acknowledgement in addresses. Suggestions need an explicit outcome or ' +
   'resolution; a reply alone does not settle them. Unreadable comments block ' +
@@ -398,7 +398,9 @@ export const TOOL_DEFINITION = {
     'nobody holding the first one will ever see; use relic_republish instead ' +
     'so the existing URL keeps working. ' +
     VERSION_HISTORY_DISCLOSURE +
-    ' The encryption key is generated locally and never sent to the service. ' +
+    ' The encryption key is generated locally and publishing never sends it to the service; ' +
+    'the exception is a public relik, a copy only its owner makes in the browser, ' +
+    'whose key the service holds. ' +
     'The relik carries a plaintext title, which defaults to the filename and ' +
     'is NOT encrypted: the service stores it and every link preview shows ' +
     'it. Pass an empty string to publish without one. ' +
@@ -624,7 +626,7 @@ export const REPUBLISH_TOOL_DEFINITION = {
       addresses: {
         type: 'array',
         description:
-          'Optional for public reliks. Each entry posts a note on the new version after it lands. ' +
+          'Optional for link reliks. Each entry posts a note on the new version after it lands. ' +
           'An entry for a suggestion requires an outcome; an ordinary comment must not have one. ' +
           'Private reliks use relic_comment for outcomes after republishing.',
         items: {
@@ -768,7 +770,7 @@ export const SHARE_TOOL_DEFINITION = {
   name: SHARE_TOOL_NAME,
   title: 'Share a relik with people',
   description:
-    "For a public relik, register addresses for comment and change notices and compose a share email with the full key-bearing link for the owner to send. The service stores the addresses linked to the relik. For a private relik, relic_share grants and invites nothing, because both need the owner's passkey: it returns grant_url, which opens the owner's Share form in their browser with these addresses filled in. Relik looks each one up; the owner grants registered addresses and invites the rest with one passkey tap, and sends each invitation link from their own mailbox because it holds a key. This private call sends nothing to the service. Takes the relik id, never the share URL. Up to 20 addresses per call.",
+    "For a link relik, register addresses for comment and change notices and compose a share email with the full key-bearing link for the owner to send. The service stores the addresses linked to the relik. For a private relik, relic_share grants and invites nothing, because both need the owner's passkey: it returns grant_url, which opens the owner's Share form in their browser with these addresses filled in. Relik looks each one up; the owner grants registered addresses and invites the rest with one passkey tap, and sends each invitation link from their own mailbox because it holds a key. This private call sends nothing to the service. Takes the relik id, never the share URL. Up to 20 addresses per call.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -1207,7 +1209,7 @@ export const SETTINGS_TOOL_DEFINITION = {
         type: ['integer', 'null'],
         minimum: 1,
         description:
-          'Days from now, or null for no expiry on public reliks. Private reliks allow at most 365 days.',
+          'Days from now, or null for no expiry on link reliks. Private reliks allow at most 365 days.',
       },
     },
     required: ['relic_id'],
@@ -1823,7 +1825,7 @@ export const COMMENT_TOOL_DEFINITION = {
         type: 'string',
         enum: ['accepted', 'superseded', 'declined', 'deferred'],
         description:
-          'Optional outcome for the readable suggestion named by addresses. Public reliks allow declined or deferred here; accepted and superseded are recorded on republish. Private reliks allow all four, with accepted or superseded requiring a newer version.',
+          'Optional outcome for the readable suggestion named by addresses. Link reliks allow declined or deferred here; accepted and superseded are recorded on republish. Private reliks allow all four, with accepted or superseded requiring a newer version.',
       },
       anchor: {
         type: 'object',
@@ -2286,7 +2288,7 @@ export const CONFIRM_TOOL_DEFINITION = {
   name: CONFIRM_TOOL_NAME,
   title: "Confirm this machine's device after the owner approves it",
   description:
-    'Pins the owner who approved this device, then binds that owner to every public relik already published from this machine. Type the owner fingerprint the approval page showed after approval. The comparison runs on this machine. A mismatch pins nothing.',
+    'Pins the owner who approved this device, then binds that owner to every link relik already published from this machine. Type the owner fingerprint the approval page showed after approval. The comparison runs on this machine. A mismatch pins nothing.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -2320,9 +2322,9 @@ export const CONFIRM_TOOL_DEFINITION = {
 
 export const BIND_TOOL_DEFINITION = {
   name: BIND_TOOL_NAME,
-  title: 'Bind the owner of a public relik this machine published',
+  title: 'Bind the owner of a link relik this machine published',
   description:
-    "Records this machine's certified owner on a public relik it published, so the owner can manage it from the dashboard. Needs a confirmed device. relic_publish and relic_republish do this automatically once the device is confirmed, and relic_confirm_device binds every relik already published from this machine, so this tool only retries a failure. Takes the relik id, never the share URL.",
+    "Records this machine's certified owner on a link relik it published, so the owner can manage it from the dashboard. Needs a confirmed device. relic_publish and relic_republish do this automatically once the device is confirmed, and relic_confirm_device binds every relik already published from this machine, so this tool only retries a failure. Takes the relik id, never the share URL.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -2400,8 +2402,8 @@ export function capabilitiesFor(streaming: boolean) {
  * Anything that needs a paragraph belongs in the skill or the disclosure.
  */
 export const INSTRUCTIONS = `Relik encrypts a file on this machine and uploads \
-only ciphertext. The key lives in the URL fragment, which browsers never send \
-to a server.
+only ciphertext. The key is in the URL fragment, never sent to a server, except \
+for public reliks.
 
 Publishing rules:
 1. The full link is the credential: anyone holding it can read the file. Never \
@@ -2684,7 +2686,7 @@ async function callTool(
             'the stop link; the email names the title and version and never carries the key; ' +
             'at most one email per person per relik per 10 minutes, and one stop link stops every email about that relik',
           sharing:
-            "For a public relik, relic_share sends addresses to the service and composes the key-bearing share email locally for the owner to send. On a private relik, relic_share composes grant_url for the owner's browser; grants and invitations always need the owner's passkey. The private call sends nothing to the service.",
+            "For a link relik, relic_share sends addresses to the service and composes the key-bearing share email locally for the owner to send. On a private relik, relic_share composes grant_url for the owner's browser; grants and invitations always need the owner's passkey. The private call sends nothing to the service.",
           error_reports: mcpErrorReportsEnabled() ? 'on' : 'off',
           service_origin: deps.serviceOrigin,
         },
@@ -4791,7 +4793,7 @@ const REFUSAL_GUIDANCE: Readonly<Record<string, string>> = {
   signing_request_closed:
     'This signing request is no longer open and cannot be cancelled.',
   signing_in_progress:
-    'A signing request is open for this version. Cancel it before replacing the public relik.',
+    'A signing request is open for this version. Cancel it before replacing the link relik.',
   version_locked:
     'This version has been signed and is locked. Its lifetime cannot be shortened.',
   signer_without_access:
@@ -4877,7 +4879,10 @@ What happens when you publish a file:
 
 What the service operator can see: that a relik exists, roughly how big it is,
 what coarse class it was declared as, the title, the publishing IP, and when it
-was fetched. Never the contents, and never the key.
+was fetched. Never the contents, and never the key, with one exception: a public
+relik. Its owner makes it in the browser (no tool here can), the service holds
+its key and can read it, its title and cover (both off by default) are readable,
+and a deleted key stays restorable by the operator for 7 days.
 
 Error reports: ${mcpErrorReportsEnabled() ? 'on' : 'off'}. Release builds report
 unexpected failures only when RELIC_ERROR_REPORTS=1. The report contains the

@@ -618,6 +618,9 @@ describe.each(BACKENDS)('public copies on the %s store', (backend) => {
       expect.objectContaining({
         relic_id: copy.copyId,
         access: 'public_copy',
+        origin_relic_id: origin,
+        origin_version: 1,
+        title: 'Plan',
       }),
     ]);
     // The same token and key again changes nothing.

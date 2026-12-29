@@ -266,7 +266,7 @@ const STAGES_HTML = `
     <h1 class="card-title" tabindex="-1">This passkey can't hold a key</h1>
     <p class="card-meta" data-signed-in></p>
     <p class="load-bearing">Your passkey provider can't hold a private-share key. Private reliks need a provider or security key that supports the WebAuthn PRF extension.</p>
-    <p class="card-note">Nothing was registered. Public reliks still open as before.</p>
+    <p class="card-note">Nothing was registered. Link and public reliks still open as before.</p>
   </div>
 </div>
 
