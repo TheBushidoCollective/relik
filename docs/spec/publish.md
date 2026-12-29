@@ -369,6 +369,7 @@ Every code names its leg in its prefix. `source_*` is the local read path with n
 | `device_already_enrolled` | `relic_enroll_device` on a machine that already has a device certified for this origin. | none |
 | `device_already_confirmed` | `relic_confirm_device` for a device that is already certified. | none |
 | `device_enrollment_invalid` | The service enrolled a different device than the one this machine created. | none |
+| `device_not_eligible` | `relic_confirm_device` found the approved device revoked or expired. The device this machine already uses is kept. | none |
 | `device_key_unavailable` | The device key lives in the Secure Enclave and this build cannot reach it, or the key file holds no usable private key. | none |
 | `owner_pin_mismatch` | The service names a different owner than the one this device was certified by, or the local record is for another owner. No key is wrapped. | none |
 | `recipient_key_mismatch` | An identity or device the service named does not hash to the id or keys it claims. | none |

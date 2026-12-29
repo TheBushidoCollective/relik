@@ -387,6 +387,69 @@ describe('renewal', () => {
     expect(auth).toMatchObject({ device_id: next.device_id });
   });
 
+  test.each([
+    ['revoked', { revoked_at: new Date().toISOString() }, 365 * DAY_MS],
+    ['expired', { revoked_at: null }, -DAY_MS],
+  ])(
+    'an approved replacement that is %s leaves the working device',
+    async (_state, status, lifetime) => {
+      const owner = await makePerson('o@example.com');
+      const old = await makeDevice('laptop');
+      await pinDevice(ORIGIN, owner, old);
+      let approval: Record<string, unknown> = {};
+      const { deps, sent } = service((path, body) => {
+        if (path === '/api/devices/enrollments') {
+          return enrollmentAnswer(body, 'e2', 'https://app.test/approve/e2');
+        }
+        return Response.json(approval);
+      });
+      await enrollDevice({ replace: true }, deps);
+      const before = (await loadDeviceEntry(ORIGIN))!;
+      const next = before.renewal!;
+      const notAfter = Date.now() + lifetime;
+      const device = {
+        deviceId: next.device_id,
+        kem: next.kem_public_key,
+        sig: next.sig_public_key,
+        label: next.label,
+      };
+      approval = {
+        status: 'approved',
+        device: {
+          device_id: next.device_id,
+          owner_identity_id: owner.identityId,
+          kem_public_key: next.kem_public_key,
+          sig_public_key: next.sig_public_key,
+          not_after: notAfter,
+          cert: await makeCert({ owner, device, notAfter }),
+          ...status,
+        },
+        owner: {
+          email: owner.email,
+          identity: {
+            identity_id: owner.identityId,
+            email: owner.email,
+            kem_public_key: owner.kem,
+            sig_public_key: owner.sig,
+          },
+        },
+      };
+      await expect(
+        confirmDevice(
+          {
+            owner_fingerprint: formatFingerprint(
+              await identityFingerprint(owner.identityId, owner.email)
+            ),
+          },
+          deps
+        )
+      ).rejects.toMatchObject({ code: 'device_not_eligible' });
+      expect(await loadDeviceEntry(ORIGIN)).toEqual(before);
+      await postAsPublisher(deps, '/api/grant', { relic_id: 'x' });
+      expect(await verifies(old, '/api/grant', sent.at(-1)!.body)).toBe(true);
+    }
+  );
+
   test('the notice appears within 30 days of expiry and not before', async () => {
     await pinned();
     const { deps } = service(() => Response.json({}));

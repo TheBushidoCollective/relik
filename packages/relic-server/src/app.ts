@@ -476,7 +476,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     if (head === 'api')
-      return apiRoute(segments.slice(1), request, url, ip, now);
+      return apiRoute(
+        canonicalApiRoute(segments.slice(1)),
+        request,
+        url,
+        ip,
+        now
+      );
 
     if (head === 'assets')
       return serveAsset(segments.slice(1).join('/'), request);
@@ -821,7 +827,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       third === 'republish' &&
       request.method === 'POST'
     ) {
-      return republishRoute(second, request, ip, now);
+      return guarded(() => republish(second, request, ip, now));
     }
     if (
       first === 'relics' &&
@@ -1711,15 +1717,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
               row.ownerIdentityId !== undefined &&
               (await currentIdentity(env, normalizeEmail(session.email)))
                 ?.identityId === row.ownerIdentityId;
+            const email =
+              session === undefined ? undefined : normalizeEmail(session.email);
             return Response.json({
               access: 'public',
               relic_id: relicId,
+              // The verified owner: by identity, or by the address the relik
+              // is held for. The notification address is the publisher's
+              // own choice, so it proves no ownership.
               owned_by_me:
-                session !== undefined &&
-                (row.ownerAddress === normalizeEmail(session.email) ||
-                  (row.ownerEmail !== undefined &&
-                    normalizeEmail(session.email) ===
-                      normalizeEmail(row.ownerEmail))),
+                manage || (email !== undefined && row.ownerAddress === email),
+              notifies_me:
+                email !== undefined &&
+                row.ownerEmail !== undefined &&
+                normalizeEmail(row.ownerEmail) === email,
               manage,
               settings: settingsView(row),
               ...(manage
@@ -2576,6 +2587,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
       privateOwner = verdict.owner;
       expiresAt = verdict.expiresAt;
     } else {
+      // The page names the account it showed. Cookies are shared between
+      // tabs, so the session may have ended or changed since.
+      const expected = body['expected_owner'];
+      if (expected !== undefined && typeof expected !== 'string') {
+        return refuse('invalid_publish_metadata', { relic_id: relicId });
+      }
       const currentTime = clock();
       try {
         publisher = await verifyPublisher(privateEnv(currentTime), {
@@ -2586,6 +2603,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
         });
       } catch (error) {
         ownerCheck = unverifiedPublish(error);
+      }
+      if (
+        expected !== undefined &&
+        (publisher?.kind !== 'session' ||
+          publisher.email !== normalizeEmail(expected))
+      ) {
+        return refuse('publish_identity_required', {
+          relic_id: relicId,
+          detail:
+            'You are no longer signed in as the account this publish was confirmed for. Nothing was published.',
+        });
       }
       if (publisher === undefined) logUnowned(publishingClient);
     }
@@ -2680,48 +2708,6 @@ export function createApp(options: AppOptions = {}): RelicApp {
   }
 
   /**
-   * A republish to a private relic (plan 4.7, 4.13): the publish token is
-   * required, a title or share verifier is refused, and the response names the
-   * access mode and both epochs. Public relics go straight to republish.
-   */
-  async function republishRoute(
-    rawId: string,
-    request: Request,
-    ip: string,
-    now: number
-  ): Promise<Response> {
-    const row = await store.getRelic(rawId);
-    if (row?.access !== 'private') {
-      return guarded(() => republish(rawId, request, ip, now));
-    }
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = (await request.clone().json()) as Record<string, unknown>;
-    } catch {
-      return refuse('invalid_publish_token');
-    }
-    return guarded(async () => {
-      refusePrivatePolicy(parsed);
-      refusePrivateTtl(parsed, config.privateMaxTtlDays);
-      if (!(await publishTokenOk(row, parsed['publish_token']))) {
-        return refuse('invalid_publish_token');
-      }
-      const response = await republish(rawId, request, ip, now);
-      if (!response.ok) return response;
-      // The row as written: a republish may have bound its owner just now.
-      const opened = (await store.getRelic(rawId)) ?? row;
-      const owner = await ownerRecord(privateEnv(now), opened);
-      const body = (await response.json()) as Record<string, unknown>;
-      return Response.json({
-        ...body,
-        access: 'private',
-        access_epoch: opened.accessEpoch ?? 0,
-        owner_epoch: owner.recipientsEpoch,
-      });
-    });
-  }
-
-  /**
    * A republish: the same relic id, new bytes, authorized by the publish
    * token and a verified device that owns the relic, rather than by a fresh
    * grant.
@@ -2739,6 +2725,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
    * until the publish completes: a republish in flight must not be able to
    * destroy the only servable bytes, and a delete arriving mid-upload still
    * finds every version to hash and remove.
+   *
+   * A private relic (plan 4.7, 4.13) also refuses a title or share verifier,
+   * and its response names the access mode and both epochs.
    */
   async function republish(
     rawId: string,
@@ -2783,7 +2772,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('relic_not_found', { relic_id: relicId });
     }
 
-    const body = (await readJson(request)) as Record<string, unknown>;
+    const parsed =
+      (await readBoundedJson(request, 'invalid_publish_metadata')) ?? {};
+    if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return refuse('invalid_publish_metadata', { relic_id: relicId });
+    }
+    const body = parsed as Record<string, unknown>;
+    // Checked on the row and the body the version write below uses.
+    if (row.access === 'private') {
+      refusePrivatePolicy(body);
+      refusePrivateTtl(body, config.privateMaxTtlDays);
+    }
 
     const presented = body['publish_token'];
     if (typeof presented !== 'string') {
@@ -2993,6 +2992,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
       report_url: `${config.serviceOrigin}/abuse`,
       disclosure_url: `${config.serviceOrigin}/policy`,
       ...ownerAnswer(publisher, ownerCheck),
+      // The row as written: a republish may have bound its owner just now.
+      ...(next.access === 'private'
+        ? {
+            access: 'private',
+            access_epoch: next.accessEpoch ?? 0,
+            owner_epoch: (await ownerRecord(env, next)).recipientsEpoch,
+          }
+        : {}),
     });
   }
 
@@ -7958,6 +7965,21 @@ function optional(value: FormDataEntryValue | null): string | undefined {
   if (value === null) return undefined;
   const text = String(value);
   return text.length === 0 ? undefined : text;
+}
+
+/**
+ * A relik has one row and many spellings (case, `i`, `l`, `o`). Every API
+ * route gets the canonical one, so no access gate can miss the row its handler
+ * writes.
+ */
+function canonicalApiRoute(rest: readonly string[]): readonly string[] {
+  const [head, id, ...tail] = rest;
+  if (head !== 'relics' || id === undefined) return rest;
+  try {
+    return [head, parseRelicId(id), ...tail];
+  } catch {
+    return rest; // The route refuses it.
+  }
 }
 
 /** Accept a full URL and strip the origin and everything from `#`. */

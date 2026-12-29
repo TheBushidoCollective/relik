@@ -14,6 +14,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,6 +45,8 @@ async function resolveChrome(): Promise<string> {
 const chromePath = await resolveChrome();
 
 const store = new MemoryStore();
+/** Set to move the session to this address as its next grant arrives. */
+let switchOnGrant: string | undefined;
 let handler: ((request: Request) => Promise<Response>) | undefined;
 const service = Bun.serve({
   hostname: '127.0.0.1',
@@ -88,6 +91,18 @@ handler = async (request) => {
     return bytes
       ? new Response(Buffer.from(bytes))
       : new Response('Not found', { status: 404 });
+  }
+  if (url.pathname === '/api/grant' && switchOnGrant !== undefined) {
+    const token = /relic_session=([^;]+)/.exec(
+      request.headers.get('cookie') ?? ''
+    )![1]!;
+    await store.putSession({
+      tokenHash: createHash('sha256').update(token).digest('hex'),
+      email: switchOnGrant,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 86_400_000,
+    });
+    switchOnGrant = undefined;
   }
   return app.fetch(request);
 };
@@ -244,6 +259,44 @@ try {
     'private-internal-name'
   );
   console.log('PUBLISH_STEP_2_REVIEW title=filename requests=sign_in_only');
+
+  // 2b. Another tab switches accounts between the confirmation and the grant:
+  // nothing is published for either, and the review asks again.
+  const confirmed = await seedSession(store, publisher);
+  const setSession = async (value: string): Promise<void> => {
+    await browser.cdp.send(
+      'Network.setCookie',
+      { name: 'relic_session', value, url: serviceOrigin },
+      browser.sessionId
+    );
+  };
+  await setSession(confirmed);
+  switchOnGrant = 'other-tab@example.test';
+  seen.length = 0;
+  await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
+  await waitForText('Your signed-in address changed. Nothing was uploaded.');
+  await waitForText('Publishing as other-tab@example.test');
+  assert.ok(
+    apiRequests().some((r) => r.url.endsWith('/api/grant')),
+    'the switch must be caught by the grant, not the confirmation'
+  );
+  assert.ok(
+    !seen.some((r) => r.method === 'PUT'),
+    'a switched account must upload nothing'
+  );
+  console.log('PUBLISH_STEP_2B_SWITCHED_ACCOUNT upload=none review=restored');
+  await setSession(await seedSession(store, publisher));
+  await goto(`${serviceOrigin}/publish`);
+  await browser.waitForSelector('.pub-drop');
+  await dropFile('dropped-notes.md', content);
+  await browser.waitForSelector('.pub-title');
+  await browser.evaluate<void>(`(() => {
+    const name = document.querySelector('.pub-filename');
+    name.value = 'private-internal-name.md';
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitForText(`Publishing as ${publisher}`);
+  seen.length = 0;
 
   // 3. Publishing runs challenge, grant, the PUT and complete, and hands back a link.
   await browser.clickSelector('.pub-row .action.primary:not(:disabled)');

@@ -249,6 +249,8 @@ export type PublishReviewSubmission = Omit<
         readonly private: false;
         readonly title: string;
         readonly cover?: ApprovedCover;
+        /** The signed-in address the review showed. */
+        readonly expectedOwner?: string;
       }
     | {
         readonly private: true;
@@ -388,7 +390,8 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
         return { ...result, filename: submission.filename, title: undefined };
       }
       dispose();
-      const { file, filename, title, ttlDays, decisions } = submission;
+      const { file, filename, title, ttlDays, decisions, expectedOwner } =
+        submission;
       const source: PublishSource | undefined =
         file === undefined
           ? undefined
@@ -410,6 +413,7 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
             ? {}
             : { cover: submission.cover }),
           ...(ttlDays === undefined ? {} : { ttlDays }),
+          ...(expectedOwner === undefined ? {} : { expectedOwner }),
         },
         deps,
         onPhase
@@ -1415,6 +1419,7 @@ function createPublisher(
               private: false,
               title: draft.title,
               ...(raster === undefined ? {} : { cover: raster.cover }),
+              ...(owner === undefined ? {} : { expectedOwner: owner }),
             };
         void start(submission, card, showProblem, {
           confirm: confirmOwner,
@@ -1672,7 +1677,8 @@ function createPublisher(
         error instanceof PublishFailure &&
         error.code === 'publish_identity_required'
       ) {
-        review.expired();
+        // The session ended or changed after the confirmation above.
+        if (await review.confirm()) review.expired();
       } else {
         showProblem(
           error instanceof PublishFailure ||

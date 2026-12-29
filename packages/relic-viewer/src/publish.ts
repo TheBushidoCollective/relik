@@ -103,6 +103,11 @@ export interface PublishOptions {
   readonly prepared?: PreparedPublishSource;
   /** Exact public raster the publisher previewed and approved. */
   readonly cover?: CoverPreview;
+  /**
+   * The signed-in address the publisher confirmed. The service refuses the
+   * grant unless the session is still that account.
+   */
+  readonly expectedOwner?: string;
 }
 
 export interface PublishDeps {
@@ -228,6 +233,9 @@ export async function publishFile(
         ...(title.length > 0 ? { title } : {}),
         ...(options.ttlDays === undefined ? {} : { ttl_days: options.ttlDays }),
         ...(options.decisions === true ? { decisions: true } : {}),
+        ...(options.expectedOwner === undefined
+          ? {}
+          : { expected_owner: options.expectedOwner }),
         // Lets a reader who holds the link share it from the viewer. It is
         // a hash of a value derived from the key, so it reveals nothing of
         // the key itself.

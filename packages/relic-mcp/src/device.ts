@@ -747,6 +747,19 @@ export async function confirmDevice(
     cert: deviceCert,
   });
 
+  // Approval is history. The working entry is only replaced by a device that
+  // can publish now.
+  if (
+    device['revoked_at'] != null ||
+    Number(device['not_after']) <= Date.now()
+  ) {
+    throw new PublishError(
+      'device_not_eligible',
+      'the approved device has since been revoked or has expired. Nothing was ' +
+        'changed. Call relic_enroll_device with replace: true.'
+    );
+  }
+
   const email = normalizeEmail(
     expectString(ownerParty['email'], 'owner email')
   );

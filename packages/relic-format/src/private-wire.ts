@@ -256,7 +256,10 @@ export interface PrivateAccessJSON {
 export interface PublicAccessJSON {
   readonly access: 'public';
   readonly relic_id: string;
+  /** The session is the verified owner, by identity or by held address. */
   readonly owned_by_me: boolean;
+  /** The session is the address the publisher asked the service to notify. */
+  readonly notifies_me: boolean;
   /**
    * True when the signed-in session is the relik's owner identity, so it can
    * change settings. False for a relik with no owner and for everyone else.

@@ -181,6 +181,7 @@ export type ClientCode =
   | 'device_enrollment_expired'
   | 'device_enrollment_invalid'
   | 'device_owner_fingerprint_mismatch'
+  | 'device_not_eligible'
   | 'device_key_unavailable'
   | 'local_device_label_invalid'
   | 'owner_pin_mismatch'

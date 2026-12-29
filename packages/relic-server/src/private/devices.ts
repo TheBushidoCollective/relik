@@ -185,7 +185,11 @@ export async function enrollmentStatus(
     device_id: row.deviceId,
     label: row.label,
     expires_at: iso(row.expiresAt),
-    device: deviceJson(device),
+    // A replaced owner's devices publish nothing, so they read as revoked.
+    device:
+      owner?.retiredAt === undefined
+        ? deviceJson(device)
+        : { ...deviceJson(device), revoked_at: iso(owner.retiredAt) },
     owner: owner === undefined ? undefined : partyJson(owner),
   };
 }

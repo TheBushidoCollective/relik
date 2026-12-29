@@ -67,8 +67,9 @@ function world(
   backend: Backend,
   publishIdentity: RelicConfig['publishIdentity'] = 'required'
 ) {
+  const gcs = backend === 'gcs' ? fakeGcs() : undefined;
   const store: RelicStore =
-    backend === 'gcs' ? storeOn(fakeGcs(), 8) : new MemoryStore();
+    gcs === undefined ? new MemoryStore() : storeOn(gcs, 8);
   const storage = new MemoryStorage();
   const app = createApp({
     config: {
@@ -339,7 +340,9 @@ function world(
   }
 
   return {
+    gcs,
     store,
+    storage,
     send,
     grant,
     grantBody,
@@ -596,6 +599,20 @@ describe.each(BACKENDS)('owned publishing on the %s store', (backend) => {
       device.identityId
     );
     expect(await w.held('victim@example.com')).toEqual([]);
+    // Being notified is not owning, and the owner need not be notified.
+    for (const [email, expected] of [
+      [
+        'victim@example.com',
+        { owned_by_me: false, notifies_me: true, manage: false },
+      ],
+      [device.email, { owned_by_me: true, notifies_me: false, manage: true }],
+    ] as const) {
+      const access = await w.send(`/api/relics/${id}/access`, {
+        method: 'GET',
+        headers: await w.session(email),
+      });
+      expect(access.body).toMatchObject(expected);
+    }
     const victim = await w.seedIdentity('victim@example.com');
     await w.send('/api/identity/relics', {
       method: 'GET',
@@ -762,6 +779,157 @@ describe.each(BACKENDS)('owned publishing on the %s store', (backend) => {
     expect(await w.held('new@example.com')).toEqual([]);
   });
 
+  test('every spelling of a private relik’s id gets its refusals', async () => {
+    const w = world(backend);
+    const device = await w.enrolled('owner@example.com');
+    const id = await w.existing({
+      access: 'private',
+      ownerIdentityId: device.identityId,
+      expiresAt: NOW + 30 * DAY,
+    });
+    const alias = id.toUpperCase().replaceAll('1', 'L').replaceAll('0', 'O');
+    expect(alias).not.toBe(id);
+    for (const spelling of [id, alias]) {
+      for (const extra of [{ title: 'Plaintext' }, { ttl_days: 3650 }]) {
+        const path = `/api/relics/${spelling}/republish`;
+        const answer = await w.republish(
+          spelling,
+          await w.sign(device, path, w.republishBody(extra))
+        );
+        expect(answer.body['code']).toBe('private_policy_violation');
+      }
+      const cover = await w.send(`/api/relics/${spelling}/cover`, {
+        body: { publish_token: TOKEN },
+      });
+      expect(cover.body['code']).toBe('private_policy_violation');
+    }
+    expect((await w.store.getRelic(id))!.version).toBe(1);
+
+    // The unsealed object must not be completed as a link relik's.
+    w.storage.put(id, randomBytes(40));
+    expect((await w.send(`/api/relics/${alias}/complete`, {})).status).not.toBe(
+      200
+    );
+    expect((await w.store.getRelic(id))!.publishedAt).toBeUndefined();
+
+    const next = await w.signedRepublish(device, alias);
+    expect(next.body).toMatchObject({
+      relic_id: id,
+      version: 2,
+      access: 'private',
+      access_epoch: 0,
+      owner_epoch: 0,
+    });
+  });
+
+  test('a web publish naming its account is that account’s or nobody’s', async () => {
+    for (const flag of ['off', 'required'] as const) {
+      const w = world(backend, flag);
+      logs();
+      const owner = 'confirmed@example.com';
+      for (const headers of [{}, await w.session('other@example.com')]) {
+        const body = await w.grantBody({ expected_owner: owner });
+        const answer = await w.grant(body, headers);
+        expect(answer.status).toBe(401);
+        expect(answer.body['code']).toBe('publish_identity_required');
+        expect(answer.body['upload_url']).toBeUndefined();
+        expect(
+          await w.store.getRelic(String(body['relic_id']))
+        ).toBeUndefined();
+      }
+      expect(await w.held('other@example.com')).toEqual([]);
+      const matched = await w.grant(
+        await w.grantBody({ expected_owner: 'Confirmed@Example.com' }),
+        await w.session(owner)
+      );
+      expect(matched.body['owner']).toEqual({ email: owner, managed: false });
+    }
+  });
+
+  test('a claim that outlives its identity is repaired by the successor', async () => {
+    const w = world(backend);
+    const email = 'new@example.com';
+    const headers = await w.session(email);
+    const answer = await w.grant(await w.grantBody(), headers);
+    const id = String(answer.body['relic_id']);
+    const before = await w.seedIdentity(email);
+    const successor = 'd'.repeat(64);
+    const update = w.store.updateRelic.bind(w.store);
+    const spy = spyOn(w.store, 'updateRelic').mockImplementationOnce(
+      async (target, change) => {
+        await w.store.replaceIdentity(
+          identity({
+            identityId: successor,
+            email,
+            address: email,
+            kemKeyId: 'e'.repeat(64),
+          }),
+          before.identityId,
+          NOW
+        );
+        return update(target, change);
+      }
+    );
+    restore.push(() => spy.mockRestore());
+    const list = () =>
+      w.send('/api/identity/relics', { method: 'GET', headers });
+
+    await list();
+    // The stale claim landed, and left the way back.
+    expect((await w.store.getRelic(id))!.ownerIdentityId).toBe(
+      before.identityId
+    );
+    expect(await w.held(email)).toEqual([id]);
+
+    expect((await list()).body['owned']).toMatchObject([{ relic_id: id }]);
+    expect((await w.store.getRelic(id))!.ownerIdentityId).toBe(successor);
+    expect(await w.owned(successor)).toEqual([id]);
+    expect(await w.owned(before.identityId)).toEqual([]);
+    expect(await w.held(email)).toEqual([]);
+  });
+
+  test('a replaced owner’s approved device reads as revoked', async () => {
+    const w = world(backend);
+    const device = await w.enrolled('owner@example.com');
+    await w.store.updateDevice(device.deviceId, (record) => ({
+      ...record,
+      cert: {
+        ...record.cert,
+        statements: [
+          { kind: 'device_cert', statement: {}, identitySignature: 'sig' },
+        ],
+      },
+    }));
+    await w.store.putDeviceEnrollment({
+      enrollmentId: 'enrollment',
+      deviceId: device.deviceId,
+      kemPublicKey: 'kem',
+      sigPublicKey: 'sig',
+      label: 'Laptop',
+      backend: 'file',
+      createdAt: NOW,
+      expiresAt: NOW + DAY,
+      status: 'approved',
+    });
+    const status = async () =>
+      (await w.send('/api/devices/enrollments/enrollment', { method: 'GET' }))
+        .body['device'];
+    expect(await status()).toMatchObject({ revoked_at: null });
+    await w.store.replaceIdentity(
+      identity({
+        identityId: 'd'.repeat(64),
+        email: device.email,
+        address: device.email,
+        kemKeyId: 'e'.repeat(64),
+      }),
+      device.identityId,
+      NOW
+    );
+    expect(await status()).toMatchObject({
+      revoked_at: new Date(NOW).toISOString(),
+    });
+  });
+
   test('with the flag off, an unidentified publish goes on and logs only the client', async () => {
     const w = world(backend, 'off');
     const lines = logs();
@@ -819,6 +987,31 @@ describe.each(BACKENDS)('owned publishing on the %s store', (backend) => {
     expect(checks.sort()).toEqual(['bound', 'owner_required']);
     expect((await w.store.getRelic(id))!.version).toBe(3);
   });
+});
+
+test('a private republish keeps the owner index’s erasure time on GCS', async () => {
+  const w = world('gcs');
+  const device = await w.enrolled('owner@example.com');
+  const expiresAt = NOW + 30 * DAY;
+  const id = await w.existing({
+    access: 'private',
+    ownerIdentityId: device.identityId,
+    expiresAt,
+  });
+  await w.store.putOwnedRelic({
+    relicId: id,
+    ownerIdentityId: device.identityId,
+    access: 'private',
+    at: NOW,
+  });
+  const erasure = () =>
+    [...w.gcs!.objects].find(([name]) =>
+      name.endsWith(`owner-relic/${device.identityId}/${id}.json`)
+    )?.[1].customTime;
+  const expected = new Date(expiresAt).toISOString();
+  expect(erasure()).toBe(expected);
+  expect((await w.signedRepublish(device, id)).status).toBe(200);
+  expect(erasure()).toBe(expected);
 });
 
 test('the flag parses empty or off as off, required, and nothing else', () => {
