@@ -561,10 +561,25 @@ try {
 
   // 8. A real drag over a relic that fills the page with a sandboxed frame,
   //    which the page cannot see on its own.
+  /**
+   * Publishes an HTML relik, opens it, and waits until a pointer in the middle of
+   * its frame reaches the frame's own document.
+   *
+   * The frame is another process, and Chrome routes input by what the compositor
+   * has been told about. A frame that has loaded and run its scripts but not yet
+   * reached the compositor is not there to it: a drag over it goes to the page
+   * behind, which leaves a ready frame alone, and the frame never hears of it. A
+   * hand keeps dragging and the next move lands. A CDP drag is sent once, so it
+   * must not be sent before the frame can receive it.
+   */
   const openHtmlRelic = async (name: string, html: string): Promise<void> => {
     await goto(`${serviceOrigin}/publish`);
     await browser.waitForSelector('.pub-drop');
-    await dropFile(name, html);
+    // After the relik's own scripts, so theirs have run once this one answers.
+    await dropFile(
+      name,
+      `${html}<script>addEventListener('mousemove', e => e.isTrusted && parent.postMessage({ type: 'relic-pointer' }, '*'))</script>`
+    );
     await browser.waitForSelector('.pub-title');
     await browser.clickSelector('.pub-row .action.primary:not(:disabled)');
     await browser.waitForSelector('.pub-link');
@@ -577,6 +592,32 @@ try {
     await browser.waitForSelector(
       'iframe.usercontent-frame[data-file-drag-ready]'
     );
+    await browser.evaluate<void>(`(() => {
+      window.__pointerInFrame = false;
+      window.addEventListener('message', e => {
+        if (e.data?.type === 'relic-pointer' &&
+            e.source === document.querySelector('iframe.usercontent-frame')?.contentWindow)
+          window.__pointerInFrame = true;
+      });
+    })()`);
+    const { x, y } = await frameCentre();
+    const deadline = Date.now() + 15000;
+    for (
+      let move = 0;
+      !(await browser.evaluate<boolean>('window.__pointerInFrame'));
+      move++
+    ) {
+      assert.ok(
+        Date.now() < deadline,
+        `pointer input never reached the frame of ${name}`
+      );
+      await browser.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: x + (move % 2), y },
+        browser.sessionId
+      );
+      await Bun.sleep(20);
+    }
   };
   const frameCentre = (): Promise<{ x: number; y: number }> =>
     browser.evaluate<{ x: number; y: number }>(`(() => {
@@ -701,45 +742,15 @@ try {
   );
 
   // 9. A relic that takes file drops itself keeps them: the page does not
-  //    raise its curtain over a drag the relic claimed. Install the listener
-  //    before navigation, because the fixture may signal before the iframe
-  //    element is visible to the test.
-  const readyScript = (await browser.cdp.send(
-    'Page.addScriptToEvaluateOnNewDocument',
-    {
-      source: `if (window === window.top) {
-        const { promise, resolve } = Promise.withResolvers();
-        window.__claimDropReady = promise;
-        window.addEventListener('message', function onReady(e) {
-          if (e.data?.type !== 'relic-file-drop-ready' ||
-              e.source !== document.querySelector('iframe')?.contentWindow) return;
-          window.removeEventListener('message', onReady);
-          resolve();
-        });
-      }`,
-    },
-    browser.sessionId
-  )) as { identifier: string };
+  //    raise its curtain over a drag the relic claimed.
   await openHtmlRelic(
     'claims-drops.html',
     `<!doctype html><title>Claims</title><body style="margin:0"><h1>Drop a file here</h1><script>
       window.addEventListener('dragenter', e => parent.postMessage({ type:'relic-drag-enter', trusted:e.isTrusted }, '*'));
       window.addEventListener('dragover', e => { e.preventDefault(); parent.postMessage({ type:'relic-drag-over', trusted:e.isTrusted, types:[...e.dataTransfer.types], prevented:e.defaultPrevented }, '*'); });
       window.addEventListener('drop', e => { e.preventDefault(); parent.postMessage({ type:'relic-got-file', trusted:e.isTrusted, files:[...e.dataTransfer.files].map(f=>f.name) }, '*'); });
-      parent.postMessage({ type: 'relic-file-drop-ready' }, '*');
     </script></body>`
   );
-  await browser.cdp.send(
-    'Page.removeScriptToEvaluateOnNewDocument',
-    { identifier: readyScript.identifier },
-    browser.sessionId
-  );
-  await browser.evaluate<void>(`(() => {
-    const { promise, resolve, reject } = Promise.withResolvers();
-    const timer = setTimeout(() => reject(new Error('timed out waiting for relik drop handlers to be ready')), 5000);
-    window.__claimDropReady.then(() => { clearTimeout(timer); resolve(); });
-    return promise;
-  })()`);
   const claimed = await frameCentre();
   await browser.evaluate<void>(`(() => {
     window.__claimEvents = [];
