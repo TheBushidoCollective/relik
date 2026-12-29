@@ -153,7 +153,7 @@ service will. A machine needs one approval, once:
 3. Call `relic_confirm_device` with the owner fingerprint shown.
 
 After that, publishing and republishing take no prompt, and the relik appears
-under your dashboard. Use `relic-mcp` 0.26.0 or later. CI and other unattended
+under your dashboard. Use `relic-mcp` 0.26.1 or later. CI and other unattended
 hosts need an approved device file, supplied through `RELIC_DEVICE_KEYS`. The
 service stores the verified address or identity of who published each new relik.
 On your own deployment, `RELIC_PUBLISH_IDENTITY` is `off` by default and

@@ -380,7 +380,7 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
  */
 export const PUBLISH_IDENTITY_DETAIL =
   'Publishing needs a verified owner. Nothing was uploaded. In relic-mcp: ' +
-  '1. Update the Relik plugin, or use relic-mcp 0.26.0 or later, and restart ' +
+  '1. Update the Relik plugin, or use relic-mcp 0.26.1 or later, and restart ' +
   'your agent. If this machine is already approved, that is all. ' +
   '2. Otherwise call relic_enroll_device and open the link it returns. ' +
   '3. Sign in, set up your passkey if asked, type the device fingerprint and ' +
