@@ -426,7 +426,7 @@ try {
   await poll('owner settings saved', 25000, async () =>
     (
       await owner.browser.evaluate<string>(
-        `document.querySelector('#settings-panel [role="status"]')?.textContent ?? ''`
+        `document.querySelector('#settings-panel form [role="status"]')?.textContent ?? ''`
       )
     ).includes('Saved')
       ? true
