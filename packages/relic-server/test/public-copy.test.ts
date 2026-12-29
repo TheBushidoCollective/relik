@@ -28,6 +28,7 @@ import {
   memoryKeyWrapper,
   publicCopyKeyAad,
 } from '../src/key-wrap.ts';
+import { gcsStorage } from '../src/gcs.ts';
 import { MemoryStorage } from '../src/storage.ts';
 import { MemoryStore, type RelicStore } from '../src/store.ts';
 import { fakeAuthenticator } from './fake-authenticator.ts';
@@ -974,6 +975,301 @@ describe.each(BACKENDS)('public copies on the %s store', (backend) => {
     expect(index.body['covers']).toEqual({
       [copy.copyId]: coverPath(copy.copyId, image),
     });
+  });
+});
+
+describe('the storage grants of a copy', () => {
+  test('a create-only upload cannot replace, and a read names one generation', async () => {
+    const gcs = fakeGcs();
+    const storage = gcsStorage({
+      bucket: 'relics',
+      signer: {
+        clientEmail: 'app@example.com',
+        sign: async () => new Uint8Array(1),
+      },
+    });
+    const upload = await storage.signUpload('copy', 3, 60, NOW, NOW, true);
+    expect(upload.headers['x-goog-if-generation-match']).toBe('0');
+    const put = (bytes: string) =>
+      gcs.fetch(upload.url, {
+        method: 'PUT',
+        headers: upload.headers,
+        body: bytes,
+      });
+    expect((await put('one')).status).toBe(200);
+    expect((await put('two')).status).toBe(412);
+
+    const generation = String([...gcs.objects.values()][0]!.generation);
+    const read = await storage.signDownload('copy', 60, NOW, generation);
+    expect(await (await gcs.fetch(read.url)).text()).toBe('one');
+    // Torn down, then restored with the still-valid upload grant.
+    gcs.objects.clear();
+    expect((await put('two')).status).toBe(200);
+    expect((await gcs.fetch(read.url)).status).toBe(404);
+  });
+});
+
+describe.each(BACKENDS)('public copy races on the %s store', (backend) => {
+  test('only the verified bytes are served', async () => {
+    const w = await world(backend);
+    const origin = await w.original('link');
+    const copy = await w.publish(origin);
+    const verified = (await w.storage.stat(copy.copyId))!.generation!;
+    const opened = await w.mint(copy.copyId);
+    expect(
+      new URL(String(opened.body['url'])).searchParams.get('generation')
+    ).toBe(verified);
+
+    w.storage.put(copy.copyId, copy.ciphertext.slice());
+    const replaced = await w.mint(copy.copyId);
+    expect(replaced.body['code']).toBe('relic_removed');
+    expect(replaced.body['content_key']).toBeUndefined();
+  });
+
+  test('a lifetime write that lands late is written over', async () => {
+    for (let at = 0; ; at++) {
+      const w = await world(backend);
+      const origin = await w.original('link', NOW + 2 * DAY);
+      const image = png();
+      const copy = await w.publish(
+        origin,
+        { indexed: true, cover: coverClaim(image) },
+        image
+      );
+      // A second change commits and finishes while the first one's numbered
+      // write is still on its way.
+      let calls = 0;
+      let ran = false;
+      const sync = w.store.syncPublicCopyTimes.bind(w.store);
+      w.store.syncPublicCopyTimes = async (ref, expiresAt, only) => {
+        if (calls++ === at) {
+          ran = true;
+          expect((await w.setLifetime(origin, 1)).status).toBe(200);
+        }
+        return sync(ref, expiresAt, only);
+      };
+      expect((await w.setLifetime(origin, 'never')).status).toBe(200);
+      if (!ran) break;
+      const { expiresAt } = (await w.store.getRelic(origin))!;
+      expect([at, (await w.store.getRelic(copy.copyId))?.expiresAt]).toEqual([
+        at,
+        expiresAt,
+      ]);
+      if (w.gcs !== undefined) {
+        const wanted =
+          expiresAt === undefined
+            ? undefined
+            : new Date(expiresAt).toISOString();
+        const dated = [
+          `m/relic/${copy.copyId}.json`,
+          `m/cover/${copy.copyId}/${String(coverClaim(image)['sha256'])}`,
+          `m/public-copy/${origin}/${copy.copyId}.json`,
+          `m/public-indexed/${copy.copyId}`,
+          `m/owner-relic/${w.owner.identityId}/${copy.copyId}.json`,
+        ].map((name) => w.gcs!.objects.get(name)?.customTime);
+        expect([at, dated]).toEqual([at, Array(5).fill(wanted)]);
+      }
+    }
+  }, 60_000);
+
+  test('a lifetime change that fails gives the copies back the old one', async () => {
+    const w = await world(backend);
+    const origin = await w.original('link', NOW + 2 * DAY);
+    const copy = await w.publish(origin);
+    const update = w.store.updateRelic.bind(w.store);
+    w.store.updateRelic = async (id, change) => {
+      if (id === origin) throw new Error('store down');
+      return update(id, change);
+    };
+    expect((await w.setLifetime(origin, 30)).status).toBe(500);
+    expect((await w.store.getRelic(copy.copyId))?.expiresAt).toBe(
+      NOW + 2 * DAY
+    );
+  });
+
+  const crossings: readonly [
+    string,
+    (w: World, origin: string, copyId: string) => Promise<unknown>,
+  ][] = [
+    ['a revoke', (w, _origin, copy) => w.revoke(copy)],
+    [
+      'a delete of the original',
+      (w, origin) => w.deleteOriginal(origin, 'all'),
+    ],
+    ['a takedown', (w, origin) => w.takedown(origin)],
+    [
+      'the expiry',
+      async (w) => {
+        w.clock.now = NOW + 2 * DAY;
+      },
+    ],
+  ];
+  for (const [name, cross] of crossings) {
+    test(`${name} crossing a mint keeps the key`, async () => {
+      const w = await world(backend);
+      const origin = await w.original('link', NOW + 2 * DAY);
+      const copy = await w.publish(origin);
+      const append = w.store.appendMintLog.bind(w.store);
+      let armed = true;
+      w.store.appendMintLog = async (event) => {
+        if (armed) {
+          armed = false;
+          await cross(w, origin, copy.copyId);
+        }
+        return append(event);
+      };
+      const opened = await w.mint(copy.copyId);
+      expect(armed).toBe(false);
+      expect(opened.status).not.toBe(200);
+      expect(opened.body['content_key']).toBeUndefined();
+    });
+  }
+
+  /** Every `robots.txt` path the store would let a crawler list. */
+  const robots = async (w: World) =>
+    String((await w.send('/robots.txt')).body['text']);
+  const NOTHING = 'User-agent: *\nDisallow: /\n';
+
+  const optIn = async (w: World, copyId: string, indexed: boolean) => {
+    const attestation = await w.attest(
+      w.owner,
+      'public_copy_settings',
+      'public_copy_settings',
+      copyId,
+      {
+        at: w.clock.now,
+        indexed,
+        owner_identity_id: w.owner.identityId!,
+        relic_id: copyId,
+      }
+    );
+    return w.send(
+      `/api/relics/${copyId}/public-settings`,
+      w.post({ attestation }, w.owner.cookie)
+    );
+  };
+
+  test('an opt-out that overtakes an opt-in leaves nothing listed', async () => {
+    const w = await world(backend);
+    const copy = await w.publish(await w.original('link'));
+    const set = w.store.setIndexedMarker.bind(w.store);
+    let armed = true;
+    w.store.setIndexedMarker = async (id, on, expiresAt) => {
+      if (armed && on) {
+        armed = false;
+        expect((await optIn(w, copy.copyId, false)).status).toBe(200);
+      }
+      return set(id, on, expiresAt);
+    };
+    expect((await optIn(w, copy.copyId, true)).status).toBe(200);
+    expect(armed).toBe(false);
+    expect(await w.store.listIndexedMarkers()).toEqual([]);
+    expect(await robots(w)).toBe(NOTHING);
+  });
+
+  test('a marker left behind lists neither an opted-out nor a dead copy', async () => {
+    const w = await world(backend);
+    const origin = await w.original('link', NOW + 2 * DAY);
+    const out = await w.publish(origin);
+    await w.store.setIndexedMarker(out.copyId, true);
+    expect(await robots(w)).toBe(NOTHING);
+
+    const expiring = await w.publish(origin, { indexed: true });
+    expect(await robots(w)).toContain(expiring.copyId);
+    w.clock.now = NOW + 2 * DAY;
+    expect(await robots(w)).toBe(NOTHING);
+  });
+
+  test('a completion whose listing was erased lists the copy again', async () => {
+    const w = await world(backend);
+    const origin = await w.original('link');
+    const copy = await w.prepare(origin);
+    const created = await w.create(copy);
+    w.storage.put(copy.copyId, copy.ciphertext);
+    await w.store.deletePublicCopyIndex(origin, copy.copyId);
+    expect((await w.complete(copy, created.body['copy_token'])).status).toBe(
+      200
+    );
+    expect(
+      (await w.store.listPublicCopies(origin)).map((ref) => ref.copyId)
+    ).toEqual([copy.copyId]);
+  });
+});
+
+test('an abandoned upload is dated for erasure, and publishing moves it', async () => {
+  const w = await world('gcs');
+  const origin = await w.original('link');
+  const image = png();
+  const copy = await w.prepare(origin, { cover: coverClaim(image) });
+  const token = (await w.create(copy)).body['copy_token'];
+  w.storage.put(copy.copyId, copy.ciphertext);
+  expect((await w.cover(copy.copyId, token, image)).status).toBe(200);
+  const dated = () =>
+    [
+      `m/relic/${copy.copyId}.json`,
+      `m/cover/${copy.copyId}/${String(coverClaim(image)['sha256'])}`,
+      `m/public-copy/${origin}/${copy.copyId}.json`,
+    ].map((name) => w.gcs!.objects.get(name)?.customTime);
+  const created = new Date(NOW).toISOString();
+  expect(dated()).toEqual([created, created, created]);
+  expect(w.storage.customTimeOf(copy.copyId)).toBe(NOW);
+
+  expect((await w.complete(copy, token)).status).toBe(200);
+  expect(dated()).toEqual([undefined, undefined, undefined]);
+  expect(w.storage.customTimeOf(copy.copyId)).toBe(Date.UTC(2200, 0, 1));
+});
+
+describe('a completion for an id with no row', () => {
+  /** A request body that says whether anyone read it. */
+  function watched(text: string) {
+    let read = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          read = true;
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    return { body, read: () => read };
+  }
+
+  const post = (w: World, id: string, body: ReadableStream<Uint8Array>) =>
+    w.app.fetch(
+      new Request(`${ORIGIN}/api/relics/${id}/complete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+        duplex: 'half',
+      } as RequestInit)
+    );
+
+  const code = async (response: Response) =>
+    ((await response.json()) as Body)['code'];
+
+  test('reads no body unless the id was removed, and then within bounds', async () => {
+    const w = await world('memory', {
+      publishRateLimit: { limit: 2, windowSeconds: 3600 },
+    });
+    const unknown = watched('{"copy_token":"t"}');
+    expect(await code(await post(w, generateRelicId(), unknown.body))).toBe(
+      'relic_not_found'
+    );
+    expect(unknown.read()).toBe(false);
+
+    const gone = generateRelicId();
+    await w.store.putTombstone({ kind: 'owner', id: gone, deletedAt: NOW });
+    const huge = `{"copy_token":"${'a'.repeat(70_000)}"}`;
+    expect(await code(await post(w, gone, watched(huge).body))).toBe(
+      'invalid_public_copy'
+    );
+    const limited = watched('{"copy_token":"t"}');
+    expect(await code(await post(w, gone, limited.body))).toBe(
+      'publish_rate_limited'
+    );
+    expect(limited.read()).toBe(false);
   });
 });
 

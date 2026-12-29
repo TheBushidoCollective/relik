@@ -51,17 +51,21 @@ export interface ObjectStat {
 }
 
 export interface ObjectStorage {
+  /** `createOnly` pins the grant to a key that holds nothing yet. */
   signUpload(
     relicId: string,
     contentLength: number,
     validitySeconds: number,
     now: number,
-    customTime?: number
+    customTime?: number,
+    createOnly?: boolean
   ): Promise<SignedUpload>;
+  /** `generation` binds the grant to those exact bytes. */
   signDownload(
     relicId: string,
     validitySeconds: number,
-    now: number
+    now: number,
+    generation?: string
   ): Promise<{ url: string; expiresAt: number }>;
   stat(relicId: string): Promise<ObjectStat | undefined>;
   delete(relicId: string): Promise<void>;
@@ -79,8 +83,9 @@ export interface ObjectStorage {
 export class MemoryStorage implements ObjectStorage {
   private readonly objects = new Map<
     string,
-    { bytes: Uint8Array; crc32c: string }
+    { bytes: Uint8Array; crc32c: string; generation: string }
   >();
+  private nextGeneration = 1;
   private readonly uploads = new Map<
     string,
     { maxBytes: number; customTime?: number }
@@ -95,7 +100,8 @@ export class MemoryStorage implements ObjectStorage {
     contentLength: number,
     validitySeconds: number,
     now: number,
-    customTime?: number
+    customTime?: number,
+    createOnly?: boolean
   ): Promise<SignedUpload> {
     const token = `${relicId}.${now}`;
     this.uploads.set(token, {
@@ -112,6 +118,7 @@ export class MemoryStorage implements ObjectStorage {
         ...(customTime === undefined
           ? {}
           : { 'x-goog-custom-time': new Date(customTime).toISOString() }),
+        ...(createOnly ? { 'x-goog-if-generation-match': '0' } : {}),
       },
       expiresAt: now + validitySeconds * 1000,
       contentLength,
@@ -121,11 +128,13 @@ export class MemoryStorage implements ObjectStorage {
   async signDownload(
     relicId: string,
     validitySeconds: number,
-    now: number
+    now: number,
+    generation?: string
   ): Promise<{ url: string; expiresAt: number }> {
     const expiresAt = now + validitySeconds * 1000;
+    const bound = generation === undefined ? '' : `&generation=${generation}`;
     return {
-      url: `${this.origin}/o/${relicId}?expires=${expiresAt}`,
+      url: `${this.origin}/o/${relicId}?expires=${expiresAt}${bound}`,
       expiresAt,
     };
   }
@@ -133,7 +142,8 @@ export class MemoryStorage implements ObjectStorage {
   async stat(relicId: string): Promise<ObjectStat | undefined> {
     const object = this.objects.get(relicId);
     if (object === undefined) return undefined;
-    return { length: object.bytes.length, crc32c: object.crc32c };
+    const { bytes, crc32c, generation } = object;
+    return { length: bytes.length, crc32c, generation };
   }
 
   async read(relicId: string): Promise<Uint8Array | undefined> {
@@ -180,6 +190,7 @@ export class MemoryStorage implements ObjectStorage {
     this.objects.set(relicId, {
       bytes,
       crc32c: new Crc32c().update(bytes).base64(),
+      generation: String(this.nextGeneration++),
     });
   }
 }

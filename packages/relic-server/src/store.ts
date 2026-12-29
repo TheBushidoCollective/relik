@@ -54,6 +54,11 @@ export interface PublicCopyFields {
    * compare-and-swap and a late write cannot bring it back.
    */
   readonly wrappedKey?: string | undefined;
+  /**
+   * The object generation `complete` verified. Every read grant names it, so
+   * replaced or restored bytes are never served.
+   */
+  readonly generation?: string | undefined;
   readonly indexed: boolean;
   readonly destroyedAt?: number | undefined;
   /** The one cover image the owner approved. */
@@ -1050,10 +1055,14 @@ export interface RelicStore {
     bytes: Uint8Array,
     now: number
   ): Promise<'stored' | 'stale_version' | 'not_found'>;
-  /** Gives a copy's satellite objects its lifetime; undefined clears it. */
+  /**
+   * Gives a copy's satellite objects its lifetime; undefined clears it.
+   * `'index'` moves only the entry its original finds it by.
+   */
   syncPublicCopyTimes(
     ref: PublicCopyIndexRow,
-    expiresAt: number | undefined
+    expiresAt: number | undefined,
+    only?: 'index'
   ): Promise<void>;
 
   getIdentity(identityId: string): Promise<IdentityRecord | undefined>;

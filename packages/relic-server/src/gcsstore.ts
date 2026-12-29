@@ -126,14 +126,26 @@ function commentDoc(row: CommentRow): Record<string, unknown> {
 const DAY_MS = 86_400_000;
 
 /**
+ * A pending copy is dated to its creation, so an abandoned upload is erased
+ * whatever its original's lifetime.
+ *
  * The `customTime` a relic's private and public-copy objects carry: its
  * expiry. The bucket's lifecycle rule erases an object one day after its
  * `customTime`, so those objects go one day after the relic expires. Undefined
  * for a link relic, whose objects never carry one.
  */
 function customTimeOf(
-  row: Pick<RelicRow, 'access' | 'expiresAt' | 'privateErasureAt'>
+  row: Pick<RelicRow, 'access' | 'expiresAt' | 'privateErasureAt'> &
+    Partial<Pick<RelicRow, 'publicCopy' | 'publishedAt' | 'grantedAt'>>
 ): string | undefined {
+  if (
+    row.publicCopy !== undefined &&
+    row.publicCopy.destroyedAt === undefined &&
+    row.publishedAt === undefined &&
+    row.grantedAt !== undefined
+  ) {
+    return new Date(row.grantedAt).toISOString();
+  }
   if (row.access === undefined || row.expiresAt === undefined) return undefined;
   return new Date(
     Math.max(row.expiresAt, row.privateErasureAt ?? row.expiresAt)
@@ -1145,13 +1157,16 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       );
     },
 
-    async syncPublicCopyTimes(ref, expiresAt) {
+    async syncPublicCopyTimes(ref, expiresAt, only) {
       const customTime = isoOrNone(expiresAt);
-      for (const name of [
-        key('public-copy', ref.originId, `${ref.copyId}.json`),
-        key('owner-relic', ref.ownerIdentityId, `${ref.copyId}.json`),
-        key('public-indexed', ref.copyId),
-      ]) {
+      const index = key('public-copy', ref.originId, `${ref.copyId}.json`);
+      for (const name of only === 'index'
+        ? [index]
+        : [
+            index,
+            key('owner-relic', ref.ownerIdentityId, `${ref.copyId}.json`),
+            key('public-indexed', ref.copyId),
+          ]) {
         let settled = false;
         for (let attempt = 0; attempt < casAttempts && !settled; attempt++) {
           const current = await get<unknown>(name);
@@ -1163,9 +1178,9 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
           throw new Error(`gcs lifetime sync lost races on ${name}`);
       }
       // A rewrite, not a patch: an image's deadline may move earlier or clear.
-      for (const name of await listObjectNames(
-        `${key('cover', ref.copyId)}/`
-      )) {
+      for (const name of only === 'index'
+        ? []
+        : await listObjectNames(`${key('cover', ref.copyId)}/`)) {
         let settled = false;
         for (let attempt = 0; attempt < casAttempts && !settled; attempt++) {
           const found = await metadata(name);

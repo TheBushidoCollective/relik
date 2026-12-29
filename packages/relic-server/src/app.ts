@@ -72,6 +72,8 @@ import type { KeyWrapper } from './key-wrap.ts';
 import {
   completeCopy,
   contentKeyOf,
+  listableCopies,
+  raiseCopies,
   copyRef,
   createCopy,
   type DestroyCause,
@@ -390,8 +392,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
       // public copies whose owner turned indexing on.
       let allowed = '';
       try {
-        allowed = (await store.listIndexedMarkers())
-          .filter(isValidRelicId)
+        const marked = (await store.listIndexedMarkers()).filter(
+          isValidRelicId
+        );
+        allowed = (await listableCopies(privateEnv(now), marked))
           .map((id) => `Allow: /${id}$\n`)
           .join('');
       } catch (error) {
@@ -1071,20 +1075,21 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     // The owner's revoke or delete removes the row, and the browser that was
-    // still uploading has to hear that, not that the id never existed.
+    // still uploading has to hear that, not that the id never existed. Only a
+    // tombstoned id has its body read, and only within the limit.
     if (row === undefined && only && third === 'complete' && post) {
-      const body: unknown = await request
-        .clone()
-        .json()
-        .catch(() => undefined);
-      if (
-        typeof body === 'object' &&
-        body !== null &&
-        'copy_token' in body &&
-        (await store.getTombstone(relicId)) !== undefined
-      ) {
-        return refuse('relic_removed', { relic_id: relicId });
-      }
+      if ((await store.getTombstone(relicId)) === undefined) return undefined;
+      return guarded(async () => {
+        const limited = completeLimited(ip, now);
+        if (limited !== undefined) return limited;
+        const body = await readBoundedJson(request, 'invalid_public_copy');
+        return refuse(
+          typeof body === 'object' && body !== null && 'copy_token' in body
+            ? 'relic_removed'
+            : 'relic_not_found',
+          { relic_id: relicId }
+        );
+      });
     }
 
     if (only && third === 'public-copies' && post) {
@@ -1141,22 +1146,27 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return parsed as Record<string, unknown>;
   }
 
+  /** The refusal, when this address has spent its completions. */
+  function completeLimited(ip: string, now: number): Response | undefined {
+    const verdict = limiter.check(
+      rateLimitKey('complete', ip),
+      config.publishRateLimit,
+      now
+    );
+    if (verdict.allowed) return undefined;
+    return refuse('publish_rate_limited', {
+      retry_after_seconds: verdict.retryAfterSeconds,
+    });
+  }
+
   async function completeCopyRoute(
     row: RelicRow,
     request: Request,
     ip: string,
     now: number
   ): Promise<Response> {
-    const verdict = limiter.check(
-      rateLimitKey('complete', ip),
-      config.publishRateLimit,
-      now
-    );
-    if (!verdict.allowed) {
-      return refuse('publish_rate_limited', {
-        retry_after_seconds: verdict.retryAfterSeconds,
-      });
-    }
+    const limited = completeLimited(ip, now);
+    if (limited !== undefined) return limited;
     const email = await copyWriter(request, now);
     if ((await store.getTombstone(row.id)) !== undefined) {
       return refuse('relic_removed', { relic_id: row.id });
@@ -2904,16 +2914,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number,
     ip: string
   ): Promise<Response> {
-    const verdict = limiter.check(
-      rateLimitKey('complete', ip),
-      config.publishRateLimit,
-      now
-    );
-    if (!verdict.allowed) {
-      return refuse('publish_rate_limited', {
-        retry_after_seconds: verdict.retryAfterSeconds,
-      });
-    }
+    const limited = completeLimited(ip, now);
+    if (limited !== undefined) return limited;
 
     let relicId: string;
     try {
@@ -3545,18 +3547,24 @@ export function createApp(options: AppOptions = {}): RelicApp {
         ...options,
       });
 
+    const removed = () =>
+      deny('relic_removed', { report_url: `${config.serviceOrigin}/abuse` });
+
     const copy = await resolveCopy(store, row, now);
     if (copy.state === 'dead') {
       if (copy.reason === 'expired') return deny('relic_expired');
       await finishSweep(env, row);
-      return deny('relic_removed', {
-        report_url: `${config.serviceOrigin}/abuse`,
-      });
+      return removed();
     }
     const name = objectKey(relicId, row.version);
     const object = await storage.stat(name);
     if (copy.state === 'pending' || object === undefined) {
       return deny('relic_not_yet_published', { retry_after_seconds: 5 });
+    }
+    // Not the bytes the owner approved: the upload's name holds something else.
+    const generation = row.publicCopy?.generation;
+    if (generation === undefined || object.generation !== generation) {
+      return removed();
     }
     if (forSearch && object.length > config.searchMaxObjectBytes) {
       return deny('size_over_cap', {
@@ -3581,7 +3589,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       if (error instanceof ProblemError) return deny(error.code);
       throw error;
     }
-    const signed = await storage.signDownload(name, validity, now);
+    const signed = await storage.signDownload(name, validity, now, generation);
     const dropReason = forSearch
       ? 'search'
       : ip === row.publishIp
@@ -3603,17 +3611,37 @@ export function createApp(options: AppOptions = {}): RelicApp {
       capRemaining: config.downloadCap,
       occurrenceId,
     });
+    // The body read, storage, KMS and the log all took time: a revoke,
+    // takedown, delete or expiry that crossed them keeps the key.
+    const latest = await store.getRelic(relicId);
+    if (
+      latest === undefined ||
+      (await store.getTombstone(relicId)) !== undefined
+    ) {
+      return removed();
+    }
+    const life = await resolveCopy(store, latest, clock());
+    if (life.state === 'dead') {
+      return life.reason === 'expired' ? deny('relic_expired') : removed();
+    }
+    if (life.expiresAt !== undefined) {
+      if (clock() >= life.expiresAt) return deny('relic_expired');
+      // A lifetime shortened meanwhile: the grant would outlive it.
+      if (signed.expiresAt > life.expiresAt) {
+        return deny('service_paused', { retry_after_seconds: 1 });
+      }
+    }
     return Response.json(
       {
         url: signed.url,
         url_expires_at: iso(signed.expiresAt),
-        relic_expires_at: relicExpiryIso(copy.expiresAt),
+        relic_expires_at: relicExpiryIso(life.expiresAt),
         object_length: object.length,
         object_crc32c: object.crc32c,
         mints_remaining: null,
         version: row.version,
         current_version: row.version,
-        settings: settingsView({ ...row, expiresAt: copy.expiresAt }),
+        settings: settingsView({ ...row, expiresAt: life.expiresAt }),
         signing: { open_version: null, locked_versions: [] },
         content_key: contentKey,
       },
@@ -6169,59 +6197,70 @@ export function createApp(options: AppOptions = {}): RelicApp {
     )
       await store.extendPrivateLifetime(relicId, expiresAt);
     // Public copies are raised first too: the bucket must not erase one that
-    // its original outlives.
+    // its original outlives. A change that then fails gives them back the
+    // lifetime the original still has.
+    const restoreCopies = async (error: unknown): Promise<never> => {
+      await syncCopies(privateEnv(now), relicId).catch((failed: unknown) =>
+        console.error('relic: public copy lifetime sync failed:', failed)
+      );
+      throw error;
+    };
     if (
       'ttl_days' in changes &&
       row.expiresAt !== undefined &&
       (expiresAt === undefined || expiresAt > row.expiresAt)
     ) {
-      await syncCopies(privateEnv(now), relicId, expiresAt);
+      await raiseCopies(privateEnv(now), relicId, expiresAt).catch(
+        restoreCopies
+      );
     }
-    const updated = await store.updateRelic(relicId, (cur) => {
-      const current = settingsView(cur);
-      const nextExpiry = 'ttl_days' in changes ? expiresAt : cur.expiresAt;
-      if (
-        (cur.lockedVersions?.length ?? 0) > 0 &&
-        nextExpiry !== undefined &&
-        (cur.expiresAt === undefined || nextExpiry < cur.expiresAt)
-      )
-        throw new ProblemError('version_locked', {
-          locked_version: cur.lockedVersions![0]!,
-        });
-      const privateErasureAt =
-        cur.access === 'private' && nextExpiry !== undefined
-          ? Math.max(
-              cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
-              nextExpiry
-            )
-          : undefined;
-      return {
-        ...cur,
-        settings: {
-          suggestions:
-            (changes['suggestions'] as boolean | undefined) ??
-            current.suggestions,
-          comments:
-            (changes['comments'] as boolean | undefined) ?? current.comments,
-          // The owner's save carries every switch, so an untouched "off" there is
-          // not a choice to close signing, which would refuse a later request.
-          signing:
-            changes['signing'] === undefined ||
-            (by === 'owner' && changes['signing'] === current.signing)
-              ? cur.settings?.signing
-              : (changes['signing'] as boolean),
-          notifications:
-            (changes['notifications'] as boolean | undefined) ??
-            current.notifications,
-        },
-        decisionsOpen:
-          (changes['decisions'] as boolean | undefined) ?? current.decisions,
-        expiresAt: nextExpiry,
-        ...(privateErasureAt === undefined ? {} : { privateErasureAt }),
-        settingsChangedAt: now,
-        settingsChangedBy: by,
-      };
-    });
+    const updated = await store
+      .updateRelic(relicId, (cur) => {
+        const current = settingsView(cur);
+        const nextExpiry = 'ttl_days' in changes ? expiresAt : cur.expiresAt;
+        if (
+          (cur.lockedVersions?.length ?? 0) > 0 &&
+          nextExpiry !== undefined &&
+          (cur.expiresAt === undefined || nextExpiry < cur.expiresAt)
+        )
+          throw new ProblemError('version_locked', {
+            locked_version: cur.lockedVersions![0]!,
+          });
+        const privateErasureAt =
+          cur.access === 'private' && nextExpiry !== undefined
+            ? Math.max(
+                cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
+                nextExpiry
+              )
+            : undefined;
+        return {
+          ...cur,
+          settings: {
+            suggestions:
+              (changes['suggestions'] as boolean | undefined) ??
+              current.suggestions,
+            comments:
+              (changes['comments'] as boolean | undefined) ?? current.comments,
+            // The owner's save carries every switch, so an untouched "off" there is
+            // not a choice to close signing, which would refuse a later request.
+            signing:
+              changes['signing'] === undefined ||
+              (by === 'owner' && changes['signing'] === current.signing)
+                ? cur.settings?.signing
+                : (changes['signing'] as boolean),
+            notifications:
+              (changes['notifications'] as boolean | undefined) ??
+              current.notifications,
+          },
+          decisionsOpen:
+            (changes['decisions'] as boolean | undefined) ?? current.decisions,
+          expiresAt: nextExpiry,
+          ...(privateErasureAt === undefined ? {} : { privateErasureAt }),
+          settingsChangedAt: now,
+          settingsChangedBy: by,
+        };
+      })
+      .catch(restoreCopies);
     if (updated === undefined)
       throw new ProblemError('relic_not_found', { relic_id: relicId });
     if (updated.access !== 'private' && 'ttl_days' in changes) {
@@ -6248,11 +6287,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
     if ('ttl_days' in changes) {
       try {
-        for (let pass = 0; pass < 2; pass++) {
-          const current = await store.getRelic(relicId);
-          if (current === undefined) break;
-          await syncCopies(privateEnv(now), relicId, current.expiresAt);
-        }
+        await syncCopies(privateEnv(now), relicId);
       } catch (error) {
         console.error('relic: public copy lifetime sync failed:', error);
         throw new ProblemError('service_paused', {

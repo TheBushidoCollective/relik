@@ -40,6 +40,10 @@ const CARD_TEXT = 'A public relik. Anyone with this link can open it.';
 /** Copies listed before "Show all". */
 const SHOWN = 3;
 
+/** Said when the dialog closed on a `complete` nobody has heard back from. */
+const UNCONFIRMED =
+  'Relik couldn\u2019t confirm whether the copy was made. If it is in this list it is live, and you can revoke it here.';
+
 type Said = (message: string, bad?: boolean) => void;
 
 interface StoredCover {
@@ -328,6 +332,10 @@ function makeCopyDialog(options: {
   onChanged(): void;
   onCancelled(message: string): void;
 }): void {
+  const unconfirmed = (): void => {
+    options.onChanged();
+    options.onCancelled(UNCONFIRMED);
+  };
   const { deps, view } = options;
   const name = view.folder?.header.name ?? view.filename;
   const identity = `${name}, version ${view.version}, ${formatBytes(publicCopySize(view))}`;
@@ -620,11 +628,18 @@ function makeCopyDialog(options: {
       ];
     }
     const retry = failure?.retry;
-    const cancel = closeButton(failure && !retry ? 'Close' : 'Cancel');
+    const unknown = failure?.reason === 'unknown';
+    const cancel = closeButton(
+      failure && (!retry || unknown) ? 'Close' : 'Cancel'
+    );
     // The finishing request cannot be taken back once it is sent.
     cancel.disabled = !failure && step === 3;
     sheet.show(
-      failure ? 'The public copy wasn\u2019t made' : 'Making the public copy',
+      !failure
+        ? 'Making the public copy'
+        : unknown
+          ? 'The public copy may be live'
+          : 'The public copy wasn\u2019t made',
       failure ? 'sheet' : 'sheet is-patina',
       h('p', { class: 'pc-of' }, identity),
       h('ol', { class: 'rekey-steps' }, ...steps),
@@ -662,8 +677,15 @@ function makeCopyDialog(options: {
     const copyTitle = title.value.trim();
     const outcome = outcomeLine();
     sheet.show(
-      'Your public copy is ready',
+      made.listed ? 'Your public copy is live' : 'Your public copy is ready',
       'sheet is-patina',
+      made.listed
+        ? h(
+            'p',
+            { class: 'sheet-warning', role: 'alert' },
+            'The last step was not confirmed, but the copy is in your list and anyone with its link can open it.'
+          )
+        : null,
       h(
         'div',
         { class: 'link-card' },
@@ -707,7 +729,36 @@ function makeCopyDialog(options: {
         { class: 'sheet-fine' },
         `${lifeText(options.expiresAt)} Revoke it any time in Settings.`
       ),
-      h('div', { class: 'sheet-actions' }, closeButton('Done'))
+      h(
+        'div',
+        { class: 'sheet-actions' },
+        closeButton('Done'),
+        made.listed
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn is-danger',
+                'data-action': 'revoke-made-copy',
+                onclick: () =>
+                  confirmRevoke({
+                    deps,
+                    relicId: made.relicId,
+                    version: view.version,
+                    url: made.url,
+                    onRevoked() {
+                      sheet.dialog.close();
+                      options.onChanged();
+                      options.onCancelled(
+                        'Revoked. Its link now says it was removed.'
+                      );
+                    },
+                  }),
+              },
+              'Revoke'
+            )
+          : null
+      )
     );
   }
 
@@ -738,8 +789,12 @@ function makeCopyDialog(options: {
       options.onChanged();
       showDone(made);
     } catch (error) {
-      // A closed dialog has already said what happened.
-      if (maker !== run) return;
+      // A closed dialog has already said what happened. A finishing request it
+      // closed on has settled by now, so the list is read again.
+      if (maker !== run) {
+        if (step === 3) unconfirmed();
+        return;
+      }
       const failure =
         error instanceof PublicCopyFailure
           ? error
@@ -751,6 +806,7 @@ function makeCopyDialog(options: {
       }
       phase = 'failed';
       showProgress(failure);
+      if (failure.reason === 'unknown') options.onChanged();
     }
   }
 
@@ -772,7 +828,8 @@ function makeCopyDialog(options: {
     maker = undefined;
     stopped?.cancel();
     if (phase === 'making') {
-      options.onCancelled('Cancelled. No public copy was made.');
+      if (step === 3) unconfirmed();
+      else options.onCancelled('Cancelled. No public copy was made.');
     }
     // A lost answer to the last request can leave a copy that did get made.
     if (phase === 'failed') options.onChanged();

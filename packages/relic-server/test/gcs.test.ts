@@ -867,10 +867,12 @@ describe('in-memory storage', () => {
       expect(await storage.stat('object')).toEqual({
         length: 9,
         crc32c: '4waSgw==',
+        generation: '1',
       });
       expect(await storage.stat('object')).toEqual({
         length: 9,
         crc32c: '4waSgw==',
+        generation: '1',
       });
       expect(update).toHaveBeenCalledTimes(1);
 
@@ -879,6 +881,7 @@ describe('in-memory storage', () => {
       expect(await storage.stat('object')).toEqual({
         length: 5,
         crc32c: 'mnG7TA==',
+        generation: '2',
       });
       await storage.delete('object');
       expect(await storage.stat('object')).toBeUndefined();

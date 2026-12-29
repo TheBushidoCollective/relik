@@ -132,6 +132,8 @@ export interface SignRequestInput {
   readonly now: number;
   /** Extra headers to sign. `host` is always included. */
   readonly headers?: Readonly<Record<string, string>>;
+  /** Extra query parameters to sign, `generation` among them. */
+  readonly query?: Readonly<Record<string, string>>;
 }
 
 export interface SignedRequestParts {
@@ -178,6 +180,7 @@ export function buildSignedRequest(
     ['X-Goog-Date', timestamp],
     ['X-Goog-Expires', String(input.expiresSeconds)],
     ['X-Goog-SignedHeaders', signedHeaders],
+    ...Object.entries(input.query ?? {}),
   ];
 
   const query = parameters
@@ -532,7 +535,8 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
     relicId: string,
     expiresSeconds: number,
     now: number,
-    headers?: Record<string, string>
+    headers?: Record<string, string>,
+    query?: Record<string, string>
   ): Promise<string> =>
     signUrl(
       {
@@ -543,6 +547,7 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
         expiresSeconds,
         now,
         ...(headers === undefined ? {} : { headers }),
+        ...(query === undefined ? {} : { query }),
       },
       options.signer
     );
@@ -553,19 +558,20 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
       contentLength: number,
       validitySeconds: number,
       now: number,
-      customTime?: number
+      customTime?: number,
+      createOnly?: boolean
     ): Promise<SignedUpload> {
       // `Content-Length` is signed, so the upload must be exactly this many
       // bytes or the signature fails. That is stronger than a cap: it pins
       // the object's size rather than bounding it, and a signed PUT would
       // otherwise ignore the declared length entirely.
       //
-      // Only `content-length` is signed. A create-only precondition
-      // (`x-goog-if-generation-match: 0`) was signed here until this hotfix,
-      // and GCS refused every upload from clients that send only
-      // `content-length`. Without it a still-valid grant can replace an object
-      // written under the same key; that protection needs a server-side
-      // replacement given a decision, not a signed header.
+      // A create-only precondition (`x-goog-if-generation-match: 0`) is signed
+      // only when the caller asks. It was on every grant until a hotfix,
+      // because GCS refused every upload from a client that sends only
+      // `content-length`. Public copies are uploaded by the viewer shipped
+      // with this service, which sends every header it is handed. Without it a
+      // still-valid grant can replace an object written under the same key.
       //
       // No `x-goog-meta-*` is signed, because nothing needs custom object
       // metadata and anything content-descriptive is barred from living there.
@@ -574,6 +580,7 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
         ...(customTime === undefined
           ? {}
           : { 'x-goog-custom-time': new Date(customTime).toISOString() }),
+        ...(createOnly ? { 'x-goog-if-generation-match': '0' } : {}),
       };
       const url = await sign('PUT', relicId, validitySeconds, now, headers);
 
@@ -589,10 +596,18 @@ export function gcsStorage(options: GcsOptions): ObjectStorage {
     async signDownload(
       relicId: string,
       validitySeconds: number,
-      now: number
+      now: number,
+      generation?: string
     ): Promise<{ url: string; expiresAt: number }> {
       return {
-        url: await sign('GET', relicId, validitySeconds, now),
+        url: await sign(
+          'GET',
+          relicId,
+          validitySeconds,
+          now,
+          undefined,
+          generation === undefined ? undefined : { generation }
+        ),
         expiresAt: now + validitySeconds * 1000,
       };
     },

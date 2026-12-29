@@ -9,6 +9,10 @@
  * cascade index is written before anything else of a copy, and a writer checks
  * the original again after its last write. A deleter sweeps, commits, and
  * sweeps again, so one side always sees the other.
+ *
+ * A pending copy's objects are dated to its creation, so the bucket erases an
+ * abandoned upload on its own. Publishing is what gives them the original's
+ * lifetime.
  */
 
 import {
@@ -58,6 +62,9 @@ export const PUBLIC_COPY_LIMIT = 20;
  * custom time cannot move earlier or be cleared, so "never" is a far date.
  */
 const NEVER_ERASED = Date.UTC(2200, 0, 1);
+
+/** Writes before a lifetime or marker that keeps changing is given up on. */
+const SETTLE_PASSES = 5;
 
 export function publicCopiesAllowed(
   config: RelicConfig,
@@ -262,10 +269,11 @@ export async function servedCopy(
 // ---------------------------------------------------------------- lifetime
 
 /**
- * Gives one copy the original's lifetime. The row is written last, so a failed
- * attempt is repeated in full by the next one.
+ * Gives one published copy a lifetime. A pending copy keeps its short
+ * deadline. The row is written last, so a failed attempt is repeated in full
+ * by the next one.
  */
-export async function syncCopy(
+async function syncCopy(
   env: PrivateEnv,
   ref: PublicCopyIndexRow,
   expiresAt: number | undefined
@@ -276,29 +284,52 @@ export async function syncCopy(
     row === undefined ||
     copy === undefined ||
     copy.originId !== ref.originId ||
-    copy.destroyedAt !== undefined
+    copy.destroyedAt !== undefined ||
+    copy.wrappedKey === undefined
   ) {
     return;
   }
   await env.store.syncPublicCopyTimes(ref, expiresAt);
-  const pending = copy.wrappedKey === undefined;
-  if (!pending && (expiresAt !== undefined || row.expiresAt !== undefined)) {
-    await env.storage.setCustomTime(
-      env.objectKey(row.id, 1),
-      expiresAt ?? NEVER_ERASED
-    );
-  }
-  // A pending upload was signed with the mirrored deadline, so a pending row
-  // keeps it: `complete` reads it to know the object has to be moved out.
-  if (row.expiresAt === expiresAt || (pending && expiresAt === undefined)) {
+  const name = env.objectKey(row.id, 1);
+  try {
+    await env.storage.setCustomTime(name, expiresAt ?? NEVER_ERASED);
+  } catch (error) {
+    // A delete that just took the object leaves nothing to date.
+    if ((await env.storage.stat(name)) !== undefined) throw error;
     return;
   }
+  if (row.expiresAt === expiresAt) return;
   await env.store.updateRelic(ref.copyId, (cur) =>
     cur.publicCopy?.destroyedAt !== undefined ? cur : { ...cur, expiresAt }
   );
 }
 
-export async function syncCopies(
+/**
+ * Writes the original's lifetime until the original reads the same after the
+ * write as before it. Writers are not ordered, so one that lands a stale value
+ * over a newer one sees the change and writes again.
+ */
+async function converge(
+  env: PrivateEnv,
+  originId: string,
+  write: (expiresAt: number | undefined) => Promise<void>
+): Promise<void> {
+  let origin = await env.store.getRelic(originId);
+  for (let pass = 0; pass < SETTLE_PASSES; pass++) {
+    if (origin === undefined) return;
+    const { expiresAt } = origin;
+    await write(expiresAt);
+    origin = await env.store.getRelic(originId);
+    if (origin?.expiresAt === expiresAt) return;
+  }
+  throw new Error(`relik ${originId} kept changing lifetime during a sync`);
+}
+
+/**
+ * Raises the copies to a lifetime their original is about to take, so the
+ * bucket cannot erase one in between.
+ */
+export async function raiseCopies(
   env: PrivateEnv,
   originId: string,
   expiresAt: number | undefined
@@ -306,6 +337,71 @@ export async function syncCopies(
   for (const ref of await env.store.listPublicCopies(originId)) {
     await syncCopy(env, ref, expiresAt);
   }
+}
+
+/** Gives every copy its original's current lifetime. */
+export async function syncCopies(
+  env: PrivateEnv,
+  originId: string
+): Promise<void> {
+  await converge(env, originId, (expiresAt) =>
+    raiseCopies(env, originId, expiresAt)
+  );
+}
+
+// ---------------------------------------------------------------- indexing
+
+/** Whether the row itself asks to be listed. */
+function wantsListing(row: RelicRow | undefined): boolean {
+  return (
+    row?.publicCopy !== undefined &&
+    row.publicCopy.destroyedAt === undefined &&
+    row.publicCopy.indexed
+  );
+}
+
+/**
+ * Makes the robots marker say what the row says, rereading until both agree.
+ * The row is always written first, and `listableCopies` checks it again, so a
+ * failed or late marker write never lists a copy that opted out.
+ */
+async function settleMarker(env: PrivateEnv, copyId: string): Promise<boolean> {
+  let row = await env.store.getRelic(copyId);
+  let on = wantsListing(row);
+  for (let pass = 0; pass < SETTLE_PASSES; pass++) {
+    await env.store.setIndexedMarker(copyId, on, row?.expiresAt);
+    row = await env.store.getRelic(copyId);
+    if (wantsListing(row) === on) break;
+    on = !on;
+  }
+  return on;
+}
+
+/**
+ * The marked copies robots.txt may list: each is live and opted in right now,
+ * whatever its marker says.
+ */
+export async function listableCopies(
+  env: PrivateEnv,
+  ids: readonly string[]
+): Promise<string[]> {
+  const listable: string[] = [];
+  for (let start = 0; start < ids.length; start += 16) {
+    const batch = ids.slice(start, start + 16);
+    const keep = await Promise.all(
+      batch.map(async (id) => {
+        const row = await env.store.getRelic(id);
+        return (
+          row !== undefined &&
+          wantsListing(row) &&
+          (await env.store.getTombstone(id)) === undefined &&
+          (await resolveCopy(env.store, row, env.now)).state === 'live'
+        );
+      })
+    );
+    listable.push(...batch.filter((_, index) => keep[index]));
+  }
+  return listable;
 }
 
 // ---------------------------------------------------------------- create
@@ -533,7 +629,8 @@ export async function createCopy(
     ownerIdentityId: owner.identityId,
     createdAt: env.now,
   };
-  if (!(await env.store.putPublicCopyIndex(ref, origin.expiresAt))) {
+  // Every pending object is dated to now; `complete` moves it.
+  if (!(await env.store.putPublicCopyIndex(ref, env.now))) {
     throw collision();
   }
   await requireRoom(env, ref);
@@ -573,17 +670,16 @@ export async function createCopy(
     await env.store.deletePublicCopyIndex(ref.originId, ref.copyId);
     throw collision();
   }
+  // Create-only: once bytes are there, this grant cannot replace them.
   const upload = await env.storage.signUpload(
     env.objectKey(ref.copyId, 1),
     request.ciphertext,
     env.config.uploadUrlValiditySeconds,
     env.now,
-    origin.expiresAt
+    env.now,
+    true
   );
   const life = await requireSurviving(env, ref);
-  if (life.expiresAt !== origin.expiresAt) {
-    await syncCopy(env, ref, life.expiresAt);
-  }
   return {
     relic_id: ref.copyId,
     copy_token: token,
@@ -652,6 +748,14 @@ export async function completeCopy(
     if ((await env.storage.digest(name)) !== copy.ciphertextSha256) {
       throw new ProblemError('seal_digest_mismatch');
     }
+    // Read grants name this generation. The digest read whatever was current,
+    // so the object must still be the one `stat` saw.
+    if (
+      object.generation === undefined ||
+      (await env.storage.stat(name))?.generation !== object.generation
+    ) {
+      throw new ProblemError('seal_digest_mismatch');
+    }
     expiresAt = (await requireSurviving(env, ref)).expiresAt;
     if (wrapped === undefined) {
       try {
@@ -662,16 +766,16 @@ export async function completeCopy(
         throw new ProblemError('public_key_unavailable');
       }
     }
-    // Before the row forgets the mirror, so a repeat still knows to move it.
-    if (expiresAt !== undefined || row.expiresAt !== undefined) {
-      try {
-        await env.storage.setCustomTime(name, expiresAt ?? NEVER_ERASED);
-      } catch (error) {
-        // A delete that just took the object is named as a removal.
-        await requireSurviving(env, ref);
-        throw error;
-      }
+    // Off the pending deadline before the key makes the copy live: a crash
+    // after that must not leave one the bucket erases or forgets to list.
+    try {
+      await env.storage.setCustomTime(name, expiresAt ?? NEVER_ERASED);
+    } catch (error) {
+      // A delete that just took the object is named as a removal.
+      await requireSurviving(env, ref);
+      throw error;
     }
+    await env.store.syncPublicCopyTimes(ref, expiresAt, 'index');
     const published = await env.store.updateRelic(row.id, (cur) => {
       const current = cur.publicCopy;
       if (current === undefined || current.destroyedAt !== undefined) {
@@ -685,6 +789,7 @@ export async function completeCopy(
         objectCrc32c: object.crc32c,
         publicCopy: {
           ...current,
+          generation: object.generation,
           wrappedKey: current.wrappedKey ?? wrapped,
         },
       };
@@ -694,6 +799,9 @@ export async function completeCopy(
     key.fill(0);
   }
 
+  // An upload left for a day may have had its listing erased. Create-only, so
+  // this changes nothing otherwise.
+  await env.store.putPublicCopyIndex(ref, expiresAt);
   await env.store.putOwnedRelic(
     {
       relicId: row.id,
@@ -703,18 +811,10 @@ export async function completeCopy(
     },
     { expiresAt }
   );
-  const indexed =
-    (await env.store.getRelic(row.id))?.publicCopy?.indexed === true;
-  if (indexed) await env.store.setIndexedMarker(row.id, true, expiresAt);
-
-  // `row.expiresAt` is what the satellites uploaded before this were dated by.
-  let dated = row.expiresAt;
-  let life = await requireSurviving(env, ref);
-  for (let pass = 0; pass < 2 && life.expiresAt !== dated; pass++) {
-    await syncCopy(env, ref, life.expiresAt);
-    dated = life.expiresAt;
-    life = await requireSurviving(env, ref);
-  }
+  const indexed = await settleMarker(env, row.id);
+  // Moves the cover and marker too.
+  await converge(env, ref.originId, (current) => syncCopy(env, ref, current));
+  const life = await requireSurviving(env, ref);
   return {
     relic_id: row.id,
     url: `${new URL(env.config.serviceOrigin).origin}/${row.id}`,
@@ -803,7 +903,7 @@ export async function setCopySettings(
   });
   if (updated === undefined) throw removed(row.id);
   if (updated.publicCopy?.wrappedKey !== undefined) {
-    await env.store.setIndexedMarker(row.id, indexed, row.expiresAt);
+    await settleMarker(env, row.id);
     // A revoke that crossed this must not leave a marker behind.
     if (indexed) await requireSurviving(env, copyRef(updated));
   }

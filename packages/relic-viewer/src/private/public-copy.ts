@@ -5,7 +5,8 @@
  * owner taps a passkey once over that exact ciphertext, and only then does
  * anything go to the service: create, PUT, cover, complete. A cancelled tap
  * therefore sends no create and no storage request. The key leaves this page
- * once, at `complete`.
+ * only with `complete`, and a `complete` that fails or goes unanswered leaves
+ * the outcome to the owner's copy list.
  */
 
 import {
@@ -55,6 +56,8 @@ export interface MadePublicCopy {
   readonly indexed: boolean;
   /** False when a cover was approved and could not be stored. */
   readonly coverSaved: boolean;
+  /** `complete` did not confirm it; the copy was found in the owner's list. */
+  readonly listed: boolean;
 }
 
 /** 0 encrypting, 1 waiting for the passkey, 2 uploading, 3 finishing. */
@@ -64,8 +67,11 @@ export class PublicCopyFailure extends Error {
   override readonly name = 'PublicCopyFailure';
 
   constructor(
-    /** `tap` and `cancelled` mean the person stopped it. */
-    readonly reason: 'tap' | 'cancelled' | 'failed',
+    /**
+     * `tap` and `cancelled` mean the person stopped it; `unknown` means the
+     * copy may be live.
+     */
+    readonly reason: 'tap' | 'cancelled' | 'failed' | 'unknown',
     message: string,
     /** `resume` repeats the failed request; `restart` begins again with a new tap. */
     readonly retry?: 'resume' | 'restart'
@@ -244,7 +250,10 @@ function uploadTarget(
   }
   const signed = headers as Record<string, unknown>;
   const expiry = answer['relic_expires_at'];
+  // The upload is dated to now, never past the copy's expiry; `complete` moves it.
   const customTime = signed['x-goog-custom-time'];
+  const dated =
+    typeof customTime === 'string' ? Date.parse(customTime) : Number.NaN;
   if (
     (url.origin !== new URL(serviceOrigin).origin &&
       !(
@@ -257,13 +266,16 @@ function uploadTarget(
     url.hash !== '' ||
     decodeURIComponent(url.pathname.split('/').pop() ?? '') !== copyId ||
     signed['content-length'] !== String(size) ||
+    signed['x-goog-if-generation-match'] !== '0' ||
     Object.keys(signed).some(
-      (name) => name !== 'content-length' && name !== 'x-goog-custom-time'
+      (name) =>
+        name !== 'content-length' &&
+        name !== 'x-goog-custom-time' &&
+        name !== 'x-goog-if-generation-match'
     ) ||
-    (expiry === null
-      ? customTime !== undefined
-      : typeof expiry !== 'string' ||
-        customTime !== new Date(expiry).toISOString())
+    !Number.isFinite(dated) ||
+    (expiry !== null &&
+      !(typeof expiry === 'string' && dated <= Date.parse(expiry)))
   ) {
     throw invalid();
   }
@@ -271,10 +283,10 @@ function uploadTarget(
     token,
     url: url.href,
     // The browser derives the content length from the body itself.
-    headers:
-      typeof customTime === 'string'
-        ? { 'x-goog-custom-time': customTime }
-        : {},
+    headers: {
+      'x-goog-custom-time': customTime as string,
+      'x-goog-if-generation-match': '0',
+    },
     uploadExpiresAt,
   };
 }
@@ -445,6 +457,9 @@ export function createPublicCopyMaker(
     }
     signal.throwIfAborted();
     if (status !== undefined && status >= 200 && status < 300) return;
+    // The grant is create-only: an earlier PUT landed and its answer was lost.
+    // `complete` checks what is there.
+    if (status === 412) return;
     if (nowMs(deps) >= p.uploadExpiresAt) throw expired();
     throw new PublicCopyFailure(
       'failed',
@@ -471,45 +486,73 @@ export function createPublicCopyMaker(
     }
   }
 
+  /**
+   * `complete` can publish the key and still fail, or lose its answer. So a
+   * copy is called not made only when the service named it gone, or refused
+   * the request and the owner's list does not hold it.
+   */
   async function complete(p: Pending): Promise<MadePublicCopy> {
     options.onStep(3);
-    let answer: { relic_id?: unknown; indexed?: unknown };
-    try {
-      answer = await privateApi(
-        deps,
-        'POST',
-        `/api/relics/${p.copyId}/complete`,
-        { copy_token: p.token, key: encodeBase64url(p.key) }
-      );
-    } catch (error) {
-      const code = codeOf(error);
-      const status = error instanceof PrivateApiError ? error.status : 0;
-      if (code === 'relic_not_yet_published') p.stage = 'upload';
-      else if (status !== 0 && status < 500 && status !== 429) {
-        drop();
-        throw refused(error);
-      }
-      throw new PublicCopyFailure(
-        'failed',
-        'Relik could not finish the copy. It isn\u2019t public yet.',
-        'resume'
-      );
-    }
-    if (answer.relic_id !== p.copyId) {
+    const made = (indexed: boolean, listed: boolean): MadePublicCopy => {
+      const result = {
+        relicId: p.copyId,
+        url: new URL(`/${p.copyId}`, deps.serviceOrigin).href,
+        indexed,
+        coverSaved: p.coverSaved,
+        listed,
+      };
       drop();
-      throw new PublicCopyFailure(
-        'failed',
-        'Relik could not confirm the copy. Check the list in Settings.'
-      );
-    }
-    const made = {
-      relicId: p.copyId,
-      url: new URL(`/${p.copyId}`, deps.serviceOrigin).href,
-      indexed: answer.indexed === true,
-      coverSaved: p.coverSaved,
+      return result;
     };
-    drop();
-    return made;
+    let failure: unknown;
+    try {
+      const answer = await privateApi<{
+        relic_id?: unknown;
+        indexed?: unknown;
+      }>(deps, 'POST', `/api/relics/${p.copyId}/complete`, {
+        copy_token: p.token,
+        key: encodeBase64url(p.key),
+      });
+      if (answer.relic_id === p.copyId) {
+        return made(answer.indexed === true, false);
+      }
+    } catch (error) {
+      failure = error;
+    }
+    const code = codeOf(failure);
+    if (code === 'relic_removed' || code === 'relic_expired') {
+      drop();
+      throw refused(failure);
+    }
+    const copies = await listPublicCopies(deps, originId).catch(
+      () => undefined
+    );
+    const live = copies?.find((copy) => copy.relic_id === p.copyId);
+    if (live) return made(live.indexed, true);
+    const status = failure instanceof PrivateApiError ? failure.status : 0;
+    // The request never published: the upload was not there to check.
+    if (code === 'relic_not_yet_published') p.stage = 'upload';
+    if (
+      copies !== undefined &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 429
+    ) {
+      if (code === 'relic_not_yet_published') {
+        throw new PublicCopyFailure(
+          'failed',
+          'The upload did not arrive. The copy isn\u2019t public.',
+          'resume'
+        );
+      }
+      drop();
+      throw refused(failure);
+    }
+    throw new PublicCopyFailure(
+      'unknown',
+      'Relik couldn\u2019t confirm whether the copy was made, so it may be live. Try again to finish it, or check the list in Settings and revoke it there.',
+      'resume'
+    );
   }
 
   return {
@@ -534,13 +577,26 @@ export function createPublicCopyMaker(
           p.stage = 'cover';
         }
         if (p.stage === 'cover') {
-          if (cover !== null) await sendCover(p, cover);
+          // The image is optional: without it the copy gets the standard card.
+          if (cover !== null) {
+            await sendCover(p, cover).catch((error: unknown) => {
+              signal.throwIfAborted();
+              console.error('relik: public copy cover upload failed:', error);
+            });
+          }
           p.stage = 'complete';
         }
         return await complete(p);
       } catch (error) {
         if (signal.aborted) {
           drop();
+          // A `complete` already sent is not undone by closing the dialog.
+          if (
+            error instanceof PublicCopyFailure &&
+            error.reason === 'unknown'
+          ) {
+            throw error;
+          }
           throw new PublicCopyFailure(
             'cancelled',
             'Cancelled. No public copy was made.'

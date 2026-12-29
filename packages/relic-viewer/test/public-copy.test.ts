@@ -48,7 +48,16 @@ interface Call {
   readonly body: Record<string, unknown>;
 }
 
-function service(overrides: { uploadUrl?: string; statuses?: number[] } = {}) {
+function service(
+  overrides: {
+    uploadUrl?: string;
+    statuses?: number[];
+    /** Answers `complete` in place of the service; a throw is a lost answer. */
+    complete?: () => Response;
+    /** Whether the owner's list holds the copy. */
+    listed?: boolean;
+  } = {}
+) {
   const calls: Call[] = [];
   const uploads: Blob[] = [];
   const drafts: StatementDraft[] = [];
@@ -80,7 +89,20 @@ function service(overrides: { uploadUrl?: string; statuses?: number[] } = {}) {
         return Response.json({ can_make_public_copy: true, cover: null });
       }
       if (route === `GET /api/relics/${ORIGIN_ID}/public-copies`) {
-        return Response.json({ copies: [] });
+        return Response.json({
+          copies: overrides.listed
+            ? [
+                {
+                  relic_id: state.copyId,
+                  url: `${SERVICE}/${state.copyId}`,
+                  version: 3,
+                  title: null,
+                  indexed: false,
+                  created_at: new Date(NOW).toISOString(),
+                },
+              ]
+            : [],
+        });
       }
       if (route === `POST /api/relics/${ORIGIN_ID}/public-copies`) {
         state.copyId = body['copy_id'] as string;
@@ -95,6 +117,7 @@ function service(overrides: { uploadUrl?: string; statuses?: number[] } = {}) {
             upload_headers: {
               'content-length': String(body['declared_ciphertext_bytes']),
               'x-goog-custom-time': EXPIRES,
+              'x-goog-if-generation-match': '0',
             },
             upload_expires_at: new Date(NOW + 600_000).toISOString(),
             relic_expires_at: EXPIRES,
@@ -103,6 +126,7 @@ function service(overrides: { uploadUrl?: string; statuses?: number[] } = {}) {
         );
       }
       if (route === `POST /api/relics/${state.copyId}/complete`) {
+        if (overrides.complete) return overrides.complete();
         return Response.json({
           relic_id: state.copyId,
           url: `${SERVICE}/${state.copyId}`,
@@ -195,6 +219,41 @@ describe('making a public copy', () => {
     expect(world.state.taps).toBe(1);
     expect(world.uploads).toHaveLength(2);
     expect(world.uploads[1]).toBe(world.uploads[0]!);
+  });
+
+  test('a repeated upload the grant refuses as already there goes on to complete', async () => {
+    const world = service({ statuses: [503, 412] });
+    const copy = maker(world, bytes);
+    await expect(copy.make()).rejects.toMatchObject({ retry: 'resume' });
+    expect(await copy.make()).toMatchObject({ listed: false });
+  });
+
+  const lost = () => {
+    throw new TypeError('network');
+  };
+  const refusal = (status: number, code: string) => () =>
+    Response.json({ code }, { status });
+
+  test('a lost or failed complete on a listed copy reports it live', async () => {
+    for (const complete of [lost, refusal(500, 'internal')]) {
+      const world = service({ complete, listed: true });
+      expect(await maker(world, bytes).make()).toMatchObject({ listed: true });
+    }
+  });
+
+  test('a lost complete on an unlisted copy is unknown, not "not made"', async () => {
+    const world = service({ complete: lost });
+    await expect(maker(world, bytes).make()).rejects.toMatchObject({
+      reason: 'unknown',
+      retry: 'resume',
+    });
+  });
+
+  test('a refused complete on an unlisted copy was not made', async () => {
+    const world = service({ complete: refusal(422, 'seal_digest_mismatch') });
+    await expect(maker(world, bytes).make()).rejects.toMatchObject({
+      reason: 'failed',
+    });
   });
 
   test('an upload target on another host receives nothing', async () => {
@@ -409,6 +468,32 @@ describe('the Settings panel', () => {
       expect(puts[0]).toBeInstanceOf(Blob);
     });
   }
+
+  test('a copy that went live without an answer is shown with revoke', async () => {
+    const world = service({
+      listed: true,
+      complete: () => {
+        throw new TypeError('network');
+      },
+    });
+    const dialog = await openMakeDialog(world, true);
+    dialog.querySelector('form')!.dispatch('submit');
+    await until(() => action(dialog, 'revoke-made-copy'));
+    expect(dialog.textContent).toContain('Your public copy is live');
+  });
+
+  test('an unconfirmed copy is never called not made', async () => {
+    const world = service({
+      complete: () => {
+        throw new TypeError('network');
+      },
+    });
+    const dialog = await openMakeDialog(world, true);
+    dialog.querySelector('form')!.dispatch('submit');
+    await until(() => action(dialog, 'retry-make-copy'));
+    expect(dialog.textContent).toContain('The public copy may be live');
+    expect(dialog.textContent).not.toContain('wasn\u2019t made');
+  });
 
   test('a cancelled prompt returns to the form and sends nothing', async () => {
     const world = service();

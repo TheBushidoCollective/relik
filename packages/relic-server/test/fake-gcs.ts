@@ -209,6 +209,23 @@ export function fakeGcs(): FakeGcs {
       return Response.json({ generation: String(generation) });
     }
 
+    // A signed XML API read, `/{bucket}/{name}`, at one generation when asked.
+    if (method === 'GET' && !url.pathname.startsWith('/storage/')) {
+      const name = decodeURIComponent(
+        url.pathname.split('/').slice(2).join('/')
+      );
+      const found = objects.get(name);
+      const generation = url.searchParams.get('generation');
+      const bytes = media.get(name);
+      if (
+        found === undefined ||
+        bytes === undefined ||
+        (generation !== null && generation !== String(found.generation))
+      )
+        return new Response('not found', { status: 404 });
+      return new Response(bytes as BodyInit, { status: 200 });
+    }
+
     if (method === 'PUT' && !url.pathname.startsWith('/storage/')) {
       const name = decodeURIComponent(
         url.pathname.split('/').slice(2).join('/')
