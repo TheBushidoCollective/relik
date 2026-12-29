@@ -27,6 +27,7 @@ import {
   statementBytes,
 } from '@relic/format/private';
 import { createApp, type RelicApp } from '@relic/server/src/app.ts';
+import { DEFAULT_CONFIG } from '@relic/server/src/config.ts';
 import { MemoryStorage } from '@relic/server/src/storage.ts';
 import {
   MemoryStore,
@@ -51,6 +52,7 @@ import {
   publishPrivate,
   republishPrivate,
 } from '../src/private.ts';
+import { republish } from '../src/republish.ts';
 import { loadPrivatePublishState } from '../src/state.ts';
 import {
   DAY_MS,
@@ -626,17 +628,64 @@ describe('recovery designations against the real service (PS-05, PS-10)', () => 
   });
 });
 
-describe('relic_bind_owner against the real service (plan 4.7)', () => {
-  test('a public relik this machine published binds its owner', async () => {
+describe('a service that requires a verified publisher', () => {
+  beforeEach(() => {
+    app = createApp({
+      config: { ...DEFAULT_CONFIG, publishIdentity: 'required' },
+      store: new MemoryStore(),
+      storage,
+      now: () => now,
+      operatorTokens: new Map([['jason', 'operator-secret']]),
+    });
+  });
+
+  test('an approved machine publishes and republishes as its owner', async () => {
     const { owner } = await seedOwnerAndDevice();
     const published = await publish({ path: SOURCE_PATH }, depsFor());
+    expect(published.owner).toEqual({ email: owner.email, managed: true });
+
+    const again = await republish(
+      { relic_id: published.relic_id, path: SOURCE_PATH },
+      depsFor(EDITED)
+    );
+    expect(again.version).toBe(2);
+    expect(again.owner).toEqual({ email: owner.email, managed: true });
+  });
+
+  test('a machine with no approved device is refused with the steps', async () => {
+    await expect(
+      publish({ path: SOURCE_PATH }, depsFor())
+    ).rejects.toMatchObject({
+      code: 'publish_identity_required',
+      problem: {
+        next_step: expect.stringContaining('Call relic_enroll_device'),
+      },
+    });
+  });
+
+  test('an expired device is told to replace itself', async () => {
+    await seedOwnerAndDevice();
+    now += 366 * DAY_MS;
+    await expect(
+      publish({ path: SOURCE_PATH }, depsFor())
+    ).rejects.toMatchObject({
+      code: 'device_revoked',
+      problem: { next_step: expect.stringContaining('replace: true') },
+    });
+  });
+});
+
+describe('relic_bind_owner against the real service (plan 4.7)', () => {
+  test('a public relik this machine published binds its owner', async () => {
+    const published = await publish({ path: SOURCE_PATH }, depsFor());
+    const { owner } = await seedOwnerAndDevice();
     const bound = await bindOwner({ relic_id: published.relic_id }, depsFor());
     expect(bound.owner.email).toBe(owner.email);
   });
 
   test('a second owner bind for the same relik answers owner_exists', async () => {
-    await seedOwnerAndDevice();
     const published = await publish({ path: SOURCE_PATH }, depsFor());
+    await seedOwnerAndDevice();
     await bindOwner({ relic_id: published.relic_id }, depsFor());
     await expect(
       bindOwner({ relic_id: published.relic_id }, depsFor())
@@ -655,12 +704,10 @@ describe('automatic owner binding (plan 4.7)', () => {
     ).toBe(undefined);
   });
 
-  test('a relik published once the device is confirmed binds, and repeating it reports already owned', async () => {
+  test('a relik published once the device is confirmed is owned by the publish itself', async () => {
     const { owner } = await seedOwnerAndDevice();
     const published = await publish({ path: SOURCE_PATH }, depsFor());
-    expect(await autoBindOwner(published.relic_id, depsFor())).toEqual({
-      status: 'bound',
-    });
+    expect(published.owner).toEqual({ email: owner.email, managed: true });
     expect(
       (await app.store.getRelic(published.relic_id))?.ownerIdentityId
     ).toBe(owner.identityId);

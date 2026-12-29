@@ -27,8 +27,10 @@ import {
   type AbuseReport,
   type AccessEvent,
   type AccessRequestRow,
+  type AddressOwnedRow,
   type AuthLinkRow,
   assertPublicRepublishUnlocked,
+  bindRowOwner,
   applyCommentPatch,
   type CommentedRelic,
   type CommentPatch,
@@ -47,6 +49,7 @@ import {
   normalizeIdentityRecord,
   type OptOutRow,
   type OwnedRelicRow,
+  type OwnerBinding,
   type PublicCopyIndexRow,
   type PasskeyRecord,
   type RelicCover,
@@ -1000,11 +1003,15 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       ownerUpdate?: { readonly ownerEmail: string | undefined },
       noticePending?: boolean,
       shareVerifierUpdate?: { readonly shareVerifier: string },
-      decisionsUpdate?: { readonly decisionsOpen: boolean }
+      decisionsUpdate?: { readonly decisionsOpen: boolean },
+      ownerBinding?: OwnerBinding
     ): Promise<RelicRow | undefined> {
       return mutateRelic(id, (row) => {
         assertPublicRepublishUnlocked(row);
-        const { noticePending: _priorPending, ...restRow } = row;
+        const { noticePending: _priorPending, ...restRow } = bindRowOwner(
+          row,
+          ownerBinding
+        );
         return {
           ...restRow,
           version: row.version + 1,
@@ -2758,6 +2765,41 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       relicId: string
     ): Promise<void> {
       await remove(key('owner-relic', ownerIdentityId, `${relicId}.json`));
+    },
+
+    async putAddressOwned(row: AddressOwnedRow): Promise<void> {
+      const ownerAddress = normalizeEmail(row.ownerAddress);
+      await put(
+        key(
+          'owner-address',
+          await sha256Hex(ownerAddress),
+          `${row.relicId}.json`
+        ),
+        { ...row, ownerAddress },
+        undefined,
+        await privateCustomTime(row.relicId)
+      );
+    },
+
+    async listAddressOwned(
+      address: string
+    ): Promise<readonly AddressOwnedRow[]> {
+      const rows = await list<AddressOwnedRow>(
+        `${key('owner-address', await sha256Hex(normalizeEmail(address)))}/`
+      );
+      return [...rows].sort(
+        (a, b) => a.at - b.at || (a.relicId < b.relicId ? -1 : 1)
+      );
+    },
+
+    async deleteAddressOwned(address: string, relicId: string): Promise<void> {
+      await remove(
+        key(
+          'owner-address',
+          await sha256Hex(normalizeEmail(address)),
+          `${relicId}.json`
+        )
+      );
     },
 
     /**

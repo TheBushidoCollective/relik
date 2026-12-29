@@ -1211,6 +1211,41 @@ describe('Dashboard rendering (DOM)', () => {
     expect(vault.recall('rel2')).toBeDefined();
   });
 
+  test('an approval link signed out asks for an email that returns to the same request', async () => {
+    const bodies: string[] = [];
+    const deps: ViewerDeps = {
+      serviceOrigin: 'https://relic.example',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/auth/session')) {
+          return new Response(JSON.stringify({ email: null }), { status: 200 });
+        }
+        if (url.endsWith('/api/auth/request')) {
+          bodies.push(String(init?.body));
+          return new Response(null, { status: 202 });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof globalThis.fetch,
+      keyVault: makeMockVault([]),
+      takeFragment: () => '',
+      stripFragment: () => {},
+      locationHref: 'https://relic.example/dashboard?approve-device=enroll1',
+    };
+
+    await renderDashboard(deps);
+    const authSection = rootBody.querySelector(
+      '.dashboard-auth-section'
+    ) as ElementStub;
+    (authSection.querySelector('input[type="email"]') as ElementStub).value =
+      'new@example.com';
+    (authSection.querySelector('form') as ElementStub).submit();
+    await waitUntil(() => bodies.length > 0);
+
+    expect(JSON.parse(bodies[0]!).return_to).toBe(
+      '/dashboard?approve-device=enroll1'
+    );
+  });
+
   test('dashboard sign-out form renders code entry on 202 without nested form or blocking attributes', async () => {
     const vault = makeMockVault([]);
     const authCalls: string[] = [];

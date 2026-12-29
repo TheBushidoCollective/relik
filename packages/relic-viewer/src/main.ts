@@ -13399,6 +13399,16 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
   // Section 2: Relics you have commented on / Auth section
   const session = await readSession(deps);
+  // An agent's device-approval link. Signing in, by passkey, code or emailed
+  // link, has to come back to it.
+  const approveDevice = new URL(
+    deps.locationHref,
+    deps.serviceOrigin
+  ).searchParams.get('approve-device');
+  const signInReturnTo =
+    approveDevice === null
+      ? '/dashboard'
+      : `/dashboard?approve-device=${encodeURIComponent(approveDevice)}`;
 
   if (session.kind === 'verified') {
     const commentedSection = document.createElement('section');
@@ -13440,7 +13450,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
                   headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({
                     email: session.email,
-                    return_to: '/dashboard',
+                    return_to: signInReturnTo,
                   }),
                 }
               );
@@ -13554,12 +13564,17 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
     const authHeading = document.createElement('h2');
     authHeading.className = 'dashboard-section-title';
-    authHeading.textContent = 'Reliks you have commented on';
+    authHeading.textContent =
+      approveDevice === null
+        ? 'Reliks you have commented on'
+        : 'Approve a device';
 
     const authPrompt = document.createElement('p');
     authPrompt.className = 'dashboard-section-note';
     authPrompt.textContent =
-      'Sign in with your email address to view reliks you have commented on.';
+      approveDevice === null
+        ? 'Sign in with your email address to view reliks you have commented on.'
+        : 'Sign in with your email address to approve this device. You come back to this request after you sign in.';
 
     const form = document.createElement('form');
     form.className = 'compose compose-identity-dashboard';
@@ -13627,7 +13642,10 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
             {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ email: address, return_to: '/dashboard' }),
+              body: JSON.stringify({
+                email: address,
+                return_to: signInReturnTo,
+              }),
             }
           );
           sendBtn.disabled = false;
@@ -13659,7 +13677,8 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
     });
 
     authSection.append(authHeading, authPrompt, form);
-    container.appendChild(authSection);
+    if (approveDevice === null) container.appendChild(authSection);
+    else container.insertBefore(authSection, toolbar);
   }
 
   main.appendChild(container);

@@ -260,7 +260,46 @@ export async function registerIdentity(
     }
     await notifyReplacement(env, address);
   }
+  await claimAddressOwned(env, record);
   return record;
+}
+
+/**
+ * Moves every relik held for this address alone (a web publish before the
+ * identity existed) to the identity. Idempotent; the owned listing runs it
+ * again, so a failure here is logged and never fails the caller.
+ */
+export async function claimAddressOwned(
+  env: PrivateEnv,
+  record: IdentityRecord
+): Promise<void> {
+  try {
+    for (const entry of await env.store.listAddressOwned(record.email)) {
+      if ((await env.store.getTombstone(entry.relicId)) === undefined) {
+        const row = await env.store.updateRelic(entry.relicId, (current) => {
+          if (
+            current.ownerIdentityId !== undefined ||
+            current.ownerAddress !== record.email
+          ) {
+            return current;
+          }
+          const { ownerAddress: _claimed, ...rest } = current;
+          return { ...rest, ownerIdentityId: record.identityId };
+        });
+        if (row?.ownerIdentityId === record.identityId) {
+          await env.store.putOwnedRelic({
+            relicId: entry.relicId,
+            ownerIdentityId: record.identityId,
+            access: 'public',
+            at: entry.at,
+          });
+        }
+      }
+      await env.store.deleteAddressOwned(record.email, entry.relicId);
+    }
+  } catch (error) {
+    console.error('relic: claiming published reliks failed:', error);
+  }
 }
 
 async function notifyReplacement(

@@ -1390,3 +1390,17 @@ The wire name is `public_copy`; readers see "public relik". The old meaning of "
 A copy has no open limit: it never consumes the download cap, which would otherwise kill a public page at 200 opens. It opens to everyone once the post-deploy checks pass; until then `RELIC_PUBLIC_COPIES` is off or names one address.
 
 The costs accepted: the operator, and anyone who controls the runtime account or running code, can read a copy. Its title and cover, both off by default, are readable by anyone, and a saved link preview cannot be recalled. Destroying a key is not erasure: storage soft-delete keeps the deleted wrapped key and ciphertext restorable for 7 days. Expiry of a copy refuses at once but erases later, through the bucket lifecycle. Removing or expiring the original removes its copies; a takedown of a copy does not remove the original.
+
+## 2026-12-29: Publishing needs a verified owner
+
+Jason Waldrip: "In order to publish, require a passkey and designate them as an owner", and "cannot publish a relik without passkey or some other form of id verification".
+
+This reverses the rule that publishing stays anonymous and that the publish token alone authorizes a republish (`docs/frame.md`, Non-goals). Reading is unchanged: opening, commenting on and deciding on existing relics work as before. The plan is `docs/plans/owned-publish/plan.md`.
+
+- **Enforcement** is `RELIC_PUBLISH_IDENTITY`: `off` (default) records an owner when the evidence is good and blocks nothing; `required` refuses a publish or republish without it. It ships `off` and is turned on after the client release.
+- **Evidence** is a signature from an approved device (MCP), or a signed-in browser session from the service origin (web). Any verified session counts, including an email code, so a passkey is not the only form. A passkey tap on every web publish was rejected.
+- **Owner representation.** An approved device, or a session whose address has an identity, records that identity as owner. A session with no identity records the address (`ownerAddress`): that person is the owner of record but cannot change settings, sign or delete until they register a passkey that can derive an identity, which then claims those relics.
+- **Who may republish** with a valid token: the current owner; anyone verified, when the relic has no owner (this binds them); the device or session whose address matches `ownerAddress`; and, for a link relic only, a new identity at the address of a retired one. Anyone else gets `owner_required`. The other owner is never named.
+- **Private relics** keep their existing publish checks; a private republish now also needs the device signature.
+
+Costs accepted: the operator now learns the verified address of who published each new relic; a machine needs a one-time approval before its first publish, and each CI host needs an approved device file (`RELIC_DEVICE_KEYS`); someone else holding a copied publish token can no longer update an owned relic; and clients older than relic-mcp 0.26.0 stop publishing once the flag is `required`. Open for counsel, not blocking: whether holding publisher addresses brings the DSA Article 17 statement-of-reasons duty into play (`docs/design/operations.md`, section 7, question 11).

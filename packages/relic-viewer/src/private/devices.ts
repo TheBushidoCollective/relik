@@ -237,6 +237,32 @@ async function loadEnrollment(
     );
     return;
   }
+  const facts = h(
+    'dl',
+    { class: 'facts' },
+    h('dt', {}, 'DEVICE'),
+    h('dd', {}, enrollment.label),
+    h('dt', {}, 'REQUEST EXPIRES'),
+    h(
+      'dd',
+      { class: 'is-mono' },
+      `${formatUtcMinute(enrollment.expires_at)} UTC`
+    )
+  );
+  if (ctx.state.identity === null) {
+    // Approval signs with the owner's key, so the key comes first. The
+    // dashboard carries the setup and draws this section again after it.
+    setChildren(
+      body,
+      facts,
+      h(
+        'p',
+        { class: 'dashboard-section-note' },
+        'First set up your private-share key below. Then type the device fingerprint here.'
+      )
+    );
+    return;
+  }
   const field = typedFingerprint({
     id: 'device-fp',
     label: 'Device fingerprint relic-mcp showed you',
@@ -283,18 +309,7 @@ async function loadEnrollment(
   });
   setChildren(
     body,
-    h(
-      'dl',
-      { class: 'facts' },
-      h('dt', {}, 'DEVICE'),
-      h('dd', {}, enrollment.label),
-      h('dt', {}, 'REQUEST EXPIRES'),
-      h(
-        'dd',
-        { class: 'is-mono' },
-        `${formatUtcMinute(enrollment.expires_at)} UTC`
-      )
-    ),
+    facts,
     h(
       'ol',
       { class: 'approval-steps' },

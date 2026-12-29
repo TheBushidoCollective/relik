@@ -16,6 +16,7 @@ import {
   formatUtcDay,
   versionsPhrase,
 } from './access-log.ts';
+import { mountIdentitySetup } from './account-setup.ts';
 import { deviceApprovalSection, devicesSection } from './devices.ts';
 import {
   h,
@@ -32,6 +33,8 @@ import { recoverySection, repairCoverage } from './recovery.ts';
 
 export interface PrivateDashboardContext {
   readonly deps: ViewerDeps;
+  /** The signed-in address, which a new private-share key is set up for. */
+  readonly email: string;
   /** The device enrollment named by `/dashboard?approve-device=<enrollmentId>`. */
   readonly approveDeviceEnrollmentId?: string;
 }
@@ -89,31 +92,23 @@ async function render(
     };
     const sections: HTMLElement[] = [];
     if (ctx.approveDeviceEnrollmentId) {
+      // Once approved, the section holds the owner fingerprint relic-mcp
+      // still needs, so a re-render keeps it instead of asking the service,
+      // which would only answer "already approved".
+      const approved = host
+        .querySelector('[data-fingerprint="owner-for-device"]')
+        ?.closest<HTMLElement>('[data-device-approval]');
       sections.push(
-        deviceApprovalSection(ctx.approveDeviceEnrollmentId, {
-          deps: ctx.deps,
-          state,
-          onChanged: again,
-        })
+        approved ??
+          deviceApprovalSection(ctx.approveDeviceEnrollmentId, {
+            deps: ctx.deps,
+            state,
+            onChanged: again,
+          })
       );
     }
     if (!state.identity) {
-      sections.push(
-        h(
-          'section',
-          { class: 'dashboard-section', 'aria-labelledby': 'identity-title' },
-          h(
-            'h2',
-            { class: 'dashboard-section-title', id: 'identity-title' },
-            'Private-share key'
-          ),
-          h(
-            'p',
-            { class: 'dashboard-section-note' },
-            'You have no private-share key yet. Open a private relik shared with you to set one up.'
-          )
-        )
-      );
+      sections.push(await setupSection(ctx, state, again));
     } else {
       sections.push(identitySection(ctx, state, again));
       sections.push(
@@ -138,6 +133,63 @@ async function render(
       h('p', { class: 'dashboard-section-note' }, problemMessage(error))
     );
   }
+}
+
+/** For a signed-in address with no key: everything needed to make one here. */
+async function setupSection(
+  ctx: PrivateDashboardContext,
+  state: IdentityStateJSON,
+  again: () => void
+): Promise<HTMLElement> {
+  // Reliks published by email code wait for a key. A service that does not
+  // report them leaves the line out.
+  const waiting = await privateApi<{ waiting?: unknown }>(
+    ctx.deps,
+    'GET',
+    '/api/identity/relics'
+  )
+    .then((reply) => reply.waiting)
+    .catch(() => undefined);
+  const host = h('div', {});
+  mountIdentitySetup(host, {
+    deps: ctx.deps,
+    signal: new AbortController().signal,
+    email: ctx.email,
+    hasPasskey: state.passkeys.length > 0,
+    copy: {
+      intro: 'Your passkey creates and protects the key in this browser.',
+      passkeyRequired: 'A passkey is required to set up your key.',
+      failed: 'Setup could not finish. Try again.',
+      refused: 'That passkey cannot protect a private key.',
+    },
+    onReady: again,
+  });
+  return h(
+    'section',
+    { class: 'dashboard-section', 'aria-labelledby': 'identity-title' },
+    h(
+      'h2',
+      { class: 'dashboard-section-title', id: 'identity-title' },
+      'Private-share key'
+    ),
+    h(
+      'p',
+      { class: 'dashboard-section-note' },
+      ctx.approveDeviceEnrollmentId
+        ? 'Set up your private-share key to approve this device.'
+        : 'You have no private-share key yet. Set one up to manage the reliks you publish and to open private reliks.'
+    ),
+    typeof waiting === 'number' && waiting > 0
+      ? h(
+          'p',
+          { class: 'dashboard-section-note' },
+          waiting === 1
+            ? 'One relik you published is waiting for this key.'
+            : `${waiting} reliks you published are waiting for this key.`
+        )
+      : null,
+    host
+  );
 }
 
 function disclosure(): HTMLElement {

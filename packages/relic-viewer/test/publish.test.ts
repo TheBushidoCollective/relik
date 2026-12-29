@@ -285,6 +285,20 @@ describe('publishing from the page', () => {
     );
   });
 
+  test('a publish without a signed-in owner is reported as needing sign-in, and uploads nothing', async () => {
+    build({ config: { publishIdentity: 'required' } });
+
+    const failure = await publishFile(
+      source('notes.md', utf8('# Notes')),
+      defaults,
+      publishDeps()
+    ).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(PublishFailure);
+    expect((failure as PublishFailure).code).toBe('publish_identity_required');
+    expect(sent.map((r) => r.path)).toEqual(['/api/challenge', '/api/grant']);
+  });
+
   test('a file over the page ceiling is refused before it is read, naming what the agent can do', async () => {
     let reads = 0;
     const huge: PublishSource = {

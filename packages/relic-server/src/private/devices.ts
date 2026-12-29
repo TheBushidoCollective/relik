@@ -410,9 +410,18 @@ export async function verifyDeviceRequest(
 ): Promise<DeviceRecord> {
   const { device, auth } = await currentDevice(env, input.deviceId, input.auth);
   const { device_auth: _ignored, ...withoutAuth } = input.body;
+  let canonical: string;
+  try {
+    canonical = canonicalJson(withoutAuth);
+  } catch (error) {
+    // A fraction or other value the signed form cannot carry: the request's
+    // fault, not the service's.
+    if (error instanceof TypeError) invalidDevice('body');
+    throw error;
+  }
   const statement = parseDeviceStatement('device_request', {
     at: auth.at,
-    body_sha256: await sha256Hex(canonicalJson(withoutAuth)),
+    body_sha256: await sha256Hex(canonical),
     device_id: device.deviceId,
     method: input.method,
     nonce: auth.nonce,

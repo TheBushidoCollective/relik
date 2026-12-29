@@ -52,6 +52,11 @@ import {
   reportComplete,
   challengeSizeLimit,
 } from './publish.ts';
+import {
+  postAsPublisher,
+  type PublisherOwner,
+  publisherOwner,
+} from './publisher.ts';
 import type { ProgramReport } from './program/report.ts';
 import { buildProgramArchive, isOtioBundleName } from './program/build.ts';
 import {
@@ -160,6 +165,8 @@ export interface RepublishResult {
   /** The program: rendered per timeline, or focus-only with the reasons. */
   readonly program?: ProgramReport;
   readonly notify: boolean;
+  /** The owner the service recorded, when its answer named one. */
+  readonly owner?: PublisherOwner;
 }
 
 export async function republish(
@@ -602,9 +609,9 @@ export async function republish(
   const shareVerifier = await shareVerifierFor(
     await deriveShareProof(decodeKey(state.key))
   );
-  const grant = await postJson(
+  const grant = await postAsPublisher(
     deps,
-    `${deps.serviceOrigin}/api/relics/${input.relic_id}/republish`,
+    `/api/relics/${input.relic_id}/republish`,
     {
       publish_token: state.publish_token,
       renderer_class: rendererClass,
@@ -766,6 +773,7 @@ export async function republish(
     }
   }
 
+  const owner = publisherOwner(grant);
   return {
     shape: folderSource ? 'folder' : 'file',
     ...(folderSource ? { folder: folderReport(folderSource) } : {}),
@@ -790,5 +798,6 @@ export async function republish(
     ...(programBuild.report.status === 'not_applicable'
       ? {}
       : { program: programBuild.report }),
+    ...(owner === undefined ? {} : { owner }),
   };
 }

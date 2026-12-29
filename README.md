@@ -33,7 +33,7 @@ is overclaiming.
 
 For a link relik, the publish tool returns the full URL including the fragment, because handing you a usable link is the product. **The key therefore enters your model's context and your session transcript on every link publish.** Zero-knowledge holds against the Relik operator. It does not hold against your model provider or whoever stores your transcripts, and that is structural rather than a defect on a schedule. A private relik's publish output carries no key. Its device keys stay on this machine, in the Secure Enclave where it is available and in an owner-only file otherwise.
 
-Drop a file on `/publish`, the homepage or a relik page, or use Upload in the top bar. Before publishing, choose the encrypted filename, lifetime and decision settings; ZIP files can be expanded into folders. For a link relik, the title and an optional preview image are unencrypted. For a private relik, the link holds no key and access requires an authorized passkey. Link reliks published in the browser cannot be republished at the same link because the browser does not keep the publish token.
+Drop a file on `/publish`, the homepage or a relik page, or use Upload in the top bar. Before publishing, choose the encrypted filename, lifetime and decision settings; ZIP files can be expanded into folders. For a link relik, the title and an optional preview image are unencrypted. For a private relik, the link holds no key and access requires an authorized passkey. Link reliks published in the browser cannot be republished at the same link because the browser does not keep the publish token. Publishing in the browser needs a signed-in session, and the signed-in person is recorded as the relik's owner. Nothing about your file is sent until you confirm. Reading needs no account.
 
 The browser holds decrypted content in a browser-managed Blob. The browser
 may keep that plaintext in memory or temporary disk, and the operating system
@@ -143,6 +143,21 @@ standard `.otioz` archives for native in-browser timeline viewing while
 preserving the directory path as source identity; arbitrary directories are
 refused. `relic_describe_client` explains what the client does with your file
 without reading it or contacting anything.
+Publishing needs a verified owner once the service requires it, and the hosted
+service will. A machine needs one approval, once:
+
+1. Call `relic_enroll_device` and open the link it returns.
+2. Sign in, set up your passkey if asked, type the device fingerprint and
+   approve.
+3. Call `relic_confirm_device` with the owner fingerprint shown.
+
+After that, publishing and republishing take no prompt, and the relik appears
+under your dashboard. Use `relic-mcp` 0.26.0 or later. CI and other unattended
+hosts need an approved device file, supplied through `RELIC_DEVICE_KEYS`. The
+service stores the verified address or identity of who published each new relik.
+On your own deployment, `RELIC_PUBLISH_IDENTITY` is `off` by default and
+`required` enforces this.
+
 
 It also exposes `relic_republish`, which posts a new version of a file to an
 existing relik's URL. It takes the relik id and a path (with an optional
@@ -159,7 +174,9 @@ republish: lose that state and nobody, the operator
 included, can authorize another version. Opening the link always serves the
 current version, and the download cap is shared across all versions. A relik
 taken down for abuse refuses every future version whatever token is presented,
-because a takedown an abuser could out-publish would not be a takedown.
+because a takedown an abuser could out-publish would not be a takedown. Where
+publishing requires an owner, the token alone is not enough: an owned relik takes
+a new version only from its owner.
 
 `relic_share` sends a relik this machine published to named people. It registers
 up to 20 email addresses with the service for change and comment notices,

@@ -32,6 +32,12 @@ export interface RelicConfig {
    * everyone. It gates creation only; existing copies serve and can be revoked.
    */
   readonly publicCopies: 'all' | readonly string[];
+  /**
+   * Whether publishing needs a verified publisher. `off` records the owner
+   * when a publish proves one and never blocks; `required` refuses a grant or
+   * republish that proves none.
+   */
+  readonly publishIdentity: 'off' | 'required';
 
   /** Published cap, on plaintext, verifiable with `ls`. */
   readonly plaintextCapBytes: number;
@@ -273,6 +279,7 @@ export const DEFAULT_CONFIG: RelicConfig = {
   revision: undefined,
   privateBfcacheReauthorization: false,
   publicCopies: [],
+  publishIdentity: 'off',
 
   plaintextCapBytes: PLAINTEXT_CAP_BYTES,
   ciphertextCapBytes: ciphertextCapBytes(),

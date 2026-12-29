@@ -249,6 +249,10 @@
   margin: 0;
 }
 
+.pub-manage {
+  color: var(--patina);
+}
+
 .pub-setup .pub-private-controls:not(:empty),
 .pub-setup > .action {
   margin-top: 0.6rem;
@@ -302,8 +306,18 @@
   max-width: 100%;
 }
 
+.pub-account > .action {
+  margin-right: 0.6rem;
+}
+
+/* An empty status keeps its live region without holding space open. */
+.pub-account > .pub-review-status:empty + .pub-account-slot {
+  margin-top: 0;
+}
+
 .pub .pub-row .action,
 .pub-setup > .action,
+.pub-account > .action,
 .pub-card > .action {
   padding: 0.55rem 0.9rem;
   border: 1px solid var(--rule);
