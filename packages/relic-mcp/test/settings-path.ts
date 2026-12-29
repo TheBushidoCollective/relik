@@ -281,7 +281,7 @@ try {
   clock = Date.now();
   const owner = await launchActor(env, 'owner', env.owner, true);
   actors.push(owner);
-  const privateFile = join(scratch, 'private-proof.txt');
+  const privateFile = join(scratch, 'private-proof.md');
   await Bun.write(privateFile, 'Private live settings proof\n');
   const ownerCookie = await nodeSignIn(env, env.owner);
   await owner.browser.cdp.send(

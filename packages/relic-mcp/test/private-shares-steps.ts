@@ -120,7 +120,7 @@ export interface Actor {
   identityPosts: number;
 }
 
-export const FILE_NAME = 'private-proof.txt';
+export const FILE_NAME = 'private-proof.md';
 export const COMMENT_TEXT = 'The reader comment for the private shares proof.';
 const DOCUMENT_TEXT =
   'Relik private shares proof document\nOne reader, one grant, one revocation.\n';

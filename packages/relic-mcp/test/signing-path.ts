@@ -295,7 +295,7 @@ try {
       env.owner
     ),
   });
-  const file = join(scratch, 'signing-proof.txt');
+  const file = join(scratch, 'signing-proof.md');
   await Bun.write(file, 'Signing acceptance path\n');
   const published = await mcp('relic_publish', {
     path: file,
@@ -442,7 +442,7 @@ try {
   );
   await poll('owner reload', 25000, async () =>
     (await owner.browser.evaluate<boolean>(
-      `document.body.innerText.includes('signing-proof.txt')`
+      `document.body.innerText.includes('signing-proof.md')`
     ))
       ? true
       : undefined
@@ -887,7 +887,7 @@ try {
   console.log(
     'PUBLIC_LOCK republish=409 content_swap=mismatch field_flip=invalid'
   );
-  const privateFile = join(scratch, 'private-proof.txt');
+  const privateFile = join(scratch, 'private-proof.md');
   const privateMailStart = mails.length;
   await Bun.write(privateFile, 'Private signing acceptance path\n');
   const privatePublished = await mcp('relic_publish', {
@@ -1068,7 +1068,7 @@ try {
   assert.ok(privateMails.length > 0);
   assert.ok(
     privateMails.every(
-      (mail) => !JSON.stringify(mail).includes('private-proof.txt')
+      (mail) => !JSON.stringify(mail).includes('private-proof.md')
     )
   );
   const comments = await mcp('relic_read_comments', { relic_id: privateId });
@@ -1100,7 +1100,7 @@ try {
   console.log(
     'PRIVATE_LOCK republish=2 delete_locked_version=409 mails_name_title=false'
   );
-  const cancelFile = join(scratch, 'cancel-proof.txt');
+  const cancelFile = join(scratch, 'cancel-proof.md');
   await Bun.write(cancelFile, 'Cancellation acceptance path\n');
   const cancelPublished = await mcp('relic_publish', {
     path: cancelFile,
@@ -1116,7 +1116,7 @@ try {
   assert.ok(storedOriginal);
   const replacement = await encryptRelic({
     content: new TextEncoder().encode('A different document\n'),
-    filename: 'cancel-proof.txt',
+    filename: 'cancel-proof.md',
     mimetype: 'text/plain',
     key: decodeKey(cancelState.relics[cancelId].key),
   });
