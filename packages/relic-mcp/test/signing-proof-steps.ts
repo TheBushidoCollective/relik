@@ -475,6 +475,7 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
   await Bun.write(docxFile, await docxV1());
   const docx = await mcp('relic_publish', { path: docxFile, cover: false });
   const docxId = stringValue(docx.relic_id);
+  await mcp('relic_settings', { relic_id: docxId, signing: true });
   const docxUrl = stringValue(docx.url);
   await startComposer(
     owner.browser,
@@ -552,20 +553,21 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
 
   const folder = join(input.scratch, 'signing-folder');
   await mkdir(folder);
-  await Bun.write(join(folder, 'A'), pdfFixture('Document A'));
-  await Bun.write(join(folder, 'B'), pdfFixture('Document B'));
+  await Bun.write(join(folder, 'A.pdf'), pdfFixture('Document A'));
+  await Bun.write(join(folder, 'B.pdf'), pdfFixture('Document B'));
   const publishedFolder = await mcp('relic_publish', {
     path: folder,
-    open_first: 'A',
+    open_first: 'A.pdf',
     cover: false,
   });
   const folderId = stringValue(publishedFolder.relic_id);
+  await mcp('relic_settings', { relic_id: folderId, signing: true });
   const folderUrl = stringValue(publishedFolder.url);
   await startComposer(
     owner.browser,
     folderUrl,
     reader.email,
-    '.folder-row[title="A"][aria-current="true"]'
+    '.folder-row[title="A.pdf"][aria-current="true"]'
   );
   await owner.browser.waitForSelector('canvas.relic-page', 30000);
   await poll('editable PDF signing layer', 25000, async () =>
@@ -606,7 +608,7 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
     }
   );
   assert.equal(folderRequest.layout.v, 2);
-  assert.equal(folderRequest.layout.member, 'A');
+  assert.equal(folderRequest.layout.member, 'A.pdf');
   assert.equal(folderRequest.layout.boxes.length, 1);
   assert.equal(folderRequest.layout.boxes[0]?.anchor, undefined);
   assertRectClose(folderRequest.layout.boxes[0]!.rect, {
@@ -618,7 +620,7 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
 
   await goto(reader.browser, folderUrl);
   await reader.browser.waitForSelector(
-    '.folder-row[title="A"][aria-current="true"]',
+    '.folder-row[title="A.pdf"][aria-current="true"]',
     30000
   );
   await reader.browser.waitForSelector(
@@ -628,7 +630,7 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
   await click(reader.browser, '.signing-box-overlay .signing-box');
   await signAsReader(reader.browser, 'Ana Signer');
   const signedFolder = await completedRequest(mcp, folderId);
-  assert.equal(signedFolder.layout.member, 'A');
+  assert.equal(signedFolder.layout.member, 'A.pdf');
   assert.equal(signedFolder.signers[0]?.name, 'Ana Signer');
   await poll('signed mark on folder A', 25000, async () =>
     (await reader.browser.evaluate<boolean>(`(() => {
@@ -639,9 +641,9 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
       ? true
       : undefined
   );
-  await click(reader.browser, '.folder-row[title="B"]');
+  await click(reader.browser, '.folder-row[title="B.pdf"]');
   await poll('folder B without in-page marks', 25000, async () =>
-    (await reader.browser.evaluate<boolean>(`!!document.querySelector('.folder-row[title="B"][aria-current="true"]') &&
+    (await reader.browser.evaluate<boolean>(`!!document.querySelector('.folder-row[title="B.pdf"][aria-current="true"]') &&
       !!document.querySelector('.sig-block')?.textContent.includes(${JSON.stringify(reader.email + ': Signed')}) &&
       !document.querySelector('.signing-box-overlay .signing-box') &&
       !Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Print with signatures')`))
@@ -657,9 +659,9 @@ export async function runSigningPlacementProof(input: PlacementProofInput) {
       : undefined
   );
   await click(reader.browser, '.signing-panel .panel-close');
-  await click(reader.browser, '.folder-row[title="A"]');
+  await click(reader.browser, '.folder-row[title="A.pdf"]');
   await poll('signed mark restored on folder A', 25000, async () =>
-    (await reader.browser.evaluate<boolean>(`!!document.querySelector('.folder-row[title="A"][aria-current="true"]') &&
+    (await reader.browser.evaluate<boolean>(`!!document.querySelector('.folder-row[title="A.pdf"][aria-current="true"]') &&
       document.querySelector('.signing-box-overlay .signing-box svg text')?.textContent === 'Ana Signer'`))
       ? true
       : undefined

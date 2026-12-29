@@ -174,7 +174,7 @@ describe('relic_request_signatures refusal for a signer with no grant', () => {
     const content = new TextEncoder().encode('private content');
     const ciphertext = await encryptRelic({
       content,
-      filename: 'private.txt',
+      filename: 'private.md',
       mimetype: 'text/plain',
       key: new Uint8Array(16),
     });

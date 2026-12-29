@@ -162,6 +162,7 @@ async function mountCase(input: {
     versionDigest: input.built.cert['ciphertext_sha256'],
     shareUrl: `${location.origin}/r/test`,
     manage: input.owner ?? false,
+    settings: { signing: true },
     keyFor: async () => Uint8Array.from({ length: 16 }, (_, i) => i + 1),
     ...(folder === undefined ? {} : { folder }),
   } as unknown as ReadyView;

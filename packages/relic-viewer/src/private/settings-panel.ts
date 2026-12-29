@@ -9,6 +9,8 @@ export function openSettingsPanel(options: {
   relicId: string;
   private: boolean;
   settings: RelicSettingsJSON;
+  /** Whether this relik holds a document that can be signed. */
+  signable: boolean;
   deps: ViewerDeps;
   onSaved(settings: RelicSettingsJSON): void;
   /** The owner deleted the whole relik from this panel. */
@@ -109,27 +111,33 @@ export function openSettingsPanel(options: {
           ['signing', 'Signing'],
           ['notifications', 'Notification emails'],
         ] as const
-      ).map(([key, label]) =>
-        h(
-          'section',
-          { class: 'panel-section' },
-          h('label', {}, checks[key], ` ${label}`),
-          key === 'suggestions'
-            ? h(
-                'p',
-                { class: 'panel-lead' },
-                'Turning this off applies when someone opens the relik; a page already open can still send one until it reloads.'
-              )
-            : null,
-          key === 'comments'
-            ? h(
-                'p',
-                { class: 'panel-lead' },
-                'Turning comments off also stops suggestions.'
-              )
-            : null
+      )
+        // Unsignable relics offer no switch, unless one is on and can be closed.
+        .filter(
+          ([key]) =>
+            key !== 'signing' || options.signable || options.settings.signing
         )
-      ),
+        .map(([key, label]) =>
+          h(
+            'section',
+            { class: 'panel-section' },
+            h('label', {}, checks[key], ` ${label}`),
+            key === 'suggestions'
+              ? h(
+                  'p',
+                  { class: 'panel-lead' },
+                  'Turning this off applies when someone opens the relik; a page already open can still send one until it reloads.'
+                )
+              : null,
+            key === 'comments'
+              ? h(
+                  'p',
+                  { class: 'panel-lead' },
+                  'Turning comments off also stops suggestions.'
+                )
+              : null
+          )
+        ),
       h(
         'section',
         { class: 'panel-section' },

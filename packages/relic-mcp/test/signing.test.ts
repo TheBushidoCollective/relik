@@ -141,6 +141,51 @@ test('signing refusal carries actionable guidance without exposing the token', a
   expect(JSON.stringify(result)).not.toContain('secret-token');
 });
 
+test('refuses to request signatures on a file that is not a document', async () => {
+  const owner = await makePerson('owner@example.com');
+  await pinDevice('https://svc.test', owner, await makeDevice('test'));
+  const ciphertext = await encryptRelic({
+    content: new TextEncoder().encode('<h1>Not a document to sign</h1>'),
+    filename: 'page.html',
+    mimetype: 'text/html',
+    key: new Uint8Array(16),
+  });
+  const posts: string[] = [];
+  deps = {
+    ...deps,
+    fetch: (async (url: RequestInfo | URL) => {
+      const path = String(url);
+      if (path.endsWith('/owner'))
+        return Response.json({ code: 'owner_exists' }, { status: 409 });
+      if (path.endsWith('/mint'))
+        return Response.json({
+          url: 'https://storage.test/object',
+          object_length: ciphertext.length,
+          version: 1,
+          current_version: 1,
+        });
+      if (path === 'https://storage.test/object')
+        return new Response(ciphertext.slice().buffer as ArrayBuffer);
+      posts.push(path);
+      throw new Error(`unexpected route ${path}`);
+    }) as typeof fetch,
+  };
+  const res = await handleMessage(
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'relic_request_signatures',
+        arguments: { relic_id: id, signers: [{ email: 'signer@example.com' }] },
+      },
+    },
+    deps
+  );
+  expect(JSON.stringify(res?.result)).toContain('unsignable_type');
+  expect(posts).toEqual([]);
+});
+
 test('creates a public request for the encrypted version and returns unsent invitation drafts', async () => {
   const owner = await makePerson('owner@example.com');
   const device = await makeDevice('test');
@@ -149,8 +194,8 @@ test('creates a public request for the encrypted version and returns unsent invi
   const key = new Uint8Array(16);
   const ciphertext = await encryptRelic({
     content,
-    filename: 'file.txt',
-    mimetype: 'text/plain',
+    filename: 'file.md',
+    mimetype: 'text/markdown',
     key,
   });
   const bodies: string[] = [];
@@ -222,8 +267,8 @@ test('private requests pin the verified recipient identity and never return a fr
   const content = new TextEncoder().encode('private content');
   const ciphertext = await encryptRelic({
     content,
-    filename: 'private.txt',
-    mimetype: 'text/plain',
+    filename: 'private.md',
+    mimetype: 'text/markdown',
     key,
   });
   const statement = {

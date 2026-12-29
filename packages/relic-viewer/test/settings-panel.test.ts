@@ -118,6 +118,7 @@ for (const lifetime of ['keep', 'never', 'days'] as const) {
       relicId: 'id',
       private: false,
       settings,
+      signable: true,
       deps: deps as never,
       onSaved: () => {
         saved = true;
@@ -167,6 +168,7 @@ test('server refusal is shown in plain words', async () => {
     relicId: 'id',
     private: false,
     settings,
+    signable: true,
     deps: deps as never,
     onSaved: () => {
       throw new Error('refusal was treated as a save');
@@ -193,6 +195,7 @@ test('private lifetime refuses a value beyond its limit before attesting', () =>
     relicId: 'id',
     private: true,
     settings,
+    signable: true,
     deps: deps as never,
     onSaved: () => {},
     onDeleted: () => {},
@@ -226,10 +229,31 @@ test('a public relik offers the owner a delete, a private one leaves it to its a
       relicId: 'id',
       private: isPrivate,
       settings,
+      signable: true,
       deps: deps as never,
       onSaved: () => {},
       onDeleted: () => {},
     }) as unknown as Element;
   expect(deleteButtons(open(false))).toHaveLength(1);
   expect(deleteButtons(open(true))).toHaveLength(0);
+});
+
+test('an unsignable relik offers no Signing switch unless one is already on', () => {
+  const switches = (signing: boolean, signable: boolean) =>
+    (
+      openSettingsPanel({
+        relicId: 'id',
+        private: false,
+        settings: { ...settings, signing },
+        signable,
+        deps: {} as never,
+        onSaved: () => {},
+        onDeleted: () => {},
+      }) as unknown as Element
+    )
+      .all('input')
+      .filter((node) => node.attributes.get('role') === 'switch').length;
+  expect(switches(false, true)).toBe(5);
+  expect(switches(false, false)).toBe(4);
+  expect(switches(true, false)).toBe(5);
 });

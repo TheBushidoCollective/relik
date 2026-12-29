@@ -1081,7 +1081,7 @@ export const REQUEST_SIGNING_TOOL_DEFINITION = {
   name: REQUEST_SIGNING_TOOL_NAME,
   title: 'Request signatures on a version',
   description:
-    'Request signatures from named people using this machine’s certified owner device. Binds the owner first if needed. Public signing request drafts carry the full link and its key; they are not sent. Private signing requests are sent by Relik to existing readers. A signer without a grant is refused with grant_url for the owner to share or invite first. Signatures are made by a person in the viewer with their passkey. No tool signs or records a signature on anyone’s behalf.',
+    'Request signatures from named people using this machine’s certified owner device. Only PDF, Word (.docx) and Markdown documents, or a folder holding one, can be signed; asking turns signing on for that relik unless it was turned off. Binds the owner first if needed. Public signing request drafts carry the full link and its key; they are not sent. Private signing requests are sent by Relik to existing readers. A signer without a grant is refused with grant_url for the owner to share or invite first. Signatures are made by a person in the viewer with their passkey. No tool signs or records a signature on anyone’s behalf.',
   inputSchema: {
     type: 'object',
     properties: {

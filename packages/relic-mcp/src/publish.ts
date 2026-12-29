@@ -165,6 +165,7 @@ export type ClientCode =
   | 'app_response_unusable'
   | 'signing_request_not_found'
   | 'certificate_not_ready'
+  | 'unsignable_type'
   | 'otio_bundle_invalid'
   | 'version_digest_mismatch'
   | 'program_refused'

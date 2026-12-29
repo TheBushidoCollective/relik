@@ -986,8 +986,12 @@ Suggestions are enforced by the viewer only. The server cannot distinguish an
 encrypted suggestion from a comment. An already-open page can still send one
 until it reloads, and existing suggestions remain visible. Closing comments
 prevents new reader comments and ciphertext edits, but the owner and publisher
-remain exempt. Decisions retain their existing open or closed behavior. The
-signing switch blocks new signing requests when off.
+remain exempt. Decisions retain their existing open or closed behavior. Signing
+is off until the owner turns it on; a signature request from the publisher or
+owner turns it on too. Turning it off blocks new requests and pauses open ones.
+A relik whose request was opened before the setting was recorded counts as on.
+The service holds only ciphertext, so the clients limit signing to PDF, Word
+(`.docx`) and Markdown documents, or a folder holding one.
 Disabling notifications stops change notices and comment activity mail, not
 access-request or grant mail.
 

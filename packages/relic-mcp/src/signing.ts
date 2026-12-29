@@ -4,6 +4,9 @@ import {
   contentLengthOf,
   decodeKey,
   deriveRendererClass,
+  isSignableFile,
+  isSignablePath,
+  openFolder,
   relicUrl,
   streamAnyRelicContent,
 } from '@relic/format';
@@ -126,6 +129,17 @@ export async function requestSignatures(
       },
     }
   );
+  const signable =
+    envelope.version === 1
+      ? isSignableFile(content, envelope.entries[0]?.filename ?? '')
+      : openFolder({ envelope, content }).manifest.entries.some((entry) =>
+          isSignablePath(entry.path)
+        );
+  if (!signable)
+    throw new PublishError(
+      'unsignable_type',
+      'Only PDF, Word (.docx) and Markdown documents can be signed.'
+    );
   const pdf =
     envelope.version === 1 &&
     deriveRendererClass(content, envelope.entries[0]?.filename ?? '') === 'pdf';

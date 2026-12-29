@@ -876,7 +876,7 @@ async function run(): Promise<void> {
 
     // Step 1. Lookup gate.
     const readerCookie = await cookieHeader(reader.browser);
-    const publicPath = join(scratch, 'public-proof.txt');
+    const publicPath = join(scratch, 'public-proof.md');
     await writeFile(publicPath, 'A public relik for the lookup gate.\n');
     const publicPublished = await mcp('relic_publish', { path: publicPath });
     const publicId = stringAt(publicPublished, 'relic_id', 'public relik');
@@ -2704,6 +2704,7 @@ async function run(): Promise<void> {
       assert.equal(problemCode(publicGrants), 'invalid_statement');
 
       // DIRECT_STEP_12, part two: an address with no identity is refused before any tap.
+      await mcp('relic_settings', { relic_id: relicId, signing: true });
       await openComposer(owner, relicUrl);
       await setSigner(owner, 1, UNREGISTERED);
       await clickButton(owner.browser, 'Review and send', '.signing-panel');
