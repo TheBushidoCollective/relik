@@ -31,6 +31,7 @@ import {
   isHostedService,
   isRendererClass,
   isStorableTitle,
+  isValidRelicId,
   LOAD_EXPLANATION,
   LOAD_OPENING,
   MAX_HEADER_BYTES,
@@ -65,7 +66,22 @@ import {
   serverErrorResponse,
 } from './error-report.ts';
 import { type AssetSource, memoryAssets, REGISTER_SW_JS } from './assets.ts';
-import { COVER_ALT, cardCopy } from './card.ts';
+import { COVER_ALT, cardCopy, PUBLIC_COPY_CARD } from './card.ts';
+import type { KeyWrapper } from './key-wrap.ts';
+import {
+  completeCopy,
+  contentKeyOf,
+  copyRef,
+  createCopy,
+  type DestroyCause,
+  destroyCopy,
+  finishSweep,
+  listCopies,
+  publicCopiesAllowed,
+  setCopySettings,
+  sweepCopies,
+  syncCopies,
+} from './private/public-copy.ts';
 import { assertConfig, DEFAULT_CONFIG, type RelicConfig } from './config.ts';
 import { docxPrintSandboxPolicy, sandboxPolicy } from './sandbox-policy.ts';
 import {
@@ -178,6 +194,7 @@ import {
   liveRelic,
   partyJson,
   type PrivateEnv,
+  resolveCopy,
 } from './private/context.ts';
 import { readResumeSeed } from './private/resume.ts';
 import type { AttestPurpose } from '@relic/format/private';
@@ -239,6 +256,8 @@ export interface AppOptions {
   readonly errorReporter?: ErrorReporter | undefined;
   /** Disable report ingestion on a separately deployed usercontent service. */
   readonly acceptErrorReports?: boolean;
+  /** Wraps public copy keys. Required when anyone may make a copy. */
+  readonly keyWrapper?: KeyWrapper | undefined;
 }
 
 export interface RelicApp {
@@ -253,6 +272,12 @@ export interface RelicApp {
 export function createApp(options: AppOptions = {}): RelicApp {
   const config: RelicConfig = { ...DEFAULT_CONFIG, ...options.config };
   assertConfig(config);
+  if (
+    options.keyWrapper === undefined &&
+    (config.publicCopies === 'all' || config.publicCopies.length > 0)
+  ) {
+    throw new Error('public copies are enabled without a key wrapper');
+  }
 
   const store = options.store ?? new MemoryStore();
   const storage = options.storage ?? new MemoryStorage();
@@ -360,8 +385,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
     if (head === 'robots.txt') {
       // Stops indexing by compliant crawlers. It does not stop fetching, and
-      // no control in this system rests on it.
-      return new Response('User-agent: *\nDisallow: /\n', {
+      // no control in this system rests on it. The only pages allowed are the
+      // public copies whose owner turned indexing on.
+      let allowed = '';
+      try {
+        allowed = (await store.listIndexedMarkers())
+          .filter(isValidRelicId)
+          .map((id) => `Allow: /${id}$\n`)
+          .join('');
+      } catch (error) {
+        console.error('relic: indexed marker list failed:', error);
+      }
+      return new Response(`User-agent: *\n${allowed}Disallow: /\n`, {
         headers: { 'content-type': 'text/plain', 'x-robots-tag': 'noindex' },
       });
     }
@@ -738,6 +773,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return refuse('invalid_error_report');
       }
     }
+    const copyResponse = await publicCopyApi(rest, request, ip, now);
+    if (copyResponse !== undefined) return copyResponse;
     const privateResponse = await privateApi(rest, request, url, ip, now);
     if (privateResponse !== undefined) return privateResponse;
 
@@ -964,6 +1001,202 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return new Response('Not found', { status: 404 });
   }
 
+  // --- public copies ------------------------------------------------------
+
+  /**
+   * The public-copy routes, and the one gate on a copy: any relik action not
+   * named here is refused for a `public_copy` row, so a copy inherits nothing
+   * from the link reliks it is not. Returns undefined for what it leaves to
+   * the routes below: `mint` reads the row itself, and revocation, an attested
+   * cover and the operator delete share their handlers with other reliks.
+   */
+  async function publicCopyApi(
+    rest: readonly string[],
+    request: Request,
+    ip: string,
+    now: number
+  ): Promise<Response | undefined> {
+    const [first, second, third, fourth] = rest;
+    if (
+      first !== 'relics' ||
+      second === undefined ||
+      third === undefined ||
+      third === 'mint'
+    ) {
+      return undefined;
+    }
+    let relicId: string;
+    try {
+      relicId = parseRelicId(second);
+    } catch {
+      return undefined;
+    }
+    const post = request.method === 'POST';
+    const get = request.method === 'GET';
+    const only = fourth === undefined;
+    const row = await store.getRelic(relicId);
+
+    if (row?.access === 'public_copy') {
+      if (only && third === 'delete') return undefined;
+      if (
+        only &&
+        third === 'cover' &&
+        row.publicCopy?.cover !== undefined &&
+        row.publicCopy.destroyedAt === undefined
+      ) {
+        return undefined;
+      }
+      if (only && third === 'complete' && post) {
+        return guarded(() => completeCopyRoute(row, request, ip, now));
+      }
+      if (only && third === 'access' && get) {
+        return guarded(() => copyAccessRoute(relicId, request, now));
+      }
+      if (only && third === 'public-settings' && post) {
+        return guarded(async () => {
+          const email = await copyWriter(request, now);
+          const body = await copyBody(request);
+          return Response.json(
+            await setCopySettings(privateEnv(now), {
+              email,
+              copyId: relicId,
+              passkeys: await store.getPasskeys(email),
+              attestation: body['attestation'],
+            })
+          );
+        });
+      }
+      return refuse('public_copy_unsupported', { relic_id: relicId });
+    }
+
+    // The owner's revoke or delete removes the row, and the browser that was
+    // still uploading has to hear that, not that the id never existed.
+    if (row === undefined && only && third === 'complete' && post) {
+      const body: unknown = await request
+        .clone()
+        .json()
+        .catch(() => undefined);
+      if (
+        typeof body === 'object' &&
+        body !== null &&
+        'copy_token' in body &&
+        (await store.getTombstone(relicId)) !== undefined
+      ) {
+        return refuse('relic_removed', { relic_id: relicId });
+      }
+    }
+
+    if (only && third === 'public-copies' && post) {
+      return guarded(async () => {
+        const email = await copyWriter(request, now);
+        return Response.json(
+          await createCopy(privateEnv(now), {
+            email,
+            originId: relicId,
+            passkeys: await store.getPasskeys(email),
+            body: await copyBody(request),
+            ip,
+          }),
+          { status: 201, headers: { 'cache-control': 'no-store' } }
+        );
+      });
+    }
+    if (only && third === 'public-copies' && get) {
+      return guarded(async () => {
+        const session = await sessionOf(request, now);
+        if (session === undefined) return refuse('sign_in_required');
+        return Response.json({
+          copies: await listCopies(
+            privateEnv(now),
+            normalizeEmail(session.email),
+            relicId
+          ),
+        });
+      });
+    }
+    return undefined;
+  }
+
+  /** The signed-in address behind an owner write to a public copy. */
+  async function copyWriter(request: Request, now: number): Promise<string> {
+    if (config.killSwitchEngaged) {
+      throw new ProblemError('service_paused', { retry_after_seconds: 300 });
+    }
+    requireOwnerOrigin(request);
+    const session = await sessionOf(request, now);
+    if (session === undefined) throw new ProblemError('sign_in_required');
+    return normalizeEmail(session.email);
+  }
+
+  async function copyBody(request: Request): Promise<Record<string, unknown>> {
+    const parsed = await readBoundedJson(request, 'invalid_public_copy');
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      throw new ProblemError('invalid_public_copy', { copy_check: 'shape' });
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  async function completeCopyRoute(
+    row: RelicRow,
+    request: Request,
+    ip: string,
+    now: number
+  ): Promise<Response> {
+    const verdict = limiter.check(
+      rateLimitKey('complete', ip),
+      config.publishRateLimit,
+      now
+    );
+    if (!verdict.allowed) {
+      return refuse('publish_rate_limited', {
+        retry_after_seconds: verdict.retryAfterSeconds,
+      });
+    }
+    const email = await copyWriter(request, now);
+    if ((await store.getTombstone(row.id)) !== undefined) {
+      return refuse('relic_removed', { relic_id: row.id });
+    }
+    return Response.json(
+      await completeCopy(privateEnv(now), {
+        email,
+        row,
+        body: await copyBody(request),
+      }),
+      { headers: { 'cache-control': 'no-store' } }
+    );
+  }
+
+  async function copyAccessRoute(
+    relicId: string,
+    request: Request,
+    now: number
+  ): Promise<Response> {
+    const env = privateEnv(now);
+    const row = await liveRelic(env, relicId);
+    const session = await sessionOf(request, now);
+    const manage =
+      session !== undefined &&
+      (await currentIdentity(env, normalizeEmail(session.email)))
+        ?.identityId === row.ownerIdentityId;
+    return Response.json({
+      access: 'public_copy',
+      relic_id: relicId,
+      manage,
+      // The original's id is the owner's to know and nobody else's.
+      ...(manage && row.publicCopy !== undefined
+        ? {
+            indexed: row.publicCopy.indexed,
+            origin_relic_id: row.publicCopy.originId,
+            origin_version: row.publicCopy.originVersion,
+          }
+        : {}),
+    });
+  }
+
   // --- private shares -----------------------------------------------------
 
   /** The private-share environment, for one request's clock. */
@@ -971,6 +1204,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     return {
       store,
       storage,
+      keyWrapper: options.keyWrapper,
       config,
       now,
       sendMail: async (to, mail) => {
@@ -1151,6 +1385,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     'relic_settings',
     'signing_request',
     'signing_cancel',
+    'public_copy',
+    'public_copy_settings',
   ]);
 
   /**
@@ -1240,7 +1476,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
             if (
               purpose === 'relic_settings' ||
               purpose === 'signing_request' ||
-              purpose === 'signing_cancel'
+              purpose === 'signing_cancel' ||
+              purpose === 'public_copy' ||
+              purpose === 'public_copy_settings'
             ) {
               allowedCredentialIds = identity.credentials.map(
                 (binding) => binding.credentialId
@@ -1442,6 +1680,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const row = await liveRelic(env, relicId);
           const session = await sessionOf(request, now);
           if (row.access !== 'private') {
+            const manage =
+              session !== undefined &&
+              row.ownerIdentityId !== undefined &&
+              (await currentIdentity(env, normalizeEmail(session.email)))
+                ?.identityId === row.ownerIdentityId;
             return Response.json({
               access: 'public',
               relic_id: relicId,
@@ -1450,17 +1693,38 @@ export function createApp(options: AppOptions = {}): RelicApp {
                 row.ownerEmail !== undefined &&
                 normalizeEmail(session.email) ===
                   normalizeEmail(row.ownerEmail),
-              manage:
-                session !== undefined &&
-                row.ownerIdentityId !== undefined &&
-                (await currentIdentity(env, normalizeEmail(session.email)))
-                  ?.identityId === row.ownerIdentityId,
+              manage,
               settings: settingsView(row),
+              ...(manage
+                ? {
+                    can_make_public_copy: publicCopiesAllowed(
+                      config,
+                      session.email
+                    ),
+                    cover:
+                      row.cover?.version === row.version
+                        ? {
+                            path: `/${row.id}/cover/${row.cover.sha256}.${coverExtension(row.cover.type)}`,
+                            kind: row.cover.kind,
+                            version: row.cover.version,
+                          }
+                        : null,
+                  }
+                : {}),
             });
           }
           if (session === undefined) return refuse('sign_in_required');
+          const view = await privateAccessView(env, relicId, session.email);
           return Response.json(
-            await privateAccessView(env, relicId, session.email)
+            view.me.role === 'owner'
+              ? {
+                  ...view,
+                  can_make_public_copy: publicCopiesAllowed(
+                    config,
+                    session.email
+                  ),
+                }
+              : view
           );
         }
         if (third === 'complete' && fourth === undefined && post) {
@@ -2827,6 +3091,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (!timingSafeEqual(tokenHash, row.publishTokenHash)) {
       return refuse('invalid_publish_token', { relic_id: relicId });
     }
+    if (row.publicCopy !== undefined) {
+      const copy = await resolveCopy(store, row, now);
+      if (copy.state === 'dead') {
+        if (copy.reason === 'removed') {
+          await finishSweep(privateEnv(now), row);
+        }
+        return refuse(
+          copy.reason === 'expired' ? 'relic_expired' : 'relic_removed',
+          { relic_id: relicId }
+        );
+      }
+    }
 
     const version = body['version'];
     if (
@@ -2913,7 +3189,23 @@ export function createApp(options: AppOptions = {}): RelicApp {
       uploadedAt: now,
     };
 
-    const putResult = await store.putCover(relicId, cover, rasterBytes);
+    // A copy takes exactly the image its owner approved with the passkey.
+    const attested = row.publicCopy?.cover;
+    if (
+      row.publicCopy !== undefined &&
+      (attested === undefined ||
+        attested.sha256 !== sha256 ||
+        attested.kind !== kind ||
+        attested.type !== type ||
+        attested.bytes !== rasterBytes.byteLength)
+    ) {
+      return refuse('invalid_public_copy', { copy_check: 'cover' });
+    }
+
+    const putResult =
+      row.publicCopy === undefined
+        ? await store.putCover(relicId, cover, rasterBytes)
+        : await store.putCopyCover(relicId, cover, rasterBytes, now);
     if (putResult === 'stale_version') {
       return refuse('cover_version_stale', {
         relic_id: relicId,
@@ -2922,7 +3214,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
       });
     }
     if (putResult === 'not_found') {
-      return refuse('relic_not_found', { relic_id: relicId });
+      return refuse(
+        row.publicCopy === undefined ? 'relic_not_found' : 'relic_removed',
+        { relic_id: relicId }
+      );
     }
 
     const ext = coverExtension(cover.type);
@@ -3016,6 +3311,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
         'invalid_relic_version',
         { relic_id: relicId }
       );
+    }
+    if (row.publicCopy !== undefined) {
+      return mintCopy(row, ip, now, occurrenceId, forSearch);
     }
     if (row.access === 'private') {
       // Search reads with a link key, which a private relik does not have.
@@ -3220,6 +3518,110 @@ export function createApp(options: AppOptions = {}): RelicApp {
         },
       },
       { headers: { 'referrer-policy': 'no-referrer' } }
+    );
+  }
+
+  /**
+   * The mint for a public copy: the key travels only with a download URL and
+   * under the same limits. A copy has no open limit, so nothing here consumes
+   * a cap or writes the row.
+   */
+  async function mintCopy(
+    row: RelicRow,
+    ip: string,
+    now: number,
+    occurrenceId: string,
+    forSearch: boolean
+  ): Promise<Response> {
+    const relicId = row.id;
+    const env = privateEnv(now);
+    const deny = (
+      code: ProblemCode,
+      options: ConstructorParameters<typeof ProblemError>[1] = {}
+    ) =>
+      logAndRefuse(relicId, ip, now, occurrenceId, code, {
+        relic_id: relicId,
+        ...options,
+      });
+
+    const copy = await resolveCopy(store, row, now);
+    if (copy.state === 'dead') {
+      if (copy.reason === 'expired') return deny('relic_expired');
+      await finishSweep(env, row);
+      return deny('relic_removed', {
+        report_url: `${config.serviceOrigin}/abuse`,
+      });
+    }
+    const name = objectKey(relicId, row.version);
+    const object = await storage.stat(name);
+    if (copy.state === 'pending' || object === undefined) {
+      return deny('relic_not_yet_published', { retry_after_seconds: 5 });
+    }
+    if (forSearch && object.length > config.searchMaxObjectBytes) {
+      return deny('size_over_cap', {
+        size_limit_bytes: config.searchMaxObjectBytes,
+        size_basis: 'ciphertext',
+      });
+    }
+    const validity =
+      copy.expiresAt === undefined
+        ? config.urlValiditySeconds
+        : Math.min(
+            config.urlValiditySeconds,
+            Math.floor((copy.expiresAt - now) / 1000)
+          );
+    if (validity < config.minViableValiditySeconds) {
+      return deny('relic_expired');
+    }
+    let contentKey: string;
+    try {
+      contentKey = await contentKeyOf(env, row);
+    } catch (error) {
+      if (error instanceof ProblemError) return deny(error.code);
+      throw error;
+    }
+    const signed = await storage.signDownload(name, validity, now);
+    const dropReason = forSearch
+      ? 'search'
+      : ip === row.publishIp
+        ? 'publishing_ip_match'
+        : now - (row.publishedAt ?? row.grantedAt) <
+            config.postPublishWindowSeconds * 1000
+          ? 'post_publish_window'
+          : undefined;
+    await store.appendMintLog({
+      relicId,
+      ip,
+      at: now,
+      endpoint: 'mint',
+      outcome: 'granted',
+      code: undefined,
+      countedAsOpen: dropReason === undefined,
+      dropReason,
+      consumedCap: false,
+      capRemaining: config.downloadCap,
+      occurrenceId,
+    });
+    return Response.json(
+      {
+        url: signed.url,
+        url_expires_at: iso(signed.expiresAt),
+        relic_expires_at: relicExpiryIso(copy.expiresAt),
+        object_length: object.length,
+        object_crc32c: object.crc32c,
+        mints_remaining: null,
+        version: row.version,
+        current_version: row.version,
+        settings: settingsView({ ...row, expiresAt: copy.expiresAt }),
+        signing: { open_version: null, locked_versions: [] },
+        content_key: contentKey,
+      },
+      {
+        headers: {
+          'referrer-policy': 'no-referrer',
+          'cache-control': 'no-store',
+        },
+      }
     );
   }
 
@@ -4123,10 +4525,42 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const reasonClass = (url.searchParams.get('reason') ??
       'abuse') as ReasonClass;
     const reference = url.searchParams.get('reference') ?? undefined;
+    const override = url.searchParams.get('blocklist');
+    const automatic =
+      reasonClass === 'abuse' || reasonClass === 'blocklist_match';
+    const shouldBlocklist =
+      override === 'true' ? true : override === 'false' ? false : automatic;
+
+    // A takedown of a copy destroys its key. The original is not removed: the
+    // operator is told which it is and decides.
+    if (row?.publicCopy !== undefined) {
+      await destroyCopy(privateEnv(now), copyRef(row), {
+        kind: 'operator',
+        operator,
+        reasonClass,
+        reportReference: reference,
+        blocklist: shouldBlocklist,
+      });
+      return Response.json({
+        ...(existing === undefined
+          ? { relic_id: relicId, deleted: true, blocklisted: shouldBlocklist }
+          : { tombstone: existing, already_deleted: true }),
+        ciphertext_hash: row.publicCopy.ciphertextSha256,
+        origin_relic_id: row.publicCopy.originId,
+      });
+    }
 
     // An owner tombstone carries no ciphertext hash: the owner removed the bytes.
     const operatorStone = existing?.kind === 'owner' ? undefined : existing;
     let hash: string | undefined = operatorStone?.ciphertextHash;
+    const cascade: DestroyCause = {
+      kind: 'operator',
+      operator: operatorStone?.operator ?? operator,
+      reasonClass: operatorStone?.reasonClass ?? reasonClass,
+      reportReference: operatorStone?.reportReference ?? reference,
+      blocklist: shouldBlocklist,
+    };
+    let publicCopiesDeleted = 0;
 
     if (existing === undefined) {
       if (row === undefined) {
@@ -4153,6 +4587,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return new Response('Refused: no bytes to hash', { status: 409 });
       }
 
+      publicCopiesDeleted = await sweepCopies(
+        privateEnv(now),
+        relicId,
+        cascade
+      );
       await store.putTombstone({
         id: relicId,
         publishIp: row.publishIp,
@@ -4166,24 +4605,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
         reportReference: reference,
       });
 
-      const override = url.searchParams.get('blocklist');
-      const automatic =
-        reasonClass === 'abuse' || reasonClass === 'blocklist_match';
-      const shouldBlocklist =
-        override === 'true' ? true : override === 'false' ? false : automatic;
       if (shouldBlocklist) {
         for (const versionHash of hashes) await store.blocklist(versionHash);
       }
-    } else {
-      const override = url.searchParams.get('blocklist');
-      const automatic =
-        reasonClass === 'abuse' || reasonClass === 'blocklist_match';
-      const shouldBlocklist =
-        override === 'true' ? true : override === 'false' ? false : automatic;
-      if (shouldBlocklist && hash !== undefined) {
-        await store.blocklist(hash);
-      }
+    } else if (shouldBlocklist && hash !== undefined) {
+      await store.blocklist(hash);
     }
+    // The second sweep, after the tombstone, catches a copy made meanwhile.
+    publicCopiesDeleted += await sweepCopies(privateEnv(now), relicId, cascade);
 
     // Resume every sweep idempotently, whether first run or retrying an existing tombstone
     const maxVersion = row?.version ?? 1;
@@ -4208,16 +4637,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
         await store.deleteOwnedRelic(row.ownerIdentityId, relicId);
       }
     }
-    const override = url.searchParams.get('blocklist');
-    const automatic =
-      reasonClass === 'abuse' || reasonClass === 'blocklist_match';
-    const shouldBlocklist =
-      override === 'true' ? true : override === 'false' ? false : automatic;
 
     if (existing !== undefined) {
       return Response.json({
         tombstone: existing,
         already_deleted: true,
+        public_copies_deleted: publicCopiesDeleted,
         ciphertext_hash: hash,
         comments_deleted: commentsRemoved,
         covers_deleted: coversRemoved,
@@ -4232,6 +4657,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       relic_id: relicId,
       deleted: true,
       blocklisted: shouldBlocklist,
+      public_copies_deleted: publicCopiesDeleted,
       ciphertext_hash: hash,
       comments_deleted: commentsRemoved,
       covers_deleted: coversRemoved,
@@ -5290,7 +5716,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
         ]);
         if (tombstone !== undefined || row === undefined) return;
         if (row.access === 'private') return;
-        if (row.expiresAt !== undefined && now >= row.expiresAt) return;
+        if (row.publicCopy !== undefined) {
+          if ((await resolveCopy(store, row, now)).state !== 'live') return;
+        } else if (row.expiresAt !== undefined && now >= row.expiresAt) return;
         if (row.cover === undefined || row.cover.version !== row.version) {
           return;
         }
@@ -5739,6 +6167,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
       (row.expiresAt === undefined || expiresAt > row.expiresAt)
     )
       await store.extendPrivateLifetime(relicId, expiresAt);
+    // Public copies are raised first too: the bucket must not erase one that
+    // its original outlives.
+    if (
+      'ttl_days' in changes &&
+      row.expiresAt !== undefined &&
+      (expiresAt === undefined || expiresAt > row.expiresAt)
+    ) {
+      await syncCopies(privateEnv(now), relicId, expiresAt);
+    }
     const updated = await store.updateRelic(relicId, (cur) => {
       const current = settingsView(cur);
       const nextExpiry = 'ttl_days' in changes ? expiresAt : cur.expiresAt;
@@ -5804,6 +6241,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
         throw new ProblemError('service_paused', {
           detail:
             'The lifetime was updated, but its storage sweep failed. Retry the same change to finish the sweep.',
+          retry_after_seconds: 300,
+        });
+      }
+    }
+    if ('ttl_days' in changes) {
+      try {
+        for (let pass = 0; pass < 2; pass++) {
+          const current = await store.getRelic(relicId);
+          if (current === undefined) break;
+          await syncCopies(privateEnv(now), relicId, current.expiresAt);
+        }
+      } catch (error) {
+        console.error('relic: public copy lifetime sync failed:', error);
+        throw new ProblemError('service_paused', {
+          detail:
+            'The lifetime was updated, but its public copies were not. Retry the same change to finish.',
           retry_after_seconds: 300,
         });
       }
@@ -7216,7 +7669,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     if (row === undefined) return coverNotFound();
-    if (row.expiresAt !== undefined && now >= row.expiresAt) {
+    if (row.publicCopy !== undefined) {
+      try {
+        const copy = await resolveCopy(store, row, now);
+        if (copy.state !== 'live') return coverNotFound();
+      } catch {
+        return new Response('Service unavailable', {
+          status: 503,
+          headers: { 'cache-control': 'no-store' },
+        });
+      }
+    } else if (row.expiresAt !== undefined && now >= row.expiresAt) {
       return coverNotFound();
     }
     if (row.cover === undefined) return coverNotFound();
@@ -7239,7 +7702,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const headers = {
       'content-type': row.cover.type,
       'content-length': String(bytes.byteLength),
-      'cache-control': 'public, max-age=86400',
+      // A copy's image must stop serving soon after it is revoked.
+      'cache-control': `public, max-age=${row.publicCopy === undefined ? 86400 : 300}`,
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
       'x-robots-tag': 'noindex',
@@ -7494,6 +7958,9 @@ async function shell(
   let storedTitle: string | undefined;
   let storedRendererClass: RendererClass | undefined;
   let storedPrivate = false;
+  let storedCopy = false;
+  let indexed = false;
+  let gone = false;
   let storedCover: RelicCover | undefined;
   let canonicalId: string | undefined;
 
@@ -7506,25 +7973,29 @@ async function shell(
     if (store !== undefined && canonicalId !== undefined) {
       try {
         const tombstone = await store.getTombstone(canonicalId);
-        if (tombstone === undefined) {
-          const row = await store.getRelic(canonicalId);
-          if (row !== undefined && row.access === 'private') {
-            // The regulated profile shows no title, cover or class (plan 4.13).
-            storedPrivate = true;
-          } else if (row !== undefined) {
-            const isExpired =
-              row.expiresAt !== undefined && now >= row.expiresAt;
-            if (!isExpired) {
-              storedRendererClass = row.rendererClass;
-              if (row.title !== undefined && row.title.length > 0) {
-                storedTitle = row.title;
-              }
-              if (
-                row.cover !== undefined &&
-                row.cover.version === row.version
-              ) {
-                storedCover = row.cover;
-              }
+        const row =
+          tombstone === undefined
+            ? await store.getRelic(canonicalId)
+            : undefined;
+        if (row === undefined) {
+          gone = true;
+        } else if (row.access === 'private') {
+          // The regulated profile shows no title, cover or class (plan 4.13).
+          storedPrivate = true;
+        } else {
+          let shown = row.expiresAt === undefined || now < row.expiresAt;
+          if (row.publicCopy !== undefined) {
+            storedCopy = true;
+            shown = (await resolveCopy(store, row, now)).state === 'live';
+            indexed = shown && row.publicCopy.indexed;
+          }
+          if (shown) {
+            storedRendererClass = row.rendererClass;
+            if (row.title !== undefined && row.title.length > 0) {
+              storedTitle = row.title;
+            }
+            if (row.cover !== undefined && row.cover.version === row.version) {
+              storedCover = row.cover;
             }
           }
         }
@@ -7562,7 +8033,11 @@ async function shell(
   const ogImageAlt =
     storedCover !== undefined ? COVER_ALT[storedCover.kind] : CARD_IMAGE_ALT;
   const publishView = typeof target !== 'string' && target.view === 'publish';
-  const card = storedPrivate ? PRIVATE_CARD : cardCopy(storedRendererClass);
+  const card = storedPrivate
+    ? PRIVATE_CARD
+    : storedCopy
+      ? PUBLIC_COPY_CARD
+      : cardCopy(storedRendererClass);
   const cardTitle = publishView
     ? PUBLISH_TITLE
     : (doc?.title ?? storedTitle ?? card.title);
@@ -7595,7 +8070,7 @@ async function shell(
         : `data-view="${publishView ? 'publish' : 'dashboard'}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`;
-  const rootAttributes = `${baseRootAttributes}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
+  const rootAttributes = `${baseRootAttributes}${storedCopy ? ' data-relic-access="public-copy"' : ''}${gone ? ' data-relic-state="gone"' : ''}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
 
   const body = `<!doctype html>
 <meta charset="utf-8">
@@ -7674,7 +8149,8 @@ ${
     headers: {
       'content-type': 'text/html; charset=utf-8',
       'referrer-policy': 'no-referrer',
-      'x-robots-tag': 'noindex',
+      // Only a live public copy whose owner turned indexing on.
+      ...(indexed ? {} : { 'x-robots-tag': 'noindex' }),
       'cache-control': 'no-store',
       'content-security-policy': [
         "default-src 'none'",

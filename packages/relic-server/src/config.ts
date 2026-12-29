@@ -27,6 +27,11 @@ export interface RelicConfig {
   readonly revision: string | undefined;
   /** Enable private back-forward cache reauthorization after browser proof. */
   readonly privateBfcacheReauthorization: boolean;
+  /**
+   * Who may make a public copy: nobody (empty), the listed addresses, or
+   * everyone. It gates creation only; existing copies serve and can be revoked.
+   */
+  readonly publicCopies: 'all' | readonly string[];
 
   /** Published cap, on plaintext, verifiable with `ls`. */
   readonly plaintextCapBytes: number;
@@ -267,6 +272,7 @@ export const DEFAULT_CONFIG: RelicConfig = {
   usercontentOrigin: 'https://relic-usercontent.example',
   revision: undefined,
   privateBfcacheReauthorization: false,
+  publicCopies: [],
 
   plaintextCapBytes: PLAINTEXT_CAP_BYTES,
   ciphertextCapBytes: ciphertextCapBytes(),

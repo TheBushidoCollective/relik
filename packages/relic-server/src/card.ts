@@ -124,6 +124,15 @@ export const PRIVATE_CARD: CardCopy = {
   description: 'A private relik. Sign in to open it.',
 };
 
+/**
+ * The card a public copy gets. The other tails say only someone holding the
+ * part after `#` can read the file, which is false of a copy.
+ */
+export const PUBLIC_COPY_CARD: CardCopy = {
+  title: 'A public relik',
+  description: 'A public relik. Anyone with this link can open it.',
+};
+
 export const COVER_ALT: Readonly<Record<CoverKind, string>> = {
   markdown: 'The opening of this Markdown document, as it renders.',
   code: 'The first lines of this code file, as they render.',

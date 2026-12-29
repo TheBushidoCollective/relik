@@ -86,6 +86,7 @@ import {
 } from './access.ts';
 import { ownerParty } from './context.ts';
 import { verifyOwnerBind } from './devices.ts';
+import { copyRef, destroyCopy, sweepCopies } from './public-copy.ts';
 import { DAY_MS, type BudgetCharge } from './context.ts';
 
 // ---------------------------------------------------------------- helpers
@@ -1817,7 +1818,18 @@ export async function deleteRelic(
   if (row.access !== 'private' && versions !== 'all')
     refuseStatement('versions');
 
+  if (row.publicCopy !== undefined) {
+    // Revoking a copy: its key is destroyed with it.
+    await logAccess(env, owner.identityId, row.id, 'delete', {
+      actorIdentityId: owner.identityId,
+    });
+    await destroyCopy(env, copyRef(row), { kind: 'owner' });
+    return { deleted_versions: [1], relic_deleted: true };
+  }
+
   if (versions === 'all') {
+    // Sweep, commit, sweep again: a copy being made sees one side.
+    await sweepCopies(env, row.id, { kind: 'owner' });
     await logAccess(env, owner.identityId, row.id, 'delete', {
       actorIdentityId: owner.identityId,
     });
@@ -1826,6 +1838,7 @@ export async function deleteRelic(
       id: row.id,
       deletedAt: env.now,
     });
+    await sweepCopies(env, row.id, { kind: 'owner' });
     for (let v = 1; v <= row.version; v++) {
       await env.storage.delete(env.objectKey(row.id, v));
     }
@@ -1858,6 +1871,7 @@ export async function deleteRelic(
       version: row.version,
     });
   }
+  await sweepCopies(env, row.id, { kind: 'owner' }, list);
   const updated = await env.store.updateRelic(row.id, (cur) => {
     for (const version of list) {
       assertVersionUnlocked(cur, version);
@@ -1874,6 +1888,7 @@ export async function deleteRelic(
     };
   });
   if (updated === undefined) throw new ProblemError('relic_removed');
+  await sweepCopies(env, row.id, { kind: 'owner' }, list);
   for (const invite of await env.store.listInvites(row.id)) {
     await env.store.updateInvite(row.id, invite.inviteId, (current) => {
       const versions = current.versions.filter(

@@ -65,6 +65,8 @@ export type StatementKind =
   | 'private_publish'
   | 'owner_publish'
   | 'relic_settings'
+  | 'public_copy'
+  | 'public_copy_settings'
   | 'signing_request'
   | 'signing_cancel'
   | 'signature'
@@ -316,6 +318,30 @@ export interface OpenReceiptStatement {
 }
 
 /** The statement for each kind. Every field is listed; nullable fields are typed `| null`. */
+/** The owner's authorization to create one public copy of one version. */
+export interface PublicCopyStatement {
+  readonly at: number;
+  /** Hash of the create request without its `attestation`. */
+  readonly body_sha256: string;
+  readonly ciphertext_sha256: string;
+  readonly copy_id: string;
+  /** `keyCommitment({relicId: copy_id, version: 1, key})` of the copy's fresh key. */
+  readonly key_commitment: string;
+  readonly owner_identity_id: string;
+  /** The original relik. */
+  readonly relic_id: string;
+  readonly version: number;
+}
+
+/** The owner's choice of whether a public copy may be indexed. */
+export interface PublicCopySettingsStatement {
+  readonly at: number;
+  readonly indexed: boolean;
+  readonly owner_identity_id: string;
+  /** The public copy. */
+  readonly relic_id: string;
+}
+
 export interface StatementMap {
   readonly identity_register: IdentityRegisterStatement;
   readonly identity_bind: IdentityBindStatement;
@@ -337,6 +363,8 @@ export interface StatementMap {
   readonly private_publish: PrivatePublishStatement;
   readonly owner_publish: OwnerPublishStatement;
   readonly relic_settings: RelicSettingsStatement;
+  readonly public_copy: PublicCopyStatement;
+  readonly public_copy_settings: PublicCopySettingsStatement;
   readonly signing_request: SigningRequestStatement;
   readonly signing_cancel: SigningCancelStatement;
   readonly signature: SignatureStatement;
@@ -432,12 +460,13 @@ export function canonicalJson(value: unknown): string {
   );
 }
 
-/** Hash the canonical grant without its attestation on both sides of the wire. */
+/** Hash a canonical request without its attestation on both sides of the wire. */
 export async function ownerPublishBodySha256(
-  body: Readonly<Record<string, unknown>>
+  body: Readonly<Record<string, unknown>>,
+  attestationField = 'owner_attestation'
 ): Promise<string> {
   const fields = Object.fromEntries(
-    Object.entries(body).filter(([key]) => key !== 'owner_attestation')
+    Object.entries(body).filter(([key]) => key !== attestationField)
   );
   return bytesToHex(await sha256(utf8(canonicalJson(fields))));
 }
@@ -1429,6 +1458,22 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
       relic_id: RELIC_ID,
       signing: BOOL,
       suggestions: BOOL,
+    },
+    public_copy: {
+      at: AT,
+      body_sha256: HEX_ID,
+      ciphertext_sha256: HEX_ID,
+      copy_id: RELIC_ID,
+      key_commitment: HEX_ID,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      version: integer(1),
+    },
+    public_copy_settings: {
+      at: AT,
+      indexed: BOOL,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
     },
     signing_request: {
       at: AT,

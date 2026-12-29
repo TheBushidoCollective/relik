@@ -16,6 +16,11 @@ import {
   privateKeySigner,
 } from './gcs.ts';
 import { gcsStore } from './gcsstore.ts';
+import {
+  kmsKeyWrapper,
+  type KeyWrapper,
+  memoryKeyWrapper,
+} from './key-wrap.ts';
 import { mailerFromEnv } from './mail.ts';
 import { createPresenceRelay, type PresenceSocketData } from './presence.ts';
 import { MemoryStorage, type ObjectStorage } from './storage.ts';
@@ -116,6 +121,35 @@ async function resolveStore(): Promise<RelicStore> {
   return new MemoryStore();
 }
 
+/** `RELIC_PUBLIC_COPIES`: empty (off), a comma-separated address list, or `all`. */
+function parsePublicCopies(
+  raw: string | undefined
+): RelicConfig['publicCopies'] {
+  if (raw?.trim() === 'all') return 'all';
+  return (raw ?? '')
+    .split(',')
+    .map(normalizeEmail)
+    .filter((email) => email.length > 0);
+}
+
+/**
+ * KMS whenever a key is named, which production requires with the flag on:
+ * `createApp` refuses to start without a wrapper there. Elsewhere an
+ * in-process key stands in.
+ */
+function resolveKeyWrapper(): KeyWrapper | undefined {
+  const keyName = process.env['RELIC_PUBLIC_COPY_KMS_KEY'];
+  if (keyName) {
+    return kmsKeyWrapper({
+      keyName,
+      getAccessToken: () => metadataAccessToken(),
+    });
+  }
+  return process.env['NODE_ENV'] === 'production'
+    ? undefined
+    : memoryKeyWrapper();
+}
+
 /**
  * `name:secret` pairs, comma separated.
  *
@@ -212,6 +246,7 @@ if (import.meta.main) {
     privateBfcacheReauthorization:
       process.env['RELIC_PRIVATE_BFCACHE_REAUTHORIZATION'] === 'true',
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
+    publicCopies: parsePublicCopies(process.env['RELIC_PUBLIC_COPIES']),
     mintLimitExemptEmails: (process.env['RELIC_MINT_LIMIT_EXEMPT_EMAILS'] ?? '')
       .split(',')
       .map(normalizeEmail)
@@ -234,6 +269,7 @@ if (import.meta.main) {
           new URL('../../relic-viewer/dist/', import.meta.url).pathname
       ),
       operatorTokens: parseOperatorTokens(process.env['RELIC_OPERATOR_TOKENS']),
+      keyWrapper: resolveKeyWrapper(),
       ...(mailer === undefined ? {} : { mailer }),
     });
   }

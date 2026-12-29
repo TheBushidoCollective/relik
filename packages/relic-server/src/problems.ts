@@ -138,7 +138,13 @@ export type ProblemCode =
   | 'cannot_delete_current_version'
   | 'request_not_found'
   | 'request_limit_reached'
-  | 'grant_not_found';
+  | 'grant_not_found'
+  // Public copies (`docs/plans/public-copy` 3.3).
+  | 'public_copies_disabled'
+  | 'invalid_public_copy'
+  | 'public_copy_limit'
+  | 'public_copy_unsupported'
+  | 'public_key_unavailable';
 
 const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_error_report: 400,
@@ -243,6 +249,11 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   request_not_found: 404,
   request_limit_reached: 409,
   grant_not_found: 404,
+  public_copies_disabled: 403,
+  invalid_public_copy: 400,
+  public_copy_limit: 409,
+  public_copy_unsupported: 409,
+  public_key_unavailable: 503,
 };
 
 /** `title` SHOULD NOT change from occurrence to occurrence, per RFC 9457. */
@@ -353,6 +364,11 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   request_not_found: 'No such access request',
   grant_not_found: 'No such grant',
   request_limit_reached: 'This relik has too many pending requests',
+  public_copies_disabled: 'Public copies are not available for this address',
+  invalid_public_copy: 'Invalid public copy request',
+  public_copy_limit: 'This relik already has too many public copies',
+  public_copy_unsupported: 'A public copy does not support this',
+  public_key_unavailable: 'The key for this public copy is unavailable',
 };
 
 export interface ProblemExtensions {
@@ -405,6 +421,14 @@ export interface ProblemExtensions {
   readonly device_check?: string;
   readonly access_epoch?: number;
   readonly owner_epoch?: number;
+  readonly copy_check?:
+    | 'shape'
+    | 'size'
+    | 'empty'
+    | 'title'
+    | 'cover'
+    | 'key'
+    | 'token';
 }
 
 export interface ProblemOptions extends ProblemExtensions {

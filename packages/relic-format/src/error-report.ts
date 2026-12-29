@@ -246,6 +246,9 @@ export const SERVER_ROUTES: readonly string[] = Object.freeze([
   'POST /api/relics/:id/versions/:version/upload-grant',
   'POST /api/relics/:id/delete',
   'POST /api/relics/:id/owner',
+  'POST /api/relics/:id/public-copies',
+  'GET /api/relics/:id/public-copies',
+  'POST /api/relics/:id/public-settings',
   'other',
 ]);
 

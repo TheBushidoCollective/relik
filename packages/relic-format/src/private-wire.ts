@@ -24,6 +24,8 @@ export type AttestPurpose =
   | 'recovery_designate'
   | 'owner_publish'
   | 'relic_settings'
+  | 'public_copy'
+  | 'public_copy_settings'
   | 'signing_request'
   | 'signing_cancel'
   | 'sign';

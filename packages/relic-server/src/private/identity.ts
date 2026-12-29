@@ -38,6 +38,7 @@ import {
   type SignedStatementJSON,
 } from './context.ts';
 import { verifyAttestation, type VerifiedAttestation } from './attest.ts';
+import { servedCopy } from './public-copy.ts';
 import {
   readableVersions,
   recipientCoverage,
@@ -654,6 +655,18 @@ export async function ownedAndShared(
   const owned = await mapInBatches(entries, async (entry) => {
     const row = await env.store.getRelic(entry.relicId);
     if (row === undefined) return undefined;
+    if (row.publicCopy !== undefined) {
+      const copy = await servedCopy(env, row);
+      if (copy === undefined) return undefined;
+      return {
+        relic_id: row.id,
+        access: 'public_copy',
+        current_version: row.version,
+        sealed_version: null,
+        expires_at: copy.expiresAt === undefined ? null : iso(copy.expiresAt),
+        pending_requests: 0,
+      };
+    }
     const pending = (await env.store.listAccessRequests(row.id)).filter(
       (r) => r.status === 'pending'
     ).length;
