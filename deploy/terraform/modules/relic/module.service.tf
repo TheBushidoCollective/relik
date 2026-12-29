@@ -34,6 +34,11 @@ module "service" {
     RELIC_MINT_LIMIT_EXEMPT_EMAILS = var.mint_limit_exempt_emails
 
     RELIC_MAIL_FROM = var.mail_from
+
+    # The flag gates creation only. The key name is always set, because
+    # serving and revoking existing copies need it with the flag empty.
+    RELIC_PUBLIC_COPIES       = var.public_copies
+    RELIC_PUBLIC_COPY_KMS_KEY = google_kms_crypto_key.public_copy.id
   })
 
   # Gated on the from address rather than a second flag. Cloud Run fails a

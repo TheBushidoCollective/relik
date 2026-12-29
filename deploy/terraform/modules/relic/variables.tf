@@ -88,6 +88,13 @@ variable "mint_limit_exempt_emails" {
   default     = ""
 }
 
+variable "public_copies" {
+  description = "Who may make a public copy: empty, a comma-separated address list, or `all`."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 variable "mail_from" {
   description = <<-EOT
     Envelope sender for outbound mail: the Resend-verified address on the

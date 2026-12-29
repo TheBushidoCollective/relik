@@ -128,7 +128,8 @@ for ROLE in \
   roles/iam.serviceAccountUser \
   roles/resourcemanager.projectIamAdmin \
   roles/serviceusage.serviceUsageAdmin \
-  roles/logging.configWriter
+  roles/logging.configWriter \
+  roles/cloudkms.admin
 do
   # Retried for the same propagation reason.
   for ATTEMPT in $(seq 1 10); do

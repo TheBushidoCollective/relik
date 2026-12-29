@@ -96,6 +96,17 @@ variable "mint_limit_exempt_emails" {
   default     = ""
 }
 
+variable "public_copies" {
+  description = <<-EOT
+    Who may make a public copy: empty is nobody, a comma-separated list of
+    signed-in addresses, or `all`. Gates creation only; existing copies are
+    served and can be revoked either way.
+  EOT
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 variable "mail_from" {
   description = <<-EOT
     Envelope sender for outbound mail: the Resend-verified address on the

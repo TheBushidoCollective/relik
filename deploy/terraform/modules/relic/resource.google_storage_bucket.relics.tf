@@ -34,7 +34,8 @@ resource "google_storage_bucket" "relics" {
     }
   }
 
-  # Private relic objects and signing records of finite-lived public reliks.
+  # Private relic objects, public copies and their index, covers, and signing
+  # records of finite-lived public reliks.
   lifecycle_rule {
     action {
       type = "Delete"
@@ -61,6 +62,9 @@ resource "google_storage_bucket" "relics" {
         "${local.store_prefix}/signing/",
         "${local.store_prefix}/receipt/",
         "${local.store_prefix}/optout/",
+        "${local.store_prefix}/cover/",
+        "${local.store_prefix}/public-copy/",
+        "${local.store_prefix}/public-indexed/",
       ]
     }
   }

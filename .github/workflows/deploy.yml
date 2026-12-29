@@ -119,6 +119,10 @@ jobs:
           # what keeps the key unmounted, so setting this is the one action
           # that turns mail on.
           TF_VAR_mail_from: ${{ vars.RELIC_MAIL_FROM }}
+          # Who may make public copies: empty is nobody (the default), a
+          # comma-separated address list, or `all`. Serving and revoking
+          # existing copies do not depend on it.
+          TF_VAR_public_copies: ${{ vars.RELIC_PUBLIC_COPIES }}
 
       - name: Terraform apply
         working-directory: deploy/terraform
