@@ -226,6 +226,9 @@ jobs:
       - name: Browser private publisher path
         shell: stoop sh {0}
         run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/browser-private-publish-path.ts
+      - name: Public copy path
+        shell: stoop sh {0}
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/public-copy-path.ts
       - name: Suggestion surface browser tests
         shell: stoop sh {0}
         run: |

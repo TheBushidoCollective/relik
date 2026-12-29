@@ -47,6 +47,7 @@ import {
   rosterGrants,
   verifiedPartyKeys,
 } from './rekey.ts';
+import { listPublicCopies } from './public-copy.ts';
 import { observeRosterFloor } from './roster-floor.ts';
 
 export interface OwnerPanelContext {
@@ -199,6 +200,12 @@ export function openAccessPanel(
     { type: 'button', class: 'btn is-danger', 'data-action': 'delete-relic' },
     'Delete versions or the relik'
   );
+  const deleteLead = h('p', { class: 'panel-empty' });
+  /** The delete section says so when the relik has public copies. */
+  const paintDeleteLead = (copies: number): void => {
+    deleteLead.textContent = `Remove chosen versions or the whole relik, with every reader\u2019s keys for them. It can\u2019t be undone.${copies > 0 ? ' Public copies of them go too.' : ''}`;
+  };
+  paintDeleteLead(0);
 
   const revoke: RevokeDialog = createRevokeDialog({
     relicId: ctx.relicId,
@@ -276,11 +283,7 @@ export function openAccessPanel(
         'section',
         { class: 'panel-section', 'aria-labelledby': 'delete-title' },
         h('h3', { id: 'delete-title' }, 'Delete'),
-        h(
-          'p',
-          { class: 'panel-empty' },
-          'Remove chosen versions or the whole relik, with every reader\u2019s keys for them. It can\u2019t be undone.'
-        ),
+        deleteLead,
         h('div', {}, deleteOpen)
       ),
       h(
@@ -711,6 +714,10 @@ export function openAccessPanel(
   }
 
   async function refresh(message: string, keepNotice = false): Promise<void> {
+    // A courtesy line: the service removes copies either way.
+    void listPublicCopies(ctx.deps, ctx.relicId)
+      .then((copies) => paintDeleteLead(copies.length))
+      .catch(() => {});
     try {
       const data = await load();
       share.update({
