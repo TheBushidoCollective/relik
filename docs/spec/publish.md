@@ -292,6 +292,9 @@ Every one of these maps onto a status and code that `service.md` fixes. The priv
 | Egress kill switch engaged | `503` | `service_paused` | `retry_after_seconds` |
 | Client-supplied ID fails alphabet, length, or reserved table | `400` | `invalid_relic_id` | `id_validation_failure`, `relic_id` |
 | Grant requested for an ID that already exists | `409` | `relic_id_collision` | `relic_id` |
+| Publish or republish with no verified publisher | `401` | `publish_identity_required` | `detail` |
+| Bad device evidence, or the device's owner is retired | existing device statuses | `device_not_found`, `device_revoked`, `invalid_device` | `detail`, `device_check` |
+| Republish of a relik owned by someone else | `403` | `owner_required` | `detail` |
 | Grant presenting a challenge nonce that expired or was never issued | `409` | `invalid_challenge_nonce` | none |
 | Mint on an ID whose grant is live and whose object hasn't landed | `409` | `relic_not_yet_published` | `retry_after_seconds`, `relic_id` |
 | Grant expired with no object ever landing | `410` | `relic_never_published` | `relic_id` |
@@ -366,6 +369,7 @@ Every code names its leg in its prefix. `source_*` is the local read path with n
 | `device_already_enrolled` | `relic_enroll_device` on a machine that already has a device certified for this origin. | none |
 | `device_already_confirmed` | `relic_confirm_device` for a device that is already certified. | none |
 | `device_enrollment_invalid` | The service enrolled a different device than the one this machine created. | none |
+| `device_not_eligible` | `relic_confirm_device` found the approved device revoked or expired. The device this machine already uses is kept. | none |
 | `device_key_unavailable` | The device key lives in the Secure Enclave and this build cannot reach it, or the key file holds no usable private key. | none |
 | `owner_pin_mismatch` | The service names a different owner than the one this device was certified by, or the local record is for another owner. No key is wrapped. | none |
 | `recipient_key_mismatch` | An identity or device the service named does not hash to the id or keys it claims. | none |
@@ -411,6 +415,8 @@ It's obeyed everywhere anyway, and here that's not a gesture. **The storage leg 
 1. **Challenge.** The client asks for a challenge. The server returns a challenge nonce, a difficulty parameter, the challenge's expiry, and the publish policy the client needs before committing to anything: `size_limit_bytes`, `size_basis`, the abuse URL, and the disclosure URL. The response also carries `private_shares: {default_ttl_days, max_ttl_days}`, the capability signal for private publishing (plan 4.7). Nothing about the file crosses in this message and no ID exists yet.
 2. **Grant.** The client sends the challenge solution plus everything in 3.2, and gets a grant or a Group A refusal.
 3. **Upload.** The client sends ciphertext straight to storage under the grant. The app server is not in this leg.
+
+**The publisher signs the grant and every republish (2026-12-29).** A machine enrolled with `relic_enroll_device` signs each link grant (again on each collision retry), link republish and private republish as `device_auth` (`service.md` 1.1). Signing needs no prompt. If local signing fails, the request goes unsigned, and if the server then refuses, the client reports the local error. A refusal adds the steps for the machine's state: not enrolled, approval pending, expired or revoked (`relic_enroll_device` with `replace: true`, which keeps the old device working until `relic_confirm_device`), or a clock more than 5 minutes off. Within 30 days of the certificate's end, publish output names the date and the renewal call. Whether the server demands a signature is its own setting and there is no capability field on the challenge: the refusal is the single source of truth.
 
 **The challenge round trip is unconditional, and its strongest justification has nothing to do with proof of work.** It's a policy round trip that happens to carry a nonce. Without it the client cannot pre-check the cap authoritatively: message 1 returns `size_limit_bytes` and `size_basis`, and 1.2's local refusal is built on numbers that arrived seconds earlier instead of a compiled-in constant that goes stale the first time the cap moves. Delete proof of work from the design entirely and the round trip still ships, unchanged, for that reason alone. The objection that a zero-difficulty challenge is unexercised ceremony therefore has nothing to attach to, because the message does real work in the first release.
 

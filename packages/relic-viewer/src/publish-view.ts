@@ -11,7 +11,9 @@
 
 import { MAX_FILENAME_BYTES, normalizeTitle } from '@relic/format';
 import { prepareBrowserDirectory } from './browser-folder-source.ts';
+import { readSession, type SessionState } from './comments.ts';
 import { droppedFrom } from './drop-anywhere.ts';
+import { mountSignIn } from './private/account-setup.ts';
 import {
   PrivateRequestError,
   type ReviewedPrivateOwner,
@@ -46,6 +48,8 @@ import { pickFile } from './upload-button.ts';
 import { localStorageKeyVault } from './vault.ts';
 import { formatBytes } from './viewer.ts';
 const WORDMARK = 'relik.link';
+const SIGN_IN_TO_PUBLISH =
+  'Sign in to publish. This relik will be recorded as yours.';
 
 const ICONS = {
   upload:
@@ -245,6 +249,8 @@ export type PublishReviewSubmission = Omit<
         readonly private: false;
         readonly title: string;
         readonly cover?: ApprovedCover;
+        /** The signed-in address the review showed. */
+        readonly expectedOwner?: string;
       }
     | {
         readonly private: true;
@@ -278,6 +284,15 @@ export interface PublishReviewAdapter {
   readonly generateCover?: (
     source: ReviewedPublishSource['preview']
   ) => Promise<CoverPreviewResult>;
+  /** Who this browser is signed in as. A link publish needs a verified owner. */
+  readonly session: () => Promise<SessionState>;
+  /** Mount passkey and email-code sign-in; abort when the review relinquishes its slot. */
+  readonly signIn: (
+    slot: HTMLElement,
+    signal: AbortSignal,
+    intro: string,
+    onSignedIn: () => Promise<void>
+  ) => void;
   /** Mount the sign-in and passkey flow; abort when the review relinquishes its slot. */
   readonly setupPrivate?: (
     slot: HTMLElement,
@@ -313,6 +328,15 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
   return {
     prepareSource: preparePublishSource,
     generateCover: generateCoverPreview,
+    session: () => readSession(privateDeps),
+    signIn: (slot, signal, intro, onSignedIn) =>
+      mountSignIn(slot, {
+        deps: privateDeps,
+        signal,
+        intro,
+        returnTo: '/publish',
+        onSignedIn,
+      }),
     setupPrivate: (slot, signal) =>
       mountPrivatePublishSetup(slot, privateDeps, signal),
     dispose,
@@ -366,7 +390,8 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
         return { ...result, filename: submission.filename, title: undefined };
       }
       dispose();
-      const { file, filename, title, ttlDays, decisions } = submission;
+      const { file, filename, title, ttlDays, decisions, expectedOwner } =
+        submission;
       const source: PublishSource | undefined =
         file === undefined
           ? undefined
@@ -388,6 +413,7 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
             ? {}
             : { cover: submission.cover }),
           ...(ttlDays === undefined ? {} : { ttlDays }),
+          ...(expectedOwner === undefined ? {} : { expectedOwner }),
         },
         deps,
         onPhase
@@ -780,6 +806,33 @@ function createPublisher(
       coverOption
     );
 
+    /** The address this review publishes a link as; undefined until verified. */
+    let owner: string | undefined;
+    let accountScope: AbortController | undefined;
+    const accountStatus = el('p', 'pub-review-status');
+    accountStatus.setAttribute('role', 'status');
+    const accountSlot = el('div', 'pub-account-slot');
+    const accountRetry = action('Try again', ICONS.open, () => {
+      void checkAccount();
+    });
+    const accountSwitch = action('Use a different address', ICONS.back, () => {
+      showSignIn('Sign in with the address that should own this relik.');
+      accountKeep.hidden = false;
+    });
+    const accountKeep = action('Keep current address', ICONS.back, () => {
+      void checkAccount();
+    });
+    accountRetry.hidden = accountSwitch.hidden = accountKeep.hidden = true;
+    const accountGroup = el('fieldset', 'pub-group pub-account');
+    accountGroup.append(
+      el('legend', '', 'Publisher'),
+      accountStatus,
+      accountSlot,
+      accountRetry,
+      accountSwitch,
+      accountKeep
+    );
+
     const notice = el('div', 'notice pub-review-notice');
     notice.id = `${id}-problem`;
     notice.setAttribute('role', 'alert');
@@ -808,6 +861,7 @@ function createPublisher(
       sourceGroup,
       accessGroup,
       publicGroup,
+      accountGroup,
       el(
         'p',
         'pub-help pub-new-link',
@@ -853,9 +907,79 @@ function createPublisher(
       (folderSelected() && folder === undefined) ||
       (privateMode.checked
         ? privateSettings === undefined
-        : cover.checked && currentCover() === undefined);
+        : owner === undefined ||
+          (cover.checked && currentCover() === undefined));
     const syncSubmit = (): void => {
       go.disabled = blocked();
+    };
+
+    const resetAccount = (): void => {
+      accountScope?.abort();
+      accountScope = undefined;
+      owner = undefined;
+      accountSlot.replaceChildren();
+      accountStatus.textContent = '';
+      accountRetry.hidden = accountSwitch.hidden = accountKeep.hidden = true;
+      syncSubmit();
+    };
+    const showSignIn = (intro: string): void => {
+      resetAccount();
+      const scope = new AbortController();
+      accountScope = scope;
+      adapter.signIn(accountSlot, scope.signal, intro, async () => {
+        await checkAccount();
+        if (live && !go.disabled) go.focus();
+      });
+    };
+    const checkAccount = async (): Promise<void> => {
+      if (privateMode.checked) return;
+      resetAccount();
+      const scope = new AbortController();
+      accountScope = scope;
+      accountStatus.textContent = 'Checking your sign-in.';
+      const session = await adapter.session();
+      if (!live || scope.signal.aborted) return;
+      accountStatus.textContent = '';
+      if (session.kind === 'anonymous') {
+        showSignIn(SIGN_IN_TO_PUBLISH);
+      } else if (session.kind === 'verified') {
+        owner = session.email;
+        accountStatus.textContent = `Publishing as ${session.email}`;
+        accountSwitch.hidden = false;
+        syncSubmit();
+      } else {
+        accountStatus.textContent =
+          'Could not check your sign-in. Nothing was uploaded.';
+        accountRetry.hidden = false;
+      }
+    };
+    const expireOwner = (): void => {
+      showSignIn(SIGN_IN_TO_PUBLISH);
+      showProblem(
+        'Your sign-in expired. Nothing was uploaded. Sign in again; your file and options are kept.'
+      );
+    };
+    /**
+     * The address shown is the one that publishes. A session that ended or
+     * changed since the review sends nothing and asks again.
+     */
+    const confirmOwner = async (): Promise<boolean> => {
+      const shown = owner;
+      go.disabled = true;
+      const session = await adapter.session();
+      if (!live) return false;
+      syncSubmit();
+      if (session.kind === 'verified' && session.email === shown) return true;
+      if (session.kind === 'anonymous') {
+        expireOwner();
+        return false;
+      }
+      await checkAccount();
+      if (live && owner !== undefined && owner !== shown)
+        showProblem(
+          'Your signed-in address changed. Nothing was uploaded. Check it, then publish again.'
+        );
+      return false;
     };
 
     const clearProblem = (): void => {
@@ -1176,7 +1300,14 @@ function createPublisher(
       if (!isPrivate) disposeSetup();
       updateExpiry();
       void refreshCover();
-      if (isPrivate) void preparePrivate();
+      accountGroup.hidden = isPrivate;
+      if (isPrivate) {
+        // Private setup carries its own sign-in.
+        resetAccount();
+        void preparePrivate();
+      } else {
+        void checkAccount();
+      }
     };
 
     filename.addEventListener('input', () => {
@@ -1288,15 +1419,20 @@ function createPublisher(
               private: false,
               title: draft.title,
               ...(raster === undefined ? {} : { cover: raster.cover }),
+              ...(owner === undefined ? {} : { expectedOwner: owner }),
             };
-        void start(submission, card, showProblem, () => {
-          adapter.dispose?.();
-          disposeSetup();
-          setupStatus.textContent =
-            'Your private owner changed. Set up and review private access again.';
-          retrySetup.hidden = false;
-          updateExpiry();
-          syncSubmit();
+        void start(submission, card, showProblem, {
+          confirm: confirmOwner,
+          expired: expireOwner,
+          privateOwnerChanged: () => {
+            adapter.dispose?.();
+            disposeSetup();
+            setupStatus.textContent =
+              'Your private owner changed. Set up and review private access again.';
+            retrySetup.hidden = false;
+            updateExpiry();
+            syncSubmit();
+          },
         });
       } catch (error) {
         showProblem(
@@ -1313,6 +1449,7 @@ function createPublisher(
       folderScope = undefined;
       disposeCover();
       disposeSetup();
+      accountScope?.abort();
     };
     show(card);
     heading.focus({ preventScroll: true });
@@ -1440,6 +1577,20 @@ function createPublisher(
     } else {
       card.appendChild(el('p', 'pub-meta', 'Expiry: until removed.'));
     }
+    if (result.owner?.managed === false) {
+      // A new tab: this page holds the only copy of the link.
+      const setUp = el(
+        'a',
+        'pub-manage',
+        'Set up your passkey to manage this relik'
+      );
+      setUp.href = '/dashboard';
+      setUp.target = '_blank';
+      setUp.rel = 'noopener noreferrer';
+      const manage = el('p', 'pub-help');
+      manage.appendChild(setUp);
+      card.appendChild(manage);
+    }
     card.appendChild(el('div', 'accession', result.relicId));
     card.appendChild(
       onClose === undefined
@@ -1454,10 +1605,18 @@ function createPublisher(
     submission: PublishReviewSubmission,
     reviewCard: HTMLFormElement,
     showProblem: (message: string) => void,
-    invalidatePrivateReview: () => void
+    review: {
+      confirm: () => Promise<boolean>;
+      expired: () => void;
+      privateOwnerChanged: () => void;
+    }
   ): Promise<void> => {
     if (busy) return;
     busy = true;
+    if (!submission.private && !(await review.confirm())) {
+      busy = false;
+      return;
+    }
 
     const name =
       submission.filename ||
@@ -1510,10 +1669,16 @@ function createPublisher(
         error instanceof PrivateRequestError &&
         error.code === 'private_owner_changed'
       ) {
-        invalidatePrivateReview();
+        review.privateOwnerChanged();
         showProblem(
           'Your private owner changed. Review private access again before publishing.'
         );
+      } else if (
+        error instanceof PublishFailure &&
+        error.code === 'publish_identity_required'
+      ) {
+        // The session ended or changed after the confirmation above.
+        if (await review.confirm()) review.expired();
       } else {
         showProblem(
           error instanceof PublishFailure ||

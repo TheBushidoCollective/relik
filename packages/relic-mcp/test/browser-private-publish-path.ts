@@ -33,7 +33,7 @@ const service = Bun.serve({
 const origin = `http://localhost:${service.port}`;
 const storage = new MemoryStorage(`${origin}/__storage`);
 const app = createApp({
-  config: { serviceOrigin: origin },
+  config: { serviceOrigin: origin, publishIdentity: 'required' },
   store,
   storage,
   now: () => Date.now(),

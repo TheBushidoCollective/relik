@@ -68,6 +68,11 @@ import {
 } from './suggestion-format.ts';
 import type { ObjectUploader } from './upload.ts';
 import type { SecureEnclaveSeam } from './device.ts';
+import {
+  postAsPublisher,
+  type PublisherOwner,
+  publisherOwner,
+} from './publisher.ts';
 
 /**
  * Codes for the legs the app server is not in.
@@ -176,6 +181,7 @@ export type ClientCode =
   | 'device_enrollment_expired'
   | 'device_enrollment_invalid'
   | 'device_owner_fingerprint_mismatch'
+  | 'device_not_eligible'
   | 'device_key_unavailable'
   | 'local_device_label_invalid'
   | 'owner_pin_mismatch'
@@ -319,6 +325,8 @@ export interface PublishResult {
   readonly cover: CoverReport;
   /** The program: rendered per timeline, or focus-only with the reasons. */
   readonly program?: ProgramReport;
+  /** The owner the service recorded, when its grant named one. */
+  readonly owner?: PublisherOwner;
 }
 
 export interface PublishDeps {
@@ -681,7 +689,7 @@ export async function publish(
     let grant: Record<string, unknown>;
     try {
       const shareVerifier = await shareVerifierFor(await deriveShareProof(key));
-      grant = await postJson(deps, `${deps.serviceOrigin}/api/grant`, {
+      grant = await postAsPublisher(deps, '/api/grant', {
         challenge_nonce: challenge['challenge_nonce'],
         relic_id: relicId,
         renderer_class: rendererClass,
@@ -870,6 +878,7 @@ export async function publish(
       }
     }
 
+    const owner = publisherOwner(grant);
     return {
       shape: folderSource ? 'folder' : 'file',
       ...(folderSource ? { folder: folderReport(folderSource) } : {}),
@@ -891,6 +900,7 @@ export async function publish(
       ...(programBuild.report.status === 'not_applicable'
         ? {}
         : { program: programBuild.report }),
+      ...(owner === undefined ? {} : { owner }),
     };
   }
 

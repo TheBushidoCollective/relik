@@ -12,6 +12,8 @@
  *   - Prints PROBE_AWAIT_MAGIC_LINK email=<addr> and blocks on stdin for the callback link.
  *   - Never prints the relic URL or key.
  *   - Ends with PASSKEY_SIGN_IN_LIVE_OK relic=<id> client=relic-mcp@<version>.
+ * - A deployment that requires a verified owner needs RELIC_DEVICE_KEYS naming
+ *   an enrolled device's key file; publishing only reads it.
  */
 
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -20,7 +22,10 @@ import { join } from 'node:path';
 import * as readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { discoverChrome } from '../src/cover/chrome.ts';
+import { useOperatorDeviceKeys } from './harness-env.ts';
 import { runPasskeySignInSequence } from './passkey-sign-in-steps.ts';
+
+useOperatorDeviceKeys();
 
 const serviceOrigin = (
   process.env['RELIC_SERVICE_ORIGIN'] ?? 'https://relik.link'
@@ -50,7 +55,7 @@ if (!readerEmail.includes('+relic-passkey-')) {
   process.exit(1);
 }
 
-const probeClient = process.env['RELIC_PASSKEY_PROBE_CLIENT'] ?? 'npx:0.14.0';
+const probeClient = process.env['RELIC_PASSKEY_PROBE_CLIENT'] ?? 'source';
 
 const bundlePath = fileURLToPath(
   new URL('../dist/relic-mcp.js', import.meta.url)

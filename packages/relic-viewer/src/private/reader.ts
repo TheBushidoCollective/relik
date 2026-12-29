@@ -2005,8 +2005,12 @@ export async function mountPrivateDashboard(deps: ViewerDeps): Promise<void> {
     host
   );
   const approve = new URL(deps.locationHref).searchParams.get('approve-device');
+  // Someone who arrived to approve a device sees that first.
+  if (approve !== null)
+    document.body.querySelector('.dashboard-title')?.after(host);
   renderPrivateDashboard(host, {
     deps,
+    email: session.email,
     ...(approve === null ? {} : { approveDeviceEnrollmentId: approve }),
   });
 }

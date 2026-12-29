@@ -11,7 +11,7 @@
  */
 
 import type { PasskeyRecord } from '../store.ts';
-import { assertVersionUnlocked } from '../store.ts';
+import { assertVersionUnlocked, bindRowOwner } from '../store.ts';
 import { settingsView } from '../settings.ts';
 import {
   decodeBase64url,
@@ -1460,7 +1460,15 @@ export async function bindOwner(
     if (current.ownerIdentityId !== undefined) {
       throw new ProblemError('owner_exists', { relic_id: row.id });
     }
-    return { ...current, ownerIdentityId: owner.identityId };
+    // A web publisher's address is already an owner: only its own identity
+    // may take the relik, token or no token.
+    if (
+      current.ownerAddress !== undefined &&
+      current.ownerAddress !== owner.email
+    ) {
+      throw new ProblemError('owner_required', { relic_id: row.id });
+    }
+    return bindRowOwner(current, { ownerIdentityId: owner.identityId });
   });
   await env.store.putOwnedRelic({
     relicId: row.id,
@@ -1468,6 +1476,9 @@ export async function bindOwner(
     access: row.access === 'private' ? 'private' : 'public',
     at: env.now,
   });
+  if (row.ownerAddress !== undefined) {
+    await env.store.deleteAddressOwned(row.ownerAddress, row.id);
+  }
   return { owner: partyJson(owner) };
 }
 
@@ -1856,6 +1867,9 @@ export async function deleteRelic(
     await env.store.deleteInvitesForRelic(row.id);
     await env.store.deleteInviteClaimsForRelic(row.id);
     await env.store.deleteOwnedRelic(owner.identityId, row.id);
+    if (row.ownerAddress !== undefined) {
+      await env.store.deleteAddressOwned(row.ownerAddress, row.id);
+    }
     await env.store.deleteRelicRow(row.id);
     return {
       deleted_versions: Array.from({ length: row.version }, (_, i) => i + 1),

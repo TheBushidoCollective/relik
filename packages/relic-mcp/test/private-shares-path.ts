@@ -68,7 +68,7 @@ const serviceOrigin = `http://localhost:${service.port}`;
 const storage = new MemoryStorage(`${serviceOrigin}/__storage`);
 
 const app = createApp({
-  config: { serviceOrigin },
+  config: { serviceOrigin, publishIdentity: 'required' },
   store,
   storage,
   now: () => Date.now(),

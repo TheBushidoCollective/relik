@@ -14,6 +14,31 @@ open. By default, a 1200x630 cover image of the first screen is rendered locally
 in headless Chrome and uploaded unencrypted for link preview cards; pass
 `cover: false` to decline.
 
+## Approve this machine once
+
+Publishing needs a verified owner. Each machine is approved once, and after
+that publishing and republishing take no tap.
+
+1. Call `relic_enroll_device`. It returns a device fingerprint and an approval
+   URL.
+2. The owner opens the URL, signs in, sets up a passkey if asked, types the
+   device fingerprint and approves.
+3. Call `relic_confirm_device` with the owner fingerprint the page shows.
+
+The service records that owner against every relik this machine publishes, so
+it shows on their dashboard. Republishing a relik that has no owner yet binds
+it. Opening a relik needs no account.
+
+A refusal uploads nothing and says what to do next: enroll, finish a pending
+approval, fix a clock that is more than 5 minutes off, or replace the device.
+To replace an expired or revoked device, or renew one before it expires, call
+`relic_enroll_device` with `replace: true`, approve it the same way, and call
+`relic_confirm_device`. The current device keeps working until then. Publish
+output says when an approval is within 30 days of expiring.
+
+On a CI runner or other unattended host, point `RELIC_DEVICE_KEYS` at an
+already approved device file.
+
 ## Publishing
 
 Call `relic_publish` with a filesystem path:
@@ -166,6 +191,8 @@ Optional `filename` overrides the display name in the new version; optional
 
 Two things to know before promising an update:
 
+- **A relik with an owner takes versions only from that owner.** A publish
+  token alone is not enough: a machine approved for someone else is refused.
 - **Republishing works only on the machine that published.** The key and the
   publish token are recorded locally when the first publish happens, in a
   0600 file under the user's config directory. On any other machine the tool
@@ -184,11 +211,9 @@ unchanged.
 Nothing is opened by holding the link. The owner grants each person access
 one at a time, and the owner confirms each grant with a passkey in the browser.
 
-- **Set up once per machine.** Call `relic_enroll_device`. It returns a device
-  fingerprint and an approval URL. The owner opens the URL, types the device
-  fingerprint, approves, and then types the owner fingerprint the page shows
-  into `relic_confirm_device`. Until that succeeds, private publishing is
-  refused and nothing is uploaded.
+- **The machine must be approved first**, as in
+  [Approve this machine once](#approve-this-machine-once). Until it is, private
+  publishing is refused and nothing is uploaded.
 - **Publishing and republishing need no passkey tap.** This machine signs with
   its certified device key. It wraps each version's key only to the owner, the
   owner's certified devices, the recovery recipient, and grantees the owner

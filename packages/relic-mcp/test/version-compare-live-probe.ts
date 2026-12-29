@@ -14,6 +14,9 @@
  *
  * RELIC_SERVICE_ORIGIN defaults to https://relik.link. Success ends with
  * VERSION_COMPARE_LIVE_OK, followed by the three relic ids.
+ *
+ * A deployment that requires a verified owner needs RELIC_DEVICE_KEYS naming
+ * an enrolled device's key file; publishing only reads it.
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';

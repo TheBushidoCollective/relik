@@ -835,7 +835,10 @@ interface McpRaw {
 }
 
 async function callMcpRaw(
-  env: PrivateShareEnv,
+  env: Pick<
+    PrivateShareEnv,
+    'mcpCommand' | 'scratchDir' | 'statePath' | 'serviceOrigin'
+  >,
   toolName: string,
   args: Json
 ): Promise<McpRaw> {
@@ -2263,4 +2266,4 @@ export {
   waitForOpened,
   waitForState,
 };
-export type { ApiResult, Json, OwnerKeys };
+export type { ApiResult, Json, McpRaw, OwnerKeys };

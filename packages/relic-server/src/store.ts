@@ -17,7 +17,7 @@ import {
 import type { AttestPurpose, StatementKind } from '@relic/format/private';
 import type { CoverKind, CoverType } from '@relic/format/cover';
 import { sha256Hex } from './gcs.ts';
-import { ProblemError } from './problems.ts';
+import { OWNER_MISMATCH_DETAIL, ProblemError } from './problems.ts';
 
 export type { DecisionVerdict };
 
@@ -164,6 +164,12 @@ export interface RelicRow {
   readonly access?: 'private' | 'public_copy' | undefined;
   readonly publicCopy?: PublicCopyFields | undefined;
   readonly ownerIdentityId?: string | undefined;
+  /**
+   * The verified address of a web publisher who had no identity yet, held until
+   * they make one. Never set beside `ownerIdentityId`, and never `ownerEmail`,
+   * which any publisher may name and which only addresses notices.
+   */
+  readonly ownerAddress?: string | undefined;
   /** Latest private lifecycle deadline, which cannot move earlier on shortening. */
   readonly privateErasureAt?: number;
   /** Bumped by every grant and revocation. A seal or grant that read an older value loses. */
@@ -240,6 +246,29 @@ export function assertVersionUnlocked(row: RelicRow, version: number): void {
     throw new ProblemError('signing_in_progress', { locked_version: version });
   if (row.lockedVersions?.includes(version))
     throw new ProblemError('version_locked', { locked_version: version });
+}
+
+/**
+ * Applies a republisher's ownership to the row being written. Refuses when
+ * another binder got there first.
+ */
+export function bindRowOwner(
+  row: RelicRow,
+  binding: OwnerBinding | undefined
+): RelicRow {
+  if (binding === undefined) return row;
+  if (
+    row.ownerIdentityId !== undefined &&
+    row.ownerIdentityId !== binding.ownerIdentityId &&
+    row.ownerIdentityId !== binding.replaces
+  ) {
+    throw new ProblemError('owner_required', {
+      relic_id: row.id,
+      detail: OWNER_MISMATCH_DETAIL,
+    });
+  }
+  const { ownerAddress: _claimed, ...rest } = row;
+  return { ...rest, ownerIdentityId: binding.ownerIdentityId };
 }
 
 export function assertPublicRepublishUnlocked(row: RelicRow): void {
@@ -523,6 +552,18 @@ export interface OwnedRelicRow {
   readonly ownerIdentityId: string;
   readonly access: 'public' | 'private' | 'public_copy';
   readonly at: number;
+}
+/** `owner-address/{sha256(address)}/{relicId}`: reliks awaiting an identity. */
+export interface AddressOwnedRow {
+  readonly relicId: string;
+  readonly ownerAddress: string;
+  readonly at: number;
+}
+/** The owner a verified republish writes, inside the new version's own write. */
+export interface OwnerBinding {
+  readonly ownerIdentityId: string;
+  /** The retired identity this binding may take over from. */
+  readonly replaces?: string | undefined;
 }
 /** One line of the owner's access log. Erased at `retainUntil` by the bucket's lifecycle rule. */
 export interface AccessEvent {
@@ -1221,6 +1262,10 @@ export interface RelicStore {
   ): Promise<void>;
   listOwnedRelics(ownerIdentityId: string): Promise<readonly OwnedRelicRow[]>;
   deleteOwnedRelic(ownerIdentityId: string, relicId: string): Promise<void>;
+  /** Addresses are normalized by the store. */
+  putAddressOwned(row: AddressOwnedRow): Promise<void>;
+  listAddressOwned(address: string): Promise<readonly AddressOwnedRow[]>;
+  deleteAddressOwned(address: string, relicId: string): Promise<void>;
   appendAccessEvent(event: AccessEvent): Promise<void>;
   /** Events whose `retainUntil` is still in the future, oldest first. */
   listAccessEvents(
@@ -1414,6 +1459,7 @@ export class MemoryStore implements RelicStore {
   private readonly inviteClaims = new Map<string, InviteClaimIndex>();
   private readonly accessRequests = new Map<string, AccessRequestRow>();
   private readonly ownedRelics = new Map<string, OwnedRelicRow>();
+  private readonly addressOwned = new Map<string, AddressOwnedRow>();
   private readonly accessEvents: AccessEvent[] = [];
   async getRelic(id: string): Promise<RelicRow | undefined> {
     return this.relics.get(id);
@@ -1426,7 +1472,8 @@ export class MemoryStore implements RelicStore {
     ownerUpdate?: { readonly ownerEmail: string | undefined },
     noticePending?: boolean,
     shareVerifierUpdate?: { readonly shareVerifier: string },
-    decisionsUpdate?: { readonly decisionsOpen: boolean }
+    decisionsUpdate?: { readonly decisionsOpen: boolean },
+    ownerBinding?: OwnerBinding
   ): Promise<RelicRow | undefined> {
     const row = this.relics.get(id);
     if (row === undefined) return undefined;
@@ -1438,7 +1485,10 @@ export class MemoryStore implements RelicStore {
       shareVerifierUpdate !== undefined
         ? shareVerifierUpdate.shareVerifier
         : row.shareVerifier;
-    const { noticePending: _priorPending, ...restRow } = row;
+    const { noticePending: _priorPending, ...restRow } = bindRowOwner(
+      row,
+      ownerBinding
+    );
     const next: RelicRow = {
       ...restRow,
       version: row.version + 1,
@@ -2616,6 +2666,25 @@ export class MemoryStore implements RelicStore {
     relicId: string
   ): Promise<void> {
     this.ownedRelics.delete(compositeKey(ownerIdentityId, relicId));
+  }
+
+  async putAddressOwned(row: AddressOwnedRow): Promise<void> {
+    const ownerAddress = normalizeEmail(row.ownerAddress);
+    this.addressOwned.set(compositeKey(ownerAddress, row.relicId), {
+      ...row,
+      ownerAddress,
+    });
+  }
+
+  async listAddressOwned(address: string): Promise<readonly AddressOwnedRow[]> {
+    const normalized = normalizeEmail(address);
+    return [...this.addressOwned.values()]
+      .filter((r) => r.ownerAddress === normalized)
+      .sort((a, b) => a.at - b.at || (a.relicId < b.relicId ? -1 : 1));
+  }
+
+  async deleteAddressOwned(address: string, relicId: string): Promise<void> {
+    this.addressOwned.delete(compositeKey(normalizeEmail(address), relicId));
   }
 
   async appendAccessEvent(event: AccessEvent): Promise<void> {

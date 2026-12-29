@@ -83,6 +83,11 @@ import {
   ServerRefusal,
 } from './publish.ts';
 import {
+  enrollmentStep,
+  explainPublisherRefusal,
+  postAsPublisher,
+} from './publisher.ts';
+import {
   loadPrivateInventory,
   loadPrivatePublishState,
   loadPublishInventory,
@@ -192,7 +197,7 @@ async function deviceSession(deps: PublishDeps): Promise<DeviceSession> {
     throw new PublishError(
       'device_not_enrolled',
       `this machine has no certified device for ${deps.serviceOrigin}. ` +
-        'Call relic_enroll_device, have the owner approve it, then call relic_confirm_device.'
+        (await enrollmentStep(deps, entry))
     );
   }
   return {
@@ -791,7 +796,9 @@ export async function publishPrivate(
     session.entry,
     session.signer,
     session.pin
-  );
+  ).catch(async (error: unknown) => {
+    throw await explainPublisherRefusal(error, deps);
+  });
   const owner = await ownerReader(session.pin);
   const readers = [
     owner,
@@ -844,7 +851,7 @@ export async function publishPrivate(
     } catch (error) {
       if (error instanceof ServerRefusal && error.code === 'relic_id_collision')
         continue;
-      throw error;
+      throw await explainPublisherRefusal(error, deps);
     }
   }
   if (grant === undefined) {
@@ -1055,21 +1062,15 @@ export async function republishPrivate(
   }
 
   const grant = expectRecord(
-    await postJson(
-      deps,
-      `${deps.serviceOrigin}/api/relics/${input.relic_id}/republish`,
-      {
-        publish_token: state.publish_token,
-        renderer_class: rendererClass,
-        declared_size_bytes: source.size,
-        declared_ciphertext_bytes: container.length,
-        ...(input.ttl_days === undefined ? {} : { ttl_days: input.ttl_days }),
-        ...(input.decisions === undefined
-          ? {}
-          : { decisions: input.decisions }),
-        ...(input.notify === false ? { notify: false } : {}),
-      }
-    ),
+    await postAsPublisher(deps, `/api/relics/${input.relic_id}/republish`, {
+      publish_token: state.publish_token,
+      renderer_class: rendererClass,
+      declared_size_bytes: source.size,
+      declared_ciphertext_bytes: container.length,
+      ...(input.ttl_days === undefined ? {} : { ttl_days: input.ttl_days }),
+      ...(input.decisions === undefined ? {} : { decisions: input.decisions }),
+      ...(input.notify === false ? { notify: false } : {}),
+    }),
     'republish grant'
   );
 

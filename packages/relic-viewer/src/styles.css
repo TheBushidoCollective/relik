@@ -3829,6 +3829,36 @@ button.diff-chapter-row:focus-visible {
   outline-offset: 1px;
 }
 
+/* Sign-in and key setup, on the publish page and the dashboard alike. */
+.account-setup {
+  display: grid;
+  justify-items: start;
+  gap: 0.6rem;
+}
+
+.account-setup .compose-field {
+  justify-self: stretch;
+  max-width: 24rem;
+  font-size: 0.86rem;
+}
+
+.account-setup > .action {
+  padding: 0.55rem 0.9rem;
+  border: 1px solid var(--rule-strong);
+}
+
+.account-setup > .action:disabled {
+  color: var(--ink-soft);
+  cursor: not-allowed;
+}
+
+.account-note {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
 .compose-foot {
   display: flex;
   flex-wrap: wrap;

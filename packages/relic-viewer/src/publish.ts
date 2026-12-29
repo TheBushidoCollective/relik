@@ -58,6 +58,7 @@ export type PublishCode =
   | 'service_response_unusable'
   | 'upload_failed'
   | 'digest_mismatch'
+  | 'publish_identity_required'
   | 'grant_refused';
 
 export class PublishFailure extends Error {
@@ -102,6 +103,11 @@ export interface PublishOptions {
   readonly prepared?: PreparedPublishSource;
   /** Exact public raster the publisher previewed and approved. */
   readonly cover?: CoverPreview;
+  /**
+   * The signed-in address the publisher confirmed. The service refuses the
+   * grant unless the session is still that account.
+   */
+  readonly expectedOwner?: string;
 }
 
 export interface PublishDeps {
@@ -147,6 +153,11 @@ export interface PublishResult {
   readonly relicExpiresAt: string | null;
   /** The optional cover's upload result; a failed cover does not invalidate the relic. */
   readonly cover?: CoverUploadResult;
+  /**
+   * Who the service recorded as owner of a link relik, when it recorded
+   * one. `managed` is false until that address has a private-share key.
+   */
+  readonly owner?: { readonly email: string; readonly managed: boolean };
 }
 
 export async function publishFile(
@@ -222,6 +233,9 @@ export async function publishFile(
         ...(title.length > 0 ? { title } : {}),
         ...(options.ttlDays === undefined ? {} : { ttl_days: options.ttlDays }),
         ...(options.decisions === true ? { decisions: true } : {}),
+        ...(options.expectedOwner === undefined
+          ? {}
+          : { expected_owner: options.expectedOwner }),
         // Lets a reader who holds the link share it from the viewer. It is
         // a hash of a value derived from the key, so it reveals nothing of
         // the key itself.
@@ -327,6 +341,7 @@ export async function publishFile(
         grant['relic_expires_at'] == null
           ? null
           : String(grant['relic_expires_at']),
+      ...ownerOf(grant),
     };
   }
 
@@ -358,6 +373,19 @@ async function sha256Hex(bytes: Uint8Array | Blob): Promise<string> {
     reader.releaseLock();
   }
   return hash.hex();
+}
+
+/** The grant's `owner`, ignored unless it has the documented shape. */
+function ownerOf(grant: Record<string, unknown>): Pick<PublishResult, 'owner'> {
+  const owner = grant['owner'];
+  return typeof owner === 'object' &&
+    owner !== null &&
+    'email' in owner &&
+    typeof owner.email === 'string' &&
+    'managed' in owner &&
+    typeof owner.managed === 'boolean'
+    ? { owner: { email: owner.email, managed: owner.managed } }
+    : {};
 }
 
 function checkSize(challenge: Record<string, unknown>, size: number): void {
@@ -465,6 +493,12 @@ async function post(
   // Clients key on `code`, never on prose (RFC 9457 says so about `detail`).
   const code = String(parsed['code'] ?? '');
 
+  if (code === 'publish_identity_required') {
+    throw new PublishFailure(
+      'publish_identity_required',
+      'Sign in to publish. Nothing was uploaded.'
+    );
+  }
   if (code === 'publish_rate_limited' || response.status === 429) {
     const seconds = Number(parsed['retry_after_seconds']);
     throw new PublishFailure(

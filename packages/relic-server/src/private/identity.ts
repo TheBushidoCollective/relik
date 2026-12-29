@@ -260,7 +260,68 @@ export async function registerIdentity(
     }
     await notifyReplacement(env, address);
   }
+  await claimAddressOwned(env, record);
   return record;
+}
+
+/**
+ * Moves every relik held for this address alone (a web publish before the
+ * identity existed) to the identity. Idempotent; the owned listing runs it
+ * again, so a failure here is logged and never fails the caller.
+ *
+ * A replacement can land while a claim is in flight, leaving a relik bound to
+ * the identity it retired. The claim puts its marker back, and the current
+ * identity's next claim takes the relik over.
+ */
+export async function claimAddressOwned(
+  env: PrivateEnv,
+  record: IdentityRecord
+): Promise<void> {
+  try {
+    for (const entry of await env.store.listAddressOwned(record.email)) {
+      if ((await env.store.getTombstone(entry.relicId)) === undefined) {
+        const claim = (from: string | undefined) =>
+          env.store.updateRelic(entry.relicId, (current) => {
+            if (
+              current.ownerIdentityId !== from ||
+              (from === undefined && current.ownerAddress !== record.email)
+            ) {
+              return current;
+            }
+            const { ownerAddress: _claimed, ...rest } = current;
+            return { ...rest, ownerIdentityId: record.identityId };
+          });
+        let row = await claim(undefined);
+        const holder = row?.ownerIdentityId;
+        if (holder !== undefined && holder !== record.identityId) {
+          const stale = await env.store.getIdentity(holder);
+          if (
+            stale?.retiredAt !== undefined &&
+            normalizeEmail(stale.email) === record.email
+          ) {
+            row = await claim(holder);
+            await env.store.deleteOwnedRelic(holder, entry.relicId);
+          }
+        }
+        if (row?.ownerIdentityId === record.identityId) {
+          await env.store.putOwnedRelic({
+            relicId: entry.relicId,
+            ownerIdentityId: record.identityId,
+            access: 'public',
+            at: entry.at,
+          });
+        }
+      }
+      await env.store.deleteAddressOwned(record.email, entry.relicId);
+      // Read after every write: still current means the claim finished first.
+      const current = await currentIdentity(env, record.email);
+      if (current?.identityId !== record.identityId) {
+        await env.store.putAddressOwned(entry);
+      }
+    }
+  } catch (error) {
+    console.error('relic: claiming published reliks failed:', error);
+  }
 }
 
 async function notifyReplacement(

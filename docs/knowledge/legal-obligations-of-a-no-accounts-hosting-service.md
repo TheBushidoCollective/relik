@@ -1,9 +1,11 @@
 ---
 topic: legal-obligations-of-a-no-accounts-hosting-service
 created_at: 2026-07-30T09:54:57.058439+00:00
-updated_at: 2026-07-30T09:54:57.058439+00:00
+updated_at: 2026-12-29T00:00:00+00:00
 ---
 What a no-accounts, zero-knowledge hosting service can and cannot claim under US and EU law, read from raw statutory and regulatory text rather than summaries. **This is research, not legal advice.** The distinction between what is *required by the text* and what is *prudent* or *untested* is marked throughout, and the items marked as lawyer questions are lawyer questions.
+
+> **Premise amended 2026-12-29.** The service is no longer a no-accounts service for publishers: every new publish can be required to carry a verified owner, and the service records that address or identity (`docs/decisions.md`). Readers who only open a public relic stay anonymous. Statements below that rest on holding no contact details or having no account holders need rereading, in particular the §512(i)(1)(A) repeat-infringer condition and DSA Article 17. Both are lawyer questions (`docs/design/operations.md`, section 7, questions 1 and 11), and neither blocks the change.
 
 ## DMCA 512: the shield is available, but two of its conditions assume users you do not have
 
@@ -36,6 +38,8 @@ Text from https://publications.europa.eu/resource/celex/32022R2065 (EUR-Lex bloc
 **Article 16 defines the notice mechanism and it fits a zero-knowledge service.** A notice must contain **"a clear indication of the exact electronic location of that information, such as the exact URL or URLs"**, and notices **"shall be considered to give rise to actual knowledge or awareness for the purposes of Article 6 in respect of the specific item of information concerned where they allow a diligent provider of hosting services to identify the illegality of the relevant activity or information without a detailed legal examination."** Note the asymmetry that matters: **a notice creates actual knowledge from the reporter's assertion, not from the operator's inspection.** An operator who cannot read the content cannot verify the claim and cannot safely ignore it either. The processing standard is Article 16(6): **"in a timely, diligent, non-arbitrary and objective manner"**, with no hour figure anywhere in the Regulation.
 
 **Article 17 does not bite, and the reason is worth knowing.** Statements of reasons are owed to affected recipients, but Article 17(2) says **"Paragraph 1 shall only apply where the relevant electronic contact details are known to the provider."** No accounts means no contact details means no statement of reasons. This is one place where the no-accounts non-goal *reduces* the compliance surface.
+
+**Superseded for publishers, 2026-12-29.** The service now knows the verified address of each new publisher, so the premise above no longer holds for them. Whether Article 17 now owes a publisher a statement of reasons on takedown is counsel question 11, open and not blocking.
 
 **Article 13 is the real cost and it is easy to miss.** **"Providers of intermediary services which do not have an establishment in the Union but which offer services in the Union shall designate, in writing, a legal or natural person to act as their legal representative in one of the Member States where the provider offers its services."** The representative must be notified to that Member State's Digital Services Coordinator, made publicly available, and **"It shall be possible for the designated legal representative to be held liable for non-compliance"**. "Offer services in the Union" turns on a **"substantial connection to the Union"** (Article 3(d), (e)), which includes **"a significant number of recipients of the service in one or more Member States in relation to its or their population"**. A relic link is openable from anywhere; whether a US collective's link-sharing tool crosses that threshold is a fact question and a lawyer question, not a research one.
 

@@ -9,6 +9,13 @@ claude mcp add relic -- npx -y relic-mcp@latest
 
 Then: *"publish ./report.md as a relik."*
 
+Publishing needs a verified owner, so approve each machine once first. Ask your
+agent to call `relic_enroll_device`, open the link it returns, sign in, type the
+device fingerprint and approve, then give it the owner fingerprint the page
+shows (`relic_confirm_device`). After that, publishing takes no tap, and each
+relik is recorded as yours. Opening a relik needs no account. See
+[Approving a machine](#approving-a-machine).
+
 For any client that takes a JSON config:
 
 ```json
@@ -87,7 +94,24 @@ and served to anyone holding the link without its fragment, including unfurl
 services and their caches; `cover: false` declines; republishing with it clears;
 takedown deletes it.
 
+## Approving a machine
+
+The device key is created on your machine and stored in `device-keys.json`,
+0600, under your user config directory (`RELIC_DEVICE_KEYS` overrides the path,
+which is how a CI runner is given an approved device). Each publish and
+republish is signed with it, and the service records the approving owner against
+the relik.
+
+A refused publish uploads nothing and names the next step. An approval expires:
+publish output says so within 30 days of the date. To renew it, or to replace an
+expired or revoked device, call `relic_enroll_device` with `replace: true`,
+approve it, and call `relic_confirm_device`. The current device keeps working
+until the replacement is confirmed.
+
 ## Republishing
+
+Once a relik has an owner, only a machine approved for that owner can republish
+it, and the publish token alone is not enough.
 
 `relic_republish` publishes a new version of a relik this machine originally
 published: same id, same key, **same share URL**. Everyone holding the

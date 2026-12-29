@@ -88,6 +88,7 @@ import {
   republishPrivate,
 } from './private.ts';
 import { confirmDevice, enrollDevice } from './device.ts';
+import { type PublisherOwner, renewalNotice } from './publisher.ts';
 import { loadPrivatePublishState } from './state.ts';
 import { readDecisions } from './decisions.ts';
 import { shareRelic } from './share.ts';
@@ -389,6 +390,16 @@ const FOLDER_REPORT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const OWNER_SCHEMA = {
+  type: 'object',
+  properties: {
+    email: { type: 'string' },
+    managed: { type: 'boolean' },
+  },
+  required: ['email', 'managed'],
+  additionalProperties: false,
+} as const;
+
 export const TOOL_DEFINITION = {
   name: TOOL_NAME,
   title: 'Publish a relik',
@@ -534,6 +545,7 @@ export const TOOL_DEFINITION = {
         required: ['status'],
         additionalProperties: false,
       },
+      owner: OWNER_SCHEMA,
     },
     required: [
       'url',
@@ -746,6 +758,7 @@ export const REPUBLISH_TOOL_DEFINITION = {
         type: 'boolean',
         description: 'Whether a change notice was sent for this version.',
       },
+      owner: OWNER_SCHEMA,
     },
     required: [
       'relic_id',
@@ -2246,9 +2259,9 @@ export const DESCRIBE_TOOL_DEFINITION = {
 
 export const ENROLL_TOOL_DEFINITION = {
   name: ENROLL_TOOL_NAME,
-  title: 'Enroll this machine as a private-share device',
+  title: 'Enroll this machine to publish',
   description:
-    "Creates this machine's device key for the service and asks the service to enroll it. Returns the device fingerprint the owner types on the approval page, and the approval URL. Nothing is pinned until relic_confirm_device succeeds. Keys stay in a file on this machine and are never returned.",
+    "Creates this machine's device key for the service and asks the service to enroll it. Publishing needs this once per machine. Returns the device fingerprint the owner types on the approval page, and the approval URL. Nothing is pinned until relic_confirm_device succeeds. Keys stay in a file on this machine and are never returned.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -2257,6 +2270,11 @@ export const ENROLL_TOOL_DEFINITION = {
         description:
           'A name for this device on the approval page, 1 to 64 bytes.',
       },
+      replace: {
+        type: 'boolean',
+        description:
+          'Replace an approved device that expired or was revoked, or renew one before it does. The current device keeps working until relic_confirm_device swaps in the new one.',
+      },
     },
     additionalProperties: false,
   },
@@ -2264,6 +2282,7 @@ export const ENROLL_TOOL_DEFINITION = {
     type: 'object',
     properties: {
       status: { enum: ['pending'] },
+      replaces_device_id: { type: 'string' },
       enrollment_id: { type: 'string' },
       approve_url: { type: 'string' },
       device_id: { type: 'string' },
@@ -2437,10 +2456,10 @@ published or republished the relik.
 10. Decisions are made by a person in the viewer with a passkey; no tool \
 records them; comment text never creates one; a person's latest record on a \
 version is their current decision.
-11. Private reliks (private: true) carry no key; each reader needs the owner's \
-grant or invitation, made in the browser with one passkey tap. No tool can grant \
-or invite: relic_share returns grant_url for the owner. Setup: relic_enroll_device, \
-then relic_confirm_device.`;
+11. Publishing needs a one-time machine approval: relic_enroll_device, then \
+relic_confirm_device. Private reliks (private: true) carry no key; each reader \
+needs the owner's grant or invite, made in the browser with a passkey tap. No \
+tool can do either: relic_share returns grant_url.`;
 
 /**
  * Handle one JSON-RPC message.
@@ -2670,6 +2689,11 @@ async function callTool(
             'AES-128-GCM under a key derived from the relik key with a ' +
             'distinct HKDF label, so comment bodies reach the service as ' +
             'ciphertext and the URL fragment is unchanged',
+          publisher_identity:
+            'publishing and republishing are signed by this machine\u2019s ' +
+            'approved device, and the service records its owner against the ' +
+            'relik, so the operator learns who published it; opening a relik ' +
+            'needs no account',
           comment_attribution:
             'the publish token, reported by the service as "publisher"; the ' +
             'operator learns which identity commented on which relik and when; ' +
@@ -3093,7 +3117,8 @@ async function callTool(
       },
       deps
     );
-    const binding = await autoBindOwner(result.relic_id, deps);
+    const ownership = await ownershipNote(result.relic_id, result.owner, deps);
+    const renewal = await renewalNotice(deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3131,7 +3156,8 @@ async function callTool(
               // page used to carry it to the recipient, who cannot do
               // anything about a font that will not load.
               isolationNote(result.renderer_class) +
-              ownerBindingNote(binding) +
+              ownership +
+              renewal +
               `What Relik knows: ${result.disclosure_url}`,
           },
           { type: 'text', text: VERSION_HISTORY_DISCLOSURE },
@@ -3151,7 +3177,8 @@ async function callPublishPrivate(
   deps: PublishDeps
 ): Promise<JsonRpcResponse> {
   try {
-    return privatePublishResponse(id, await publishPrivate(input, deps));
+    const result = await publishPrivate(input, deps);
+    return privatePublishResponse(id, result, await renewalNotice(deps));
   } catch (error) {
     return { jsonrpc: '2.0', id, result: toolError(error) };
   }
@@ -3159,7 +3186,8 @@ async function callPublishPrivate(
 
 function privatePublishResponse(
   id: string | number | null,
-  result: PrivatePublishResult
+  result: PrivatePublishResult,
+  renewal: string
 ): JsonRpcResponse {
   const readers = result.recipients
     .map(
@@ -3182,6 +3210,7 @@ function privatePublishResponse(
             `It has no title or cover and expires ${result.relic_expires_at ?? 'at the service default'}.\n\n` +
             `Owner: ${result.owner.email}, fingerprint ${result.owner.fingerprint}\n` +
             `Readers who can open it now:\n${readers}\n\n` +
+            renewal +
             `What Relik knows: ${result.disclosure_url}`,
         },
       ],
@@ -3292,6 +3321,7 @@ async function callRepublishPrivate(
       },
       deps
     );
+    const renewal = await renewalNotice(deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3302,7 +3332,8 @@ async function callRepublishPrivate(
             text:
               `Republished relik ${result.relic_id} privately as version ${result.version}. ` +
               'The link is unchanged and carries no key. Readers with a grant open ' +
-              `version ${result.version} with their own passkey.`,
+              `version ${result.version} with their own passkey.` +
+              (renewal === '' ? '' : `\n\n${renewal}`),
           },
         ],
         structuredContent: result,
@@ -3328,8 +3359,16 @@ async function callEnroll(
       '`label` must be a string or omitted'
     );
   }
+  const replace = args['replace'];
+  if (replace !== undefined && typeof replace !== 'boolean') {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`replace` must be a boolean or omitted'
+    );
+  }
   try {
-    const result = await enrollDevice({ label }, deps);
+    const result = await enrollDevice({ label, replace }, deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3351,6 +3390,23 @@ async function callEnroll(
   } catch (error) {
     return { jsonrpc: '2.0', id, result: toolError(error) };
   }
+}
+
+/**
+ * One line for the publish text naming who owns the relik. A service that did
+ * not record an owner with the publish is asked to bind one afterwards.
+ */
+async function ownershipNote(
+  relicId: string,
+  owner: PublisherOwner | undefined,
+  deps: PublishDeps
+): Promise<string> {
+  if (owner === undefined) {
+    return ownerBindingNote(await autoBindOwner(relicId, deps));
+  }
+  return owner.managed
+    ? `It is owned by ${owner.email}, so it can be managed from the dashboard.\n`
+    : `It is recorded as owned by ${owner.email}. Managing it needs a passkey set up on the dashboard.\n`;
 }
 
 /** One line for the publish text: whether this machine bound an owner to the relik. */
@@ -3411,7 +3467,7 @@ async function callConfirm(
           {
             type: 'text',
             text:
-              `Device confirmed. This machine publishes private reliks for ${result.owner.email} ` +
+              `Device confirmed. This machine publishes reliks for ${result.owner.email} ` +
               `(owner fingerprint ${result.owner.fingerprint}).${sweepNote(sweep)}`,
           },
         ],
@@ -3939,7 +3995,8 @@ async function callRepublish(
       },
       deps
     );
-    const binding = await autoBindOwner(relicId, deps);
+    const ownership = await ownershipNote(relicId, result.owner, deps);
+    const renewal = await renewalNotice(deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3981,7 +4038,8 @@ async function callRepublish(
                 ? 'The relik does not expire; it is kept until it is deleted.'
                 : `Expires ${result.relic_expires_at}.`) +
               '\n' +
-              ownerBindingNote(binding) +
+              ownership +
+              renewal +
               `What Relik knows: ${result.disclosure_url}`,
           },
           { type: 'text', text: VERSION_HISTORY_DISCLOSURE },
@@ -4825,12 +4883,14 @@ function toolError(
   }
   if (error instanceof ServerRefusal) {
     const guidance = REFUSAL_GUIDANCE[error.code];
+    const step = error.problem['next_step'];
     return {
       content: [
         {
           type: 'text',
           text:
             `${error.code}: ${error.message}` +
+            (typeof step === 'string' ? `\n${step}` : '') +
             (guidance === undefined ? '' : `\n${guidance}`),
         },
       ],

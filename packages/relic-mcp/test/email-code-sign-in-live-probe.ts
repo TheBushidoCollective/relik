@@ -13,6 +13,8 @@
  *   - Prints PROBE_AWAIT_SIGN_IN_LINK email=<addr> and blocks on stdin for that email's link.
  *   - Never prints the relic URL or key.
  *   - Ends with EMAIL_CODE_SIGN_IN_LIVE_OK relic=<id> navigations=0 link=401.
+ * - A deployment that requires a verified owner needs RELIC_DEVICE_KEYS naming
+ *   an enrolled device's key file; publishing only reads it.
  */
 
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -21,7 +23,10 @@ import { join } from 'node:path';
 import * as readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { discoverChrome } from '../src/cover/chrome.ts';
+import { useOperatorDeviceKeys } from './harness-env.ts';
 import { runEmailCodeSignInSequence } from './email-code-sign-in-steps.ts';
+
+useOperatorDeviceKeys();
 
 const serviceOrigin = (
   process.env['RELIC_SERVICE_ORIGIN'] ?? 'https://relik.link'

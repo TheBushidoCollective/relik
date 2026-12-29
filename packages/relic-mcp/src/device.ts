@@ -118,6 +118,11 @@ export interface DeviceEntry {
    * moves forward, and it persists with the device entry.
    */
   readonly owner_seen?: RosterFloor | undefined;
+  /**
+   * A replacement key waiting for the owner's approval. This entry keeps
+   * signing until `confirmDevice` swaps the replacement in.
+   */
+  readonly renewal?: DeviceEntry | undefined;
 }
 
 /** A recovery designation the owner signed and this machine verified. */
@@ -558,6 +563,8 @@ export async function verifyDeviceCert(input: {
 
 export interface EnrollResult {
   readonly status: 'pending';
+  /** The device this one replaces at confirmation. It keeps working until then. */
+  readonly replaces_device_id?: string;
   readonly enrollment_id: string;
   readonly approve_url: string;
   readonly device_id: string;
@@ -575,17 +582,21 @@ export interface EnrollResult {
  * `confirmDevice`, after the owner reads back the owner fingerprint.
  */
 export async function enrollDevice(
-  input: { readonly label?: string | undefined },
+  input: {
+    readonly label?: string | undefined;
+    readonly replace?: boolean | undefined;
+  },
   deps: PublishDeps
 ): Promise<EnrollResult> {
   const origin = deps.serviceOrigin;
   const existing = await loadDeviceEntry(origin);
-  if (existing?.owner !== undefined) {
+  if (existing?.owner !== undefined && input.replace !== true) {
     throw new PublishError(
       'device_already_enrolled',
       `this machine already has a device for ${origin}, certified for ` +
-        `${existing.owner.email}. Another device needs its owner's approval ` +
-        'from the dashboard, not a new enrollment here.'
+        `${existing.owner.email}. To renew it, or to replace an expired or ` +
+        'revoked one, call relic_enroll_device with replace: true. The ' +
+        'current device keeps working until relic_confirm_device.'
     );
   }
 
@@ -636,9 +647,19 @@ export async function enrollDevice(
     approve_url: expectString(response['approve_url'], 'approval URL'),
     expires_at: expectString(response['expires_at'], 'enrollment expiry'),
   };
-  await writeDeviceEntry(origin, { ...draft, enrollment });
+  const pending: DeviceEntry = { ...draft, enrollment };
+  // Read again: the current entry may have recorded owner state meanwhile.
+  const current = await loadDeviceEntry(origin);
+  const replaced = current?.owner === undefined ? undefined : current;
+  await writeDeviceEntry(
+    origin,
+    replaced === undefined ? pending : { ...replaced, renewal: pending }
+  );
   return {
     status: 'pending',
+    ...(replaced === undefined
+      ? {}
+      : { replaces_device_id: replaced.device_id }),
     enrollment_id: enrollment.enrollment_id,
     approve_url: enrollment.approve_url,
     device_id: deviceId,
@@ -667,7 +688,8 @@ export async function confirmDevice(
   deps: PublishDeps
 ): Promise<ConfirmResult> {
   const origin = deps.serviceOrigin;
-  const entry = await loadDeviceEntry(origin);
+  const current = await loadDeviceEntry(origin);
+  const entry = current?.renewal ?? current;
   if (entry?.enrollment === undefined) {
     throw new PublishError(
       'device_not_enrolled',
@@ -725,6 +747,19 @@ export async function confirmDevice(
     cert: deviceCert,
   });
 
+  // Approval is history. The working entry is only replaced by a device that
+  // can publish now.
+  if (
+    device['revoked_at'] != null ||
+    Number(device['not_after']) <= Date.now()
+  ) {
+    throw new PublishError(
+      'device_not_eligible',
+      'the approved device has since been revoked or has expired. Nothing was ' +
+        'changed. Call relic_enroll_device with replace: true.'
+    );
+  }
+
   const email = normalizeEmail(
     expectString(ownerParty['email'], 'owner email')
   );
@@ -738,9 +773,15 @@ export async function confirmDevice(
     );
   }
 
+  // What this machine has accepted for an owner survives a renewal under the
+  // same owner, so a replaced key cannot be used to roll the roster back.
+  const latest = await loadDeviceEntry(origin);
   await writeDeviceEntry(origin, {
     ...entry,
     enrollment: undefined,
+    ...(latest?.owner?.identity_id === owner.identityId
+      ? { owner_seen: latest.owner_seen }
+      : {}),
     cert: deviceCert,
     owner: {
       identity_id: owner.identityId,
@@ -783,6 +824,44 @@ async function fetchEnrollment(
   return expectRecord(body, 'enrollment status');
 }
 
+/** The `device_auth` block of a device-signed POST. */
+export interface DeviceAuth {
+  readonly device_id: string;
+  readonly nonce: string;
+  readonly at: number;
+  readonly signature: string;
+}
+
+/**
+ * Sign one POST as this device. The `device_request` statement binds the path
+ * and the body, and the nonce is fresh, so the block works once.
+ */
+export async function signDeviceRequest(
+  signer: DeviceSigner,
+  path: string,
+  body: Readonly<Record<string, unknown>>
+): Promise<DeviceAuth> {
+  const statement: StatementMap['device_request'] = {
+    at: Date.now(),
+    body_sha256: sha256Hex(canonicalJson(body)),
+    device_id: signer.deviceId,
+    method: 'POST',
+    nonce: freshNonce(),
+    path,
+  };
+  const signature = await signDeviceStatement(
+    signer,
+    'device_request',
+    statement
+  );
+  return {
+    device_id: signer.deviceId,
+    nonce: statement.nonce,
+    at: statement.at,
+    signature,
+  };
+}
+
 /**
  * Ask the service for this device's context and verify it against the pin.
  *
@@ -798,27 +877,9 @@ export async function fetchDeviceContext(
   pin: DeviceOwner
 ): Promise<DeviceContext> {
   const path = `/api/devices/${entry.device_id}/context`;
-  const statement: StatementMap['device_request'] = {
-    at: Date.now(),
-    body_sha256: sha256Hex(canonicalJson({})),
-    device_id: entry.device_id,
-    method: 'POST',
-    nonce: freshNonce(),
-    path,
-  };
-  const signature = await signDeviceStatement(
-    signer,
-    'device_request',
-    statement
-  );
   const body = expectRecord(
     await postJson(deps, `${deps.serviceOrigin}${path}`, {
-      device_auth: {
-        device_id: entry.device_id,
-        nonce: statement.nonce,
-        at: statement.at,
-        signature,
-      },
+      device_auth: await signDeviceRequest(signer, path, {}),
     }),
     'device context'
   );

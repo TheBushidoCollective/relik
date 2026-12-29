@@ -115,6 +115,7 @@ import {
   type DecisionVerdict,
   MemoryStore,
   type MintLogEntry,
+  type OwnerBinding,
   type PasskeyCredential,
   type PasskeyRecord,
   type ReasonClass,
@@ -140,6 +141,7 @@ import {
   accessEventsFor,
   backfillWraps,
   bindCredential,
+  claimAddressOwned,
   identitySigner,
   currentIdentity,
   designateRecovery,
@@ -169,6 +171,14 @@ import {
   refusePrivatePolicy,
   refusePrivateTtl,
 } from './private/publish.ts';
+import {
+  ownerAnswer,
+  ownerFields,
+  type Publisher,
+  recordOwner,
+  republishBinding,
+  verifyPublisher,
+} from './private/publisher.ts';
 import {
   completeSeal,
   claimInvitation,
@@ -466,7 +476,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     if (head === 'api')
-      return apiRoute(segments.slice(1), request, url, ip, now);
+      return apiRoute(
+        canonicalApiRoute(segments.slice(1)),
+        request,
+        url,
+        ip,
+        now
+      );
 
     if (head === 'assets')
       return serveAsset(segments.slice(1).join('/'), request);
@@ -811,7 +827,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       third === 'republish' &&
       request.method === 'POST'
     ) {
-      return republishRoute(second, request, ip, now);
+      return guarded(() => republish(second, request, ip, now));
     }
     if (
       first === 'relics' &&
@@ -1601,8 +1617,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
         if (second === 'relics' && get) {
           const identity = await currentIdentity(env, email);
           if (identity === undefined) {
-            return Response.json({ owned: [], shared_with_me: [] });
+            return Response.json({
+              owned: [],
+              shared_with_me: [],
+              waiting: (await store.listAddressOwned(email)).length,
+            });
           }
+          await claimAddressOwned(env, identity);
           const coverage = url.searchParams.get('coverage') === '1';
           return Response.json(await ownedAndShared(env, identity, coverage));
         }
@@ -1696,14 +1717,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
               row.ownerIdentityId !== undefined &&
               (await currentIdentity(env, normalizeEmail(session.email)))
                 ?.identityId === row.ownerIdentityId;
+            const email =
+              session === undefined ? undefined : normalizeEmail(session.email);
             return Response.json({
               access: 'public',
               relic_id: relicId,
+              // The verified owner: by identity, or by the address the relik
+              // is held for. The notification address is the publisher's
+              // own choice, so it proves no ownership.
               owned_by_me:
-                session !== undefined &&
+                manage || (email !== undefined && row.ownerAddress === email),
+              notifies_me:
+                email !== undefined &&
                 row.ownerEmail !== undefined &&
-                normalizeEmail(session.email) ===
-                  normalizeEmail(row.ownerEmail),
+                normalizeEmail(row.ownerEmail) === email,
               manage,
               settings: settingsView(row),
               ...(manage
@@ -2391,6 +2418,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('invalid_publish_metadata', { relic_id: relicId });
     }
     let privateOwner: IdentityRecord | undefined;
+    let publisher: Publisher | undefined;
+    let ownerCheck: ProblemCode | undefined;
     if (isPrivate) refusePrivatePolicy(body);
 
     let title: string | undefined;
@@ -2557,6 +2586,36 @@ export function createApp(options: AppOptions = {}): RelicApp {
       });
       privateOwner = verdict.owner;
       expiresAt = verdict.expiresAt;
+    } else {
+      // The page names the account it showed. Cookies are shared between
+      // tabs, so the session may have ended or changed since.
+      const expected = body['expected_owner'];
+      if (expected !== undefined && typeof expected !== 'string') {
+        return refuse('invalid_publish_metadata', { relic_id: relicId });
+      }
+      const currentTime = clock();
+      try {
+        publisher = await verifyPublisher(privateEnv(currentTime), {
+          request,
+          body,
+          session: await sessionOf(request, currentTime),
+          allowSession: true,
+        });
+      } catch (error) {
+        ownerCheck = unverifiedPublish(error);
+      }
+      if (
+        expected !== undefined &&
+        (publisher?.kind !== 'session' ||
+          publisher.email !== normalizeEmail(expected))
+      ) {
+        return refuse('publish_identity_required', {
+          relic_id: relicId,
+          detail:
+            'You are no longer signed in as the account this publish was confirmed for. Nothing was published.',
+        });
+      }
+      if (publisher === undefined) logUnowned(publishingClient);
     }
     const publishToken = mintPublishToken();
 
@@ -2580,7 +2639,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
             ownerIdentityId: privateOwner?.identityId,
             accessEpoch: 0,
           }
-        : {}),
+        : ownerFields(publisher)),
       decisionsOpen,
     });
     if (!created) return refuse('relic_id_collision', { relic_id: relicId });
@@ -2590,6 +2649,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
         ownerIdentityId: privateOwner.identityId,
         access: 'private',
         at: now,
+      });
+    } else if (publisher !== undefined) {
+      await recordOwner(privateEnv(now), publisher, {
+        id: relicId,
+        access: undefined,
+        grantedAt: now,
       });
     }
 
@@ -2617,52 +2682,35 @@ export function createApp(options: AppOptions = {}): RelicApp {
             access_epoch: 0,
             owner_epoch: privateOwner?.recipientsEpoch,
           }
-        : {}),
+        : ownerAnswer(publisher, ownerCheck)),
     });
   }
 
   /**
-   * A republish to a private relic (plan 4.7, 4.13): the publish token is
-   * required, a title or share verifier is refused, and the response names the
-   * access mode and both epochs. Public relics go straight to republish.
+   * A publish that proved no publisher. With the flag required this refuses;
+   * with it off the publish goes on, and the answer is the code to report back,
+   * if evidence was presented at all.
    */
-  async function republishRoute(
-    rawId: string,
-    request: Request,
-    ip: string,
-    now: number
-  ): Promise<Response> {
-    const row = await store.getRelic(rawId);
-    if (row?.access !== 'private') return republish(rawId, request, ip, now);
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = (await request.clone().json()) as Record<string, unknown>;
-    } catch {
-      return refuse('invalid_publish_token');
-    }
-    return guarded(async () => {
-      refusePrivatePolicy(parsed);
-      refusePrivateTtl(parsed, config.privateMaxTtlDays);
-      if (!(await publishTokenOk(row, parsed['publish_token']))) {
-        return refuse('invalid_publish_token');
-      }
-      const response = await republish(rawId, request, ip, now);
-      if (!response.ok) return response;
-      const owner = await ownerRecord(privateEnv(now), row);
-      const opened = (await store.getRelic(rawId)) ?? row;
-      const body = (await response.json()) as Record<string, unknown>;
-      return Response.json({
-        ...body,
-        access: 'private',
-        access_epoch: opened.accessEpoch ?? 0,
-        owner_epoch: owner.recipientsEpoch,
-      });
-    });
+  function unverifiedPublish(error: unknown): ProblemCode | undefined {
+    if (
+      config.publishIdentity === 'required' ||
+      !(error instanceof ProblemError)
+    )
+      throw error;
+    return error.code === 'publish_identity_required' ? undefined : error.code;
+  }
+
+  /** The client's name and nothing else: enough to count who is unowned. */
+  function logUnowned(publishingClient: string): void {
+    console.log(
+      `relik: unowned publish client=${JSON.stringify(publishingClient)}`
+    );
   }
 
   /**
    * A republish: the same relic id, new bytes, authorized by the publish
-   * token rather than by a fresh grant.
+   * token and a verified device that owns the relic, rather than by a fresh
+   * grant.
    *
    * The token check is a hash comparison, and the comparison is constant
    * time, because a timing side channel on the one bearer credential this
@@ -2677,6 +2725,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
    * until the publish completes: a republish in flight must not be able to
    * destroy the only servable bytes, and a delete arriving mid-upload still
    * finds every version to hash and remove.
+   *
+   * A private relic (plan 4.7, 4.13) also refuses a title or share verifier,
+   * and its response names the access mode and both epochs.
    */
   async function republish(
     rawId: string,
@@ -2721,7 +2772,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('relic_not_found', { relic_id: relicId });
     }
 
-    const body = (await readJson(request)) as Record<string, unknown>;
+    const parsed =
+      (await readBoundedJson(request, 'invalid_publish_metadata')) ?? {};
+    if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return refuse('invalid_publish_metadata', { relic_id: relicId });
+    }
+    const body = parsed as Record<string, unknown>;
+    // Checked on the row and the body the version write below uses.
+    if (row.access === 'private') {
+      refusePrivatePolicy(body);
+      refusePrivateTtl(body, config.privateMaxTtlDays);
+    }
 
     const presented = body['publish_token'];
     if (typeof presented !== 'string') {
@@ -2853,9 +2914,28 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('invalid_publish_metadata', { relic_id: relicId });
     }
 
-    let next: RelicRow | undefined;
+    // The token is necessary and no longer sufficient: the new version needs a
+    // verified device that owns the relik, or may take it on.
+    let publisher: Publisher | undefined;
+    let binding: OwnerBinding | undefined;
+    let ownerCheck: ProblemCode | undefined;
+    const env = privateEnv(clock());
     try {
-      next = await store.beginVersion(
+      const verified = await verifyPublisher(env, {
+        request,
+        body,
+        allowSession: false,
+      });
+      if (verified.kind === 'device') {
+        binding = await republishBinding(env, row, verified.identity);
+        publisher = verified;
+      }
+    } catch (error) {
+      ownerCheck = unverifiedPublish(error);
+    }
+
+    const open = (ownerBinding: OwnerBinding | undefined) =>
+      store.beginVersion(
         relicId,
         rendererClass as RendererClass,
         declared,
@@ -2863,17 +2943,36 @@ export function createApp(options: AppOptions = {}): RelicApp {
         ownerUpdate,
         notify,
         shareVerifierUpdate,
-        decisionsUpdate
+        decisionsUpdate,
+        ownerBinding
       );
+    let next: RelicRow | undefined;
+    try {
+      next = await open(binding);
     } catch (error) {
-      if (error instanceof ProblemError)
-        return refuse(error.code, error.options);
-      throw error;
+      // Another binder got there between the check and the write.
+      if (!(error instanceof ProblemError) || error.code !== 'owner_required')
+        throw error;
+      ownerCheck = unverifiedPublish(error);
+      publisher = undefined;
+      binding = undefined;
+      next = await open(undefined);
     }
     if (next === undefined) {
       return refuse('relic_not_found', { relic_id: relicId });
     }
     await store.deleteCovers(relicId);
+    if (publisher === undefined) {
+      logUnowned(row.publishingClient);
+    } else {
+      await recordOwner(env, publisher, next);
+      if (binding?.replaces !== undefined) {
+        await store.deleteOwnedRelic(binding.replaces, relicId);
+      }
+      if (row.ownerAddress !== undefined) {
+        await store.deleteAddressOwned(row.ownerAddress, relicId);
+      }
+    }
 
     const upload = await storage.signUpload(
       objectKey(relicId, next.version),
@@ -2892,6 +2991,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
       relic_expires_at: relicExpiryIso(row.expiresAt),
       report_url: `${config.serviceOrigin}/abuse`,
       disclosure_url: `${config.serviceOrigin}/policy`,
+      ...ownerAnswer(publisher, ownerCheck),
+      // The row as written: a republish may have bound its owner just now.
+      ...(next.access === 'private'
+        ? {
+            access: 'private',
+            access_epoch: next.accessEpoch ?? 0,
+            owner_epoch: (await ownerRecord(env, next)).recipientsEpoch,
+          }
+        : {}),
     });
   }
 
@@ -4662,9 +4770,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
       await store.deleteInvitesForRelic(relicId);
       await store.deleteInviteClaimsForRelic(relicId);
       await store.deleteAccessRequestsForRelic(relicId);
-      if (row.ownerIdentityId !== undefined) {
-        await store.deleteOwnedRelic(row.ownerIdentityId, relicId);
-      }
+    }
+    if (row?.ownerIdentityId !== undefined) {
+      await store.deleteOwnedRelic(row.ownerIdentityId, relicId);
+    }
+    if (row?.ownerAddress !== undefined) {
+      await store.deleteAddressOwned(row.ownerAddress, relicId);
     }
 
     if (existing !== undefined) {
@@ -7856,6 +7967,21 @@ function optional(value: FormDataEntryValue | null): string | undefined {
   return text.length === 0 ? undefined : text;
 }
 
+/**
+ * A relik has one row and many spellings (case, `i`, `l`, `o`). Every API
+ * route gets the canonical one, so no access gate can miss the row its handler
+ * writes.
+ */
+function canonicalApiRoute(rest: readonly string[]): readonly string[] {
+  const [head, id, ...tail] = rest;
+  if (head !== 'relics' || id === undefined) return rest;
+  try {
+    return [head, parseRelicId(id), ...tail];
+  } catch {
+    return rest; // The route refuses it.
+  }
+}
+
 /** Accept a full URL and strip the origin and everything from `#`. */
 export function stripToRelicId(submitted: string): string {
   const withoutFragment = submitted.split('#')[0] ?? '';
@@ -8528,7 +8654,8 @@ claude plugin install relik@relik</code></pre>
         <h2>One sentence to publish</h2>
         <p>The agent passes a path, never the file&rsquo;s contents, so the
         plaintext does not enter your conversation. It encrypts here, uploads
-        the ciphertext, and gives the link back.</p>
+        the ciphertext, and gives the link back. The first publish from a
+        machine needs a one-time approval.</p>
         <pre class="transcript"><code><span class="who">you</span>    publish ./release-notes.html as a relik
 <span class="who">agent</span>  Published. ${host}/01JC9M4T7KQZ2V8XH5RN3PWEYD#q7Tn-&hellip;</code></pre>
         <p>Send the link anywhere. Opening it takes a browser and the whole
@@ -8639,6 +8766,7 @@ npx -y relic-mcp@latest install --client cursor${hosted ? '' : ` --origin ${orig
             <li><strong>A title, in the clear.</strong> It defaults to your filename and shows in link previews.</li>
             <li><strong>A cover image of the first screen,</strong> unless you decline it when you publish.</li>
             <li><strong>A coarse file type,</strong> the publishing tool&rsquo;s name, and the upload time and IP address, kept for abuse response.</li>
+            <li><strong>Who published it:</strong> the verified address or identity behind each new relik.</li>
             <li><strong>Addresses you share to,</strong> and the addresses of people who comment.</li>
           </ul>
         </div>
@@ -9036,6 +9164,9 @@ site data for this origin removes every remembered key.
 - **A title, in the clear.** The publishing tool defaults it to your
   filename. We store it, the relik's page carries it in its metadata, and
   every link preview shows it.
+- **Who published it.** We store the verified address or identity of whoever
+  published each new relik. A machine needs a one-time approval before its
+  first publish, and the web page needs sign-in. Reading still needs no account.
 - **The whole content of a public relik**, because we hold its key.
 - **A cover image, unencrypted.** By default relic-mcp renders the first screen
   of the file on your machine and uploads a 1200x630 preview image. The server
@@ -9097,7 +9228,8 @@ your transcripts. This is structural, not a defect we plan to fix.
 Every page has an Upload button at the top right, and the page at \`/publish\`
 encrypts and uploads a file you drop on it. So does any other page of this
 site, the homepage included: a file dropped there, or chosen with Upload, opens
-the same publisher in a dialog and starts a new relik, and nothing is sent
+the same publisher in a dialog and starts a new relik. Publishing here needs
+sign-in, and we record you as the relik's owner. Nothing about your file is sent
 until you confirm it. The file is encrypted by JavaScript in your browser.
 For link reliks, the link holds the key; we cannot recover it. A private
 relik's link has no key, and access requires an authorized passkey. A public

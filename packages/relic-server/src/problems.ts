@@ -114,6 +114,7 @@ export type ProblemCode =
   | 'invalid_identity'
   | 'invalid_statement'
   | 'private_rate_limited'
+  | 'publish_identity_required'
   | 'owner_required'
   | 'owner_exists'
   | 'fingerprint_mismatch'
@@ -224,6 +225,7 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_identity: 400,
   invalid_statement: 400,
   private_rate_limited: 429,
+  publish_identity_required: 401,
   owner_required: 403,
   owner_exists: 409,
   fingerprint_mismatch: 409,
@@ -338,6 +340,7 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   invalid_identity: 'Invalid private-share key payload',
   invalid_statement: 'Invalid signed statement',
   private_rate_limited: 'Too many private-share requests',
+  publish_identity_required: 'Publishing needs a verified owner',
   owner_required: "Only the relik's owner can do that",
   owner_exists: 'This relik already has an owner',
   fingerprint_mismatch: 'The fingerprint does not match',
@@ -370,6 +373,24 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   public_copy_unsupported: 'A public copy does not support this',
   public_key_unavailable: 'The key for this public copy is unavailable',
 };
+
+/**
+ * The whole way through, not a summary: relic-mcp clients older than publisher
+ * identity print this text verbatim and nothing else.
+ */
+export const PUBLISH_IDENTITY_DETAIL =
+  'Publishing needs a verified owner. Nothing was uploaded. In relic-mcp: ' +
+  '1. Update the Relik plugin, or use relic-mcp 0.26.0 or later, and restart ' +
+  'your agent. If this machine is already approved, that is all. ' +
+  '2. Otherwise call relic_enroll_device and open the link it returns. ' +
+  '3. Sign in, set up your passkey if asked, type the device fingerprint and ' +
+  'approve. 4. Call relic_confirm_device with the owner fingerprint shown. ' +
+  'You do this once per machine. In a browser, sign in on the publish page.';
+
+/** A republish by somebody else. It never names the owner. */
+export const OWNER_MISMATCH_DETAIL =
+  'This relik belongs to a different owner than the one this machine is ' +
+  'approved for. Nothing was uploaded.';
 
 export interface ProblemExtensions {
   readonly settings_check?:

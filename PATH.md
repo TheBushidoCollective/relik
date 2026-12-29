@@ -336,6 +336,11 @@ All proof writes target the local in-memory service. The browser is an isolated 
 
 # Publish from the browser
 
+Publishing in the browser needs a signed-in session (2026-12-29). The path runs
+with `RELIC_PUBLISH_IDENTITY=required`, and before the reader confirms, the only
+requests allowed are `/api/auth/*` and `/api/identity`, none carrying the
+filename.
+
 A visitor opens `/publish`, drops a file or folder, reviews it and its link-preview title, and gets a link whose key never reached the service. The public title defaults to the original source name and stays separate from the editable encrypted filename, including when ZIP expansion is toggled. A cleared title sends no title and no filename. Folder and ZIP enumeration can be cancelled. A file over the page's ceiling is refused before any grant. A file dropped on any relik page, including one that fills the window with a sandboxed frame, opens the same publisher in a dialog over it and makes a new relik, and a relik that takes file drops itself keeps them. The homepage takes a drop the same way, and every page's top bar ends in an Upload button that opens a file chooser and the same dialog.
 
 ## Acceptance command
@@ -386,6 +391,30 @@ Steps 8 and 9 use the browser's own drag path (`Input.dispatchDragEvent` with a 
 Step 10 asserts the homepage names exactly `/assets/landing.js`, and that the dialog it opens is styled although the homepage has none of the viewer's stylesheet (a button with no fill or padding fails). Step 11 uses a real trusted click and Chrome's file-chooser interception (`Page.setInterceptFileChooserDialog`, then `DOM.setFileInputFiles`), because a chooser only opens for a click the browser treats as the visitor's. Step 12 checks the last action of every bar and that its right edge and the page's scroll width fit at 1280, 390 and 320px. The negative control that was run removed the Upload button from the policy page's bar, and step 12 failed there. Steps 10 and 11 wait for the page's `load` event first: the Upload link is in the HTML before the script that arms it, and a drop or click in that gap goes nowhere. The proof raced there until it waited, and passes eight runs in eight with the wait.
 
 Not proven here: the loopback upload is same-origin, so the browser's cross-origin preflight to the real bucket is not exercised. The bucket's CORS rule admits `PUT` from the service origin, and the private-share rekey already relies on it, but the first publish from the live page is the check. After a deploy, publish a small file from the live `/publish` in an owned headless Chrome and open the link; a CORS failure shows as "The upload was interrupted" with no `PUT` reaching storage. Not proven either: Safari and Firefox, a drag from the operating system's own file manager (the proof drives the browser's drag path, not the OS's), a real native file-chooser dialog (the proof intercepts it), and files near the 100 MB ceiling. The abuse form carries no script and takes no drop, by design.
+
+# Owned publishing
+
+With `RELIC_PUBLISH_IDENTITY=required`, no publish or republish succeeds without
+a verified owner. This path runs the built MCP bundle and headless Chrome against
+such a server: unsigned grants and republishes are refused with no state change,
+a new person enrolls a machine through the browser and publishes, an old
+ownerless relik binds on republish while a second owner is refused, and a web
+publish by email code is claimed once a passkey exists. It ends with
+`OWNED_PUBLISH_PATH_OK`. The browser publish, private publish, private shares and
+settings paths also run with the requirement on.
+
+## Acceptance command
+
+```sh
+bun run --cwd packages/relic-mcp build
+bun run --cwd packages/relic-viewer build
+RELIC_CHROME_PATH=<isolated-headless-shell> bun packages/relic-mcp/test/owned-publish-path.ts
+```
+
+It runs on the memory store and memory object storage. After the flag is turned on
+in production, prove there: an unsigned grant returns 401, a publish from an
+approved machine reports its owner, an existing ownerless link still opens, and a
+signed-in web publish succeeds.
 
 # Multi-file codec
 
