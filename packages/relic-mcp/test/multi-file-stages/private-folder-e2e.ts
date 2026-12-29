@@ -51,7 +51,7 @@ if (!chromePath) {
       bytes: Buffer.from('# Private folder end to end\n\nReadable markdown.\n'),
     },
     { path: 'data.json', bytes: Buffer.from('{"private":true}\n') },
-    { path: 'private-proof.txt', bytes: Buffer.from('third file\n') },
+    { path: 'private-proof.md', bytes: Buffer.from('third file\n') },
   ];
   for (const file of files) await writeFile(join(root, file.path), file.bytes);
   const store = new MemoryStore();
@@ -156,7 +156,7 @@ if (!chromePath) {
       );
     const controlDir = join(scratch, 'single-control');
     await mkdir(controlDir);
-    const controlPath = join(controlDir, 'private-proof.txt');
+    const controlPath = join(controlDir, 'private-proof.md');
     await writeFile(controlPath, 'single file control\n');
     const controlEnv = {
       ...env,
