@@ -551,3 +551,24 @@ The compare-and-swap is not observable over the path because an invitation can o
 Not run in this slice: budget charged per call, `statements[0]` served for every grant, fingerprint check skipped, version filter dropped, signer membership skipped, claim not emptying the invitation's wraps, invitation lookup charge skipped, and invitation rows added to `extendPrivateLifetime` (the last belongs to the server fake-GCS test).
 
 The post-deploy operator targets are `DIRECT_LIVE share=201 notice=received open=ok deleted=ok` and `INVITE_LIVE create=201 code_open=ok claim=201 confirm=201 deleted=ok`. Neither is claimed here as run. Loopback does not prove real passkeys, real mail delivery, production GCS lifecycle timing or cross-instance budget enforcement. Live test writes to a shared system of record are not permitted; use an appropriate test mode or leave that leg unproven.
+
+# Shared state
+
+After `bun run build` and `bun run --cwd packages/relic-mcp build`, from the repository root with an owned headless Chrome or chrome-headless-shell:
+
+```sh
+RELIC_CHROME_PATH=<owned headless shell> bun packages/relic-mcp/test/shared-state-path.ts
+```
+
+It boots the real server over memory stores, serves the built viewer and the frame on a second site, publishes through the built relic-mcp over stdio, and drives a signed-in reader A, a signed-in reader B and a signed out reader with real mouse and keyboard input. The private stage adds an owner and a reader with virtual passkeys. It ends with `SHARED_STATE_PATH_OK` after eight receipts:
+
+1. `SHARED_STATE_STEP_1`: markdown, HTML and JSX are published.
+2. `SHARED_STATE_STEP_2`: what A ticks, types and clicks reaches B's open page. A password field is not saved. Two clicks on one `useRelikState` counter give 2. A signed out tick asks for sign-in and changes nothing.
+3. `SHARED_STATE_STEP_3`: B types over A's text and is asked; "Keep mine" saves B's, "Use theirs" shows A's.
+4. `SHARED_STATE_STEP_4`: a page that writes on load and on a timer saves nothing, before and after the reader has agreed once.
+5. `SHARED_STATE_STEP_5`: after a republish, moved and unchanged items keep their ticks, a reworded one does not and a removed one is gone. An open page says a newer version exists. Version 1 shows the file as published and saves nothing.
+6. `SHARED_STATE_STEP_6`: `relic_read_state` returns values and authors; the stored documents hold no name or value in the clear.
+7. `SHARED_STATE_STEP_7`: a private reader granted only the new version sees an earlier value with its author. A refused carry still publishes, and the owner's next open carries.
+8. `SHARED_STATE_STEP_8`: after deleting each relik no state document remains.
+
+Not proven by it: Safari and Firefox (the user-activation gate is measured in Chrome only), touch and IME input, the GCS store (the server tests cover it against a fake), and the live service. After a deploy, repeat steps 1, 2 and 6 by hand on a relik made for the check, and delete it.

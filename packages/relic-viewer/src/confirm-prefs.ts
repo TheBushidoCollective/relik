@@ -1,10 +1,14 @@
 /**
  * Reader confirmations the reader has chosen not to see again.
  *
- * Exactly three kinds exist: a link request from a rendered frame ('link'), the
- * large-open confirmation ('large-open') and the delete-comment confirmation
- * ('delete-comment'). Private delete and private rekey are not kinds, because
- * they are irreversible or security-sensitive, so no preference can skip them.
+ * Exactly four kinds exist: a link request from a rendered frame ('link'), the
+ * large-open confirmation ('large-open'), the delete-comment confirmation
+ * ('delete-comment') and agreeing that a page may save what the reader changes
+ * ('save-state'). Private delete and private rekey are not kinds, because they
+ * are irreversible or security-sensitive, so no preference can skip them.
+ *
+ * Agreeing to save belongs to the account that agreed: 'save-state' carries the
+ * address, and another account signing in on this browser is asked afresh.
  *
  * A choice is recorded only with a ReaderConfirmation, which readerConfirmed()
  * makes from a trusted click event on the dialog's own Confirm control. A frame
@@ -21,7 +25,12 @@
  * detected, so choices made there persist for that session. The spec says so.
  */
 
-export const CONFIRM_KINDS = ['link', 'large-open', 'delete-comment'] as const;
+export const CONFIRM_KINDS = [
+  'link',
+  'large-open',
+  'delete-comment',
+  'save-state',
+] as const;
 export type ConfirmKind = (typeof CONFIRM_KINDS)[number];
 
 /** Whether a kind is keyed by relic and version. A delete-comment choice spans versions. */
@@ -29,6 +38,7 @@ const VERSIONED: Record<ConfirmKind, boolean> = {
   link: true,
   'large-open': true,
   'delete-comment': false,
+  'save-state': true,
 };
 
 export interface ConfirmPref {
@@ -36,11 +46,14 @@ export interface ConfirmPref {
   readonly relicId: string;
   /** Present for the versioned kinds only. */
   readonly version?: number;
+  /** The signed-in address, for 'save-state' only. */
+  readonly account?: string;
 }
 
 export const CONFIRM_PREFS_KEY = 'relic-confirm-prefs:v1';
 export const CONFIRM_PREFS_CAP = 500;
 const RELIC_ID_LIMIT = 200;
+const ACCOUNT_LIMIT = 320;
 
 const READER: unique symbol = Symbol('reader confirmation');
 
@@ -76,39 +89,54 @@ function isRelicId(value: unknown): value is string {
   return true;
 }
 
-/** The choice a kind, relic and version name, or undefined when they are not valid. */
+/** The choice a kind, relic, version and account name, or undefined when they are not valid. */
 function keyOf(
   kind: unknown,
   relicId: unknown,
-  version?: unknown
+  version?: unknown,
+  account?: unknown
 ): ConfirmPref | undefined {
   if (!isKind(kind) || !isRelicId(relicId)) return undefined;
   if (!VERSIONED[kind]) return { kind, relicId };
   if (typeof version !== 'number') return undefined;
   if (!Number.isSafeInteger(version) || version < 1) return undefined;
-  return { kind, relicId, version };
+  if (kind !== 'save-state') return { kind, relicId, version };
+  if (typeof account !== 'string') return undefined;
+  if (account.length === 0 || account.length > ACCOUNT_LIMIT) return undefined;
+  return { kind, relicId, version, account };
 }
 
-/** One stored entry, with no field beyond the three it may carry. */
+/** One stored entry, with no field beyond the ones its kind carries. */
 function strictEntry(item: unknown): ConfirmPref | undefined {
   if (typeof item !== 'object' || item === null || Array.isArray(item)) {
     return undefined;
   }
   const record = item as Record<string, unknown>;
   for (const field of Object.keys(record)) {
-    if (field !== 'kind' && field !== 'relicId' && field !== 'version') {
+    if (
+      field !== 'kind' &&
+      field !== 'relicId' &&
+      field !== 'version' &&
+      field !== 'account'
+    ) {
       return undefined;
     }
   }
   const kind = record['kind'];
   if (!isKind(kind)) return undefined;
   if (!VERSIONED[kind] && record['version'] !== undefined) return undefined;
-  return keyOf(kind, record['relicId'], record['version']);
+  if (kind !== 'save-state' && record['account'] !== undefined) {
+    return undefined;
+  }
+  return keyOf(kind, record['relicId'], record['version'], record['account']);
 }
 
 function sameChoice(a: ConfirmPref, b: ConfirmPref): boolean {
   return (
-    a.kind === b.kind && a.relicId === b.relicId && a.version === b.version
+    a.kind === b.kind &&
+    a.relicId === b.relicId &&
+    a.version === b.version &&
+    a.account === b.account
   );
 }
 
@@ -143,7 +171,12 @@ export interface ConfirmPrefs {
   /** Whether choices survive a reload in this browser. False where storage refuses writes. */
   readonly persistent: boolean;
   /** Whether the reader has chosen to skip this confirmation. A version is ignored for delete-comment. */
-  has(kind: ConfirmKind, relicId: string, version?: number): boolean;
+  has(
+    kind: ConfirmKind,
+    relicId: string,
+    version?: number,
+    account?: string
+  ): boolean;
   /** The choices recorded for one relic. */
   list(relicId: string): readonly ConfirmPref[];
   /** Records a choice. Refused without a reader confirmation, or for an unknown kind or a bad version. */
@@ -201,8 +234,8 @@ export function createConfirmPrefs(storage: Storage | undefined): ConfirmPrefs {
     get persistent(): boolean {
       return persistent;
     },
-    has(kind, relicId, version) {
-      const key = keyOf(kind, relicId, version);
+    has(kind, relicId, version, account) {
+      const key = keyOf(kind, relicId, version, account);
       return (
         key !== undefined && entries.some((entry) => sameChoice(entry, key))
       );
@@ -212,7 +245,7 @@ export function createConfirmPrefs(storage: Storage | undefined): ConfirmPrefs {
     },
     remember(proof, pref) {
       if (!isProof(proof)) return false;
-      const key = keyOf(pref.kind, pref.relicId, pref.version);
+      const key = keyOf(pref.kind, pref.relicId, pref.version, pref.account);
       if (key === undefined) return false;
       if (!entries.some((entry) => sameChoice(entry, key))) entries.push(key);
       if (entries.length > CONFIRM_PREFS_CAP) {
@@ -222,7 +255,7 @@ export function createConfirmPrefs(storage: Storage | undefined): ConfirmPrefs {
       return true;
     },
     forget(pref) {
-      const key = keyOf(pref.kind, pref.relicId, pref.version);
+      const key = keyOf(pref.kind, pref.relicId, pref.version, pref.account);
       if (key === undefined) return;
       entries = entries.filter((entry) => !sameChoice(entry, key));
       save();

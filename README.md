@@ -22,6 +22,12 @@ A public relik's title and cover are off unless the owner turns them on, and bot
 
 A private relik's link has no fragment: `https://relik.link/{id}`. Each version's content key is wrapped separately to each reader's identity, and each wrap opens only with that reader's passkey. The owner is emailed who asked, with their fingerprint and a link, and grants access per relik with one passkey tap. Revoking a reader stops the service serving them at once, and the current content is republished under a fresh key. Private reliks carry no title or cover, always expire, send generic notification mail (the access request email names the requester), and keep an access log. Their trade is stated plainly: the service holds requesters' and grantees' email addresses, their public keys, signed grant and revocation records, and the access log, so the operator learns who was let in and when. The operator still cannot read the content, unless the owner makes a public copy of a version, which the operator can read. Expired private reliks are removed from live storage one day after expiry, but deleted copies stay restorable by the operator under the bucket's soft-delete retention, so this is not immediate permanent erasure. Private mode needs a passkey whose provider supports the WebAuthn PRF extension. The disclosure in [`docs/spec/service.md`](docs/spec/service.md) section 5 has the full statement.
 
+## Saved values
+
+A signed-in reader can tick a `- [ ]` item in a Markdown relik, fill a named field in an HTML one, or use a control built on `useRelikState` in a JSX one, and everyone who opens the link sees it. The values survive a republish where the item, field or key still exists, and `relic_read_state` reads them back. Values are encrypted in the browser with a key derived from the relik's key, so the service stores ciphertext.
+
+**A saver's email address is visible to everyone who can open the relik**, along with the time and version. The service sees the same three, an opaque slot per value and its size. The publisher and every reader can read what is saved. An HTML or JSX page's own code chooses what gets saved, including anything typed in it, so it saves nothing until the reader agrees in Relik's own bar; after that its code can save something other than what the reader did, within about five seconds of a click or key press. If someone else saved the same checkbox or menu first, the change is sent once more, which from such a page can happen within five seconds without another click. Text fields ask before overwriting. See `/policy` and [`docs/plans/shared-state/plan.md`](docs/plans/shared-state/plan.md).
+
 ## What is honest about the claim
 
 The JavaScript that performs the decryption, and on `/publish` the encryption
@@ -52,7 +58,9 @@ portal) to prevent UDP STUN candidate gathering. This is defense in depth
 alongside the opaque sandbox, not an architectural impossibility. Future browser
 APIs or parser entry points could reopen egress channels before we patch them,
 and the containment costs relik capabilities: nested frames and workers in HTML
-and JSX reliks are denied. The sandbox keeps rendered content away from the
+and JSX reliks are denied. One thing does leave a rendered page: saved values,
+which Relik carries for a signed-in reader who has agreed (above), so the taskbar
+reads "Runs author code, saves if you agree". The sandbox keeps rendered content away from the
 decryption key. For a link relik that key never leaves the link and your
 browser; a public relik's key comes from the service. The isolation is
 about network reach, not safety: the code runs in your browser, can use your

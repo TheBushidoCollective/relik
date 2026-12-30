@@ -524,6 +524,17 @@ async function certifyDevice(
   return { keys, deviceId };
 }
 
+/** One saved-value document, for the deletes that must take it. */
+async function seedState(epoch: number): Promise<void> {
+  await store.mergeState(RELIC_ID, epoch, () => ({
+    relicId: RELIC_ID,
+    epoch,
+    rev: 1,
+    complete: true,
+    entries: {},
+  }));
+}
+
 /**
  * A private relic published by the owner's device and sealed at version 1,
  * with the owner and the device as its recipients.
@@ -1100,6 +1111,7 @@ describe('owner hard delete', () => {
         name.startsWith(`m/settings/${RELIC_ID}/`)
       )
     ).toBe(true);
+    await seedState(1);
 
     const attestation = await attest(owner, 'delete', RELIC_ID, [
       {
@@ -1125,6 +1137,7 @@ describe('owner hard delete', () => {
     ).toBe(false);
 
     expect(await store.getRelic(RELIC_ID)).toBeUndefined();
+    expect(await store.listStateEpochs(RELIC_ID)).toEqual([]);
     expect(await store.listWraps(RELIC_ID)).toHaveLength(0);
     expect(await store.getSeal(RELIC_ID, 1)).toBeUndefined();
     expect(await storage.stat(RELIC_ID)).toBeUndefined();
@@ -1853,6 +1866,8 @@ describe('security review: server fixes', () => {
         sealed.versionKey
       );
       const deletionRequest = await deleteRequest(owner, [1]);
+      await seedState(1);
+      await seedState(2);
       const deletionState: { response?: TestResponse } = {};
       const removeVersion = async () => {
         deletionState.response = await send(
@@ -1875,6 +1890,7 @@ describe('security review: server fixes', () => {
         grantRequest
       );
       expect(deletionState.response?.status).toBe(200);
+      expect(await store.listStateEpochs(RELIC_ID)).toEqual([2]);
       expect(granted.status).toBe(410);
       expect(granted.body['code']).toBe('version_deleted');
       expect(fake.objects.has(name)).toBe(false);

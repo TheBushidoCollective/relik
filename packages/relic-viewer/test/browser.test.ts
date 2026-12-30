@@ -1106,7 +1106,7 @@ export function annotate(snapshot, marks, anchors) {
       const label = markerLabelFor(route);
       expect(label.length).toBeGreaterThan(0);
       if (executes.includes(route)) {
-        expect(label).toBe('Runs author code, isolated');
+        expect(label).toBe('Runs author code, saves if you agree');
       } else {
         expect(label).not.toContain('Runs author code');
         expect(label).toContain('no author code');

@@ -185,6 +185,8 @@ import { createLinkConfirmBar } from './link-confirm-bar.ts';
 import { type ConfirmPrefs, createConfirmPrefs } from './confirm-prefs.ts';
 import { deleteRememberedStrip, rememberControl } from './confirmation-ui.ts';
 import { installSkippedConfirmations } from './skipped-confirmations.ts';
+import type { FrameStateHost } from './state/frame-host.ts';
+import { createSharedState, type SharedState } from './state/ui.ts';
 import { describeLinkRequest, LinkConfirmGate } from './open-link-confirm.ts';
 import { armFileDrop } from './drop-anywhere.ts';
 import { openPublisher } from './publish-entry.ts';
@@ -393,8 +395,8 @@ const MARKER_LABELS: Record<RenderRoute, string> = {
   notebook: 'Rendered as a notebook, no author code',
   'sandboxed-document': 'Downloads to your device, no author code',
   spreadsheet: 'Shown as a table, no author code',
-  'sandboxed-html': 'Runs author code, isolated',
-  'sandboxed-jsx': 'Runs author code, isolated',
+  'sandboxed-html': 'Runs author code, saves if you agree',
+  'sandboxed-jsx': 'Runs author code, saves if you agree',
   download: 'Downloads to your device, no author code',
 };
 
@@ -1110,7 +1112,12 @@ export function buildBar(
   // which is exactly the mismatch that breaks speech control.
   // Keyed on the route the viewer resolved, so the sentence describes what
   // this relic does rather than what the riskiest relic would.
-  const markerLabel = markerLabelFor(view.route, view.documentKind);
+  // A public copy saves nothing, so its pages can send nothing at all.
+  const markerLabel =
+    view.access === 'public_copy' &&
+    (view.route === 'sandboxed-html' || view.route === 'sandboxed-jsx')
+      ? 'Runs author code, isolated'
+      : markerLabelFor(view.route, view.documentKind);
   marker.setAttribute('aria-label', markerLabel);
   marker.title = `${markerLabel}. What Relik knows.`;
   marker.appendChild(icon(ICONS.source));
@@ -1685,7 +1692,8 @@ export function sandboxFrame(
   onDocumentState?: (state: DocumentStateMessage) => void,
   onDocumentBlocks?: (
     blocks: readonly DocumentBlock[] | null | 'invalid'
-  ) => void
+  ) => void,
+  state?: Pick<FrameStateHost, 'bind' | 'onMessage' | 'dispose'>
 ): FrameHandle {
   const frame = document.createElement('iframe');
   frame.className = 'usercontent-frame';
@@ -1749,6 +1757,7 @@ export function sandboxFrame(
   let documentBlocksReceived = false;
   const onMessage = (data: unknown): void => {
     if (disposed) return;
+    if (state?.onMessage(data)) return;
     const type =
       typeof data === 'object' && data !== null && 'type' in data
         ? data.type
@@ -1893,6 +1902,7 @@ export function sandboxFrame(
     readyType: 'relic:sandbox-ready',
     onBound: (bound) => {
       bound.subscribe(onMessage);
+      state?.bind((message) => bound.post(message));
       if (pendingPayload !== undefined)
         bound.post(pendingPayload, pendingTransfer);
       pendingPayload = undefined;
@@ -1931,6 +1941,7 @@ export function sandboxFrame(
       pendingTransfer = [];
       visibility?.disconnect();
       channel.dispose();
+      state?.dispose();
       frame.removeEventListener('load', onLoad);
     },
     annotate: (marks, anchors) =>
@@ -1968,16 +1979,23 @@ function payloadFor(view: ReadyView): RenderPayload | undefined {
 /** HTML renders on the usercontent origin and nowhere else. */
 export function renderSandboxedHtml(
   view: ReadyView,
-  usercontentOrigin: string
+  usercontentOrigin: string,
+  state?: FrameStateHost
 ): HTMLElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'doc doc-html';
   const text = decodeText(documentBytes(view));
   const mount = (html: string): void => {
-    const handle = sandboxFrame(view, usercontentOrigin, {
-      type: 'relic:render',
-      html,
-    });
+    const handle = sandboxFrame(
+      view,
+      usercontentOrigin,
+      { type: 'relic:render', html },
+      undefined,
+      [],
+      undefined,
+      undefined,
+      state
+    );
     wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   };
   const folder = view.folder;
@@ -2011,7 +2029,8 @@ export function renderSandboxedHtml(
  */
 export function renderSandboxedJsx(
   view: ReadyView,
-  usercontentOrigin: string
+  usercontentOrigin: string,
+  state?: FrameStateHost
 ): HTMLElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'doc doc-jsx';
@@ -2032,7 +2051,16 @@ export function renderSandboxedJsx(
     return wrapper;
   }
 
-  const handle = sandboxFrame(view, usercontentOrigin, payload);
+  const handle = sandboxFrame(
+    view,
+    usercontentOrigin,
+    payload,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    state
+  );
   wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   return wrapper;
 }
@@ -2262,7 +2290,10 @@ export function reportDocumentState(
 export function buildCurrentStage(
   view: ReadyView,
   usercontentOrigin: string,
-  options: { comparisonNotice?: boolean } = {}
+  options: {
+    comparisonNotice?: boolean;
+    frameState?: FrameStateHost | undefined;
+  } = {}
 ): HTMLElement {
   const main = document.createElement('main');
   main.className = `stage stage-${view.route}`;
@@ -2370,7 +2401,9 @@ export function buildCurrentStage(
       break;
     }
     case 'sandboxed-html':
-      main.appendChild(renderSandboxedHtml(view, usercontentOrigin));
+      main.appendChild(
+        renderSandboxedHtml(view, usercontentOrigin, options.frameState)
+      );
       break;
     case 'sandboxed-jsx':
       if (view.folder)
@@ -2379,7 +2412,9 @@ export function buildCurrentStage(
             'Files this page links to are not loaded here. Each file in this folder opens on its own.'
           )
         );
-      main.appendChild(renderSandboxedJsx(view, usercontentOrigin));
+      main.appendChild(
+        renderSandboxedJsx(view, usercontentOrigin, options.frameState)
+      );
       break;
     case 'pdf':
       main.appendChild(renderPdfView(view));
@@ -10766,11 +10801,12 @@ export function buildThread(
 /** The rendered relic, which is also the surface the marks are painted on. */
 export function buildStageWrap(
   view: ReadyView,
-  usercontentOrigin: string
+  usercontentOrigin: string,
+  frameState?: FrameStateHost
 ): HTMLElement {
   const wrap = document.createElement('div');
   wrap.className = 'stage-wrap';
-  wrap.appendChild(buildCurrentStage(view, usercontentOrigin));
+  wrap.appendChild(buildCurrentStage(view, usercontentOrigin, { frameState }));
   return wrap;
 }
 
@@ -11661,6 +11697,7 @@ export function renderReady(
     disposeSigning?.();
     disposeSigning = undefined;
     disposeComparison = undefined;
+    sharedState.dispose();
     if (
       readerWindow &&
       folderHistoryHandler !== undefined &&
@@ -11693,6 +11730,29 @@ export function renderReady(
 
   let activeView = view;
   const versionStore = versionsFor(relicId, view, deps);
+  const sharedState: SharedState = createSharedState({
+    relicId,
+    view,
+    deps,
+    prefs: confirmPrefs,
+    signIn(lead, onSignedIn) {
+      const outcome = document.createElement('div');
+      outcome.setAttribute('aria-live', 'polite');
+      const { form } = signInForm(lead, {
+        relicId,
+        fragment: view.access === 'private' ? '' : new URL(view.shareUrl).hash,
+        deps,
+        outcome,
+        label: 'Email',
+        onSignedIn,
+      });
+      return [form, outcome];
+    },
+    toast,
+    openCurrentVersion: () => {
+      void showVersion(activeView.currentVersion);
+    },
+  });
 
   /**
    * Keep existing controls mounted while counts and capabilities arrive. A
@@ -11896,6 +11956,14 @@ export function renderReady(
           signable: !publicCopy && isSignableView(activeView),
           view: activeView,
           deps,
+          ...(publicCopy
+            ? {}
+            : {
+                savedValues: {
+                  summary: () => sharedState.summary(),
+                  clear: () => sharedState.clear(),
+                },
+              }),
           onSaved: (next: RelicSettingsJSON) => {
             showSingle({ ...activeView, settings: next });
           },
@@ -11978,8 +12046,10 @@ export function renderReady(
     } else {
       thread = undefined;
     }
+    const statePage = sharedState.open(viewToShow);
     bar = barFor(false);
-    const wrap = buildStageWrap(viewToShow, usercontentOrigin);
+    statePage.decorateBar(bar);
+    const wrap = buildStageWrap(viewToShow, usercontentOrigin, statePage.frame);
     const stage = (wrap.firstElementChild as HTMLElement) ?? wrap;
     const row = buildRelicRow(
       wrap,
@@ -12047,6 +12117,7 @@ export function renderReady(
       row
     );
     thread?.attach(wrap);
+    statePage.attach(bar, wrap);
     afterRender?.(document.body);
     trackRenderState(stage, wrap, viewToShow.route, viewToShow.documentKind);
     void import('./signing/controller.ts')
@@ -12214,6 +12285,7 @@ export function renderReady(
   const showComparison = (left?: number, right?: number): void => {
     advance();
     if (thread && !thread.dispose()) return;
+    sharedState.close();
     decisionPanel?.close();
     if (pinnedView !== undefined) versionStore.unpin(pinnedView);
     pinnedView = undefined;
