@@ -34,7 +34,8 @@ const OPEN_ATTEMPTS = 3;
 
 export interface SavedValue {
   readonly record: StateRecord;
-  readonly author: string;
+  /** Null for a reader below comment level, who is told no address. */
+  readonly author: string | null;
   /** Epoch milliseconds. */
   readonly updatedAt: number;
   readonly version: number;

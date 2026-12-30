@@ -1,10 +1,30 @@
 import { PRIVATE_CARD } from './card.ts';
 import { privateActivityMail } from './mail.ts';
 import {
+  grantCovers,
   invitationRevokedByEpoch,
-  readableVersions,
+  isDeleted,
+  linkLive,
+  servedWrap,
+  sharingJson,
   standingOf,
 } from './private/access.ts';
+import {
+  type Caller,
+  identityStanding,
+  provenLink,
+  resolveCaller,
+} from './private/caller.ts';
+import {
+  createLink,
+  listLinks,
+  openLink,
+  parsePublishExtras,
+  revokeLink,
+  setLevels,
+  stampOpened,
+} from './private/links.ts';
+import { LINK_PROOF_HEADER } from '@relic/format/private';
 /**
  * The app server.
  *
@@ -80,6 +100,7 @@ import {
   destroyCopy,
   finishSweep,
   listCopies,
+  NEVER_ERASED,
   publicCopiesAllowed,
   setCopySettings,
   sweepCopies,
@@ -114,6 +135,7 @@ import {
   type CommentPatch,
   type DecisionRow,
   type DecisionVerdict,
+  type LinkRow,
   MemoryStore,
   type MintLogEntry,
   type OwnerBinding,
@@ -333,7 +355,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     addressLimiter,
     privateEnv,
     sessionOf,
-    privateReach,
+    privateCaller,
     checkShareProof,
     requireOwnerOrigin,
     readBoundedJson,
@@ -1443,6 +1465,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     'signing_cancel',
     'public_copy',
     'public_copy_settings',
+    'link_edit',
+    'access_level',
   ]);
 
   /**
@@ -1573,9 +1597,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
         if (session === undefined) return refuse('sign_in_required');
         const email = normalizeEmail(session.email);
         if (second === undefined && get) {
-          return Response.json(
-            await identityState(env, email, await store.getPasskeys(email))
-          );
+          return Response.json({
+            ...(await identityState(
+              env,
+              email,
+              await store.getPasskeys(email)
+            )),
+            sharing: sharingJson(config, email),
+          });
         }
         if (second === undefined && post) {
           const body = await privateBody(request, 'invalid_identity');
@@ -1740,6 +1769,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         if (third === 'access' && fourth === undefined && get) {
           const row = await liveRelic(env, relicId);
           const session = await sessionOf(request, now);
+          const linkProof = request.headers.has(LINK_PROOF_HEADER);
           if (row.access !== 'private') {
             const manage =
               session !== undefined &&
@@ -1780,16 +1810,24 @@ export function createApp(options: AppOptions = {}): RelicApp {
                 : {}),
             });
           }
-          if (session === undefined) return refuse('sign_in_required');
-          const view = await privateAccessView(env, relicId, session.email);
+          if (session === undefined && !linkProof) {
+            return refuse('sign_in_required');
+          }
+          const view = await privateAccessView(
+            env,
+            relicId,
+            session === undefined ? undefined : normalizeEmail(session.email),
+            request
+          );
           return Response.json(
-            view.me.role === 'owner'
+            view.me.role === 'owner' && session !== undefined
               ? {
                   ...view,
                   can_make_public_copy: publicCopiesAllowed(
                     config,
                     session.email
                   ),
+                  sharing: sharingJson(config, session.email),
                 }
               : view
           );
@@ -1802,12 +1840,67 @@ export function createApp(options: AppOptions = {}): RelicApp {
         }
         if (third === 'cover' && fourth === undefined && post) {
           const row = await store.getRelic(relicId);
-          if (row?.access === 'private') {
+          // A private relik takes a cover only for the link preview it asked for.
+          if (row?.access === 'private' && row.linkPreview === undefined) {
             return refuse('private_policy_violation', {
               policy_check: 'cover',
             });
           }
           return undefined as never;
+        }
+        if (third === 'links' && post) {
+          if (fourth === 'open' && fifth === undefined) {
+            return Response.json(
+              await openLink(env, relicId, request, clientIp(request, config)),
+              { headers: { 'cache-control': 'no-store' } }
+            );
+          }
+          const create = fourth === undefined;
+          const list = fourth === 'list' && fifth === undefined;
+          const revoke = fifth === 'revoke' && rest[5] === undefined;
+          if (!create && !list && !revoke) return undefined as never;
+          const session = await sessionOf(request, now);
+          const body = await privateBody(request, 'invalid_statement');
+          if (body['device_auth'] === undefined) {
+            if (session === undefined) return refuse('sign_in_required');
+            if (!list) requireOwnerOrigin(request);
+          }
+          const input = {
+            relicId,
+            body,
+            email:
+              session === undefined ? undefined : normalizeEmail(session.email),
+            method: request.method,
+            path: url.pathname,
+          };
+          if (list) {
+            return Response.json({ links: await listLinks(env, input) });
+          }
+          if (revoke) {
+            return Response.json({
+              link: await revokeLink(env, { ...input, linkId: fourth ?? '' }),
+            });
+          }
+          const link = await createLink(env, {
+            ...input,
+            passkeys: () => store.getPasskeys(input.email ?? ''),
+          });
+          return Response.json({ link }, { status: 201 });
+        }
+        if (third === 'levels' && fourth === undefined && post) {
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          requireOwnerOrigin(request);
+          const body = await privateBody(request, 'invalid_statement');
+          const email = normalizeEmail(session.email);
+          return Response.json({
+            levels: await setLevels(env, {
+              email,
+              relicId,
+              passkeys: await store.getPasskeys(email),
+              attestation: body['attestation'],
+            }),
+          });
         }
         if (third === 'comments' && fourth === 'list' && post) {
           const body = await privateBody(request, 'invalid_comment');
@@ -2070,13 +2163,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
             request,
             'invalid_publish_token'
           ).catch(() => ({}) as Record<string, unknown>);
+          const email =
+            session === undefined ? undefined : normalizeEmail(session.email);
           return Response.json(
             await recipientsState(env, relicId, {
               publishToken: body['publish_token'],
-              email:
-                session === undefined
+              email,
+              device:
+                body['device_auth'] === undefined
                   ? undefined
-                  : normalizeEmail(session.email),
+                  : {
+                      relicId,
+                      body,
+                      email,
+                      method: request.method,
+                      path: url.pathname,
+                    },
             })
           );
         }
@@ -2110,6 +2212,35 @@ export function createApp(options: AppOptions = {}): RelicApp {
                 inviteId,
                 ip,
               })
+            );
+          }
+          if (body['device_auth'] !== undefined) {
+            return Response.json(
+              await deliverKey(env, relicId, version, {
+                kind: 'device',
+                auth: {
+                  relicId,
+                  body,
+                  email: undefined,
+                  method: request.method,
+                  path: url.pathname,
+                },
+                recipientKeyId: body['recipient_key_id'],
+              })
+            );
+          }
+          if (request.headers.has(LINK_PROOF_HEADER)) {
+            return Response.json(
+              await deliverKey(env, relicId, version, {
+                kind: 'link',
+                email:
+                  session === undefined
+                    ? undefined
+                    : normalizeEmail(session.email),
+                request,
+                ip,
+              }),
+              { headers: { 'cache-control': 'no-store' } }
             );
           }
           if (session === undefined) return refuse('sign_in_required');
@@ -2177,6 +2308,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
       let actor: IdentityRecord | undefined;
       let inviteHold: HeldInvitation | undefined;
       let inviteEmail: string | undefined;
+      let link: LinkRow | undefined;
+      let linkEmail: string | undefined;
       const inviteId = body['invite_id'];
       if (typeof body['publish_token'] === 'string') {
         if (!(await publishTokenOk(row, body['publish_token']))) {
@@ -2196,6 +2329,46 @@ export function createApp(options: AppOptions = {}): RelicApp {
           version,
           clientIp(request, config)
         );
+      } else if (request.headers.has(LINK_PROOF_HEADER)) {
+        env.limit(
+          'link-open',
+          clientIp(request, config),
+          config.linkOpenRateLimit
+        );
+        const session = await sessionOf(request, now);
+        if (session !== undefined) {
+          const me = await currentIdentity(env, session.email);
+          if (
+            me !== undefined &&
+            (await servedWrap(
+              env,
+              row,
+              await ownerRecord(env, row),
+              me,
+              version
+            )) !== undefined
+          ) {
+            actor = me;
+          }
+        }
+        if (actor === undefined) {
+          link = await provenLink(env, row, request);
+          if (link === undefined || !grantCovers(link, version)) {
+            return refuse('private_access_denied', { relic_id: relicId });
+          }
+          if (isDeleted(row, version)) {
+            return refuse('version_deleted', { version });
+          }
+          if (
+            version <= (row.sealedVersion ?? 0) &&
+            (await store.getWrap(relicId, version, link.kemKeyId)) === undefined
+          ) {
+            return refuse('private_access_denied', { relic_id: relicId });
+          }
+          if (session !== undefined) {
+            linkEmail = normalizeEmail(session.email);
+          }
+        }
       } else {
         const session = await sessionOf(request, now);
         if (session === undefined) {
@@ -2238,7 +2411,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
             ),
         inviteHold === undefined
           ? config.urlValiditySeconds
-          : Math.floor((inviteHold.invite.expiresAt - now) / 1000)
+          : Math.floor((inviteHold.invite.expiresAt - now) / 1000),
+        link?.expiresAt === undefined
+          ? config.urlValiditySeconds
+          : Math.floor((link.expiresAt - now) / 1000)
       );
       if (validity < config.minViableValiditySeconds) {
         return refuse('relic_expired', { relic_id: relicId });
@@ -2265,6 +2441,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
           actorEmail: inviteEmail,
           subjectEmail: inviteEmail,
         });
+      } else if (linkEmail !== undefined && row.ownerIdentityId !== undefined) {
+        await logAccess(env, row.ownerIdentityId, relicId, 'wrap_fetch', {
+          version,
+          actorEmail: linkEmail,
+        });
+      } else if (link !== undefined) {
+        await stampOpened(env, link);
       }
       return Response.json(
         {
@@ -2450,6 +2633,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
     let publisher: Publisher | undefined;
     let ownerCheck: ProblemCode | undefined;
     if (isPrivate) refusePrivatePolicy(body);
+    else if (config.linkPublish === 'refused') {
+      return refuse('link_publish_closed', {
+        relic_id: relicId,
+        detail: LINK_PUBLISH_CLOSED_DETAIL,
+      });
+    }
+    const extras = isPrivate ? parsePublishExtras(body) : {};
 
     let title: string | undefined;
     if ('title' in body && body['title'] !== undefined) {
@@ -2669,6 +2859,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
             accessEpoch: 0,
           }
         : ownerFields(publisher)),
+      ...(extras.ownerTitle == null ? {} : { ownerTitle: extras.ownerTitle }),
+      ...(extras.linkPreview == null
+        ? {}
+        : { linkPreview: extras.linkPreview }),
       decisionsOpen,
     });
     if (!created) return refuse('relic_id_collision', { relic_id: relicId });
@@ -2812,6 +3006,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       refusePrivatePolicy(body);
       refusePrivateTtl(body, config.privateMaxTtlDays);
     }
+    const extras = row.access === 'private' ? parsePublishExtras(body) : {};
 
     const presented = body['publish_token'];
     if (typeof presented !== 'string') {
@@ -2975,6 +3170,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
         decisionsUpdate,
         ownerBinding
       );
+    // Before a version is opened: a client that cannot wrap to links, or that
+    // did not see an editor's newer version, must not replace it.
+    if (row.access === 'private') {
+      await refuseStaleRepublish(row, body, now);
+    }
+
     let next: RelicRow | undefined;
     try {
       next = await open(binding);
@@ -2989,6 +3190,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
     if (next === undefined) {
       return refuse('relic_not_found', { relic_id: relicId });
+    }
+    if (extras.ownerTitle !== undefined || extras.linkPreview !== undefined) {
+      await store.updateRelic(relicId, (cur) => ({
+        ...cur,
+        ...(extras.ownerTitle === undefined
+          ? {}
+          : { ownerTitle: extras.ownerTitle ?? undefined }),
+        ...(extras.linkPreview === undefined
+          ? {}
+          : { linkPreview: extras.linkPreview ?? undefined }),
+      }));
     }
     await store.deleteCovers(relicId);
     if (publisher === undefined) {
@@ -3030,6 +3242,44 @@ export function createApp(options: AppOptions = {}): RelicApp {
           }
         : {}),
     });
+  }
+
+  /**
+   * `/republish` on a private relik (sharing-links D8). A client that does not
+   * send `recipients: 2` would leave live links out of the seal, so it is
+   * refused before a version opens. One that does names `base_version`, and an
+   * editor's newer version is replaced only with `replace_newer`.
+   */
+  async function refuseStaleRepublish(
+    row: RelicRow,
+    body: Record<string, unknown>,
+    now: number
+  ): Promise<void> {
+    if (body['recipients'] !== 2) {
+      if (
+        row.editorSealedVersion === undefined &&
+        !(await store.listLinks(row.id)).some((link) => linkLive(link, now))
+      ) {
+        return;
+      }
+      throw new ProblemError('client_outdated', {
+        relic_id: row.id,
+        detail: CLIENT_OUTDATED_DETAIL,
+      });
+    }
+    const base = body['base_version'];
+    if (typeof base !== 'number' || !Number.isSafeInteger(base) || base < 0) {
+      throw new ProblemError('invalid_publish_metadata', { relic_id: row.id });
+    }
+    if (
+      (row.editorSealedVersion ?? 0) > base &&
+      body['replace_newer'] !== true
+    ) {
+      throw new ProblemError('version_moved', {
+        relic_id: row.id,
+        current_version: row.version,
+      });
+    }
   }
 
   /**
@@ -3224,12 +3474,27 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     const publishToken = body['publish_token'];
-    if (typeof publishToken !== 'string') {
-      return refuse('invalid_publish_token', { relic_id: relicId });
-    }
-    const tokenHash = await sha256Hex(publishToken);
-    if (!timingSafeEqual(tokenHash, row.publishTokenHash)) {
-      return refuse('invalid_publish_token', { relic_id: relicId });
+    if (publishToken === undefined && row.access === 'private') {
+      // The browser that published has no publish token: the owner's session
+      // on this origin uploads the preview's cover.
+      const session = await sessionOf(request, now);
+      if (session === undefined) return refuse('sign_in_required');
+      if (
+        request.headers.get('origin') !==
+          new URL(config.serviceOrigin).origin ||
+        (await currentIdentity(privateEnv(now), session.email))?.identityId !==
+          row.ownerIdentityId
+      ) {
+        return refuse('owner_required', { relic_id: relicId });
+      }
+    } else {
+      if (typeof publishToken !== 'string') {
+        return refuse('invalid_publish_token', { relic_id: relicId });
+      }
+      const tokenHash = await sha256Hex(publishToken);
+      if (!timingSafeEqual(tokenHash, row.publishTokenHash)) {
+        return refuse('invalid_publish_token', { relic_id: relicId });
+      }
     }
     if (row.publicCopy !== undefined) {
       const copy = await resolveCopy(store, row, now);
@@ -4354,13 +4619,30 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
       if (row.access === 'private') {
         // Readers of a private relic prove access by a live wrap, not a fragment proof (plan 4.7).
-        await privateReach(row, request, now, undefined);
+        // Registering addresses takes the identity's own standing, never a link.
         const env = privateEnv(now);
-        const owner = await ownerRecord(env, row);
         const identity = await currentIdentity(env, session.email);
-        const role = (await standingOf(env, row, owner, identity)).role;
-        if (role !== 'owner' && role !== 'grantee' && role !== 'recovery') {
+        const standing =
+          identity === undefined
+            ? undefined
+            : await identityStanding(
+                env,
+                row,
+                await ownerRecord(env, row),
+                identity
+              );
+        if (
+          standing?.role !== 'owner' &&
+          standing?.role !== 'grantee' &&
+          standing?.role !== 'recovery'
+        ) {
           return refuse('private_access_denied', { relic_id: relicId });
+        }
+        if (standing.level === 'view') {
+          return refuse('level_required', {
+            relic_id: relicId,
+            needs: 'comment',
+          });
         }
       } else {
         const proofResult = await checkShareProof(row, body['share_proof']);
@@ -4800,6 +5082,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       await store.deleteInvitesForRelic(relicId);
       await store.deleteInviteClaimsForRelic(relicId);
       await store.deleteAccessRequestsForRelic(relicId);
+      await store.deleteLinksForRelic(relicId);
     }
     if (row?.ownerIdentityId !== undefined) {
       await store.deleteOwnedRelic(row.ownerIdentityId, relicId);
@@ -4901,43 +5184,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
   // --- comments -----------------------------------------------------------
 
-  /**
-   * The versions a caller may read on a private relic (plan 4.7). The publish
-   * token reads every version; otherwise a signed-in identity reads the
-   * versions a live wrap opens for it. Throws the refusal when neither holds.
-   */
-  async function privateReach(
+  /** Who is asking a private relic: its publish token, link proof and session (sharing-links D4). */
+  async function privateCaller(
     row: RelicRow,
     request: Request,
     now: number,
     publishToken: unknown
-  ): Promise<'all' | readonly number[]> {
-    if (row.expiresAt !== undefined && row.expiresAt <= now)
-      throw new ProblemError('relic_expired', { relic_id: row.id });
-    if (
-      typeof publishToken === 'string' &&
-      (await publishTokenOk(row, publishToken))
-    ) {
-      return 'all';
-    }
+  ): Promise<Caller> {
     const session = await sessionOf(request, now);
-    if (session === undefined) throw new ProblemError('sign_in_required');
-    const env = privateEnv(now);
-    const owner = await ownerRecord(env, row);
-    const me = await currentIdentity(env, session.email);
-    if (me === undefined) {
-      throw new ProblemError('private_access_denied', { relic_id: row.id });
-    }
-    const standing = await standingOf(env, row, owner, me);
-    if (
-      standing.role === 'none' ||
-      standing.role === 'requested' ||
-      standing.role === 'declined' ||
-      standing.role === 'revoked'
-    ) {
-      throw new ProblemError('private_access_denied', { relic_id: row.id });
-    }
-    return readableVersions(env, row, me.kemKeyId, me, owner);
+    return resolveCaller(privateEnv(now), row, request, {
+      publishToken,
+      email: session?.email,
+    });
   }
 
   /**
@@ -4962,10 +5220,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (comment === undefined || comment.version === undefined)
       return undefined;
     try {
-      const reach = await privateReach(row, request, now, undefined);
-      if (reach !== 'all' && !reach.includes(comment.version)) {
-        return refuse('private_access_denied', { relic_id: relicId });
-      }
+      (await privateCaller(row, request, now, undefined)).require(
+        'comment',
+        comment.version
+      );
     } catch (error) {
       if (error instanceof ProblemError)
         return refuse(error.code, error.options);
@@ -5013,7 +5271,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (listed.access === 'private') {
       let reach: 'all' | readonly number[];
       try {
-        reach = await privateReach(listed, request, now, publishToken);
+        reach = (await privateCaller(listed, request, now, publishToken)).reach(
+          'comment'
+        );
       } catch (error) {
         if (error instanceof ProblemError)
           return refuse(error.code, error.options);
@@ -5119,16 +5379,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
       if (explicitVersion === undefined) {
         return refuse('invalid_relic_version', { relic_id: relicId });
       }
-      let reach: 'all' | readonly number[];
       try {
-        reach = await privateReach(row, request, now, body['publish_token']);
+        (await privateCaller(row, request, now, body['publish_token'])).require(
+          'comment',
+          commentVersion
+        );
       } catch (error) {
         if (error instanceof ProblemError)
           return refuse(error.code, error.options);
         throw error;
-      }
-      if (reach !== 'all' && !reach.includes(commentVersion)) {
-        return refuse('private_access_denied', { relic_id: relicId });
       }
     }
 
@@ -5887,7 +6146,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
           store.getRelic(id),
         ]);
         if (tombstone !== undefined || row === undefined) return;
-        if (row.access === 'private') return;
+        if (row.access === 'private' && row.linkPreview === undefined) return;
         if (row.publicCopy !== undefined) {
           if ((await resolveCopy(store, row, now)).state !== 'live') return;
         } else if (row.expiresAt !== undefined && now >= row.expiresAt) return;
@@ -6313,10 +6572,6 @@ export function createApp(options: AppOptions = {}): RelicApp {
     let expiresAt = row.expiresAt;
     if ('ttl_days' in changes) {
       const days = changes['ttl_days'];
-      if (days === null && row.access === 'private')
-        throw new ProblemError('invalid_settings', {
-          settings_check: 'private_lifetime',
-        });
       if (days === null) expiresAt = undefined;
       else if (
         typeof days !== 'number' ||
@@ -6333,12 +6588,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
         });
       else expiresAt = now + days * 86400000;
     }
-    if (
-      row.access === 'private' &&
-      expiresAt !== undefined &&
-      (row.expiresAt === undefined || expiresAt > row.expiresAt)
-    )
-      await store.extendPrivateLifetime(relicId, expiresAt);
+    // A private relik that stops expiring gets a far-future erasure stamp:
+    // storage does not let an erasure time be cleared.
+    if (row.access === 'private') {
+      if (expiresAt === undefined) {
+        if (row.expiresAt !== undefined) {
+          await store.extendPrivateLifetime(relicId, NEVER_ERASED);
+        }
+      } else if (row.expiresAt === undefined || expiresAt > row.expiresAt) {
+        await store.extendPrivateLifetime(relicId, expiresAt);
+      }
+    }
     // Public copies are raised first too: the bucket must not erase one that
     // its original outlives. A change that then fails gives them back the
     // lifetime the original still has.
@@ -6370,12 +6630,16 @@ export function createApp(options: AppOptions = {}): RelicApp {
             locked_version: cur.lockedVersions![0]!,
           });
         const privateErasureAt =
-          cur.access === 'private' && nextExpiry !== undefined
-            ? Math.max(
-                cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
-                nextExpiry
-              )
-            : undefined;
+          cur.access !== 'private'
+            ? undefined
+            : nextExpiry !== undefined
+              ? Math.max(
+                  cur.privateErasureAt ?? cur.expiresAt ?? nextExpiry,
+                  nextExpiry
+                )
+              : cur.expiresAt !== undefined
+                ? NEVER_ERASED
+                : undefined;
         return {
           ...cur,
           settings: {
@@ -6413,13 +6677,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
         await store.syncPublicSigningLifetime(relicId, current.expiresAt);
       }
     }
+    const erasureAt = updated.expiresAt ?? updated.privateErasureAt;
     if (
       updated.access === 'private' &&
       'ttl_days' in changes &&
-      updated.expiresAt !== undefined
+      erasureAt !== undefined
     ) {
       try {
-        await store.extendPrivateLifetime(relicId, updated.expiresAt);
+        await store.extendPrivateLifetime(relicId, erasureAt);
       } catch {
         throw new ProblemError('service_paused', {
           detail:
@@ -6563,10 +6828,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
 
     if (row.access === 'private') {
       // Readers of a private relic prove access by a live wrap, not a fragment proof (plan 4.7).
-      const reach = await privateReach(row, request, now, undefined);
-      if (reach !== 'all' && !reach.includes(version)) {
-        throw new ProblemError('private_access_denied', { relic_id: relicId });
-      }
+      (await privateCaller(row, request, now, undefined)).require(
+        'comment',
+        version
+      );
       if (row.decisionsOpen !== true) {
         throw new ProblemError('decision_unavailable', { relic_id: relicId });
       }
@@ -6938,12 +7203,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (row.access === 'private') {
       // A private list needs access or the publish token (plan 4.7). A fragment proof does not apply.
       try {
-        privateVersions = await privateReach(
-          row,
-          request,
-          now,
-          body['publish_token']
-        );
+        privateVersions = (
+          await privateCaller(row, request, now, body['publish_token'])
+        ).reach('comment');
       } catch (error) {
         if (error instanceof ProblemError)
           return refuse(error.code, error.options);
@@ -7848,6 +8110,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
 
     if (row === undefined) return coverNotFound();
+    if (row.access === 'private' && row.linkPreview === undefined) {
+      return coverNotFound();
+    }
     if (row.publicCopy !== undefined) {
       try {
         const copy = await resolveCopy(store, row, now);
@@ -8122,6 +8387,17 @@ function relicExpiryIso(epochMillis: number | undefined): string | null {
 const CARD_IMAGE_ALT =
   "Relik's accession label with an empty field stack: a relik's record with nothing filled in.";
 
+/** The oldest relic-mcp that wraps new versions to share links. */
+const CLIENT_OUTDATED_DETAIL =
+  'This relik has share links, and this publishing client would leave them ' +
+  'out. Nothing was uploaded. Update the Relik plugin, or use relic-mcp ' +
+  '0.28.0 or later, restart your agent and publish again.';
+
+const LINK_PUBLISH_CLOSED_DETAIL =
+  'New reliks are private now. Nothing was uploaded. Update the Relik plugin, ' +
+  'or use relic-mcp 0.28.0 or later, restart your agent and publish again. In ' +
+  'a browser, use the publish page.';
+
 const PUBLISH_TITLE = 'Publish a file';
 const PUBLISH_DESCRIPTION =
   'Encrypt a file in your browser and get a link the service cannot read.';
@@ -8174,8 +8450,18 @@ async function shell(
         if (row === undefined) {
           gone = true;
         } else if (row.access === 'private') {
-          // The regulated profile shows no title, cover or class (plan 4.13).
+          // The regulated profile shows no title, cover or class (plan 4.13),
+          // unless the publisher asked for a link preview.
           storedPrivate = true;
+          if (
+            row.linkPreview !== undefined &&
+            (row.expiresAt === undefined || now < row.expiresAt)
+          ) {
+            storedTitle = row.linkPreview.title;
+            if (row.cover !== undefined && row.cover.version === row.version) {
+              storedCover = row.cover;
+            }
+          }
         } else {
           let shown = row.expiresAt === undefined || now < row.expiresAt;
           if (row.publicCopy !== undefined) {
@@ -9280,8 +9566,9 @@ because the browser does not keep the publish token.
 
 Private publishing requires sign-in and a passkey-bound identity. The service
 stores identity and access metadata and encrypted key wraps, but no plaintext
-title or cover. A private relik always expires. A public relik made from a
-private one can carry a readable title and cover, and we can read its content.
+title or cover unless the publisher turns on a link preview. A private relik
+can have no expiry. A public relik made from a private one can carry a readable
+title and cover, and we can read its content.
 
 ## Republishing keeps the earlier versions
 
@@ -9467,7 +9754,9 @@ ${config.downloadCap} times before the link stops working. A public relik has no
 open limit, and it lives no longer than its original: it expires when the
 original does and follows changes to the original's lifetime.
 
-> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover, always expire, and their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
+> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
+
+> **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that never reaches us. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
 
 ## Reporting abuse
 

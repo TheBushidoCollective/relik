@@ -174,7 +174,7 @@ export interface DeviceSigner {
 
 /** A party the service named, after the checks that make it a real one. */
 export interface VerifiedReader {
-  readonly kind: 'owner' | 'device' | 'recovery' | 'grantee';
+  readonly kind: 'owner' | 'device' | 'recovery' | 'grantee' | 'link';
   readonly publicKey: Uint8Array;
   /** Lowercase hex SHA-256 of the KEM public key: the wire `recipient_key_id`. */
   readonly keyId: string;
@@ -196,6 +196,19 @@ export interface DeviceContext {
   readonly devices: readonly VerifiedReader[];
   /** The recovery designation in force, or undefined when none is, or it was removed. */
   readonly recovery: VerifiedReader | undefined;
+  /** What this owner may use, or undefined when the service predates sharing. */
+  readonly sharing: SharingCapability | undefined;
+}
+
+/**
+ * The service's sharing flags for this device's owner. They only pick the
+ * client's defaults: the service enforces them.
+ */
+export interface SharingCapability {
+  /** Whether share links may be made. */
+  readonly links: boolean;
+  /** Whether a new link relik (key in the URL) may still be published. */
+  readonly linkPublish: 'allowed' | 'refused';
 }
 
 const P256_ECDH = { name: 'ECDH', namedCurve: 'P-256' } as const;
@@ -906,7 +919,19 @@ export async function fetchDeviceContext(
     ownerEpoch,
     devices: admittedDevices(devices, floor),
     recovery: designation?.reader,
+    sharing: parseSharing(body['sharing']),
   };
+}
+
+export function parseSharing(value: unknown): SharingCapability | undefined {
+  if (
+    !isPlainObject(value) ||
+    typeof value['links'] !== 'boolean' ||
+    (value['link_publish'] !== 'allowed' && value['link_publish'] !== 'refused')
+  ) {
+    return undefined;
+  }
+  return { links: value['links'], linkPublish: value['link_publish'] };
 }
 
 /** The live devices the floor admits: a device a verified revocation covers is no recipient. */

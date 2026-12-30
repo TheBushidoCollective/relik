@@ -121,8 +121,8 @@ async function resolveStore(): Promise<RelicStore> {
   return new MemoryStore();
 }
 
-/** `RELIC_PUBLIC_COPIES`: empty (off), a comma-separated address list, or `all`. */
-function parsePublicCopies(
+/** `RELIC_PUBLIC_COPIES` and `RELIC_SHARING_LINKS`: empty (off), a comma-separated address list, or `all`. */
+function parseAddressGate(
   raw: string | undefined
 ): RelicConfig['publicCopies'] {
   if (raw?.trim() === 'all') return 'all';
@@ -246,7 +246,10 @@ if (import.meta.main) {
     privateBfcacheReauthorization:
       process.env['RELIC_PRIVATE_BFCACHE_REAUTHORIZATION'] === 'true',
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
-    publicCopies: parsePublicCopies(process.env['RELIC_PUBLIC_COPIES']),
+    publicCopies: parseAddressGate(process.env['RELIC_PUBLIC_COPIES']),
+    sharingLinks: parseAddressGate(process.env['RELIC_SHARING_LINKS']),
+    linkPublish:
+      process.env['RELIC_LINK_PUBLISH'] === 'refused' ? 'refused' : 'allowed',
     publishIdentity: 'required',
     mintLimitExemptEmails: (process.env['RELIC_MINT_LIMIT_EXEMPT_EMAILS'] ?? '')
       .split(',')

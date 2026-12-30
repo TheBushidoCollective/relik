@@ -207,9 +207,11 @@ unchanged.
 
 ## Private reliks
 
-`relic_publish` with `private: true` makes a relik whose link carries no key.
-Nothing is opened by holding the link. The owner grants each person access
-one at a time, and the owner confirms each grant with a passkey in the browser.
+A private relik's URL carries no key. Holding the URL opens nothing: it opens
+for the owner's passkey, for people the owner grants, and through a share link.
+Once the service offers sharing for this owner, `relic_publish` publishes
+private unless you pass `private: false` (which the service refuses once link
+publishing is closed). Before that, `private: true` asks for one.
 
 - **The machine must be approved first**, as in
   [Approve this machine once](#approve-this-machine-once). Until it is, private
@@ -218,20 +220,50 @@ one at a time, and the owner confirms each grant with a passkey in the browser.
   its certified device key. It wraps each version's key only to the owner, the
   owner's certified devices, the recovery recipient, and grantees the owner
   signed. Anything else is refused before a key is wrapped.
-- **No title, no cover, always expiring.** A private relik has neither a title
-  nor a cover, and its lifetime is always set: 30 days by default, 365 at most.
-  Passing a title or cover is refused before anything is sent.
-- **The link is not a key.** Its URL has no fragment. Tell the person that the
-  owner has to grant them access, because the link alone opens nothing.
+- **Kept until deleted, no preview.** With sharing, a private relik has no
+  expiry unless you pass `ttl_days` (1 to 365); an older service gives it 30
+  days. Link previews show no title or cover, and passing either is refused
+  before anything is sent. Pass `link_preview: true` only when the user wants
+  them shown: both are stored unencrypted.
+- **The URL is not a key.** It has no fragment. Without a share link, tell the
+  person the owner has to grant them access.
 - **Comments and decisions work on a private relik** through the publish token.
   Each comment is read and written with the key of the version it names, which
   this machine holds or unwraps from its own device wrap. A comment whose
   version it cannot open reads as unreadable, never as a guess.
 - **`relic_share` drafts an invitation and registers nothing.** The invitation
   carries the keyless link. Each person asks for access on the page, and the
-  owner grants it. The draft never says the link opens the file.
+  owner grants it. The draft never says the link opens the file. `level`
+  prefills what the owner form grants.
 - **`relic_list` and `relic_show` include private reliks.** Show reports the
-  current version, the expiry, the owner and the readers who can open it now.
+  current version, the expiry, the owner, the readers who can open it now and
+  its share links. A link URL is shown only for links this machine made.
+- **Someone else may publish.** `version_moved` means another person published
+  a newer version. Ask the user to bring that change into the file, then call
+  `relic_republish` with `replace_newer: true`.
+
+### Share links
+
+Make a link **only when the user asks to share**. A link is a credential:
+anyone holding it can read the relik. Give it to the person the user named and
+never paste it into a tracker, log or channel.
+
+```
+relic_publish(path: "/Users/me/report.html", link: "comment")
+relic_create_link(relic_id: "0a2c...", level: "view", expires_days: 7)
+relic_revoke_link(relic_id: "0a2c...", link_id: "ab12...")
+```
+
+- `view` reads the file. `comment` also lets signed-in readers comment, decide
+  and save values; it is what a link relik does today, so use it unless the
+  user says otherwise.
+- An `edit` link is made only by the owner in the browser. `relic_create_link`
+  with `level: "edit"` returns that page.
+- A link keeps working across republishes, at the same URL. `versions: "all"`
+  also opens earlier versions.
+- The secret is saved in `publish-state.json` on this machine and never sent to
+  the service. Turning a link off refuses its next request; it cannot take back
+  what was already opened.
 - **Same-user threat model.** The device key file and `publish-state.json` are
   `0600`, so other users cannot read them. Any process running as this user can
   read them: a file-backend device key and every stored version key are

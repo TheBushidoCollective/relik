@@ -222,13 +222,14 @@ function valueRow(name: string, value: SavedValue): HTMLLIElement {
       name
     ),
     el('span', 'state-value', said(record.value, record.kind === 'task')),
-    el(
-      'span',
-      'state-by',
-      `${plainLabel(value.author)}, ${fullDate(value.updatedAt)}`
-    )
+    el('span', 'state-by', savedBy(value.author, fullDate(value.updatedAt)))
   );
   return item;
+}
+
+/** Who saved a value and when. A reader below comment level is told only when. */
+function savedBy(author: string | null, when: string): string {
+  return author === null ? when : `${plainLabel(author)}, ${when}`;
 }
 
 function group(
@@ -261,6 +262,8 @@ class Page implements StatePage {
   /** A view that can show saved values at all. */
   readonly #applies: boolean;
   readonly #current: boolean;
+  /** Saved values are shown and nothing is saved: below comment level. */
+  readonly #readOnly: boolean;
   readonly #items: readonly TaskItem[];
   readonly #path: string;
   readonly #framed: boolean;
@@ -301,6 +304,7 @@ class Page implements StatePage {
     this.#applies =
       stateful && view.access !== 'public_copy' && view.viewOnly !== true;
     this.#current = view.version === view.currentVersion;
+    this.#readOnly = view.belowComment === true;
     this.#path = view.folder?.manifest.entries[view.folder.index]?.path ?? '';
     this.#items =
       this.#applies && view.route === 'markdown' && view.document
@@ -341,7 +345,8 @@ class Page implements StatePage {
     if (this.#view.settings?.comments === false && this.#view.manage !== true) {
       return true;
     }
-    return snapshot.loaded && this.#email() !== undefined;
+    // A read-only reader cannot write by design: the values still show.
+    return !this.#readOnly && snapshot.loaded && this.#email() !== undefined;
   }
 
   /** Whether saved values are drawn, rather than the file as published. */
@@ -359,7 +364,10 @@ class Page implements StatePage {
   #writable(): boolean {
     const snapshot = this.#snapshot();
     return (
-      this.#shows(snapshot) && snapshot.canWrite && this.#email() !== undefined
+      !this.#readOnly &&
+      this.#shows(snapshot) &&
+      snapshot.canWrite &&
+      this.#email() !== undefined
     );
   }
 
@@ -379,7 +387,8 @@ class Page implements StatePage {
   #stateful(): boolean {
     return (
       this.#applies &&
-      (this.#items.length > 0 || this.#used || this.#snapshot().values.size > 0)
+      (this.#snapshot().values.size > 0 ||
+        (!this.#readOnly && (this.#items.length > 0 || this.#used)))
     );
   }
 
@@ -532,11 +541,11 @@ class Page implements StatePage {
             day: 'numeric',
             month: 'short',
           }).format(saved.updatedAt);
-          who = `${plainLabel(saved.author)}, ${day}`;
+          who = savedBy(saved.author, day);
         }
         return {
           checked,
-          disabled: false,
+          disabled: this.#readOnly,
           who,
           save: status,
           changed:
@@ -564,6 +573,10 @@ class Page implements StatePage {
       return;
     }
     if (target !== box || box.disabled) return;
+    if (this.#readOnly) {
+      event.preventDefault();
+      return;
+    }
     const account = this.#email();
     if (account === undefined) {
       // Signed out, a tick asks who is ticking and changes nothing.
@@ -609,18 +622,24 @@ class Page implements StatePage {
     if (this.#newer(snapshot)) {
       return {
         tone: 'go',
-        text: `Version ${latest} is published, so nothing more is saved here. ${
-          this.#unsent !== undefined
-            ? `Your ${this.#unsent} is not saved. Copy it before you open the new version.`
-            : markdown
-              ? 'Saved ticks carry over, except on items that were reworded.'
-              : 'Saved values carry over.'
-        }`,
+        text: this.#readOnly
+          ? `Version ${latest} is published.`
+          : `Version ${latest} is published, so nothing more is saved here. ${
+              this.#unsent !== undefined
+                ? `Your ${this.#unsent} is not saved. Copy it before you open the new version.`
+                : markdown
+                  ? 'Saved ticks carry over, except on items that were reworded.'
+                  : 'Saved values carry over.'
+            }`,
         act: [
           `Open version ${latest}`,
           () => {
             // The fragment was stripped after opening; put it back first.
-            history.replaceState(history.state, '', this.#view.shareUrl);
+            history.replaceState(
+              history.state,
+              '',
+              this.#view.sharingLink?.url ?? this.#view.shareUrl
+            );
             window.location.reload();
           },
         ],
@@ -721,6 +740,7 @@ class Page implements StatePage {
                 : this.#newer(snapshot)
                   ? ['off', 'Paused']
                   : this.#framed &&
+                      !this.#readOnly &&
                       this.#email() !== undefined &&
                       !this.#agreed()
                     ? ['off', 'Not saving']
@@ -985,7 +1005,9 @@ class Page implements StatePage {
   async #requestConsent(): Promise<boolean> {
     await this.#shared.start();
     const snapshot = this.#snapshot();
-    if (this.#closed || snapshot.unavailable !== undefined) return false;
+    if (this.#closed || this.#readOnly || snapshot.unavailable !== undefined) {
+      return false;
+    }
     if (this.#newer(snapshot)) {
       this.#unsent ??= 'latest change';
       this.changed();
@@ -1125,7 +1147,8 @@ class Page implements StatePage {
     conflict: Conflict,
     theirs: SavedValue | undefined
   ): HTMLElement {
-    const author = theirs ? plainLabel(theirs.author) : 'Someone';
+    const author =
+      theirs?.author == null ? 'Someone' : plainLabel(theirs.author);
     const title = el('p', 'link-confirm-title');
     title.append(
       `${author} changed `,
@@ -1403,7 +1426,11 @@ export function createSharedState(options: SharedStateOptions): SharedState {
       const { values, unreadable } = clientFor().snapshot();
       return {
         values: values.size + unreadable,
-        people: new Set([...values.values()].map((value) => value.author)).size,
+        people: new Set(
+          [...values.values()].flatMap((value) =>
+            value.author === null ? [] : [value.author]
+          )
+        ).size,
       };
     },
     clear: () => clientFor().clear(),

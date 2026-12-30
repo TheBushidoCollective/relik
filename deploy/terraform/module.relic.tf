@@ -18,6 +18,8 @@ module "relic" {
   mail_from                  = var.mail_from
   mint_limit_exempt_emails   = var.mint_limit_exempt_emails
   public_copies              = var.public_copies
+  sharing_links              = var.sharing_links
+  link_publish               = var.link_publish
 
   depends_on = [google_project_service.relic]
 }

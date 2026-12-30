@@ -194,6 +194,10 @@ export type ClientCode =
   | 'private_unsupported'
   | 'private_policy_violation'
   | 'private_ttl_out_of_range'
+  | 'sharing_unavailable'
+  | 'recipient_forged_link'
+  | 'local_link_name_invalid'
+  | 'local_link_invalid'
   | 'seal_signature_invalid'
   | 'seal_key_mismatch'
   | 'wrap_unopenable'
@@ -575,22 +579,21 @@ export async function publish(
   }
 
   const filename = input.filename ?? source.basename;
-  // A display-name override must not hide the source's model extension from
-  // the public-cover guard.
-  const coverFilename = folderSource
-    ? folderSource.folder.entries[folderSource.folder.defaultIndex]!.path.split(
-        '/'
-      ).pop()!
-    : modelFormatFromFilename(source.basename) === undefined
-      ? filename
-      : source.basename;
+  const coverSubject = {
+    bytes: source.bytes,
+    basename: source.basename,
+    filename,
+    folderEntry:
+      folderSource?.folder.entries[folderSource.folder.defaultIndex]!.path,
+  };
   const normalizedTitle = normalizeTitle(input.title ?? filename);
   // The class is derived from bytes this process already holds, never taken as
   // a tool input. Exposing it as a parameter would make the taxonomy
   // model-attested, and the metric's second clause would then have an
   // unreliable narrator reporting its only input.
-  const coverClass = deriveRendererClass(source.bytes, coverFilename);
-  const rendererClass = folderSource ? ('folder' as RendererClass) : coverClass;
+  const rendererClass = folderSource
+    ? ('folder' as RendererClass)
+    : coverTarget(coverSubject).coverClass;
   // What this version's plaintext is, recorded so the next republish from
   // this machine can tell a change from a re-upload of the same thing.
   const digest =
@@ -602,35 +605,13 @@ export async function publish(
     }));
 
   const requested = input.cover !== false;
-  let coverOutcome: CoverOutcome;
-  if (!requested) {
-    coverOutcome = {
-      status: 'skipped',
-      reason: 'browser_disabled',
-      detail: 'declined by publisher',
-    };
-  } else if (folderSource && coverClass === 'archive') {
-    coverOutcome = {
-      status: 'skipped',
-      reason: 'no_cover_for_class',
-      detail: 'default_entry_has_no_preview',
-    };
-  } else {
-    try {
-      coverOutcome = await deps.renderCover({
-        bytes: source.bytes,
-        filename: coverFilename,
-        mimetype: guessMimetype(coverFilename, coverClass),
-        rendererClass: coverClass,
-      });
-    } catch (error) {
-      coverOutcome = {
+  const coverOutcome: CoverOutcome = requested
+    ? await renderPreviewCover(deps, coverSubject)
+    : {
         status: 'skipped',
-        reason: 'render_failed',
-        detail: (error as Error).message,
+        reason: 'browser_disabled',
+        detail: 'declined by publisher',
       };
-    }
-  }
 
   // The program goes into the archive before encryption, so the grant pins the
   // exact bytes that get encrypted. Whatever cannot be delivered is focus-only,
@@ -838,20 +819,11 @@ export async function publish(
     let coverReport: CoverReport;
     if (!requested) {
       coverReport = { status: 'declined' };
-    } else if (coverOutcome.status === 'skipped') {
-      coverReport = {
-        status: 'skipped',
-        reason: coverOutcome.reason,
-        detail: coverOutcome.detail,
-      };
     } else {
-      coverReport = await uploadCover(deps, {
+      coverReport = await uploadPreviewCover(deps, coverOutcome, {
         relicId,
         publishToken,
         version: 1,
-        kind: coverOutcome.kind,
-        type: coverOutcome.type,
-        bytes: coverOutcome.bytes,
       });
       if (coverReport.status === 'uploaded') {
         try {
@@ -908,6 +880,89 @@ export async function publish(
     lastCollision ??
     new PublishError('service_unreachable', 'could not obtain a grant')
   );
+}
+
+/** What a preview picture is made from. */
+export interface CoverSubject {
+  readonly bytes: Uint8Array;
+  /** The source's own name. */
+  readonly basename: string;
+  /** The published name, which a caller may have overridden. */
+  readonly filename: string;
+  /** A folder's default entry path; its bytes are the ones in `bytes`. */
+  readonly folderEntry?: string | undefined;
+}
+
+function coverTarget(subject: CoverSubject): {
+  readonly coverFilename: string;
+  readonly coverClass: RendererClass;
+} {
+  // A display-name override must not hide the source's model extension from
+  // the public-cover guard.
+  const coverFilename =
+    subject.folderEntry !== undefined
+      ? subject.folderEntry.split('/').pop()!
+      : modelFormatFromFilename(subject.basename) === undefined
+        ? subject.filename
+        : subject.basename;
+  return {
+    coverFilename,
+    coverClass: deriveRendererClass(subject.bytes, coverFilename),
+  };
+}
+
+/** Render the preview picture on this machine. A failure is reported, never thrown. */
+export async function renderPreviewCover(
+  deps: PublishDeps,
+  subject: CoverSubject
+): Promise<CoverOutcome> {
+  const { coverFilename, coverClass } = coverTarget(subject);
+  if (subject.folderEntry !== undefined && coverClass === 'archive') {
+    return {
+      status: 'skipped',
+      reason: 'no_cover_for_class',
+      detail: 'default_entry_has_no_preview',
+    };
+  }
+  try {
+    return await deps.renderCover({
+      bytes: subject.bytes,
+      filename: coverFilename,
+      mimetype: guessMimetype(coverFilename, coverClass),
+      rendererClass: coverClass,
+    });
+  } catch (error) {
+    return {
+      status: 'skipped',
+      reason: 'render_failed',
+      detail: (error as Error).message,
+    };
+  }
+}
+
+/** Upload a rendered picture for one version, or report why there is none. */
+export async function uploadPreviewCover(
+  deps: PublishDeps,
+  outcome: CoverOutcome,
+  target: {
+    readonly relicId: string;
+    readonly publishToken: string;
+    readonly version: number;
+  }
+): Promise<CoverReport> {
+  if (outcome.status === 'skipped') {
+    return {
+      status: 'skipped',
+      reason: outcome.reason,
+      detail: outcome.detail,
+    };
+  }
+  return uploadCover(deps, {
+    ...target,
+    kind: outcome.kind,
+    type: outcome.type,
+    bytes: outcome.bytes,
+  });
 }
 
 /**

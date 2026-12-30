@@ -20,25 +20,44 @@ import {
   deriveRendererClass,
   encodeKey,
   encryptRelic,
+  encryptRelicParts,
   generateKey,
   generateRelicId,
   guessMimetype,
   isValidRelicId,
+  linkUrl,
   normalizeEmail,
+  normalizeTitle,
   type RendererClass,
 } from '@relic/format';
+import type { CoverOutcome, CoverReport } from '@relic/format/cover';
 import {
+  type AccessLevel,
   decodeBase64url,
+  editorAdmits,
   formatFingerprint,
   identityFingerprint,
+  identityIdOf,
   fingerprintsEqual,
+  type IdentityPublicKeys,
   keyCommitment,
+  LinkVerificationError,
+  type OwnerSignerJSON,
   parseStatement,
   type RosterMark,
   rosterAdmits,
+  sealOwnerTitle,
+  type SignedOwnerStatementJSON,
+  type SignedStatementBody,
+  type SignedStatementJSON,
   statementBytes,
   type StatementMap,
   unwrapVersionKey,
+  verifyEditorBlock,
+  verifyEditorRestore,
+  verifyLinkGrant,
+  verifyLinkJoin,
+  verifyLinkRevocation,
   verifySignedStatement,
   verifyStatement,
   wrapVersionKey,
@@ -61,8 +80,11 @@ import {
   grantKey,
   loadDeviceEntry,
   observeOwnerState,
+  parseSharing,
   partyIdentity,
   sha256Hex,
+  type SharingCapability,
+  signDeviceRequest,
   signDeviceStatement,
   signedBodyOf,
   verifyDeviceCert,
@@ -71,8 +93,14 @@ import {
   type VerifiedReader,
 } from './device.ts';
 import { encryptPreparedFolder, FolderContentError } from './folder-content.ts';
-import { prepareFolderPublish, folderReport } from './folder-publish-source.ts';
+import {
+  folderDefaultBytes,
+  folderReport,
+  prepareFolderPublish,
+} from './folder-publish-source.ts';
 import type { FolderReport } from './folder-publish-source.ts';
+import { buildProgramArchive, isOtioBundleName } from './program/build.ts';
+import type { ProgramReport } from './program/report.ts';
 import {
   contentDigest,
   lookupPublishedSource,
@@ -81,7 +109,9 @@ import {
   type PublishDeps,
   putContainer,
   readSource,
+  renderPreviewCover,
   ServerRefusal,
+  uploadPreviewCover,
 } from './publish.ts';
 import {
   enrollmentStep,
@@ -90,6 +120,9 @@ import {
 } from './publisher.ts';
 import { fetchStateList } from './state-list.ts';
 import {
+  isPlainObject,
+  type LinkState,
+  loadLinkInventory,
   loadPrivateInventory,
   loadPrivatePublishState,
   loadPublishInventory,
@@ -119,10 +152,16 @@ export interface PrivatePublishInput {
   readonly decisions?: boolean | undefined;
   readonly open_first?: string | undefined;
   readonly expand?: boolean | undefined;
+  /** A link to make once published. Refused here, before upload, when links are off. */
+  readonly link?: 'view' | 'comment' | undefined;
+  /** Show this relik's title and cover in link previews. Both are unencrypted. */
+  readonly link_preview?: boolean | undefined;
 }
 
 export interface PrivateRepublishInput {
   readonly relic_id: string;
+  /** Publish over a version another person published since this machine's last one. */
+  readonly replace_newer?: boolean | undefined;
   readonly path: string;
   readonly filename?: string | undefined;
   readonly title?: string | undefined;
@@ -142,8 +181,34 @@ export interface PrivateRecipientOutput {
   readonly fingerprint: string;
 }
 
+/** A share link as a publish result names it. `url` is the credential. */
+export interface PrivateLinkResult {
+  readonly url: string;
+  readonly link_id: string;
+  readonly level: 'view' | 'comment';
+  readonly expires_at: string | null;
+}
+
+/** A live link a new version was wrapped to. Its URL does not change. */
+export interface CarriedLink {
+  readonly link_id: string;
+  readonly level: AccessLevel;
+  readonly expires_at: string | null;
+}
+
 export interface PrivatePublishResult {
   readonly access: 'private';
+  /** The share link made with this publish, or null. */
+  readonly link: PrivateLinkResult | null;
+  /** Why a requested link was not made. The relik is published either way. */
+  readonly link_error?:
+    | { readonly code: string; readonly message: string }
+    | undefined;
+  /** The preview title and cover, present only with `link_preview`. */
+  readonly title?: string | undefined;
+  readonly cover?: CoverReport | undefined;
+  /** The program: rendered per timeline, or focus-only with the reasons. */
+  readonly program?: ProgramReport | undefined;
   /** The keyless link. It is the relic's origin and id, never a fragment. */
   readonly url: string;
   readonly relic_id: string;
@@ -176,26 +241,203 @@ export interface PrivateRepublishResult {
   /** False when saved values were not carried onto this version. */
   readonly state_carried: boolean;
   readonly recipients: readonly PrivateRecipientOutput[];
+  readonly links: readonly CarriedLink[];
+  readonly program?: ProgramReport | undefined;
   readonly shape: 'file' | 'folder';
   readonly folder?: FolderReport | undefined;
 }
 
 /** The device, its signer and the owner it is certified by, after the enrollment check. */
-interface DeviceSession {
+export interface DeviceSession {
   readonly entry: DeviceEntry;
   readonly signer: DeviceSigner;
   readonly pin: DeviceOwner;
 }
 
 /** One verified view of who may read the relic at a version, and the epochs it was taken at. */
-interface Snapshot {
+export interface Snapshot {
   readonly version: number;
+  /** The newest sealed version, or undefined when the service does not say. */
+  readonly sealedVersion?: number | undefined;
+  /** Every sealed, undeleted version, or undefined when the service does not say. */
+  readonly sealedVersions?: readonly number[] | undefined;
   readonly accessEpoch: number;
   readonly ownerEpoch: number;
   readonly readers: readonly VerifiedReader[];
+  /** Every link this answer carries, turned-off and expired ones included. */
+  readonly links: readonly ServedLink[];
 }
 
-async function deviceSession(deps: PublishDeps): Promise<DeviceSession> {
+/** One link the service named, after its owner-signed statements verified. */
+export interface ServedLink {
+  readonly linkId: string;
+  readonly level: AccessLevel;
+  readonly status: 'live' | 'revoked' | 'expired';
+  /** The grant's signed time. */
+  readonly at: number;
+  readonly expiresAt: number | null;
+  /** The roster mark this answer proves for the link. */
+  readonly mark: RosterMark;
+  /** The link's wrap target. Only a `live` link is one. */
+  readonly reader: VerifiedReader;
+  /** The service's own notes on the link, shown and never trusted. */
+  readonly createdAt: string | null;
+  readonly createdBy: string | null;
+  readonly lastOpenedAt: string | null;
+  readonly memberEmails: readonly string[];
+}
+
+/** The owner identity's public keys, as this machine pinned them. */
+function pinnedOwnerKeys(pin: DeviceOwner): IdentityPublicKeys {
+  return {
+    identityId: pin.identity_id,
+    kemPublicKey: decodeBase64url(pin.kem_public_key),
+    sigPublicKey: decodeBase64url(pin.sig_public_key),
+  };
+}
+
+/** A served owner-side statement, or undefined when it is not shaped like one. */
+function signedOwnerStatement(
+  value: unknown
+): SignedOwnerStatementJSON | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const { statement, signature, signer } = value;
+  if (
+    !isPlainObject(statement) ||
+    typeof signature !== 'string' ||
+    !isPlainObject(signer) ||
+    (signer['kind'] !== 'identity' &&
+      (signer['kind'] !== 'device' || !isPlainObject(signer['device'])))
+  ) {
+    return undefined;
+  }
+  return {
+    statement,
+    signature,
+    signer: signer as unknown as OwnerSignerJSON,
+  };
+}
+
+/**
+ * Verify one link the service names before anything is wrapped to it: the
+ * grant chains to the pinned owner for this relik and link, and an edit level
+ * needs the owner identity's own signature. A turned-off link that does not
+ * verify is skipped; any other unverifiable link refuses the whole answer, so
+ * no key is ever wrapped for a link the owner did not authorize.
+ */
+async function verifyServedLink(
+  item: Record<string, unknown>,
+  owner: IdentityPublicKeys,
+  relicId: string,
+  now: number
+): Promise<ServedLink | undefined> {
+  const linkId = expectString(item['link_id'], 'link id');
+  const flagged =
+    item['revoked_at'] !== null && item['revoked_at'] !== undefined;
+  const signedRevocation = signedOwnerStatement(item['revocation']);
+  const revocation =
+    signedRevocation === undefined
+      ? undefined
+      : await verifyLinkRevocation({
+          revocation: signedRevocation,
+          owner,
+          relicId,
+          linkId,
+        });
+  const grant = signedOwnerStatement(item['link']);
+  let verified:
+    | {
+        readonly statement: StatementMap['link_grant'];
+        readonly level: AccessLevel;
+      }
+    | undefined;
+  let refused = 'statement';
+  if (grant !== undefined) {
+    try {
+      verified = await verifyLinkGrant({
+        grant,
+        levelStatement: item['level_statement'] as
+          | SignedStatementBody
+          | null
+          | undefined,
+        owner,
+        relicId,
+        linkId,
+        // Expiry is read below, so an expired link is still listed.
+        now: 0,
+      });
+    } catch (error) {
+      refused =
+        error instanceof LinkVerificationError ? error.check : 'statement';
+    }
+  }
+  if (verified === undefined) {
+    if (flagged || revocation !== undefined) return undefined;
+    throw new PublishError(
+      'recipient_forged_link',
+      `a share link is not authorized by the pinned owner for this relik (${refused}), so no key is wrapped for it. ` +
+        'The owner can turn it off in the browser.',
+      { relic_id: relicId, link_id: linkId }
+    );
+  }
+  const { statement, level } = verified;
+  const publicKey = decodeBase64url(statement.kem_public_key);
+  const createdBy = item['created_by'];
+  const members = item['members'];
+  return {
+    linkId,
+    level,
+    status:
+      flagged || revocation !== undefined
+        ? 'revoked'
+        : statement.expires_at !== null && statement.expires_at <= now
+          ? 'expired'
+          : 'live',
+    at: statement.at,
+    expiresAt: statement.expires_at,
+    mark:
+      revocation === undefined
+        ? { at: statement.at, revoked: false }
+        : { at: revocation.at, revoked: true },
+    reader: {
+      kind: 'link',
+      publicKey,
+      keyId: sha256Hex(publicKey),
+      label: `link ${linkId.slice(0, 8)}`,
+      fingerprint: '',
+    },
+    createdAt: stringOrNull(item['created_at']),
+    createdBy: isPlainObject(createdBy)
+      ? (stringOrNull(createdBy['label']) ?? stringOrNull(createdBy['kind']))
+      : null,
+    lastOpenedAt: stringOrNull(item['last_opened_at']),
+    memberEmails: Array.isArray(members)
+      ? members.flatMap((member) =>
+          isPlainObject(member) && typeof member['email'] === 'string'
+            ? [member['email']]
+            : []
+        )
+      : [],
+  };
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+/** A list an answer may omit because the service predates sharing. */
+function optionalList(value: unknown, what: string): readonly unknown[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new PublishError(
+      'app_response_unusable',
+      `the ${what} is not a list`
+    );
+  }
+  return value;
+}
+
+export async function deviceSession(deps: PublishDeps): Promise<DeviceSession> {
   const entry = await loadDeviceEntry(deps.serviceOrigin);
   if (entry?.owner === undefined) {
     throw new PublishError(
@@ -212,27 +454,79 @@ async function deviceSession(deps: PublishDeps): Promise<DeviceSession> {
 }
 
 /**
- * Refuse the options a private relic does not carry. Checked before the
- * source is read or anything touches the network.
+ * What this owner may use, read from the device context, so a publish can pick
+ * its default. Undefined without an approved device, or when the service
+ * predates sharing. The answer only picks a default, and a private publish
+ * verifies the context again before anything is wrapped.
+ */
+export async function ownerSharing(
+  deps: PublishDeps
+): Promise<SharingCapability | undefined> {
+  const entry = await loadDeviceEntry(deps.serviceOrigin);
+  if (entry?.owner === undefined) return undefined;
+  let signer: DeviceSigner;
+  try {
+    signer = await deviceSigner(entry, deps.secureEnclave);
+  } catch {
+    // The publish itself reports a device that cannot sign.
+    return undefined;
+  }
+  const path = `/api/devices/${entry.device_id}/context`;
+  try {
+    const body = expectRecord(
+      await postJson(deps, `${deps.serviceOrigin}${path}`, {
+        device_auth: await signDeviceRequest(signer, path, {}),
+      }),
+      'device context'
+    );
+    return parseSharing(body['sharing']);
+  } catch (error) {
+    if (error instanceof ServerRefusal && error.status === 404) {
+      return undefined;
+    }
+    throw await explainPublisherRefusal(error, deps);
+  }
+}
+
+/**
+ * Refuse the title and cover a private relic carries only in a link preview.
+ * Checked before the source is read or anything touches the network.
  */
 function refuseRegulatedOptions(
   title: string | undefined,
-  cover: boolean | undefined
+  cover: boolean | undefined,
+  previewing: boolean
 ): void {
+  if (previewing) return;
   if (title !== undefined && title.length > 0) {
     throw new PublishError(
       'private_policy_violation',
-      'a private relik carries no title. Publish it without one.',
+      'a private relik shows no title in link previews. Publish with link_preview: true to show one, or omit title.',
       { policy_check: 'title' }
     );
   }
   if (cover === true) {
     throw new PublishError(
       'private_policy_violation',
-      'a private relik carries no cover image.',
+      'a private relik shows no cover image in link previews. Publish with link_preview: true to show one.',
       { policy_check: 'cover' }
     );
   }
+}
+
+/** The owner's sealed copy of a private relik's title, which names it on their dashboard. */
+async function ownerTitle(
+  title: string,
+  relicId: string,
+  pin: DeviceOwner
+): Promise<{ enc: string; ct: string } | null> {
+  return title === ''
+    ? null
+    : sealOwnerTitle({
+        title,
+        relicId,
+        ownerKemPublicKey: decodeBase64url(pin.kem_public_key),
+      });
 }
 
 interface PrivateCapability {
@@ -409,7 +703,7 @@ export async function verifyGrant(
  * does not verify is skipped, so one bad entry cannot stop the read. Nothing is
  * wrapped to an answer that goes back on what the machine has accepted.
  */
-async function fetchRecipients(
+export async function fetchRecipients(
   deps: PublishDeps,
   relicId: string,
   publishToken: string,
@@ -476,18 +770,63 @@ async function fetchRecipients(
     }
   }
 
+  const keys = pinnedOwnerKeys(pin);
+  const now = Date.now();
+  const linkMarks: Record<string, RosterMark> = {};
+  const served: ServedLink[] = [];
+  for (const item of optionalList(body['links'], 'link list')) {
+    const link = await verifyServedLink(
+      expectRecord(item, 'link'),
+      keys,
+      relicId,
+      now
+    );
+    if (link === undefined) continue;
+    linkMarks[grantKey(relicId, link.linkId)] = link.mark;
+    served.push(link);
+  }
+  const blocks: Record<string, number> = {};
+  for (const item of optionalList(body['blocks'], 'editor block list')) {
+    const signed = signedOwnerStatement(item);
+    const block =
+      signed === undefined
+        ? undefined
+        : await verifyEditorBlock({ block: signed, owner: keys, relicId });
+    if (block === undefined) continue;
+    const key = grantKey(relicId, block.identity_id);
+    blocks[key] = Math.max(block.at, blocks[key] ?? block.at);
+  }
+
   const floor = await observeOwnerState(deps.serviceOrigin, {
     designation: designation?.mark ?? null,
     devices: devices.statements,
     grants: grantMarks,
+    links: linkMarks,
+    blocks,
   });
+  // A link this machine has seen turned off stays off.
+  const links = served.map((link) =>
+    link.status === 'live' &&
+    !rosterAdmits(floor.links?.[grantKey(relicId, link.linkId)], link.at)
+      ? { ...link, status: 'revoked' as const }
+      : link
+  );
 
   const ownerEpoch = expectEpoch(body['owner_epoch'], 'owner epoch');
   const owned = await ownerReader(pin);
+  const sealedVersions = body['sealed_versions'];
   return {
     version: Number(body['current_version']),
+    sealedVersion:
+      typeof body['sealed_version'] === 'number'
+        ? body['sealed_version']
+        : undefined,
+    sealedVersions: Array.isArray(sealedVersions)
+      ? sealedVersions.map(Number)
+      : undefined,
     accessEpoch: Number(body['access_epoch']),
     ownerEpoch,
+    links,
     readers: [
       owned,
       ...admittedDevices(devices, floor),
@@ -495,6 +834,9 @@ async function fetchRecipients(
       ...liveGrants
         .filter((grant) => rosterAdmits(floor.grants?.[grant.key], grant.at))
         .map((grant) => grant.reader),
+      ...links
+        .filter((link) => link.status === 'live')
+        .map((link) => link.reader),
     ],
   };
 }
@@ -656,18 +998,38 @@ async function completeVersion(input: {
 function recipientOutput(
   readers: readonly VerifiedReader[]
 ): PrivateRecipientOutput[] {
-  return readers.map((reader) => ({
-    kind: reader.kind,
-    email: reader.email,
-    label: reader.label,
-    fingerprint: reader.fingerprint,
-  }));
+  // Links are listed on their own: a link is not a person.
+  return readers
+    .filter((reader) => reader.kind !== 'link')
+    .map((reader) => ({
+      kind: reader.kind,
+      email: reader.email,
+      label: reader.label,
+      fingerprint: reader.fingerprint,
+    }));
 }
+
+function carriedLinks(snapshot: Snapshot): CarriedLink[] {
+  return snapshot.links
+    .filter((link) => link.status === 'live')
+    .map((link) => ({
+      link_id: link.linkId,
+      level: link.level,
+      expires_at:
+        link.expiresAt === null ? null : new Date(link.expiresAt).toISOString(),
+    }));
+}
+
+/**
+ * Read and encrypt one version's source. `renderCover` also renders a preview
+ * picture, which only a relik published with `link_preview` uploads.
+ */
 async function preparePrivateSource(
   input: PrivatePublishInput | PrivateRepublishInput,
   deps: PublishDeps,
   key: Uint8Array,
-  expand: boolean
+  expand: boolean,
+  renderCover: boolean
 ) {
   const resolved = deps.files.resolve(input.path);
   const kind = await deps.files.stat(resolved);
@@ -701,7 +1063,19 @@ async function preparePrivateSource(
         folderSource.title,
         folderSource.digest
       );
+      const cover: CoverOutcome | undefined = renderCover
+        ? await renderPreviewCover(deps, {
+            bytes: await folderDefaultBytes(folderSource),
+            basename: folderSource.basename,
+            filename: folderSource.filename,
+            folderEntry:
+              folderSource.folder.entries[folderSource.folder.defaultIndex]!
+                .path,
+          })
+        : undefined;
       return {
+        cover,
+        program: undefined as ProgramReport | undefined,
         basename: folderSource.basename,
         resolvedPath: folderSource.resolvedPath,
         filename: folderSource.filename,
@@ -724,23 +1098,73 @@ async function preparePrivateSource(
   const source = await readSource(input.path, deps.files);
   const filename = input.filename ?? source.basename;
   const rendererClass = deriveRendererClass(source.bytes, filename);
+  const cover = renderCover
+    ? await renderPreviewCover(deps, {
+        bytes: source.bytes,
+        basename: source.basename,
+        filename,
+      })
+    : undefined;
+  const program = isOtioBundleName(source.basename)
+    ? await buildTimelineProgram(deps, source.bytes, source.basename)
+    : undefined;
+  const mimetype = guessMimetype(filename, rendererClass);
   return {
+    cover,
+    program: program?.report,
     basename: source.basename,
     resolvedPath: source.resolvedPath,
     filename,
     rendererClass,
-    size: source.bytes.length,
+    size: program?.length ?? source.bytes.length,
     digest: await contentDigest({ content: source.bytes, filename, title: '' }),
-    container: await encryptRelic({
-      content: source.bytes,
-      filename,
-      mimetype: guessMimetype(filename, rendererClass),
-      key,
-    }),
+    container:
+      program === undefined
+        ? await encryptRelic({
+            content: source.bytes,
+            filename,
+            mimetype,
+            key,
+          })
+        : await encryptRelicParts({
+            parts: program.parts,
+            filename,
+            mimetype,
+            key,
+          }),
     shape: 'file' as const,
     folder: undefined,
     entryPaths: [],
   };
+}
+
+/** The playable program for an OpenTimelineIO bundle, as a link publish builds it. */
+async function buildTimelineProgram(
+  deps: PublishDeps,
+  archive: Uint8Array,
+  sourceName: string
+) {
+  const challenge = expectRecord(
+    await postJson(deps, `${deps.serviceOrigin}/api/challenge`, {}),
+    'challenge'
+  );
+  const sizeLimit = Number(challenge['size_limit_bytes']);
+  const program = await buildProgramArchive({
+    archive,
+    sourceName,
+    sizeLimit,
+    policy: deps.programPolicy ?? { forceEncoderAbsent: false },
+    renderer: deps.renderProgram,
+    clientName: deps.clientName,
+  });
+  if (program.length > sizeLimit) {
+    throw new PublishError(
+      'local_size_precheck_failed',
+      `${sourceName} with its program is ${program.length} bytes, over the ${sizeLimit}-byte cap`,
+      { size_limit_bytes: sizeLimit, declared_size_bytes: program.length }
+    );
+  }
+  return program;
 }
 
 /**
@@ -751,19 +1175,27 @@ export async function publishPrivate(
   input: PrivatePublishInput,
   deps: PublishDeps
 ): Promise<PrivatePublishResult> {
-  refuseRegulatedOptions(input.title, input.cover);
+  const previewing = input.link_preview === true;
+  refuseRegulatedOptions(input.title, input.cover, previewing);
+  if (previewing && input.title === '') {
+    throw new PublishError(
+      'private_policy_violation',
+      'a link preview needs a title. Omit title to use the filename.',
+      { policy_check: 'title' }
+    );
+  }
   const key = generateKey();
   const source = await preparePrivateSource(
     input,
     deps,
     key,
-    input.expand !== false
+    input.expand !== false,
+    previewing && input.cover !== false
   );
   const { filename, rendererClass, digest, container } = source;
   const session = await deviceSession(deps);
   const capability = await privateCapability(deps);
-  const ttl = input.ttl_days ?? capability.defaultTtlDays;
-  checkTtl(ttl, capability);
+  if (input.ttl_days !== undefined) checkTtl(input.ttl_days, capability);
 
   const lookup = await lookupPublishedSource(source.resolvedPath, deps);
   if (lookup.match !== undefined && input.force_new !== true) {
@@ -803,6 +1235,25 @@ export async function publishPrivate(
   ).catch(async (error: unknown) => {
     throw await explainPublisherRefusal(error, deps);
   });
+  const { sharing } = first;
+  if (input.link !== undefined && sharing?.links !== true) {
+    throw new PublishError(
+      'sharing_unavailable',
+      `share links are not on for this owner at ${deps.serviceOrigin}. Nothing was uploaded. Publish without link.`
+    );
+  }
+  if (previewing && sharing === undefined) {
+    throw new PublishError(
+      'sharing_unavailable',
+      `${deps.serviceOrigin} does not offer link previews for private reliks yet. Nothing was uploaded.`
+    );
+  }
+  // A service with sharing keeps a private relik until it is deleted unless a
+  // lifetime is asked for. An older one gives it the default lifetime.
+  const ttl =
+    input.ttl_days ??
+    (sharing === undefined ? capability.defaultTtlDays : undefined);
+  const title = normalizeTitle(input.title ?? filename);
   const owner = await ownerReader(session.pin);
   const readers = [
     owner,
@@ -822,7 +1273,7 @@ export async function publishPrivate(
       challenge_nonce: challengeNonce,
       device_id: session.entry.device_id,
       relic_id: relicId,
-      ttl_days: ttl,
+      ttl_days: ttl ?? null,
     };
     const signature = await signDeviceStatement(
       session.signer,
@@ -839,7 +1290,9 @@ export async function publishPrivate(
           declared_size_bytes: source.size,
           declared_ciphertext_bytes: container.length,
           access: 'private',
-          ttl_days: ttl,
+          ...(ttl === undefined ? { lifetime: 'never' } : { ttl_days: ttl }),
+          owner_title: await ownerTitle(title, relicId, session.pin),
+          ...(previewing ? { link_preview: { title } } : {}),
           ...(input.decisions === undefined
             ? {}
             : { decisions: input.decisions }),
@@ -898,6 +1351,7 @@ export async function publishPrivate(
     published_at: new Date().toISOString(),
     content_sha256: digest,
     expires_at: expiresAt,
+    ...(input.title === undefined ? {} : { title }),
   });
 
   await putContainer(
@@ -914,7 +1368,13 @@ export async function publishPrivate(
     key,
     container,
     session,
-    first: { version: 1, accessEpoch, ownerEpoch: first.ownerEpoch, readers },
+    first: {
+      version: 1,
+      accessEpoch,
+      ownerEpoch: first.ownerEpoch,
+      readers,
+      links: [],
+    },
     refresh: async () => {
       const next = await fetchDeviceContext(
         deps,
@@ -931,6 +1391,7 @@ export async function publishPrivate(
           ...next.devices,
           ...(next.recovery === undefined ? [] : [next.recovery]),
         ],
+        links: [],
       };
     },
   });
@@ -969,9 +1430,24 @@ export async function publishPrivate(
     }
   }
 
+  let cover: CoverReport | undefined;
+  if (previewing) {
+    cover =
+      source.cover === undefined
+        ? { status: 'declined' }
+        : await uploadPreviewCover(deps, source.cover, {
+            relicId,
+            publishToken,
+            version: 1,
+          });
+  }
+
   return {
     access: 'private',
     url: `${deps.relicOrigin}/${relicId}`,
+    link: null,
+    ...(cover === undefined ? {} : { title, cover }),
+    ...(source.program === undefined ? {} : { program: source.program }),
     relic_id: relicId,
     version: 1,
     version_digest: containerDigest,
@@ -1020,7 +1496,7 @@ export async function republishPrivate(
       `"${input.relic_id}" is not a relik id. Republish takes the 26-character id the original publish returned.`
     );
   }
-  refuseRegulatedOptions(input.title, input.cover);
+  refuseRegulatedOptions(input.title, input.cover, false);
   const state = await loadPrivatePublishState(input.relic_id);
   if (state === undefined) {
     throw new PublishError(
@@ -1039,7 +1515,8 @@ export async function republishPrivate(
     input,
     deps,
     key,
-    input.expand ?? state.shape === 'folder'
+    input.expand ?? state.shape === 'folder',
+    false
   );
   const { filename, rendererClass, digest, container } = source;
   const session = await deviceSession(deps);
@@ -1053,7 +1530,9 @@ export async function republishPrivate(
     checkTtl(input.ttl_days, await privateCapability(deps));
   }
 
-  if (state.content_sha256 === digest) {
+  // Putting this machine's content back over another person's version is a
+  // change to readers even when this machine has published it before.
+  if (state.content_sha256 === digest && input.replace_newer !== true) {
     throw new PublishError(
       'duplicate_version',
       `version ${state.version} of relik ${input.relic_id} already holds exactly this content under this name, so a new version would show a reader nothing new. Change the file, or leave the relik where it is.`,
@@ -1071,9 +1550,27 @@ export async function republishPrivate(
       renderer_class: rendererClass,
       declared_size_bytes: source.size,
       declared_ciphertext_bytes: container.length,
+      // This client wraps to share links and checks editor versions.
+      recipients: 2,
+      base_version: state.version,
+      ...(input.replace_newer === true ? { replace_newer: true } : {}),
+      owner_title: await ownerTitle(
+        state.title ?? normalizeTitle(filename),
+        input.relic_id,
+        session.pin
+      ),
       ...(input.ttl_days === undefined ? {} : { ttl_days: input.ttl_days }),
       ...(input.decisions === undefined ? {} : { decisions: input.decisions }),
       ...(input.notify === false ? { notify: false } : {}),
+    }).catch((error: unknown) => {
+      if (error instanceof ServerRefusal && error.code === 'version_moved') {
+        throw new ServerRefusal(error.code, error.status, {
+          ...error.problem,
+          next_step:
+            'Someone else published a newer version of this relik. Ask the user to open it in the browser and bring their changes into the file, then call relic_republish again with replace_newer: true. Nothing was uploaded.',
+        });
+      }
+      throw error;
     }),
     'republish grant'
   );
@@ -1087,6 +1584,7 @@ export async function republishPrivate(
     state.publish_token,
     session.pin
   );
+  let sealed = first;
   const published: PrivatePublishState = {
     ...state,
     shape: source.shape,
@@ -1120,8 +1618,15 @@ export async function republishPrivate(
     container,
     session,
     first,
-    refresh: () =>
-      fetchRecipients(deps, input.relic_id, state.publish_token, session.pin),
+    refresh: async () => {
+      sealed = await fetchRecipients(
+        deps,
+        input.relic_id,
+        state.publish_token,
+        session.pin
+      );
+      return sealed;
+    },
   });
   const containerDigest = sha256Hex(container);
   if (
@@ -1179,7 +1684,9 @@ export async function republishPrivate(
       published,
       first.version
     ),
-    recipients: recipientOutput(first.readers),
+    recipients: recipientOutput(sealed.readers),
+    links: carriedLinks(sealed),
+    ...(source.program === undefined ? {} : { program: source.program }),
     shape: source.shape,
     folder: source.folder,
   };
@@ -1253,12 +1760,160 @@ export async function privateVersionKey(
     ),
     'version key'
   );
-  return openFetchedKey(body, session, relicId, version, keyId);
+  return openFetchedKey(
+    body,
+    session,
+    deps.serviceOrigin,
+    relicId,
+    version,
+    keyId
+  );
+}
+
+/** An editor's public keys, checked against the identity ID they claim. */
+async function editorKeys(value: unknown): Promise<IdentityPublicKeys> {
+  const record = expectRecord(value, 'editor');
+  const identityId = expectString(record['identity_id'], 'editor identity');
+  const kemPublicKey = decodeBase64url(
+    expectString(record['kem_public_key'], 'editor KEM key')
+  );
+  const sigPublicKey = decodeBase64url(
+    expectString(record['sig_public_key'], 'editor signing key')
+  );
+  if ((await identityIdOf(kemPublicKey, sigPublicKey)) !== identityId) {
+    throw new PublishError(
+      'seal_signature_invalid',
+      "the editor's keys do not match their identity"
+    );
+  }
+  return { identityId, kemPublicKey, sigPublicKey };
+}
+
+/**
+ * Whether an editor was let publish when they sealed: the owner-signed facts
+ * in `authority` chain to the pinned owner, none is dated after the seal, and
+ * no block the owner signed covers it. Editors removed later keep the versions
+ * they published before.
+ */
+async function editorMaySeal(input: {
+  readonly origin: string;
+  readonly pin: DeviceOwner;
+  readonly relicId: string;
+  readonly editor: IdentityPublicKeys;
+  readonly sealedAt: number;
+  readonly authority: unknown;
+  readonly blocks: unknown;
+}): Promise<boolean> {
+  const { relicId, editor, sealedAt, pin } = input;
+  const owner = pinnedOwnerKeys(pin);
+  const authority = expectRecord(input.authority, 'seal authority');
+  const levelBody = authority['level_statement'] as
+    | SignedStatementBody
+    | null
+    | undefined;
+  const level =
+    levelBody === null || levelBody === undefined
+      ? undefined
+      : await verifySignedStatement(
+          'access_level',
+          levelBody,
+          owner.sigPublicKey
+        );
+  if (level !== undefined && level.at > sealedAt) return false;
+
+  if (authority['kind'] === 'identity') {
+    if (
+      level === undefined ||
+      level.level !== 'edit' ||
+      level.relic_id !== relicId ||
+      level.owner_identity_id !== owner.identityId ||
+      level.subject_kind !== 'identity' ||
+      level.subject_id !== editor.identityId
+    ) {
+      return false;
+    }
+  } else if (authority['kind'] === 'link') {
+    const link = expectRecord(authority['link'], 'link grant');
+    // Only the owner identity's own signature makes an edit link.
+    if (link['signer_kind'] !== 'identity') return false;
+    try {
+      const statement = parseStatement(
+        'link_grant',
+        expectRecord(link['statement'], 'link statement')
+      );
+      const verified = await verifyLinkGrant({
+        grant: {
+          statement: { ...statement },
+          signature: expectString(link['signature'], 'link signature'),
+          signer: { kind: 'identity' },
+        },
+        levelStatement: levelBody,
+        owner,
+        relicId,
+        linkId: statement.link_id,
+        now: sealedAt,
+      });
+      if (verified.level !== 'edit' || statement.at > sealedAt) return false;
+      const join = expectRecord(authority['join'], 'link join');
+      const joined = await verifyLinkJoin({
+        join: {
+          statement: expectRecord(join['statement'], 'join statement'),
+          link_signature: expectString(
+            join['link_signature'],
+            'join signature'
+          ),
+          identity_signature: expectString(
+            join['identity_signature'],
+            'join signature'
+          ),
+        },
+        linkSigPublicKey: decodeBase64url(statement.sig_public_key),
+        identity: editor,
+        relicId,
+        linkId: statement.link_id,
+      });
+      if (joined.at > sealedAt) return false;
+    } catch (error) {
+      if (error instanceof PublishError) throw error;
+      return false;
+    }
+  } else {
+    return false;
+  }
+
+  const blockKey = grantKey(relicId, editor.identityId);
+  const blocks: Record<string, number> = {};
+  for (const item of optionalList(input.blocks, 'editor block list')) {
+    const signed = signedOwnerStatement(item);
+    const block =
+      signed === undefined
+        ? undefined
+        : await verifyEditorBlock({ block: signed, owner, relicId });
+    if (block?.identity_id !== editor.identityId) continue;
+    blocks[blockKey] = Math.max(block.at, blocks[blockKey] ?? block.at);
+  }
+  const floor = await observeOwnerState(input.origin, { blocks });
+  const restore = authority['restored_by'];
+  const restoredAt =
+    restore === null || restore === undefined
+      ? undefined
+      : await verifyEditorRestore({
+          restore: restore as SignedStatementJSON,
+          owner,
+          relicId,
+          identityId: editor.identityId,
+        });
+  return editorAdmits(
+    floor.blocks?.[blockKey],
+    sealedAt,
+    restoredAt === undefined ? [] : [restoredAt]
+  );
 }
 
 async function openFetchedKey(
   body: Record<string, unknown>,
   session: DeviceSession,
+  origin: string,
   relicId: string,
   version: number,
   keyId: string
@@ -1278,7 +1933,12 @@ async function openFetchedKey(
   const signerRecord = expectRecord(body['signer'], 'seal signer');
   let verifier: Uint8Array;
   let signerId: string;
-  if (signerRecord['kind'] === 'identity') {
+  let editor: IdentityPublicKeys | undefined;
+  if (signerRecord['kind'] === 'editor') {
+    editor = await editorKeys(signerRecord['editor']);
+    verifier = editor.sigPublicKey;
+    signerId = editor.identityId;
+  } else if (signerRecord['kind'] === 'identity') {
     verifier = decodeBase64url(pin.sig_public_key);
     signerId = pin.identity_id;
   } else if (signerRecord['kind'] === 'device') {
@@ -1338,6 +1998,24 @@ async function openFetchedKey(
     throw new PublishError(
       'seal_signature_invalid',
       `version ${version} of relik ${relicId} does not carry a seal this machine can verify`,
+      { relic_id: relicId, version }
+    );
+  }
+  if (
+    editor !== undefined &&
+    !(await editorMaySeal({
+      origin,
+      pin,
+      relicId,
+      editor,
+      sealedAt: statement.at,
+      authority: signerRecord['authority'],
+      blocks: signerRecord['blocks'],
+    }))
+  ) {
+    throw new PublishError(
+      'seal_signature_invalid',
+      `version ${version} of relik ${relicId} was published by someone the owner did not let edit it, so this machine will not open it`,
       { relic_id: relicId, version }
     );
   }
@@ -1549,11 +2227,43 @@ export interface PrivateRelicRow {
   readonly filename: string | null;
   readonly published_at: string | null;
   readonly expires_at: string | null;
+  /** Links this machine made and has not turned off. Each URL is a credential. */
+  readonly links: readonly LocalLink[];
+}
+
+/** A link this machine made, with the URL only it can rebuild. */
+export interface LocalLink {
+  readonly link_id: string;
+  readonly url: string;
+  readonly level: 'view' | 'comment';
+  readonly expires_at: string | null;
+  readonly name?: string | undefined;
+}
+
+function localLinks(
+  relicId: string,
+  links: Readonly<Record<string, LinkState>> | undefined,
+  now: number
+): LocalLink[] {
+  return Object.entries(links ?? {})
+    .filter(
+      ([, link]) =>
+        link.expires_at === null || Date.parse(link.expires_at) > now
+    )
+    .map(([linkId, link]) => ({
+      link_id: linkId,
+      url: linkUrl(link.relic_origin, relicId, decodeKey(link.secret)),
+      level: link.level,
+      expires_at: link.expires_at,
+      ...(link.name === undefined ? {} : { name: link.name }),
+    }));
 }
 
 /** The private relics this machine holds, read from local state with no network. */
 export async function listPrivateRelics(): Promise<PrivateRelicRow[]> {
   const rows = await loadPrivateInventory();
+  const links = await loadLinkInventory();
+  const now = Date.now();
   return rows.map(({ relic_id, state }) => ({
     relic_id,
     access: 'private',
@@ -1561,6 +2271,7 @@ export async function listPrivateRelics(): Promise<PrivateRelicRow[]> {
     filename: state.filename ?? null,
     published_at: state.published_at ?? null,
     expires_at: state.expires_at ?? null,
+    links: localLinks(relic_id, links[relic_id], now),
   }));
 }
 
@@ -1573,6 +2284,21 @@ export interface PrivateShowResult {
   readonly expires_at: string | null;
   readonly owner: { readonly email: string; readonly fingerprint: string };
   readonly recipients: readonly PrivateRecipientOutput[];
+  readonly links: readonly PrivateLinkRow[];
+}
+
+/** One link as the show tool reports it. `url` only for a live link this machine made. */
+export interface PrivateLinkRow {
+  readonly link_id: string;
+  readonly level: AccessLevel;
+  readonly status: ServedLink['status'];
+  readonly expires_at: string | null;
+  readonly created_at: string | null;
+  readonly created_by: string | null;
+  readonly last_opened_at: string | null;
+  readonly joined: readonly string[];
+  readonly url?: string | undefined;
+  readonly name?: string | undefined;
 }
 
 /**
@@ -1597,6 +2323,7 @@ export async function showPrivateRelic(
     state.publish_token,
     session.pin
   );
+  const made = (await loadLinkInventory())[relicId] ?? {};
   return {
     relic_id: relicId,
     access: 'private',
@@ -1605,5 +2332,31 @@ export async function showPrivateRelic(
     expires_at: state.expires_at ?? null,
     owner: await ownerDisplay(session.pin),
     recipients: recipientOutput(snapshot.readers),
+    links: snapshot.links.map((link) => {
+      const local = made[link.linkId];
+      return {
+        link_id: link.linkId,
+        level: link.level,
+        status: link.status,
+        expires_at:
+          link.expiresAt === null
+            ? null
+            : new Date(link.expiresAt).toISOString(),
+        created_at: link.createdAt,
+        created_by: link.createdBy,
+        last_opened_at: link.lastOpenedAt,
+        joined: link.memberEmails,
+        ...(local === undefined || link.status !== 'live'
+          ? {}
+          : {
+              url: linkUrl(
+                local.relic_origin,
+                relicId,
+                decodeKey(local.secret)
+              ),
+            }),
+        ...(local?.name === undefined ? {} : { name: local.name }),
+      };
+    }),
   };
 }

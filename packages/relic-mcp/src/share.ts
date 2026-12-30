@@ -30,6 +30,8 @@ import { loadPublishState, type PublishState } from './state.ts';
 export interface ShareInput {
   readonly relic_id: string;
   readonly emails: readonly string[];
+  /** Private reliks only: what the owner form is prefilled to grant. */
+  readonly level?: 'view' | 'comment' | 'edit' | undefined;
 }
 
 export interface ShareResult {
@@ -51,9 +53,11 @@ export { composeShareEmail, shareMailtoUrl, type ShareEmail, type ShareSender };
 export function grantUrl(
   origin: string,
   relicId: string,
-  emails: readonly string[]
+  emails: readonly string[],
+  level?: ShareInput['level']
 ): string {
-  return `${origin}/${relicId}?access=share#to=${encodeURIComponent(emails.join(','))}`;
+  const query = level === undefined ? '' : `&level=${level}`;
+  return `${origin}/${relicId}?access=share${query}#to=${encodeURIComponent(emails.join(','))}`;
 }
 
 /** Refuse a list that is not 1 to 20 addresses, before any service call. */
@@ -84,7 +88,12 @@ function privateInvitation(input: ShareInput, deps: PublishDeps): ShareResult {
     shared_count: 0,
     share_limit: null,
     email,
-    grant_url: grantUrl(deps.relicOrigin, input.relic_id, input.emails),
+    grant_url: grantUrl(
+      deps.relicOrigin,
+      input.relic_id,
+      input.emails,
+      input.level
+    ),
     mailto_url: shareMailtoUrl(email),
   };
 }

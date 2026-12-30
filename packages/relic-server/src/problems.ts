@@ -11,6 +11,10 @@
  * declared object even though `422` fits the letter better.
  */
 import type { CoverValidationFailure } from '@relic/format/cover';
+import {
+  SHARING_PROBLEM_STATUS,
+  type SharingProblemCode,
+} from '@relic/format/private';
 
 /** Every code the app server can emit. */
 export type ProblemCode =
@@ -140,6 +144,8 @@ export type ProblemCode =
   | 'request_not_found'
   | 'request_limit_reached'
   | 'grant_not_found'
+  // Sharing links (`docs/plans/sharing-links` D6).
+  | SharingProblemCode
   // Public copies (`docs/plans/public-copy` 3.3).
   | 'public_copies_disabled'
   | 'invalid_public_copy'
@@ -260,6 +266,7 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   request_not_found: 404,
   request_limit_reached: 409,
   grant_not_found: 404,
+  ...SHARING_PROBLEM_STATUS,
   public_copies_disabled: 403,
   invalid_public_copy: 400,
   public_copy_limit: 409,
@@ -383,6 +390,16 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
     'Delete the whole relik to remove its current version',
   request_not_found: 'No such access request',
   grant_not_found: 'No such grant',
+  link_not_found: 'No such link',
+  link_revoked: 'This link was turned off',
+  link_expired: 'This link expired',
+  link_limit: 'This relik already has too many links',
+  link_full: 'This link cannot take any more editors',
+  level_required: 'Your access does not allow this',
+  sharing_unavailable: 'Sharing links are not available for this address',
+  link_publish_closed: 'New link reliks can no longer be published',
+  client_outdated: 'This publishing client is out of date',
+  version_moved: 'Someone else published a newer version',
   request_limit_reached: 'This relik has too many pending requests',
   public_copies_disabled: 'Public copies are not available for this address',
   invalid_public_copy: 'Invalid public copy request',
@@ -418,12 +435,7 @@ export const OWNER_MISMATCH_DETAIL =
   'approved for. Nothing was uploaded.';
 
 export interface ProblemExtensions {
-  readonly settings_check?:
-    | 'shape'
-    | 'unknown_key'
-    | 'type'
-    | 'lifetime'
-    | 'private_lifetime';
+  readonly settings_check?: 'shape' | 'unknown_key' | 'type' | 'lifetime';
   readonly signing_check?: string;
   readonly receipt_check?: string;
   readonly request_id?: string;
@@ -465,6 +477,8 @@ export interface ProblemExtensions {
   readonly identity_check?: string;
   readonly index?: number;
   readonly statement_check?: string;
+  /** The level a `level_required` refusal asked for. */
+  readonly needs?: 'view' | 'comment' | 'edit' | 'owner';
   readonly seal_check?: string;
   readonly device_check?: string;
   readonly access_epoch?: number;

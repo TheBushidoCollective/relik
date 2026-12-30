@@ -164,6 +164,28 @@ export interface PrivatePublishState {
   readonly updated_at?: string | undefined;
   readonly content_sha256?: string | undefined;
   readonly expires_at?: string | null | undefined;
+  /**
+   * The title the publisher chose, or `''` for none. Absent when none was
+   * passed, so a later version's sealed owner title follows its filename.
+   */
+  readonly title?: string | undefined;
+}
+
+/**
+ * One share link this machine made. The secret is the credential: whoever
+ * holds it reads the relik at the link's level, so it lives only in this file.
+ */
+export interface LinkState {
+  /** base64url 16-byte link secret. */
+  readonly secret: string;
+  readonly service_origin: string;
+  /** The origin the link URL was built on. */
+  readonly relic_origin: string;
+  readonly level: 'view' | 'comment';
+  readonly expires_at: string | null;
+  readonly created_at: string;
+  /** The owner's name for the link, which only this machine and the owner read. */
+  readonly name?: string | undefined;
 }
 
 interface StateFile {
@@ -668,14 +690,81 @@ export async function savePrivatePublishState(
   await queueWrite('private_relics', relicId, state);
 }
 
-type StateBucket = 'relics' | 'private_relics';
+/** The links this machine made, by relik ID and then link ID. */
+export async function loadLinkInventory(): Promise<
+  Readonly<Record<string, Readonly<Record<string, LinkState>>>>
+> {
+  const parsed = await readWholeFile(publishStatePath());
+  const bucket: unknown = parsed?.['links'];
+  if (bucket === undefined) return {};
+  const malformed = () =>
+    new Error(
+      `publish state at ${publishStatePath()} holds malformed share links.`
+    );
+  if (!isPlainObject(bucket)) throw malformed();
+  for (const links of Object.values(bucket)) {
+    if (!isPlainObject(links)) throw malformed();
+    for (const link of Object.values(links)) {
+      if (!isLinkState(link)) throw malformed();
+    }
+  }
+  return bucket as Record<string, Record<string, LinkState>>;
+}
+
+function isLinkState(value: unknown): value is LinkState {
+  return (
+    isPlainObject(value) &&
+    typeof value['secret'] === 'string' &&
+    typeof value['service_origin'] === 'string' &&
+    typeof value['relic_origin'] === 'string' &&
+    (value['level'] === 'view' || value['level'] === 'comment') &&
+    (value['expires_at'] === null || typeof value['expires_at'] === 'string') &&
+    typeof value['created_at'] === 'string' &&
+    (value['name'] === undefined || typeof value['name'] === 'string')
+  );
+}
+
+/** Record one link this machine made, preserving the relik's other links. */
+export function saveLinkState(
+  relicId: string,
+  linkId: string,
+  link: LinkState
+): Promise<void> {
+  return queueWrite('links', relicId, { [linkId]: link });
+}
+
+/** Forget one link's secret, once the link is turned off or was never made. */
+export function removeLinkState(
+  relicId: string,
+  linkId: string
+): Promise<void> {
+  return queued(async () => {
+    const path = publishStatePath();
+    const existing = await readWholeFile(path);
+    const bucket: unknown = existing?.['links'];
+    if (!isPlainObject(bucket)) return;
+    const links = bucket[relicId];
+    if (!isPlainObject(links) || !(linkId in links)) return;
+    const { [linkId]: _removed, ...rest } = links;
+    await writeWholeFile(path, {
+      ...existing,
+      links: { ...bucket, [relicId]: rest },
+    });
+  });
+}
+
+type StateBucket = 'relics' | 'private_relics' | 'links';
 
 function queueWrite(
   bucket: StateBucket,
   relicId: string,
   state: object
 ): Promise<void> {
-  const run = writeChain.then(() => writeEntry(bucket, relicId, state));
+  return queued(() => writeEntry(bucket, relicId, state));
+}
+
+function queued(write: () => Promise<void>): Promise<void> {
+  const run = writeChain.then(write);
   // A failed write must not poison the chain for later ones; it is observed
   // here and rethrown for the caller, who has not yet reported success.
   writeChain = run.catch(() => undefined);
@@ -750,7 +839,10 @@ async function writeEntry(
     [bucket]: entries,
     ...(storedSources === undefined && source === undefined ? {} : { sources }),
   };
+  await writeWholeFile(path, next);
+}
 
+async function writeWholeFile(path: string, next: object): Promise<void> {
   // Written to a sibling then renamed over, so a crash mid-write leaves the
   // previous intact file rather than half of the new one. A torn file would
   // take every relic's republish rights with it, not just the one in flight.

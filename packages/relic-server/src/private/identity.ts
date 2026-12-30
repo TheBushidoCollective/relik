@@ -41,7 +41,9 @@ import { verifyAttestation, type VerifiedAttestation } from './attest.ts';
 import { servedCopy } from './public-copy.ts';
 import {
   readableVersions,
+  linkLive,
   recipientCoverage,
+  sharingAllowed,
   isDeleted,
   sweepWrapsFor,
 } from './access.ts';
@@ -713,6 +715,7 @@ export async function ownedAndShared(
   withCoverage: boolean
 ): Promise<{ owned: unknown[]; shared_with_me: unknown[] }> {
   const entries = await env.store.listOwnedRelics(record.identityId);
+  const sharing = sharingAllowed(env.config, record.email);
   const owned = await mapInBatches(entries, async (entry) => {
     const row = await env.store.getRelic(entry.relicId);
     if (row === undefined) return undefined;
@@ -743,6 +746,29 @@ export async function ownedAndShared(
       expires_at: row.expiresAt === undefined ? null : iso(row.expiresAt),
       pending_requests: pending,
     };
+    if (row.access === 'private') {
+      item['owner_title'] = row.ownerTitle ?? null;
+      // Who else holds it, for the dashboard's badge and the revoke-machine
+      // dialog. Read only for an owner with sharing on: it is two more lists.
+      if (sharing) {
+        const [grants, links] = await Promise.all([
+          env.store.listGrants(row.id),
+          env.store.listLinks(row.id),
+        ]);
+        const live = links.filter((link) => linkLive(link, env.now));
+        item['people'] = grants.filter(
+          (grant) => grant.revokedAt === undefined
+        ).length;
+        item['links'] = live.length;
+        item['link_devices'] = [
+          ...new Set(
+            live
+              .filter((link) => link.signerKind === 'device')
+              .map((link) => link.signerId)
+          ),
+        ];
+      }
+    }
     if (withCoverage) {
       item['coverage_gaps'] = await coverageGaps(env, row, record);
     }
@@ -800,7 +826,9 @@ async function coverageGaps(
   owner: IdentityRecord
 ): Promise<number[]> {
   const sealed = row.sealedVersion ?? 0;
-  const current = await recipientCoverage(env, row, owner);
+  const current = await recipientCoverage(env, row, owner, {
+    withoutLinks: true,
+  });
   const gaps: number[] = [];
   for (let version = 1; version <= sealed; version++) {
     if (row.deletedVersions?.includes(version)) continue;

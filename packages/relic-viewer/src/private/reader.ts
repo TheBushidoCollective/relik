@@ -11,7 +11,11 @@
 
 import {
   entryOfFragment,
+  isLinkFragment,
+  linkUrl,
   MalformedContainerError,
+  parseLinkFragment,
+  RelicFormatError,
   UnsupportedEnvelopeVersionError,
 } from '@relic/format';
 import { openContentStore } from '../content.ts';
@@ -55,9 +59,19 @@ import {
 import {
   formatFingerprint,
   type IdentityStateJSON,
+  LinkBundleError,
+  LinkVerificationError,
   type PrivateAccessJSON,
   identityFingerprint,
 } from '@relic/format/private';
+import {
+  type LinkSession,
+  openSharedLink,
+  parseLinkInput,
+  type SharedLink,
+  startLinkSession,
+} from './link-session.ts';
+import { forgetLink, recallLink, rememberLink } from './link-vault.ts';
 import { signStatement, statementBytes } from '@relic/format/private';
 import { type AccessView, loadAccess, requestAccess } from './request.ts';
 import {
@@ -67,6 +81,7 @@ import {
   type SetupOutcome,
 } from './identity.ts';
 import {
+  fetchAndDecryptVersion,
   InvalidKeyResponseError,
   type OpenedVersion,
   OwnerChangedError,
@@ -76,6 +91,7 @@ import {
   SealMismatchError,
   TransferError,
   VersionUnavailableError,
+  verifyVersionKey,
 } from './open.ts';
 import {
   NoIdentityError,
@@ -137,7 +153,26 @@ type ReaderStage =
   | 'invite-expired'
   | 'invite-withdrawn'
   | 'invite-used'
-  | 'invite-damaged';
+  | 'invite-damaged'
+  | 'link-opening'
+  | 'link-dead';
+
+/** An open sharing link: the session that carries its proof, and what it verified. */
+interface LinkContext {
+  readonly secret: Uint8Array;
+  readonly session: LinkSession;
+  readonly shared: SharedLink;
+}
+
+/** The keyless page's way in for someone who holds a link or its 12 words. */
+const LINK_ENTRY_HTML = `<details class="disclosure link-entry">
+      <summary>I have a link or 12 words</summary>
+      <form class="signin-form" data-link-entry>
+        <label class="compose-field"><span>Link or key phrase</span><input class="compose-input" type="text" autocomplete="off" spellcheck="false" placeholder="The 12 words, or the whole link" required></label>
+        <button type="submit" class="btn">Open</button>
+        <p class="card-note" role="status" data-link-entry-note hidden></p>
+      </form>
+    </details>`;
 
 /** The invitation an invitee reads: its verified key serves the ready view. */
 interface InviteContext {
@@ -171,6 +206,27 @@ const STAGES_HTML = `
       <summary>What Relik records about private reliks</summary>
       <blockquote>Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your identity key is stored encrypted. This browser can remember an unlock while your account has access. <a href="/policy" target="_blank" rel="noopener">Read the full statement.</a></blockquote>
     </details>
+    ${LINK_ENTRY_HTML}
+  </div>
+</div>
+<div class="stage" data-for="link-opening" hidden>
+  <div class="card">
+    <h1 class="card-title" tabindex="-1">Opening this relik</h1>
+    <p>Checking your link.</p>
+  </div>
+</div>
+<div class="stage" data-for="link-dead" hidden>
+  <div class="card is-refusal">
+    <h1 class="card-title" tabindex="-1" data-link-dead-title></h1>
+    <p class="card-body" data-link-dead-why></p>
+    <div class="signin">
+      <form class="signin-form" id="link-dead-form">
+        <label class="compose-field"><span>Email address</span><input class="compose-input" type="email" id="link-dead-email" autocomplete="email" placeholder="you@example.com" required></label>
+        <button type="submit" class="action primary">Request access</button>
+        <p class="card-fine">Relik emails you a code to confirm the address. Then you set up a passkey and the owner is asked.</p>
+      </form>
+    </div>
+    <p class="card-note">Already added by email? <button type="button" class="btn is-small" id="link-dead-passkey">Open with your passkey</button></p>
   </div>
 </div>
 <div class="stage" data-for="resuming" hidden>
@@ -258,6 +314,7 @@ const STAGES_HTML = `
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-setup">Set up with passkey</button>
     </div>
+    ${LINK_ENTRY_HTML}
   </div>
 </div>
 
@@ -295,6 +352,7 @@ const STAGES_HTML = `
       <button type="button" class="action primary" data-action="private-request">Request access</button>
     </div>
     <p class="card-note">Asking signs the request with your passkey: one tap.</p>
+    ${LINK_ENTRY_HTML}
   </div>
 </div>
 
@@ -460,6 +518,75 @@ function requireIdentity(
   return identity;
 }
 
+/** Why a link is dead, when the failure says it is. */
+function linkCode(error: unknown): string | undefined {
+  if (
+    error instanceof PrivateRequestError ||
+    error instanceof VersionUnavailableError
+  ) {
+    return error.code === 'link_revoked' ||
+      error.code === 'link_expired' ||
+      error.code === 'link_not_found'
+      ? error.code
+      : undefined;
+  }
+  if (error instanceof LinkVerificationError) {
+    if (error.check === 'revoked') return 'link_revoked';
+    if (error.check === 'expired') return 'link_expired';
+  }
+  return undefined;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, index) => byte === b[index]);
+}
+
+/** What a version switch says when the version would not open. */
+function unavailableVersion(error: unknown): HistoricalVersionState {
+  const code = linkCode(error);
+  if (code !== undefined) {
+    return {
+      kind: 'unavailable',
+      code,
+      detail:
+        code === 'link_expired'
+          ? 'This link expired.'
+          : 'This link no longer opens this relik.',
+    };
+  }
+  if (error instanceof SealMismatchError) {
+    return {
+      kind: 'unavailable',
+      code: 'seal_mismatch',
+      detail: COPY_SEAL_DETAIL,
+    };
+  }
+  if (error instanceof UnsupportedEnvelopeVersionError) {
+    return {
+      kind: 'unavailable',
+      code: 'unsupported_format',
+      detail: 'Reload this page to get the current viewer.',
+    };
+  }
+  if (error instanceof MalformedContainerError) {
+    return {
+      kind: 'unavailable',
+      code: 'malformed_container',
+      detail:
+        'Its file list is damaged or names a file in a way Relik does not accept.',
+    };
+  }
+  if (error instanceof VersionUnavailableError) {
+    const dead = deadFromProblem(error.code);
+    return { kind: 'unavailable', code: dead.code, detail: dead.detail };
+  }
+  return {
+    kind: 'unavailable',
+    code: 'version_unavailable',
+    detail: COPY_GENERIC_FAILURE,
+  };
+}
+
 class PrivateReader {
   private readonly host: HTMLElement;
   private email: string | undefined;
@@ -479,8 +606,23 @@ class PrivateReader {
     | undefined;
   private invitation: VerifiedInvitation | undefined;
   private verifiedAt: number | undefined;
+  /**
+   * A link to open by: from the address bar, the paste box, or this browser's
+   * memory. Held until the link proves dead or the reader chooses their own
+   * access instead.
+   */
+  private linkRef:
+    | {
+        /** Undefined for a fragment that is not a link at all. */
+        readonly secret: Uint8Array | undefined;
+        readonly pasted?: boolean;
+      }
+    | undefined;
+  private readonly linkKeys = new Map<number, Promise<Uint8Array>>();
+  /** The file a link named. It left the address bar with the secret. */
+  private linkEntry: string | undefined;
 
-  constructor(private readonly mount: PrivateReaderMount) {
+  constructor(private mount: PrivateReaderMount) {
     this.host = document.createElement('section');
     this.host.id = 'relic-private';
     this.host.setAttribute('aria-label', 'Private relik');
@@ -500,6 +642,8 @@ class PrivateReader {
     ) {
       this.sharePrefill = parseShareFragment(url.hash);
       this.mount.deps.stripFragment?.();
+    } else if (isLinkFragment(url.hash)) {
+      this.takeLinkFragment(url);
     }
     const reauthorizeBfcache =
       document.getElementById('relic-root')?.dataset[
@@ -513,12 +657,12 @@ class PrivateReader {
       });
       window.addEventListener('pageshow', (event) => {
         if (!event.persisted) return;
-        if (this.inviteRef === undefined) {
+        if (this.inviteRef === undefined && this.linkRef === undefined) {
           window.location.reload();
           return;
         }
-        // The invitation secret is only in this page's memory. Keep the
-        // restored document hidden until its session and invitation are checked.
+        // The invitation or link secret is only in this page's memory. Keep the
+        // restored document hidden until the service has checked it again.
         this.show('resuming');
         void this.route()
           .catch((error: unknown) => this.failure(error))
@@ -527,7 +671,65 @@ class PrivateReader {
           });
       });
     }
+    if (inviteId === null && this.linkRef === undefined) {
+      await this.recallRememberedLink(url);
+    }
     await this.route();
+  }
+
+  /**
+   * The link secret is read once out of the address bar, then it is gone:
+   * from the bar, and from the address this page passes on.
+   */
+  private takeLinkFragment(url: URL): void {
+    let secret: Uint8Array | undefined;
+    try {
+      ({ secret, entry: this.linkEntry } = parseLinkFragment(url.hash));
+    } catch (error) {
+      if (!(error instanceof RelicFormatError)) throw error;
+    }
+    this.linkRef = { secret };
+    this.mount.deps.stripFragment?.();
+    this.mount = {
+      ...this.mount,
+      deps: { ...this.mount.deps, locationHref: keylessLink(url.href) },
+    };
+  }
+
+  /**
+   * A reload of the keyless address opens by the link this browser used last,
+   * unless the signed-in reader has access of their own.
+   */
+  private async recallRememberedLink(url: URL): Promise<void> {
+    if (url.searchParams.has('access')) return;
+    if (url.hash !== '' && !url.hash.startsWith('#/')) return;
+    const remembered = recallLink(this.mount.relicId);
+    if (remembered === undefined) return;
+    try {
+      const session = await readSession(this.mount.deps);
+      if (session.kind === 'verified') {
+        const state = await privateKeysOf(this.mount.deps).loadIdentityState(
+          this.mount.deps
+        );
+        if (state.identity !== null) {
+          const { role } = await loadAccess(
+            this.mount.deps,
+            this.mount.relicId
+          );
+          if (
+            role === 'owner' ||
+            role === 'grantee' ||
+            role === 'invited' ||
+            role === 'recovery'
+          ) {
+            return;
+          }
+        }
+      }
+    } catch {
+      // Not knowing their own standing leaves the link, which the service checks.
+    }
+    this.linkRef = { secret: remembered.secret };
   }
 
   /** Once claimed, the ordinary keyless link is the recoverable history entry. */
@@ -610,6 +812,29 @@ class PrivateReader {
       'click',
       () => this.show('signin')
     );
+    for (const form of this.host.querySelectorAll<HTMLFormElement>(
+      '[data-link-entry]'
+    )) {
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        void this.openTypedLink(form);
+      });
+    }
+    required<HTMLFormElement>(this.host, '#link-dead-form').addEventListener(
+      'submit',
+      (event) => {
+        event.preventDefault();
+        const address = required<HTMLInputElement>(
+          this.host,
+          '#link-dead-email'
+        );
+        void this.requestFromDeadLink(address.value);
+      }
+    );
+    required<HTMLButtonElement>(
+      this.host,
+      '#link-dead-passkey'
+    ).addEventListener('click', () => void this.route());
 
     required<HTMLFormElement>(this.host, '#signin-email-form').addEventListener(
       'submit',
@@ -671,6 +896,10 @@ class PrivateReader {
   async route(ignoreOwnerDestination = false): Promise<void> {
     if (this.inviteRef !== undefined) {
       await this.routeInvite();
+      return;
+    }
+    if (this.linkRef !== undefined) {
+      await this.openByLink();
       return;
     }
     const session = await readSession(this.mount.deps);
@@ -850,10 +1079,182 @@ class PrivateReader {
         required<HTMLElement>(
           this.stage('unlock'),
           '[data-expiry]'
-        ).textContent =
-          `${COPY_SIGNED_IN} ${this.email ?? ''} · expires ${expiryLabel(access.expiresAt)}`;
+        ).textContent = `${COPY_SIGNED_IN} ${this.email ?? ''}${
+          access.expiresAt === null
+            ? ''
+            : ` · expires ${expiryLabel(access.expiresAt)}`
+        }`;
         return;
     }
+  }
+
+  /** A link, or its 12 words, typed into the keyless page. */
+  private async openTypedLink(form: HTMLFormElement): Promise<void> {
+    const input = required<HTMLInputElement>(form, 'input');
+    const note = required<HTMLElement>(form, '[data-link-entry-note]');
+    const typed = await parseLinkInput(input.value, this.mount.relicId);
+    if (typed.kind !== 'link') {
+      note.textContent =
+        typed.kind === 'other_relic'
+          ? 'That link is for another relik.'
+          : 'That is not a link or 12 words for this relik.';
+      note.hidden = false;
+      return;
+    }
+    note.hidden = true;
+    // The secret stays in this page's memory, not in a form field.
+    input.value = '';
+    this.linkEntry = typed.entry;
+    this.linkRef = { secret: typed.secret, pasted: true };
+    await this.route();
+  }
+
+  /** Open the relik as the link allows, with no identity and no passkey. */
+  private async openByLink(): Promise<void> {
+    const ref = this.linkRef;
+    if (ref === undefined) return;
+    const { relicId } = this.mount;
+    const remembered = recallLink(relicId);
+    if (ref.secret === undefined) {
+      this.linkRef = undefined;
+      await this.showDeadLink('link_not_found', null);
+      return;
+    }
+    this.show('link-opening');
+    this.linkKeys.clear();
+    try {
+      const session = await startLinkSession(
+        this.mount.deps,
+        relicId,
+        ref.secret
+      );
+      const shared = await openSharedLink(session, relicId);
+      rememberLink(relicId, {
+        secret: ref.secret,
+        linkExpiresAt: shared.linkExpiresAt,
+      });
+      const link: LinkContext = { secret: ref.secret, session, shared };
+      const target = Math.max(
+        0,
+        ...shared.readableVersions.filter(
+          (version) => version <= shared.currentVersion
+        )
+      );
+      if (target === 0) {
+        this.showDead(deadFromProblem('relic_not_yet_published'));
+        return;
+      }
+      this.pendingVersion = target;
+      const opened = await fetchAndDecryptVersion(
+        session.deps,
+        relicId,
+        target,
+        undefined,
+        shared.opener
+      );
+      this.mountReady(
+        await this.readyView(opened, target, undefined, undefined, link),
+        (page) => this.decorateLink(page, shared),
+        session.deps
+      );
+    } catch (error) {
+      const code = linkCode(error);
+      if (code !== undefined) {
+        forgetLink(relicId);
+        this.linkRef = undefined;
+        if (code === 'link_not_found' && ref.pasted === true) {
+          await this.route();
+          this.noteCurrent(
+            'That link or phrase does not open this relik. Check it and try again.'
+          );
+          return;
+        }
+        await this.showDeadLink(
+          code,
+          // The date is the remembered link's only when it is this link.
+          remembered !== undefined && sameBytes(remembered.secret, ref.secret)
+            ? remembered.linkExpiresAt
+            : null
+        );
+        return;
+      }
+      if (
+        error instanceof LinkVerificationError ||
+        error instanceof LinkBundleError ||
+        error instanceof InvalidKeyResponseError
+      ) {
+        // Nothing the service says about this link can be trusted.
+        this.failure(new SealMismatchError('link'));
+        return;
+      }
+      this.failure(error);
+    }
+  }
+
+  /** The strip of a view a link opened: what the link lets its holder do. */
+  private decorateLink(page: HTMLElement, shared: SharedLink): void {
+    const strip = document.createElement('div');
+    strip.className = 'private-strip';
+    strip.id = 'ready-strip';
+    const who = document.createElement('span');
+    const label = document.createElement('strong');
+    label.textContent = 'Private.';
+    who.append(
+      label,
+      // Editing by link has no upload here yet, so it reads as commenting.
+      ` You opened this with a link that lets you ${shared.level === 'view' ? 'view' : 'comment'}.`
+    );
+    strip.append(who);
+    const bar = page.querySelector<HTMLElement>('.bar');
+    if (bar === null) page.prepend(strip);
+    else bar.after(strip);
+  }
+
+  /** The card for a link that no longer opens the relik, with a way to ask. */
+  private async showDeadLink(
+    code: string,
+    linkExpiresAt: number | null
+  ): Promise<void> {
+    const stage = this.stage('link-dead');
+    const title = required<HTMLElement>(stage, '[data-link-dead-title]');
+    const why = required<HTMLElement>(stage, '[data-link-dead-why]');
+    const ask = 'You can ask the owner to let you in.';
+    if (code === 'link_revoked') {
+      title.textContent = 'This link was turned off';
+      why.textContent = `The owner turned it off, so it no longer opens this relik. ${ask}`;
+    } else if (code === 'link_expired') {
+      title.textContent = 'This link expired';
+      why.textContent = `${
+        linkExpiresAt === null
+          ? 'It has stopped working'
+          : `It stopped working on ${formatUtcDay(new Date(linkExpiresAt).toISOString())}`
+      }. ${ask}`;
+    } else {
+      title.textContent = 'This link does not open';
+      why.textContent = `It may be mistyped or incomplete. Ask whoever sent it to send it again. ${ask}`;
+    }
+    const session = await readSession(this.mount.deps);
+    this.email = session.kind === 'verified' ? session.email : undefined;
+    if (this.email !== undefined) {
+      required<HTMLInputElement>(stage, '#link-dead-email').value = this.email;
+    }
+    this.show('link-dead');
+  }
+
+  /** A dead link's "Request access": the email code, then the usual request. */
+  private async requestFromDeadLink(address: string): Promise<void> {
+    if (
+      this.email !== undefined &&
+      address.trim().toLowerCase() === this.email.toLowerCase()
+    ) {
+      await this.route();
+      return;
+    }
+    this.mountSignIn();
+    this.signInCopy(false);
+    required<HTMLInputElement>(this.host, '#signin-email').value = address;
+    this.show('signin');
+    await this.emailCode(address);
   }
 
   /** The invitee's path: sign in to the invited address, read it, then keep access. */
@@ -1021,6 +1422,9 @@ class PrivateReader {
         ? 'This invitation opens only for the address it was sent to. Sign in with that address. Relik emails it a code.'
         : 'Only people the owner lets in can open it. Enter your email address to ask the owner for access.';
     }
+    // An invitation is its own way in.
+    const linkEntry = stage.querySelector<HTMLElement>('.link-entry');
+    if (linkEntry) linkEntry.hidden = invite;
     if (submit) {
       submit.textContent = invite ? 'Email me a code' : 'Request access';
     }
@@ -1406,6 +1810,7 @@ class PrivateReader {
    * with `/` counts: a share or invitation fragment is something else.
    */
   private requestedEntry(): string | undefined {
+    if (this.linkEntry !== undefined) return this.linkEntry;
     const hash = new URL(this.mount.deps.locationHref).hash;
     return hash.startsWith('#/') ? entryOfFragment(hash) : undefined;
   }
@@ -1415,28 +1820,55 @@ class PrivateReader {
     opened: OpenedVersion,
     version: number,
     identity: UnlockedIdentity | undefined,
-    invite?: InviteContext
+    invite?: InviteContext,
+    link?: LinkContext
   ): Promise<ReadyView> {
-    const access = this.access;
+    // A link view stands on the link alone, whatever this page learned before.
+    const access = link === undefined ? this.access : undefined;
     const shared = {
       access: 'private' as const,
       shareUrl: keylessLink(this.mount.deps.locationHref),
       version,
       currentVersion:
-        invite?.currentVersion ?? access?.currentVersion ?? version,
+        invite?.currentVersion ??
+        link?.shared.currentVersion ??
+        access?.currentVersion ??
+        version,
       versionDigest: opened.digest,
-      settings: invite === undefined ? access?.settings : undefined,
+      settings:
+        invite !== undefined
+          ? undefined
+          : (link?.shared.settings ?? access?.settings),
       manage: invite === undefined && access?.role === 'owner',
       viewOnly: invite !== undefined,
+      belowComment:
+        link === undefined
+          ? invite === undefined && access?.level === 'view'
+          : link.shared.level === 'view',
+      ...(link === undefined
+        ? {}
+        : {
+            sharingLink: {
+              url: linkUrl(
+                new URL(this.mount.deps.locationHref).origin,
+                this.mount.relicId,
+                link.secret
+              ),
+            },
+          }),
       ...(identity === undefined ? {} : { signingIdentity: identity }),
       keyFor: (wanted: number): Promise<Uint8Array> =>
-        invite !== undefined
-          ? inviteVersionKey(this.mount.deps, invite.invitation, wanted)
-          : this.keyFor(wanted, requireIdentity(identity)),
+        link !== undefined
+          ? this.linkKeyFor(wanted, link)
+          : invite !== undefined
+            ? inviteVersionKey(this.mount.deps, invite.invitation, wanted)
+            : this.keyFor(wanted, requireIdentity(identity)),
       openVersion: (wanted: number): Promise<HistoricalVersionState> =>
-        invite !== undefined
-          ? this.inviteOpenVersion(wanted, invite)
-          : this.openVersion(wanted, requireIdentity(identity)),
+        link !== undefined
+          ? this.openLinkVersion(wanted, link)
+          : invite !== undefined
+            ? this.inviteOpenVersion(wanted, invite)
+            : this.openVersion(wanted, requireIdentity(identity)),
     };
     if ('folderContent' in opened) {
       const folder = await openFolderRelic(
@@ -1489,6 +1921,43 @@ class PrivateReader {
     return pending;
   }
 
+  /** One version's key through the link, fetched once per page. */
+  private linkKeyFor(version: number, link: LinkContext): Promise<Uint8Array> {
+    const cached = this.linkKeys.get(version);
+    if (cached !== undefined) return cached;
+    const pending = verifyVersionKey(
+      link.session.deps,
+      this.mount.relicId,
+      version,
+      undefined,
+      link.shared.opener
+    ).then((verified) => verified.key);
+    this.linkKeys.set(version, pending);
+    pending.catch(() => this.linkKeys.delete(version));
+    return pending;
+  }
+
+  private async openLinkVersion(
+    version: number,
+    link: LinkContext
+  ): Promise<HistoricalVersionState> {
+    try {
+      const opened = await fetchAndDecryptVersion(
+        link.session.deps,
+        this.mount.relicId,
+        version,
+        undefined,
+        link.shared.opener
+      );
+      return {
+        kind: 'ready',
+        view: await this.readyView(opened, version, undefined, undefined, link),
+      };
+    } catch (error) {
+      return unavailableVersion(error);
+    }
+  }
+
   private async openVersion(
     version: number,
     identity: UnlockedIdentity
@@ -1508,37 +1977,7 @@ class PrivateReader {
         view: await this.readyView(opened, version, identity),
       };
     } catch (error) {
-      if (error instanceof SealMismatchError) {
-        return {
-          kind: 'unavailable',
-          code: 'seal_mismatch',
-          detail: COPY_SEAL_DETAIL,
-        };
-      }
-      if (error instanceof UnsupportedEnvelopeVersionError) {
-        return {
-          kind: 'unavailable',
-          code: 'unsupported_format',
-          detail: 'Reload this page to get the current viewer.',
-        };
-      }
-      if (error instanceof MalformedContainerError) {
-        return {
-          kind: 'unavailable',
-          code: 'malformed_container',
-          detail:
-            'Its file list is damaged or names a file in a way Relik does not accept.',
-        };
-      }
-      if (error instanceof VersionUnavailableError) {
-        const dead = deadFromProblem(error.code);
-        return { kind: 'unavailable', code: dead.code, detail: dead.detail };
-      }
-      return {
-        kind: 'unavailable',
-        code: 'version_unavailable',
-        detail: COPY_GENERIC_FAILURE,
-      };
+      return unavailableVersion(error);
     }
   }
 
@@ -1573,7 +2012,8 @@ class PrivateReader {
 
   private mountReady(
     view: ReadyView,
-    decorate: (page: HTMLElement) => void = (page) => this.decorateReady(page)
+    decorate: (page: HTMLElement) => void = (page) => this.decorateReady(page),
+    deps: ViewerDeps = this.mount.deps
   ): void {
     this.host.remove();
     this.detached = true;
@@ -1581,7 +2021,7 @@ class PrivateReader {
       view,
       this.mount.relicId,
       this.mount.usercontentOrigin,
-      this.mount.deps,
+      deps,
       decorate
     );
   }
@@ -1612,9 +2052,12 @@ class PrivateReader {
     who.id = 'strip-who';
     const label = document.createElement('strong');
     label.textContent = 'Private.';
+    const expiresAt = this.access?.expiresAt;
     const expires =
-      this.access === undefined ? '' : expiryLabel(this.access.expiresAt);
-    who.append(label, ` Shared by ${pinned?.email ?? ''}. Expires ${expires}.`);
+      expiresAt === null || expiresAt === undefined
+        ? ''
+        : ` Expires ${expiryLabel(expiresAt)}.`;
+    who.append(label, ` Shared by ${pinned?.email ?? ''}.${expires}`);
 
     const fingerprint = document.createElement('span');
     fingerprint.className = 'strip-fp';
@@ -1808,8 +2251,14 @@ class PrivateReader {
       required<HTMLElement>(
         this.stage('seal-mismatch'),
         '[data-version-meta]'
-      ).textContent =
-        `Version ${this.pendingVersion} · ${COPY_SIGNED_IN} ${this.email ?? ''}`;
+      ).textContent = [
+        ...(this.pendingVersion === 0
+          ? []
+          : [`Version ${this.pendingVersion}`]),
+        ...(this.email === undefined
+          ? []
+          : [`${COPY_SIGNED_IN} ${this.email}`]),
+      ].join(' · ');
       this.show('seal-mismatch');
       return;
     }

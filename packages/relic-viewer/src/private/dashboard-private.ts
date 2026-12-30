@@ -9,6 +9,8 @@ import {
   formatFingerprint,
   type IdentityStateJSON,
   identityFingerprint,
+  openOwnerTitle,
+  type OwnerSealJSON,
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import {
@@ -17,7 +19,11 @@ import {
   versionsPhrase,
 } from './access-log.ts';
 import { mountIdentitySetup } from './account-setup.ts';
-import { deviceApprovalSection, devicesSection } from './devices.ts';
+import {
+  deviceApprovalSection,
+  devicesSection,
+  type LinkHolder,
+} from './devices.ts';
 import {
   h,
   PrivateApiError,
@@ -28,6 +34,7 @@ import {
   fingerprintGroups,
 } from './fingerprint-input.ts';
 import { bindPasskey } from './identity.ts';
+import { plural, sharingOf, unlockOwner } from './links-section.ts';
 import { privateKeysOf } from './ops.ts';
 import { recoverySection, repairCoverage } from './recovery.ts';
 
@@ -42,10 +49,14 @@ export interface PrivateDashboardContext {
 const DISCLOSURE_BODY =
   'Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your key is stored only encrypted under your passkey. ';
 
-interface OwnedRelic {
+interface OwnedRelic extends LinkHolder {
   readonly relic_id: string;
   /** `public` is a link relik on the wire. */
   readonly access?: 'public' | 'private' | 'public_copy';
+  /** A private relik's title, sealed to the owner. */
+  readonly owner_title?: OwnerSealJSON | null;
+  /** Live grantees, when the listing counts them. */
+  readonly people?: number;
   /** For a public copy: what it was made from. */
   readonly origin_relic_id?: string;
   readonly origin_version?: number;
@@ -83,7 +94,8 @@ export function renderPrivateDashboard(
 
 async function render(
   host: HTMLElement,
-  ctx: PrivateDashboardContext
+  ctx: PrivateDashboardContext,
+  notice?: string
 ): Promise<void> {
   try {
     const state = await privateKeysOf(ctx.deps).loadIdentityState(ctx.deps);
@@ -111,13 +123,25 @@ async function render(
       sections.push(await setupSection(ctx, state, again));
     } else {
       sections.push(identitySection(ctx, state, again));
+      const listing = loadListing(ctx);
       sections.push(
-        devicesSection({ deps: ctx.deps, state, onChanged: again })
+        devicesSection({
+          deps: ctx.deps,
+          state,
+          relics: listing.then(
+            (answer) => answer.owned,
+            () => []
+          ),
+          ...(notice === undefined ? {} : { notice }),
+          onChanged: (message) => {
+            void render(host, ctx, message);
+          },
+        })
       );
       sections.push(
         recoverySection({ deps: ctx.deps, state, onChanged: again })
       );
-      sections.push(...(await relicSections(ctx, state, again)));
+      sections.push(...(await relicSections(ctx, state, await listing, again)));
       sections.push(
         accessLogSection({ deps: ctx.deps, state, onChanged: again })
       );
@@ -356,29 +380,42 @@ async function bind(
   }
 }
 
-async function relicSections(
-  ctx: PrivateDashboardContext,
-  state: IdentityStateJSON,
-  again: () => void
-): Promise<HTMLElement[]> {
-  let coverageUnavailable = false;
-  type Listing = {
-    owned: OwnedRelic[];
-    shared_with_me: SharedRelic[];
-  };
-  // Coverage is the slow part. If the service cannot finish it, the lists
-  // still load and the repair prompt is simply absent.
-  const answer = await privateApi<Listing>(
+interface Listing {
+  readonly owned: OwnedRelic[];
+  readonly shared_with_me: SharedRelic[];
+  readonly coverageUnavailable?: boolean;
+}
+
+/**
+ * The owner's reliks. Coverage is the slow part: if the service cannot finish
+ * it, the lists still load and the repair prompt is simply absent.
+ */
+function loadListing(ctx: PrivateDashboardContext): Promise<Listing> {
+  return privateApi<Listing>(
     ctx.deps,
     'GET',
     '/api/identity/relics?coverage=1'
-  ).catch((error: unknown) => {
+  ).catch(async (error: unknown) => {
     if (error instanceof PrivateApiError && error.status >= 500) {
-      coverageUnavailable = true;
-      return privateApi<Listing>(ctx.deps, 'GET', '/api/identity/relics');
+      const answer = await privateApi<Listing>(
+        ctx.deps,
+        'GET',
+        '/api/identity/relics'
+      );
+      return { ...answer, coverageUnavailable: true };
     }
     throw error;
   });
+}
+
+async function relicSections(
+  ctx: PrivateDashboardContext,
+  state: IdentityStateJSON,
+  answer: Listing,
+  again: () => void
+): Promise<HTMLElement[]> {
+  const badges = sharingOf(state)?.links === true;
+  const titles = new Map<string, HTMLElement>();
   const gaps = answer.owned.filter(
     (relic) => (relic.coverage_gaps ?? []).length > 0
   );
@@ -443,7 +480,7 @@ async function relicSections(
         { class: 'dashboard-section-note' },
         'Owned reliks are listed by catalog number. Open one to see what it is. A public copy or a link relik has its settings in its own Settings.'
       ),
-      coverageUnavailable
+      answer.coverageUnavailable
         ? h(
             'p',
             { class: 'dashboard-section-note', role: 'status' },
@@ -459,11 +496,12 @@ async function relicSections(
           )
         : null,
       repairOutcome,
+      showNames(ctx, answer.owned, titles),
       h(
         'ul',
         { class: 'row-list', id: 'owned' },
         ...answer.owned.map((relic) =>
-          ownedRow(relic, copiesOf.get(relic.relic_id) ?? 0)
+          ownedRow(relic, copiesOf.get(relic.relic_id) ?? 0, badges, titles)
         )
       )
     ),
@@ -484,7 +522,85 @@ async function relicSections(
   ];
 }
 
-function ownedRow(relic: OwnedRelic, copies: number): HTMLElement {
+/**
+ * Private titles are sealed to the owner, so the list shows catalog numbers
+ * until one tap opens them.
+ */
+function showNames(
+  ctx: PrivateDashboardContext,
+  owned: readonly OwnedRelic[],
+  titles: ReadonlyMap<string, HTMLElement>
+): HTMLElement | null {
+  const sealed = owned.flatMap((relic) =>
+    relic.owner_title
+      ? [{ relicId: relic.relic_id, ownerTitle: relic.owner_title }]
+      : []
+  );
+  if (sealed.length === 0) return null;
+  const outcome = h('p', {
+    class: 'dash-outcome',
+    role: 'status',
+    'aria-live': 'polite',
+  });
+  const button = h(
+    'button',
+    { type: 'button', class: 'btn is-small', 'data-action': 'show-titles' },
+    'Show titles with passkey'
+  );
+  const wrapper = h('div', { class: 'show-titles' });
+  button.addEventListener('click', () => {
+    const restore = waiting(button);
+    void unlockOwner(ctx.deps)
+      .then(async (identity) => {
+        const recipient = {
+          publicKey: identity.kemPublicKey,
+          dh: (peer: Uint8Array) => identity.dh(peer),
+        };
+        await Promise.all(
+          sealed.map(async ({ relicId, ownerTitle }) => {
+            // A title sealed under an earlier key stays unshown.
+            const title = await openOwnerTitle({
+              recipient,
+              relicId,
+              ownerTitle,
+            }).catch(() => undefined);
+            const slot = titles.get(relicId);
+            if (title !== undefined && slot !== undefined) {
+              setChildren(slot, title);
+              slot.hidden = false;
+            }
+          })
+        );
+        wrapper.hidden = true;
+      })
+      .catch((error: unknown) => {
+        restore();
+        outcome.className = 'dash-outcome is-bad';
+        setChildren(outcome, problemMessage(error));
+      });
+  });
+  wrapper.append(button, outcome);
+  return wrapper;
+}
+
+/** Who can open a private relik, when the listing counts it. */
+function accessBadge(relic: OwnedRelic): string | undefined {
+  if (relic.people === undefined || relic.links === undefined) {
+    return undefined;
+  }
+  const parts = [
+    relic.people === 0 ? '' : plural(relic.people, 'person', 'people'),
+    relic.links === 0 ? '' : plural(relic.links, 'link'),
+  ].filter((part) => part !== '');
+  return parts.length === 0 ? 'Only you' : parts.join(', ');
+}
+
+function ownedRow(
+  relic: OwnedRelic,
+  copies: number,
+  badges: boolean,
+  titles: Map<string, HTMLElement>
+): HTMLElement {
   const kind =
     relic.access === 'public_copy'
       ? 'Public'
@@ -504,12 +620,29 @@ function ownedRow(relic: OwnedRelic, copies: number): HTMLElement {
     const of = `copy of v${relic.origin_version} of ${relic.origin_relic_id}`;
     meta = relic.title ? `${relic.title} \u00b7 ${of}` : `C${of.slice(1)}`;
   }
+  let badge = kind === 'Public' ? 'row-kind is-patina' : 'row-kind';
+  let label = kind;
+  if (badges && kind === 'Link') {
+    badge = 'row-kind is-plain';
+    label = 'Old-style link';
+  } else if (badges && kind === 'Private') {
+    const access = accessBadge(relic);
+    if (access !== undefined) {
+      badge = `row-kind is-plain${access === 'Only you' ? '' : ' is-patina'}`;
+      label = access;
+    }
+  }
+  const title = relic.owner_title
+    ? h('strong', { 'data-owner-title': true, hidden: true })
+    : null;
+  if (title !== null) titles.set(relic.relic_id, title);
   return h(
     'li',
-    {},
+    { 'data-owned': relic.relic_id },
     h(
       'span',
       { class: 'row-main' },
+      title,
       h(
         'a',
         {
@@ -525,11 +658,7 @@ function ownedRow(relic: OwnedRelic, copies: number): HTMLElement {
         `${meta} \u00b7 ${expiryText(relic.expires_at)}`
       )
     ),
-    h(
-      'span',
-      { class: kind === 'Public' ? 'row-kind is-patina' : 'row-kind' },
-      kind
-    )
+    h('span', { class: badge }, label)
   );
 }
 

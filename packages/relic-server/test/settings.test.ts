@@ -186,11 +186,9 @@ describe('live settings', () => {
         })
       );
     expect((await set(publicId, { ttl_days: null })).status).toBe(200);
-    const privateNull = await set(privateId, { ttl_days: null });
-    expect(privateNull.status).toBe(400);
-    expect(
-      ((await privateNull.json()) as { settings_check: string }).settings_check
-    ).toBe('private_lifetime');
+    // A private relik may have no expiry; the bounded range still holds.
+    expect((await set(privateId, { ttl_days: null })).status).toBe(200);
+    expect((await store.getRelic(privateId))?.expiresAt).toBeUndefined();
     expect((await set(privateId, { ttl_days: 366 })).status).toBe(400);
     expect((await set(publicId, { surprise: true })).status).toBe(400);
   });

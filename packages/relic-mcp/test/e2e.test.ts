@@ -958,6 +958,8 @@ describe('the MCP surface', () => {
       'relic_lookup_source',
       'relic_republish',
       'relic_share',
+      'relic_create_link',
+      'relic_revoke_link',
       'relic_read_comments',
       'relic_comment',
       'relic_edit_comment',
@@ -1054,6 +1056,9 @@ describe('the MCP surface', () => {
       'ttl_days',
       'force_new',
       'private',
+      'link',
+      'link_expires_days',
+      'link_preview',
       'cover',
       'decisions',
     ]);
@@ -1350,6 +1355,7 @@ describe('republish', () => {
       'cover',
       'notify',
       'decisions',
+      'replace_newer',
     ]);
     expect(schema.required).toEqual(['relic_id', 'path']);
     expect(schema.additionalProperties).toBe(false);

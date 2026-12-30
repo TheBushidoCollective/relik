@@ -1,0 +1,1109 @@
+/**
+ * Share links and levels on a private relik (sharing-links D4, D7, D8), on both
+ * stores: who may do what, what revoking cuts off, and what never expires.
+ */
+
+import { beforeEach, describe, expect, test } from 'bun:test';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  encryptedSize,
+  encryptRelic,
+  generateRelicId,
+  type RequestOptionsJSON,
+} from '@relic/format';
+import { SERVER_ROUTES } from '@relic/format/error-report';
+import {
+  type AccessLevel,
+  attestationChallenge,
+  decodeBase64url,
+  deriveLinkSecrets,
+  deviceFingerprint,
+  deviceIdOf,
+  encodeBase64url,
+  encodeLinkProof,
+  encryptLinkBundle,
+  generateIdentityKeys,
+  generateInviteKeyPair,
+  generateLinkSecret,
+  identityFingerprint,
+  type IdentityKeys,
+  identityIdOf,
+  kemKeyIdOf,
+  keyCommitment,
+  LINK_PROOF_HEADER,
+  ownerPublishBodySha256,
+  sealLinkEscrow,
+  signStatement,
+  statementBytes,
+  wrapVersionKey,
+} from '@relic/format/private';
+import { createApp, type RelicApp } from '../src/app.ts';
+import { DEFAULT_CONFIG } from '../src/config.ts';
+import { memoryKeyWrapper } from '../src/key-wrap.ts';
+import { MemoryStorage } from '../src/storage.ts';
+import { MemoryStore, type RelicStore } from '../src/store.ts';
+import { fakeAuthenticator } from './fake-authenticator.ts';
+import { fakeGcs, storeOn } from './fake-gcs.ts';
+import { DAY, NOW, RELIC_ID } from './private-fixtures.ts';
+
+type FakeAuthenticator = Awaited<ReturnType<typeof fakeAuthenticator>>;
+type Body = Record<string, unknown>;
+
+const ORIGIN = 'https://relic.example';
+const RP = 'relic.example';
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const sha256 = (value: string | Uint8Array) =>
+  createHash('sha256').update(value).digest('hex');
+const now = NOW;
+
+let app: RelicApp;
+let store: RelicStore;
+let storage: MemoryStorage;
+
+interface Person {
+  readonly email: string;
+  readonly auth: FakeAuthenticator;
+  readonly cookie: string;
+  keys?: IdentityKeys;
+  identityId?: string;
+}
+
+interface Auth {
+  readonly cookie?: string | undefined;
+  readonly proof?: string | undefined;
+}
+
+async function send(
+  method: string,
+  path: string,
+  body?: unknown,
+  auth: Auth = {}
+): Promise<{ status: number; body: Body; text: string }> {
+  const headers = new Headers({
+    'x-forwarded-for': '198.51.100.30, 130.211.0.1',
+    origin: ORIGIN,
+  });
+  if (body !== undefined) headers.set('content-type', 'application/json');
+  if (auth.cookie !== undefined) headers.set('cookie', auth.cookie);
+  if (auth.proof !== undefined) headers.set(LINK_PROOF_HEADER, auth.proof);
+  const response = await app.fetch(
+    new Request(`${ORIGIN}${path}`, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  );
+  const text = await response.text();
+  return {
+    status: response.status,
+    body: text.startsWith('{') ? (JSON.parse(text) as Body) : {},
+    text,
+  };
+}
+
+async function person(email: string): Promise<Person> {
+  const auth = await fakeAuthenticator({ hasPrf: true });
+  await auth.register(
+    {
+      challenge: encodeBase64url(randomBytes(32)),
+      rp: { id: RP, name: 'Relik' },
+      user: { id: 'dXNlcg', name: email, displayName: email },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      extensions: { prf: {} },
+    } as never,
+    ORIGIN
+  );
+  await store.createPasskeys({
+    email,
+    userHandle: 'dXNlcg',
+    credentials: [
+      {
+        credentialId: auth.credentialId,
+        publicKeyJwk: auth.publicJwk,
+        alg: -7,
+        signCount: 0,
+        createdAt: now,
+      },
+    ],
+  });
+  const token = encodeBase64url(randomBytes(32));
+  await store.putSession({
+    tokenHash: sha256(token),
+    email,
+    createdAt: now,
+    expiresAt: now + 30 * DAY,
+    via: 'passkey',
+  });
+  return { email, auth, cookie: `relic_session=${token}` };
+}
+
+function signer(keys: IdentityKeys) {
+  return (bytes: Uint8Array) =>
+    crypto.subtle
+      .sign(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        keys.sig.privateKey,
+        bytes as BufferSource
+      )
+      .then((sig) => new Uint8Array(sig));
+}
+
+const sign = (keys: IdentityKeys, kind: string, statement: unknown) =>
+  signStatement(
+    signer(keys),
+    statementBytes(kind as never, statement as never)
+  );
+
+async function attest(
+  who: Person,
+  purpose: string,
+  relicId: string | undefined,
+  statements: { kind: string; statement: Body }[]
+): Promise<Body> {
+  const nonceResponse = await send(
+    'POST',
+    '/api/attest/nonce',
+    relicId === undefined ? { purpose } : { purpose, relic_id: relicId },
+    who
+  );
+  expect(nonceResponse.status).toBe(200);
+  const nonce = nonceResponse.body['nonce'] as string;
+  const bytes = statements.map((s) =>
+    statementBytes(s.kind as never, s.statement as never)
+  );
+  const credential = await who.auth.assert(
+    {
+      challenge: encodeBase64url(
+        await attestationChallenge(decodeBase64url(nonce), bytes)
+      ),
+      rpId: RP,
+      timeout: 300_000,
+      userVerification: 'required',
+      allowCredentials: [{ type: 'public-key', id: who.auth.credentialId }],
+    } as RequestOptionsJSON,
+    ORIGIN
+  );
+  const signed = [];
+  for (const [i, s] of statements.entries()) {
+    signed.push({
+      ...s,
+      identity_signature: await signStatement(
+        signer(who.keys as IdentityKeys),
+        bytes[i] as Uint8Array
+      ),
+    });
+  }
+  const { clientExtensionResults: _prf, ...wire } =
+    credential as unknown as Body;
+  return { nonce, statements: signed, credential: wire };
+}
+
+async function register(email: string): Promise<Person> {
+  const who = await person(email);
+  who.keys = await generateIdentityKeys();
+  who.identityId = await identityIdOf(
+    who.keys.kemPublicKey,
+    who.keys.sigPublicKey
+  );
+  const attestation = await attest(who, 'identity_register', undefined, [
+    {
+      kind: 'identity_register',
+      statement: {
+        at: now,
+        email,
+        identity_id: who.identityId,
+        kem_public_key: encodeBase64url(who.keys.kemPublicKey),
+        replaces: null,
+        sig_public_key: encodeBase64url(who.keys.sigPublicKey),
+      },
+    },
+  ]);
+  const response = await send(
+    'POST',
+    '/api/identity',
+    {
+      attestation,
+      encrypted_bundle: encodeBase64url(randomBytes(64)),
+      replace: false,
+    },
+    who
+  );
+  expect(response.status).toBe(201);
+  return who;
+}
+
+async function wrap(
+  kemPublicKey: Uint8Array,
+  key: Uint8Array,
+  version: number
+) {
+  const w = await wrapVersionKey({
+    recipientPublicKey: kemPublicKey,
+    relicId: RELIC_ID,
+    version,
+    key,
+  });
+  return { recipient_key_id: w.recipientKeyId, version, enc: w.enc, ct: w.ct };
+}
+
+interface Published {
+  readonly versionKey: Uint8Array;
+  readonly publishToken: string;
+}
+
+/** A private relik published by the owner's approved machine, sealed at version 1. */
+async function publishSealed(
+  owner: Person,
+  extras: Body = {}
+): Promise<Published> {
+  const keys = await generateIdentityKeys();
+  const deviceId = await deviceIdOf(keys.kemPublicKey, keys.sigPublicKey);
+  const label = 'laptop';
+  const enrolled = await send('POST', '/api/devices/enrollments', {
+    kem_public_key: encodeBase64url(keys.kemPublicKey),
+    sig_public_key: encodeBase64url(keys.sigPublicKey),
+    label,
+    backend: 'file',
+    proof: {
+      statement: { at: now, device_id: deviceId, label },
+      signature: await sign(keys, 'device_enroll', {
+        at: now,
+        device_id: deviceId,
+        label,
+      }),
+    },
+  });
+  expect(enrolled.status).toBe(201);
+  const approved = await send(
+    'POST',
+    `/api/devices/enrollments/${String(enrolled.body['enrollment_id'])}/approve`,
+    {
+      attestation: await attest(owner, 'device_approve', undefined, [
+        {
+          kind: 'device_cert',
+          statement: {
+            at: now,
+            device_fingerprint_typed: await deviceFingerprint(deviceId),
+            device_id: deviceId,
+            kem_public_key: encodeBase64url(keys.kemPublicKey),
+            label,
+            not_after: now + 365 * DAY,
+            owner_identity_id: owner.identityId,
+            sig_public_key: encodeBase64url(keys.sigPublicKey),
+          },
+        },
+      ]),
+    },
+    owner
+  );
+  expect(approved.status).toBe(200);
+
+  const content = randomBytes(64);
+  const challenge = await send('POST', '/api/challenge');
+  const nonce = challenge.body['challenge_nonce'] as string;
+  const granted = await send('POST', '/api/grant', {
+    challenge_nonce: nonce,
+    relic_id: RELIC_ID,
+    renderer_class: 'markdown',
+    publishing_client: 'relic-test/1',
+    access: 'private',
+    declared_size_bytes: content.byteLength,
+    declared_ciphertext_bytes: encryptedSize(content.byteLength),
+    device_auth: {
+      device_id: deviceId,
+      nonce,
+      at: now,
+      signature: await sign(keys, 'private_publish', {
+        at: now,
+        challenge_nonce: nonce,
+        device_id: deviceId,
+        relic_id: RELIC_ID,
+        ttl_days: null,
+      }),
+    },
+    ...extras,
+  });
+  expect({ status: granted.status, code: granted.body['code'] }).toEqual({
+    status: 200,
+    code: undefined,
+  });
+  storage.put(RELIC_ID, content);
+
+  const versionKey = randomBytes(16);
+  const record = await store.getIdentity(owner.identityId as string);
+  const statement = {
+    access_epoch: 0,
+    at: now,
+    ciphertext_sha256: sha256(content),
+    key_commitment: await keyCommitment({
+      relicId: RELIC_ID,
+      version: 1,
+      key: versionKey,
+    }),
+    owner_epoch: record!.recipientsEpoch,
+    recipient_key_ids: [
+      record!.kemKeyId,
+      hex(await kemKeyIdOf(keys.kemPublicKey)),
+    ].sort(),
+    relic_id: RELIC_ID,
+    signer_id: deviceId,
+    version: 1,
+  };
+  const sealed = await send('POST', `/api/relics/${RELIC_ID}/complete`, {
+    seal: {
+      statement,
+      signature: await sign(keys, 'seal', statement),
+      signer_kind: 'device',
+    },
+    wraps: [
+      await wrap((owner.keys as IdentityKeys).kemPublicKey, versionKey, 1),
+      await wrap(keys.kemPublicKey, versionKey, 1),
+    ],
+  });
+  expect(sealed.status).toBe(200);
+  return {
+    versionKey,
+    publishToken: granted.body['publish_token'] as string,
+  };
+}
+
+interface Link {
+  readonly id: string;
+  readonly proof: string;
+}
+
+async function makeLink(
+  owner: Person,
+  published: Published,
+  level: AccessLevel
+): Promise<Link> {
+  const secret = generateLinkSecret();
+  const secrets = await deriveLinkSecrets(secret, RELIC_ID);
+  const keys = await generateIdentityKeys();
+  const ownerKeys = owner.keys as IdentityKeys;
+  const statement = {
+    at: now,
+    expires_at: null,
+    kem_public_key: encodeBase64url(keys.kemPublicKey),
+    level,
+    link_id: secrets.linkId,
+    owner_identity_id: owner.identityId as string,
+    relic_id: RELIC_ID,
+    sig_public_key: encodeBase64url(keys.sigPublicKey),
+    signer_id: owner.identityId as string,
+    versions: [1],
+  };
+  const response = await send(
+    'POST',
+    `/api/relics/${RELIC_ID}/links`,
+    {
+      statement,
+      signature: await sign(ownerKeys, 'link_grant', statement),
+      signer_kind: 'identity',
+      link_verifier: secrets.linkVerifier,
+      encrypted_bundle: await encryptLinkBundle({
+        relicId: RELIC_ID,
+        linkId: secrets.linkId,
+        ownerIdentityId: owner.identityId as string,
+        kek: secrets.linkKek,
+        keys,
+      }),
+      escrow: await sealLinkEscrow({
+        secret,
+        relicId: RELIC_ID,
+        ownerKemPublicKey: ownerKeys.kemPublicKey,
+      }),
+      wraps: [await wrap(keys.kemPublicKey, published.versionKey, 1)],
+      ...(level === 'edit'
+        ? {
+            attestation: await attest(owner, 'link_edit', RELIC_ID, [
+              { kind: 'link_grant', statement },
+            ]),
+          }
+        : {}),
+    },
+    owner
+  );
+  expect({ status: response.status, code: response.body['code'] }).toEqual({
+    status: 201,
+    code: undefined,
+  });
+  return {
+    id: secrets.linkId,
+    proof: encodeLinkProof(secrets.linkId, secrets.linkAuth),
+  };
+}
+
+async function grantTo(owner: Person, reader: Person, versionKey: Uint8Array) {
+  const response = await send(
+    'POST',
+    `/api/relics/${RELIC_ID}/grants`,
+    {
+      attestation: await attest(owner, 'grant', RELIC_ID, [
+        {
+          kind: 'grant',
+          statement: {
+            at: now,
+            fingerprint_typed: await identityFingerprint(
+              reader.identityId as string,
+              reader.email
+            ),
+            grantee_email: reader.email,
+            grantee_identity_id: reader.identityId,
+            owner_identity_id: owner.identityId,
+            relic_id: RELIC_ID,
+            versions: [1],
+          },
+        },
+      ]),
+      wraps: [
+        await wrap((reader.keys as IdentityKeys).kemPublicKey, versionKey, 1),
+      ],
+    },
+    owner
+  );
+  expect(response.status).toBe(201);
+}
+
+async function setLevel(owner: Person, subjectId: string, level: AccessLevel) {
+  const response = await send(
+    'POST',
+    `/api/relics/${RELIC_ID}/levels`,
+    {
+      attestation: await attest(owner, 'access_level', RELIC_ID, [
+        {
+          kind: 'access_level',
+          statement: {
+            at: now,
+            level,
+            owner_identity_id: owner.identityId,
+            relic_id: RELIC_ID,
+            subject_id: subjectId,
+            subject_kind: 'identity',
+          },
+        },
+      ]),
+    },
+    owner
+  );
+  expect(response.status).toBe(200);
+}
+
+async function revokeLink(owner: Person, linkId: string) {
+  const statement = {
+    at: now,
+    link_id: linkId,
+    owner_identity_id: owner.identityId,
+    relic_id: RELIC_ID,
+    signer_id: owner.identityId,
+  };
+  const response = await send(
+    'POST',
+    `/api/relics/${RELIC_ID}/links/${linkId}/revoke`,
+    {
+      statement,
+      signature: await sign(
+        owner.keys as IdentityKeys,
+        'link_revocation',
+        statement
+      ),
+      signer_kind: 'identity',
+    },
+    owner
+  );
+  expect(response.status).toBe(200);
+}
+
+const republishBody = (publishToken: string) => ({
+  publish_token: publishToken,
+  renderer_class: 'markdown',
+  declared_size_bytes: 64,
+  declared_ciphertext_bytes: encryptedSize(64),
+});
+
+const stateWrite = (who: Person) => ({
+  version: 1,
+  reset: 0,
+  account: who.email,
+  writes: [
+    {
+      slot: encodeBase64url(randomBytes(16)),
+      base_rev: 0,
+      ciphertext: encodeBase64url(randomBytes(40)),
+      op: encodeBase64url(randomBytes(16)),
+    },
+  ],
+});
+
+/** Refusals that mean "this caller may not", as opposed to a bad request. */
+const ACCESS_CODES: Readonly<Record<string, true>> = {
+  level_required: true,
+  private_access_denied: true,
+  sign_in_required: true,
+  invalid_session: true,
+  owner_required: true,
+  link_not_found: true,
+  link_revoked: true,
+  link_expired: true,
+  invalid_publish_token: true,
+};
+
+/** Routes a link at `need` reaches, and nothing lower does. */
+type LinkNeed = 'view' | 'comment';
+
+interface RouteCall {
+  readonly method: string;
+  readonly path: (ids: { commentId: string; linkId: string }) => string;
+  readonly body?: (who: Person) => unknown;
+}
+
+const at = (suffix: string) => () => `/api/relics/${RELIC_ID}${suffix}`;
+
+/** Every route a link level opens, by the level it needs. */
+const LINK_ROUTES: Readonly<
+  Record<string, { need: LinkNeed; call: RouteCall }>
+> = {
+  'GET /api/relics/:id/access': {
+    need: 'view',
+    call: { method: 'GET', path: at('/access') },
+  },
+  'POST /api/relics/:id/versions/:version/key': {
+    need: 'view',
+    call: { method: 'POST', path: at('/versions/1/key'), body: () => ({}) },
+  },
+  'POST /api/relics/:id/mint': {
+    need: 'view',
+    call: { method: 'POST', path: at('/mint'), body: () => ({ version: 1 }) },
+  },
+  'POST /api/relics/:id/links/open': {
+    need: 'view',
+    call: { method: 'POST', path: at('/links/open'), body: () => ({}) },
+  },
+  'POST /api/relics/:id/state/list': {
+    need: 'view',
+    call: { method: 'POST', path: at('/state/list'), body: () => ({}) },
+  },
+  'GET /api/relics/:id/comments': {
+    need: 'comment',
+    call: { method: 'GET', path: at('/comments') },
+  },
+  'POST /api/relics/:id/comments': {
+    need: 'comment',
+    call: {
+      method: 'POST',
+      path: at('/comments'),
+      body: () => ({
+        version: 1,
+        ciphertext: encodeBase64url(randomBytes(40)),
+      }),
+    },
+  },
+  'PATCH /api/relics/:id/comments/:commentId': {
+    need: 'comment',
+    call: {
+      method: 'PATCH',
+      path: ({ commentId }) => `/api/relics/${RELIC_ID}/comments/${commentId}`,
+      body: () => ({ ciphertext: encodeBase64url(randomBytes(40)) }),
+    },
+  },
+  'DELETE /api/relics/:id/comments/:commentId': {
+    need: 'comment',
+    call: {
+      method: 'DELETE',
+      path: ({ commentId }) => `/api/relics/${RELIC_ID}/comments/${commentId}`,
+    },
+  },
+  'POST /api/relics/:id/decisions': {
+    need: 'comment',
+    call: {
+      method: 'POST',
+      path: at('/decisions'),
+      body: () => ({ version: 1, verdict: 'approve' }),
+    },
+  },
+  'POST /api/relics/:id/decisions/options': {
+    need: 'comment',
+    call: {
+      method: 'POST',
+      path: at('/decisions/options'),
+      body: () => ({ version: 1, verdict: 'approve' }),
+    },
+  },
+  'POST /api/relics/:id/decisions/list': {
+    need: 'comment',
+    call: { method: 'POST', path: at('/decisions/list'), body: () => ({}) },
+  },
+  'POST /api/relics/:id/state': {
+    need: 'comment',
+    call: { method: 'POST', path: at('/state'), body: stateWrite },
+  },
+};
+
+/** Routes no link opens at any level: owner, publisher or named identity only. */
+const NEVER_BY_LINK: Readonly<Record<string, RouteCall>> = Object.fromEntries(
+  (
+    [
+      ['POST', '/settings', { settings: { comments: false } }],
+      ['POST', '/share', { recipients: [] }],
+      ['POST', '/links', {}],
+      ['POST', '/links/list', {}],
+      ['POST', '/links/:linkId/revoke', {}],
+      ['POST', '/levels', {}],
+      ['POST', '/grants', {}],
+      ['POST', '/grants/lookup', {}],
+      ['GET', '/grants'],
+      ['POST', '/revocations', {}],
+      ['GET', '/requests'],
+      ['POST', '/requests/:requestId/decline', {}],
+      ['GET', '/invites'],
+      ['POST', '/invites/:inviteId/revoke', {}],
+      ['POST', '/delete', {}],
+      ['DELETE', ''],
+      ['POST', '/public-copies', {}],
+      ['GET', '/public-copies'],
+      ['POST', '/public-settings', {}],
+      ['POST', '/versions/:version/upload-grant', {}],
+      ['POST', '/recipients', {}],
+      ['POST', '/republish', {}],
+      ['POST', '/complete', {}],
+      ['POST', '/cover', {}],
+      ['POST', '/owner', {}],
+      ['POST', '/comments/list', {}],
+      ['POST', '/signing/requests', {}],
+      ['POST', '/signing/cancel', {}],
+      ['POST', '/signing/read', {}],
+      ['POST', '/signing/options', {}],
+      ['POST', '/signing/signatures', {}],
+      ['POST', '/signing/certificate', {}],
+      ['POST', '/receipts/opened', {}],
+      ['POST', '/state/clear', {}],
+    ] as const
+  ).map(([method, suffix, body]) => [
+    `${method} /api/relics/:id${suffix}`,
+    {
+      method,
+      path: ({ linkId }: { linkId: string }) =>
+        `/api/relics/${RELIC_ID}${suffix
+          .replace(':linkId', linkId)
+          .replace(':requestId', 'x'.repeat(22))
+          .replace(':inviteId', 'a'.repeat(64))
+          .replace(':version', '1')}`,
+      ...(body === undefined ? {} : { body: () => body }),
+    },
+  ])
+);
+
+/**
+ * Routes outside link levels: mail preferences, access requests and
+ * invitations by their own keys, and routes not built yet (edits, joining).
+ */
+const OUTSIDE_LEVELS = [
+  'GET /api/relics/:id/unsubscribe',
+  'HEAD /api/relics/:id/unsubscribe',
+  'POST /api/relics/:id/unsubscribe',
+  'POST /api/relics/:id/requests',
+  'POST /api/relics/:id/invites/:inviteId/claim',
+  'POST /api/relics/:id/invites/:inviteId/open',
+  'POST /api/relics/:id/links/:linkId/join',
+  'POST /api/relics/:id/edits',
+  // Carry takes a person with edit access, never a link; asserted on its own.
+  'POST /api/relics/:id/state/carry',
+];
+
+test('every Relik route has a stated sharing rule', () => {
+  const routes = SERVER_ROUTES.filter((route) =>
+    / \/api\/relics\/:id(\/|$)/.test(route)
+  );
+  const classified = new Set([
+    ...Object.keys(LINK_ROUTES),
+    ...Object.keys(NEVER_BY_LINK),
+    ...OUTSIDE_LEVELS,
+  ]);
+  expect(routes.filter((route) => !classified.has(route))).toEqual([]);
+});
+
+const backends: readonly {
+  readonly name: string;
+  readonly make: () => RelicStore;
+}[] = [
+  { name: 'MemoryStore', make: () => new MemoryStore() },
+  { name: 'gcsStore over the fake bucket', make: () => storeOn(fakeGcs(), 8) },
+];
+
+for (const backend of backends) {
+  describe(`sharing links on ${backend.name}`, () => {
+    let owner: Person;
+
+    beforeEach(async () => {
+      store = backend.make();
+      storage = new MemoryStorage();
+      app = createApp({
+        store,
+        storage,
+        now: () => now,
+        keyWrapper: memoryKeyWrapper(),
+        config: {
+          ...DEFAULT_CONFIG,
+          sharingLinks: 'all',
+          publicCopies: 'all',
+        },
+      });
+      owner = await register('owner@example.com');
+    });
+
+    test('a link reaches its level and no higher, on every route', async () => {
+      const published = await publishSealed(owner);
+      await store.updateRelic(RELIC_ID, (row) => ({
+        ...row,
+        decisionsOpen: true,
+      }));
+      const links = {
+        view: await makeLink(owner, published, 'view'),
+        comment: await makeLink(owner, published, 'comment'),
+        edit: await makeLink(owner, published, 'edit'),
+      };
+      const reader = await register('reader@example.com');
+      const posted = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/comments`,
+        { version: 1, ciphertext: encodeBase64url(randomBytes(40)) },
+        { cookie: reader.cookie, proof: links.comment.proof }
+      );
+      expect(posted.status).toBe(201);
+      const ids = {
+        commentId: String(posted.body['comment_id']),
+        linkId: links.edit.id,
+      };
+      const run = (call: RouteCall, proof: string | undefined) =>
+        send(call.method, call.path(ids), call.body?.(reader), {
+          cookie: reader.cookie,
+          proof,
+        });
+
+      // One level down first, so nothing it needs has been changed yet.
+      for (const [route, { need, call }] of Object.entries(LINK_ROUTES)) {
+        const below = await run(
+          call,
+          need === 'view'
+            ? encodeLinkProof(links.view.id, randomBytes(32))
+            : links.view.proof
+        );
+        expect([route, below.body['code']]).toEqual([
+          route,
+          need === 'view' ? 'link_not_found' : 'level_required',
+        ]);
+      }
+      // DELETE runs after PATCH, so the comment is still there for both.
+      for (const [route, { need, call }] of Object.entries(LINK_ROUTES)) {
+        const allowed = await run(call, links[need].proof);
+        expect([
+          route,
+          Object.hasOwn(ACCESS_CODES, String(allowed.body['code'])),
+        ]).toEqual([route, false]);
+        expect([route, allowed.status < 500]).toEqual([route, true]);
+      }
+
+      const before = {
+        row: await store.getRelic(RELIC_ID),
+        grants: await store.listGrants(RELIC_ID),
+        links: await store.listLinks(RELIC_ID),
+      };
+      for (const [route, call] of Object.entries(NEVER_BY_LINK)) {
+        const refused = await run(call, links.edit.proof);
+        expect([route, refused.status >= 400 && refused.status < 500]).toEqual([
+          route,
+          true,
+        ]);
+      }
+      expect({
+        row: await store.getRelic(RELIC_ID),
+        grants: await store.listGrants(RELIC_ID),
+        links: await store.listLinks(RELIC_ID),
+      }).toEqual(before);
+    });
+
+    test('carrying saved values takes a person with edit access', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'edit');
+      const reader = await register('reader@example.com');
+      const carry = (auth: Auth) =>
+        send(
+          'POST',
+          `/api/relics/${RELIC_ID}/state/carry`,
+          { version: 1, reset: 0, entries: [] },
+          auth
+        );
+      expect(
+        (await carry({ cookie: reader.cookie, proof: link.proof })).body['code']
+      ).toBe('owner_required');
+
+      await grantTo(owner, reader, published.versionKey);
+      expect((await carry(reader)).body['code']).toBe('level_required');
+      await setLevel(owner, reader.identityId as string, 'edit');
+      expect((await carry(reader)).status).toBe(200);
+    });
+
+    test('below comment a link sees no comments and no addresses', async () => {
+      const published = await publishSealed(owner);
+      const view = await makeLink(owner, published, 'view');
+      const saved = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/state`,
+        stateWrite(owner),
+        owner
+      );
+      expect(saved.status).toBe(200);
+      const answers = [
+        await send('GET', `/api/relics/${RELIC_ID}/access`, undefined, view),
+        await send('POST', `/api/relics/${RELIC_ID}/links/open`, {}, view),
+        await send('POST', `/api/relics/${RELIC_ID}/versions/1/key`, {}, view),
+        await send('POST', `/api/relics/${RELIC_ID}/state/list`, {}, view),
+      ];
+      for (const answer of answers) {
+        expect(answer.status).toBe(200);
+        expect(answer.text).not.toContain('@example.com');
+      }
+      expect(answers[3]!.text).toContain('"author":null');
+    });
+
+    test('turning a link off refuses its next key, mint and comments', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'comment');
+      const other = await makeLink(owner, published, 'view');
+      await revokeLink(owner, link.id);
+
+      for (const [method, path, body] of [
+        ['POST', '/versions/1/key', {}],
+        ['POST', '/mint', { version: 1 }],
+        ['GET', '/comments'],
+        ['GET', '/access'],
+      ] as const) {
+        const answer = await send(
+          method,
+          `/api/relics/${RELIC_ID}${path}`,
+          body,
+          link
+        );
+        expect([path, answer.status, answer.body['code']]).toEqual([
+          path,
+          410,
+          'link_revoked',
+        ]);
+      }
+      expect(
+        (
+          await send(
+            'POST',
+            `/api/relics/${RELIC_ID}/mint`,
+            { version: 1 },
+            other
+          )
+        ).status
+      ).toBe(200);
+    });
+
+    test('a client that would leave a live link out cannot open a version', async () => {
+      const published = await publishSealed(owner);
+      await makeLink(owner, published, 'view');
+      const path = `/api/relics/${RELIC_ID}/republish`;
+      const old = await send(
+        'POST',
+        path,
+        republishBody(published.publishToken)
+      );
+      expect([old.status, old.body['code']]).toEqual([409, 'client_outdated']);
+      expect((await store.getRelic(RELIC_ID))?.version).toBe(1);
+
+      const current = await send('POST', path, {
+        ...republishBody(published.publishToken),
+        recipients: 2,
+        base_version: 1,
+      });
+      expect(current.status).toBe(200);
+      expect((await store.getRelic(RELIC_ID))?.version).toBe(2);
+    });
+
+    test('removing a person works while a version is open and unsealed', async () => {
+      const published = await publishSealed(owner);
+      const reader = await register('reader@example.com');
+      await grantTo(owner, reader, published.versionKey);
+      const opened = await send('POST', `/api/relics/${RELIC_ID}/republish`, {
+        ...republishBody(published.publishToken),
+        recipients: 2,
+        base_version: 1,
+      });
+      expect(opened.status).toBe(200);
+
+      const removed = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/revocations`,
+        {
+          attestation: await attest(owner, 'revoke', RELIC_ID, [
+            {
+              kind: 'revocation',
+              statement: {
+                at: now,
+                grantee_identity_id: reader.identityId,
+                owner_identity_id: owner.identityId,
+                relic_id: RELIC_ID,
+              },
+            },
+            {
+              kind: 'republish',
+              statement: {
+                at: now,
+                owner_identity_id: owner.identityId,
+                previous_version: 1,
+                reason: 'rekey',
+                relic_id: RELIC_ID,
+              },
+            },
+          ]),
+          renderer_class: 'markdown',
+          declared_size_bytes: 64,
+          declared_ciphertext_bytes: encryptedSize(64),
+        },
+        owner
+      );
+      expect(removed.status).toBe(200);
+      expect((removed.body['republish'] as Body)['version']).toBe(3);
+      expect(
+        (
+          await send(
+            'POST',
+            `/api/relics/${RELIC_ID}/versions/1/key`,
+            {},
+            reader
+          )
+        ).status
+      ).toBe(403);
+    });
+
+    test('a private relik with no expiry runs through grant, invite, settings, copy and delete', async () => {
+      const published = await publishSealed(owner, { lifetime: 'never' });
+      const expiry = async () => (await store.getRelic(RELIC_ID))?.expiresAt;
+      expect(await expiry()).toBeUndefined();
+
+      const reader = await register('reader@example.com');
+      await grantTo(owner, reader, published.versionKey);
+
+      const invite = await generateInviteKeyPair();
+      const invited = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/grants`,
+        {
+          attestation: await attest(owner, 'grant', RELIC_ID, [
+            {
+              kind: 'invite',
+              statement: {
+                at: now,
+                expires_at: now + 7 * DAY,
+                invite_public_key: encodeBase64url(invite.publicKey),
+                invited_email: 'ada@example.com',
+                owner_identity_id: owner.identityId,
+                relic_id: RELIC_ID,
+                versions: [1],
+              },
+            },
+          ]),
+          wraps: [await wrap(invite.publicKey, published.versionKey, 1)],
+        },
+        owner
+      );
+      expect(invited.status).toBe(201);
+
+      const settings = await send('POST', `/api/relics/${RELIC_ID}/settings`, {
+        publish_token: published.publishToken,
+        settings: { ttl_days: null, comments: false },
+      });
+      expect(settings.status).toBe(200);
+      expect(await expiry()).toBeUndefined();
+
+      const copyId = generateRelicId();
+      const key = new Uint8Array(randomBytes(16));
+      const content = new Uint8Array(randomBytes(100));
+      const ciphertext = await encryptRelic({
+        content,
+        filename: 'a.bin',
+        mimetype: 'application/octet-stream',
+        key,
+      });
+      const copy: Body = {
+        copy_id: copyId,
+        version: 1,
+        renderer_class: 'binary',
+        declared_size_bytes: content.length,
+        declared_ciphertext_bytes: ciphertext.length,
+        ciphertext_sha256: sha256(ciphertext),
+        key_commitment: await keyCommitment({
+          relicId: copyId,
+          version: 1,
+          key,
+        }),
+        title: null,
+        indexed: false,
+        cover: null,
+      };
+      const created = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/public-copies`,
+        {
+          ...copy,
+          attestation: await attest(owner, 'public_copy', RELIC_ID, [
+            {
+              kind: 'public_copy',
+              statement: {
+                at: now,
+                body_sha256: await ownerPublishBodySha256(copy, 'attestation'),
+                ciphertext_sha256: copy['ciphertext_sha256'],
+                copy_id: copyId,
+                key_commitment: copy['key_commitment'],
+                owner_identity_id: owner.identityId,
+                relic_id: RELIC_ID,
+                version: 1,
+              },
+            },
+          ]),
+        },
+        owner
+      );
+      expect(created.status).toBe(201);
+      storage.put(copyId, ciphertext);
+      const completed = await send(
+        'POST',
+        `/api/relics/${copyId}/complete`,
+        {
+          copy_token: created.body['copy_token'],
+          key: encodeBase64url(key),
+        },
+        owner
+      );
+      expect(completed.status).toBe(200);
+      expect((await store.getRelic(copyId))?.expiresAt).toBeUndefined();
+
+      const deleted = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/delete`,
+        {
+          attestation: await attest(owner, 'delete', RELIC_ID, [
+            {
+              kind: 'delete',
+              statement: {
+                at: now,
+                owner_identity_id: owner.identityId,
+                relic_id: RELIC_ID,
+                versions: 'all',
+              },
+            },
+          ]),
+        },
+        owner
+      );
+      expect(deleted.status).toBe(200);
+      expect(
+        (await send('GET', `/api/relics/${RELIC_ID}/access`, undefined, owner))
+          .status
+      ).toBeGreaterThanOrEqual(400);
+    });
+  });
+}

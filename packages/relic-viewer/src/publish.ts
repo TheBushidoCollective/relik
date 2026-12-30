@@ -499,6 +499,13 @@ async function post(
       'Sign in to publish. Nothing was uploaded.'
     );
   }
+  if (code === 'link_publish_closed') {
+    throw new PublishFailure(
+      'grant_refused',
+      'This service no longer publishes link reliks. Nothing was uploaded. Choose Private.',
+      { app_code: code, app_status: response.status }
+    );
+  }
   if (code === 'publish_rate_limited' || response.status === 429) {
     const seconds = Number(parsed['retry_after_seconds']);
     throw new PublishFailure(

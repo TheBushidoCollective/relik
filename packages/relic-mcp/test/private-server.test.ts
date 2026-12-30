@@ -35,6 +35,14 @@ import {
 } from '@relic/format/state';
 import { grant, wrap } from '@relic/server/test/private-fixtures.ts';
 import { createApp, type RelicApp } from '@relic/server/src/app.ts';
+import { parseLinkFragment } from '@relic/format';
+import {
+  deriveLinkSecrets,
+  encodeLinkProof,
+  LINK_PROOF_HEADER,
+} from '@relic/format/private';
+import { publishPrivateWithLink, revokeLink } from '../src/links.ts';
+import { showPrivateRelic } from '../src/private.ts';
 import { DEFAULT_CONFIG } from '@relic/server/src/config.ts';
 import { MemoryStorage } from '@relic/server/src/storage.ts';
 import {
@@ -335,8 +343,65 @@ describe('the private publish against the real service', () => {
     expect(result.access).toBe('private');
     expect(result.url).toBe(`${SERVICE}/${result.relic_id}`);
     expect(result.url.includes('#')).toBe(false);
-    expect(result.relic_expires_at).not.toBeNull();
+    // No lifetime was asked for, so it is kept until it is deleted.
+    expect(result.relic_expires_at).toBeNull();
     expect((await app.store.getRelic(result.relic_id))?.access).toBe('private');
+  });
+
+  test('links the real service accepts are wrapped on republish until turned off', async () => {
+    app = createApp({
+      store: app.store,
+      storage,
+      now: () => now,
+      operatorTokens: new Map([['jason', 'operator-secret']]),
+      config: { sharingLinks: 'all' },
+    });
+    await seedOwnerAndDevice();
+    const published = await publishPrivateWithLink(
+      { path: SOURCE_PATH, link: 'comment' },
+      depsFor()
+    );
+    expect(published.link_error).toBeUndefined();
+    const link = published.link;
+    if (link === null) throw new Error('no link was made');
+    const relicId = published.relic_id;
+
+    now = T0 + 60_000;
+    const second = await republishPrivate(
+      { relic_id: relicId, path: SOURCE_PATH },
+      depsFor(EDITED)
+    );
+    expect(second.version).toBe(2);
+    expect(second.links.map((entry) => entry.link_id)).toEqual([link.link_id]);
+    // The reader's proof, from the URL alone, opens the link and reads v2.
+    const { secret } = parseLinkFragment(new URL(link.url).hash);
+    const { linkId, linkAuth } = await deriveLinkSecrets(secret, relicId);
+    const opened = await serviceFetch()(
+      `${SERVICE}/api/relics/${relicId}/links/open`,
+      {
+        method: 'POST',
+        headers: {
+          [LINK_PROOF_HEADER]: encodeLinkProof(linkId, linkAuth),
+          'content-type': 'application/json',
+          origin: SERVICE,
+        },
+        body: '{}',
+      }
+    );
+    expect(opened.status).toBe(200);
+    const body = (await opened.json()) as { readable_versions: number[] };
+    expect(body.readable_versions).toContain(2);
+    const shown = await showPrivateRelic(depsFor(), relicId);
+    expect(shown.links).toMatchObject([{ status: 'live', url: link.url }]);
+
+    now = T0 + 120_000;
+    await revokeLink({ relic_id: relicId, link_id: link.link_id }, depsFor());
+    const third = await republishPrivate(
+      { relic_id: relicId, path: SOURCE_PATH },
+      depsFor(SOURCE)
+    );
+    expect(third.version).toBe(3);
+    expect(third.links).toEqual([]);
   });
 
   test('no key encoding appears in the output, the state, or any request body', async () => {

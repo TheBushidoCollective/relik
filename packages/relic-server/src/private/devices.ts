@@ -43,6 +43,7 @@ import {
   sha256Hex,
 } from './context.ts';
 import { verifyAttestation } from './attest.ts';
+import { type SharingJSON, sharingJson } from './access.ts';
 import {
   identitySigner,
   currentIdentity,
@@ -492,6 +493,7 @@ export async function deviceContext(
   recovery: RecoveryJSON | null;
   recovery_statement: SignedStatementJSON | null;
   owner_epoch: number;
+  sharing: SharingJSON;
 }> {
   const device = await verifyDeviceRequest(env, {
     deviceId: input.deviceId,
@@ -514,5 +516,6 @@ export async function deviceContext(
         : await recoveryJson(env, owner.recovery),
     recovery_statement: recoveryStatementJson(owner),
     owner_epoch: owner.recipientsEpoch,
+    sharing: sharingJson(env.config, owner.email),
   };
 }

@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { normalizeEmail } from '@relic/format';
 import { ProblemError } from '../problems.ts';
 import { ownerRecord, requireRead } from './access.ts';
-import { liveRelic, privateRow, type PrivateEnv } from './context.ts';
+import { DAY_MS, liveRelic, privateRow, type PrivateEnv } from './context.ts';
 import { currentIdentity } from './identity.ts';
 
 /** A stable, scoped gate for a browser-held encrypted identity KEK. */
@@ -42,9 +42,9 @@ export async function readResumeSeed(
     throw new ProblemError('private_access_denied', { relic_id: relicId });
   }
   await requireRead(env, row, await ownerRecord(env, row), identity, version);
-  if (row.expiresAt === undefined) {
-    throw new ProblemError('private_access_denied', { relic_id: relicId });
-  }
+  // A relik that never expires still bounds the remembered unlock.
+  const expiresAt =
+    row.expiresAt ?? env.now + env.config.privateDefaultTtlDays * DAY_MS;
   // The persistent service key is also used for unsubscribe MACs. A distinct
   // domain and structured input separate this derivation from those MACs.
   const key = await env.store.unsubscribeKey();
@@ -59,5 +59,5 @@ export async function readResumeSeed(
       ])
     )
     .digest('base64url');
-  return { seed, expires_at: new Date(row.expiresAt).toISOString() };
+  return { seed, expires_at: new Date(expiresAt).toISOString() };
 }

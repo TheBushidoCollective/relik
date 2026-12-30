@@ -186,6 +186,16 @@ export interface ReadyView {
    * comments, decisions, signing or sharing, whatever the relik's settings say.
    */
   readonly viewOnly?: boolean;
+  /**
+   * A private reader below comment level: no comments, decisions, presence or
+   * saving. Saved values are shown read only.
+   */
+  readonly belowComment?: boolean;
+  /**
+   * Set when a sharing link opened the view. `url` carries the link secret and
+   * only ever goes to the clipboard or, for a reload, back to the address bar.
+   */
+  readonly sharingLink?: { readonly url: string };
   /** Available only while a private reader's identity is unlocked in this page. */
   readonly signingIdentity?: UnlockedIdentity;
   /** Resolves the key for one retained version of a private relic. */

@@ -281,6 +281,8 @@ export const MCP_ROUTES = Object.freeze([
   'relic_lookup_source',
   'relic_republish',
   'relic_share',
+  'relic_create_link',
+  'relic_revoke_link',
   'relic_read_comments',
   'relic_comment',
   'relic_edit_comment',

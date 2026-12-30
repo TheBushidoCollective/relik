@@ -207,9 +207,7 @@ export function openSettingsPanel(options: {
     'select',
     { 'aria-label': 'Lifetime' },
     h('option', { value: 'keep' }, 'Keep current lifetime'),
-    ...(!options.private
-      ? [h('option', { value: 'never' }, 'Never expires')]
-      : []),
+    h('option', { value: 'never' }, 'Never expires'),
     h('option', { value: 'days' }, 'Days from today')
   );
   const days = h('input', {

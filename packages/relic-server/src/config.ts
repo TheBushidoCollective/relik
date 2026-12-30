@@ -33,6 +33,17 @@ export interface RelicConfig {
    */
   readonly publicCopies: 'all' | readonly string[];
   /**
+   * Who may make share links, set levels and edit (`docs/plans/sharing-links`
+   * D10): an address list, or `all`. Opening and revoking always work.
+   */
+  readonly sharingLinks: 'all' | readonly string[];
+  /** `refused` closes new old-style (link) publishes. Republishing them works. */
+  readonly linkPublish: 'allowed' | 'refused';
+  /** Link open, key and mint together, per IP. */
+  readonly linkOpenRateLimit: RateLimitConfig;
+  /** Links created per owner. */
+  readonly linkCreateRateLimit: RateLimitConfig;
+  /**
    * Whether publishing needs a verified publisher. `required` refuses a grant
    * or republish that proves none, and is what the server boots with. `off`
    * records an owner only when one is proved and never blocks; it exists for
@@ -286,6 +297,10 @@ export const DEFAULT_CONFIG: RelicConfig = {
   revision: undefined,
   privateBfcacheReauthorization: false,
   publicCopies: [],
+  sharingLinks: [],
+  linkPublish: 'allowed',
+  linkOpenRateLimit: { limit: 600, windowSeconds: 3600 },
+  linkCreateRateLimit: { limit: 60, windowSeconds: 3600 },
   publishIdentity: 'off',
 
   plaintextCapBytes: PLAINTEXT_CAP_BYTES,

@@ -1,4 +1,5 @@
 import { normalizeEmail } from '@relic/format';
+import type { IdentityStateJSON } from '@relic/format/private';
 import { readSession } from '../comments.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import { mountIdentitySetup, mountSignIn } from './account-setup.ts';
@@ -7,8 +8,21 @@ import {
   loadReviewedIdentity,
   postJson,
   PrivateRequestError,
+  readField,
   type ReviewedPrivateOwner,
 } from './keys.ts';
+
+/**
+ * Whether the service offers this signed-in owner sharing links. A service that
+ * predates them says nothing, and so does one that has them turned off.
+ */
+export function offersSharing(state: IdentityStateJSON): boolean {
+  return readField(readField(state, 'sharing'), 'links') === true;
+}
+
+/** Why a passkey without PRF cannot publish, once every relik is private. */
+export const PRF_REFUSAL =
+  'This passkey can\u2019t hold a key. Every relik you publish is private to your passkey, so publishing needs a provider or security key that supports the WebAuthn PRF extension. This one doesn\u2019t. Nothing was uploaded.';
 
 export type PrivateSetupOutcome =
   | {
@@ -16,6 +30,8 @@ export type PrivateSetupOutcome =
       readonly defaultTtlDays: number;
       readonly maxTtlDays: number;
       readonly owner: ReviewedPrivateOwner;
+      /** Present and true when the owner is offered sharing links. */
+      readonly sharing?: boolean;
     }
   | {
       readonly kind: 'blocked';
@@ -27,7 +43,9 @@ export type PrivateSetupOutcome =
 export async function mountPrivatePublishSetup(
   host: HTMLElement,
   deps: ViewerDeps,
-  signal: AbortSignal
+  signal: AbortSignal,
+  /** The review already offers sharing, so there is no public choice to name. */
+  sharing = false
 ): Promise<PrivateSetupOutcome> {
   if (signal.aborted)
     return { kind: 'blocked', message: 'Private setup was cancelled.' };
@@ -95,9 +113,19 @@ export async function mountPrivatePublishSetup(
   }
 
   const ready = async (owner: ReviewedPrivateOwner): Promise<void> => {
-    await loadReviewedIdentity(deps, owner, signal);
-    if (!settled) finish({ kind: 'ready', ...capability, owner });
+    const state = await loadReviewedIdentity(deps, owner, signal);
+    if (!settled)
+      finish({
+        kind: 'ready',
+        ...capability,
+        owner,
+        ...(offersSharing(state) ? { sharing: true } : {}),
+      });
   };
+
+  const failed = sharing
+    ? 'Private setup could not finish. Try again.'
+    : 'Private setup could not finish. Try again or choose public publishing.';
 
   const setup = (email: string, hasPasskey: boolean): void => {
     if (settled) return;
@@ -110,10 +138,10 @@ export async function mountPrivatePublishSetup(
         intro:
           'Set up a private key with your passkey. The file and its key stay in this browser.',
         passkeyRequired: 'A passkey is required to set up private publishing.',
-        failed:
-          'Private setup could not finish. Try again or choose public publishing.',
-        refused:
-          'That passkey cannot protect a private key. Nothing was uploaded.',
+        failed,
+        refused: sharing
+          ? PRF_REFUSAL
+          : 'That passkey cannot protect a private key. Nothing was uploaded.',
       },
       onReady: ready,
     });
@@ -182,7 +210,7 @@ export async function mountPrivatePublishSetup(
             error instanceof PrivateRequestError &&
             error.code === 'passkey_required'
               ? 'A passkey is required to set up private publishing.'
-              : 'Private setup could not finish. Try again or choose public publishing.',
+              : failed,
           retryable: true,
         });
     }

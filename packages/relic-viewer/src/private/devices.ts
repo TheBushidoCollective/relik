@@ -14,6 +14,7 @@ import {
   formatFingerprint,
   type IdentityStateJSON,
   identityFingerprint,
+  type LinkJSON,
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import { formatUtcDay, formatUtcMinute } from './access-log.ts';
@@ -26,16 +27,92 @@ import {
   waiting,
   fingerprintGroups,
 } from './fingerprint-input.ts';
+import type { UnlockedIdentity } from './keys.ts';
+import {
+  CAN_LABEL,
+  listLinks,
+  plural,
+  sharingOf,
+  shortLinkId,
+  turnOffLink,
+} from './links-section.ts';
 import { privateKeysOf } from './ops.ts';
 
 /** A device certificate lasts a year (config `deviceCertMaxDays`). */
 const DEVICE_CERT_MS = 365 * 24 * 60 * 60 * 1000;
 
+/** An owned relik that may hold links a machine made. */
+export interface LinkHolder {
+  readonly relic_id: string;
+  readonly access?: string;
+  /** Live links, when the listing counts them. */
+  readonly links?: number;
+  /** Devices that signed live links, when the listing names them. */
+  readonly link_devices?: readonly string[];
+}
+
 export interface DevicesContext {
   readonly deps: ViewerDeps;
   readonly state: IdentityStateJSON;
+  /** The owner's reliks, for the links each machine made. */
+  readonly relics?: Promise<readonly LinkHolder[]>;
+  /** The outcome of the last action, carried across the page's re-render. */
+  readonly notice?: string;
   /** Called after a device is revoked or approved. */
   onChanged(message: string): void;
+}
+
+/** A live link a machine made. */
+interface MadeLink {
+  readonly relicId: string;
+  readonly json: LinkJSON;
+}
+
+/** The live links each device signed. `partial` when some relik's links could not be read. */
+interface MadeLinks {
+  readonly byDevice: ReadonlyMap<string, readonly MadeLink[]>;
+  readonly partial: boolean;
+}
+
+/** Read links only where the listing says a machine may have made one. */
+async function madeLinks(ctx: DevicesContext): Promise<MadeLinks | undefined> {
+  // With sharing off, the dashboard is as it was: links made earlier are still
+  // turned off from each relik's Share panel.
+  if (ctx.relics === undefined || sharingOf(ctx.state)?.links !== true) {
+    return undefined;
+  }
+  const byDevice = new Map<string, MadeLink[]>();
+  let partial = false;
+  const relics = (await ctx.relics).filter(
+    (relic) =>
+      relic.access === 'private' &&
+      (relic.link_devices === undefined
+        ? relic.links !== 0
+        : relic.link_devices.length > 0)
+  );
+  const now = Date.now();
+  await Promise.all(
+    relics.map(async ({ relic_id: relicId }) => {
+      const links = await listLinks(ctx.deps, relicId).catch(() => {
+        partial = true;
+        return [];
+      });
+      for (const json of links) {
+        const { signer, statement } = json.link;
+        const expires = statement['expires_at'];
+        if (
+          signer.kind !== 'device' ||
+          json.revoked_at !== null ||
+          (typeof expires === 'number' && expires <= now)
+        ) {
+          continue;
+        }
+        const id = signer.device.device_id;
+        byDevice.set(id, [...(byDevice.get(id) ?? []), { relicId, json }]);
+      }
+    })
+  );
+  return { byDevice, partial };
 }
 
 /** The device list with revoke, for the dashboard. */
@@ -47,7 +124,16 @@ export function devicesSection(ctx: DevicesContext): HTMLElement {
     role: 'status',
     'aria-live': 'polite',
   });
-  void loadDevices(ctx, list, outcome);
+  const dialog = h('dialog', {
+    class: 'sheet',
+    id: 'device-dialog',
+    'aria-labelledby': 'device-dialog-title',
+  });
+  if (ctx.notice) {
+    outcome.className = 'dash-outcome is-ok';
+    setChildren(outcome, ctx.notice);
+  }
+  void loadDevices(ctx, list, outcome, dialog);
   return h(
     'section',
     { class: 'dashboard-section', 'aria-labelledby': 'devices-title' },
@@ -62,14 +148,16 @@ export function devicesSection(ctx: DevicesContext): HTMLElement {
       'Agents such as relic-mcp that publish private reliks for you without a passkey tap. Each one can read every private relik you own. Revoking one deletes its keys.'
     ),
     list,
-    outcome
+    outcome,
+    dialog
   );
 }
 
 async function loadDevices(
   ctx: DevicesContext,
   list: HTMLElement,
-  outcome: HTMLElement
+  outcome: HTMLElement,
+  dialog: HTMLDialogElement
 ): Promise<void> {
   try {
     const answer = await privateApi<{ devices: DevicePublicJSON[] }>(
@@ -77,8 +165,12 @@ async function loadDevices(
       'GET',
       '/api/devices'
     );
+    // Without the listing, revoking still works; it just offers no links.
+    const made = await madeLinks(ctx).catch(() => undefined);
     const rows = await Promise.all(
-      answer.devices.map((device) => deviceRow(ctx, device, outcome))
+      answer.devices.map((device) =>
+        deviceRow(ctx, device, outcome, dialog, made)
+      )
     );
     setChildren(list, ...rows);
   } catch (error) {
@@ -90,12 +182,21 @@ async function loadDevices(
 async function deviceRow(
   ctx: DevicesContext,
   device: DevicePublicJSON,
-  outcome: HTMLElement
+  outcome: HTMLElement,
+  dialog: HTMLDialogElement,
+  made: MadeLinks | undefined
 ): Promise<HTMLElement> {
   const fingerprint = formatFingerprint(
     await deviceFingerprint(device.device_id)
   );
   const revoked = device.revoked_at !== null;
+  const links = made?.byDevice.get(device.device_id) ?? [];
+  let linkLine = '';
+  if (made !== undefined && links.length > 0) {
+    linkLine = ` Made ${plural(links.length, 'link')} that ${links.length === 1 ? 'works' : 'work'} now.`;
+  } else if (made !== undefined && !made.partial) {
+    linkLine = ' No links.';
+  }
   const button = h(
     'button',
     {
@@ -107,7 +208,13 @@ async function deviceRow(
     'Revoke'
   );
   button.addEventListener('click', () => {
-    void revokeDevice(ctx, device, button, outcome);
+    if (links.length === 0) {
+      void revokeDevice(ctx, device, button, outcome, []);
+      return;
+    }
+    askRevoke(dialog, device, links, (off) => {
+      void revokeDevice(ctx, device, button, outcome, off);
+    });
   });
   return h(
     'li',
@@ -120,8 +227,8 @@ async function deviceRow(
         'span',
         { class: 'row-meta' },
         revoked
-          ? `Revoked ${formatUtcDay(device.revoked_at ?? 0)}.`
-          : `${device.backend}. Certified ${formatUtcDay(device.certified_at)}, until ${formatUtcDay(device.not_after)}.`
+          ? `Revoked ${formatUtcDay(device.revoked_at ?? 0)}.${links.length > 0 ? linkLine : ''}`
+          : `${device.backend}. Certified ${formatUtcDay(device.certified_at)}, until ${formatUtcDay(device.not_after)}.${linkLine}`
       ),
       h('span', { class: 'row-meta is-mono' }, fingerprint)
     ),
@@ -129,11 +236,118 @@ async function deviceRow(
   );
 }
 
+/**
+ * Mock state 11: revoking a machine that made links offers to turn them off,
+ * on by default, and says what keeping them means.
+ */
+function askRevoke(
+  dialog: HTMLDialogElement,
+  device: DevicePublicJSON,
+  links: readonly MadeLink[],
+  revoke: (off: readonly MadeLink[]) => void
+): void {
+  const check = h('input', {
+    type: 'checkbox',
+    checked: true,
+    'data-machine-links': true,
+  });
+  const fine = h('p', { class: 'sheet-fine' });
+  const count = links.length;
+  const paintFine = (): void => {
+    setChildren(
+      fine,
+      check.checked
+        ? `People who opened ${count === 1 ? 'that link' : 'those links'} may have kept the file or its key.`
+        : `${count === 1 ? 'That link keeps working' : 'Those links keep working'}. The machine keeps its copy, so anyone using it can still open ${count === 1 ? 'that relik' : 'those reliks'}.`
+    );
+  };
+  paintFine();
+  check.addEventListener('change', paintFine);
+  const confirm = h(
+    'button',
+    { type: 'button', class: 'action danger', 'data-action': 'confirm-device' },
+    'Revoke with passkey'
+  );
+  const cancel = h('button', { type: 'button', class: 'btn' }, 'Cancel');
+  cancel.addEventListener('click', () => dialog.close());
+  confirm.addEventListener('click', () => {
+    dialog.close();
+    revoke(check.checked ? links : []);
+  });
+  setChildren(
+    dialog,
+    h(
+      'div',
+      { class: 'sheet-body' },
+      h('h2', { id: 'device-dialog-title' }, `Revoke ${device.label}?`),
+      h(
+        'p',
+        { class: 'sheet-warning' },
+        'It can\u2019t publish, open your reliks or make links any more. Reliks it already published keep opening. Files it already read may still be on it.'
+      ),
+      h(
+        'div',
+        {},
+        h(
+          'label',
+          { class: 'sheet-check' },
+          check,
+          h(
+            'span',
+            {},
+            count === 1
+              ? 'Turn off the link it made'
+              : `Turn off the ${count} links it made`
+          )
+        ),
+        h(
+          'ul',
+          { class: 'under-check' },
+          ...links.map(({ relicId, json }) =>
+            h(
+              'li',
+              {},
+              'Link ',
+              h('span', { class: 'is-mono' }, shortLinkId(json.link_id)),
+              `, ${CAN_LABEL[json.level].toLowerCase()}, on `,
+              h('a', { href: `/${relicId}` }, relicId),
+              json.last_opened_at === null
+                ? '. Not opened yet.'
+                : `. Last opened ${formatUtcDay(json.last_opened_at)}.`
+            )
+          )
+        )
+      ),
+      fine,
+      h('div', { class: 'sheet-actions' }, confirm, cancel)
+    )
+  );
+  dialog.showModal();
+}
+
+/** Turn off a revoked machine's links with the same tap. Returns how many failed. */
+async function turnOffMade(
+  deps: ViewerDeps,
+  identity: UnlockedIdentity,
+  links: readonly MadeLink[]
+): Promise<number> {
+  let failed = 0;
+  for (const { relicId, json } of links) {
+    try {
+      await turnOffLink(deps, identity, relicId, json.link_id);
+    } catch {
+      failed += 1;
+    }
+  }
+  return failed;
+}
+
 async function revokeDevice(
   ctx: DevicesContext,
   device: DevicePublicJSON,
   button: HTMLButtonElement,
-  outcome: HTMLElement
+  outcome: HTMLElement,
+  off: readonly MadeLink[]
 ): Promise<void> {
   const restore = waiting(button, 'Waiting');
   const at = Date.now();
@@ -157,9 +371,16 @@ async function revokeDevice(
       `/api/devices/${device.device_id}/revoke`,
       { attestation: tapped.bundle }
     );
+    const failed = await turnOffMade(ctx.deps, tapped.identity, off);
     restore();
-    outcome.className = 'dash-outcome is-ok';
-    const message = `Revoked ${device.label}. Its keys are deleted, and new versions aren\u2019t wrapped to it.`;
+    outcome.className = `dash-outcome ${failed === 0 ? 'is-ok' : 'is-bad'}`;
+    let links = '';
+    if (failed > 0) {
+      links = ` ${plural(failed, 'link')} couldn\u2019t be turned off. Turn ${failed === 1 ? 'it' : 'them'} off from each relik\u2019s Share panel.`;
+    } else if (off.length > 0) {
+      links = ` Turned off the ${plural(off.length, 'link')} it made.`;
+    }
+    const message = `Revoked ${device.label}. Its keys are deleted, and new versions aren\u2019t wrapped to it.${links}`;
     setChildren(outcome, message);
     ctx.onChanged(message);
   } catch (error) {

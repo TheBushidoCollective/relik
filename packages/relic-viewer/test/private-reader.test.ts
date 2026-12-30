@@ -2093,6 +2093,33 @@ describe('the reader drives every state of plan 4.15', () => {
     );
   });
 
+  test('a view-level grantee of a relik that never expires reads below comment level', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId);
+    const access = accessBody(relicId, 'grantee', '', 1);
+    world.routes[`GET /api/relics/${relicId}/access`] = () =>
+      json({
+        ...access,
+        expires_at: null,
+        me: { ...access.me, level: 'view' },
+      });
+    const { deps } = readerDeps(world);
+    const { root, views } = await mountReader(deps, relicId);
+
+    expect(
+      stageOf(root, 'unlock').querySelector('[data-expiry]')?.textContent
+    ).toBe(`Signed in as ${READER_EMAIL}`);
+    press(root, '[data-action="private-unlock"]');
+    await until(() => views.length === 1, 'the ready view');
+
+    expect(views[0]?.belowComment).toBe(true);
+    // Not a copy or an invitation: the reader can still be named to sign.
+    expect(views[0]?.viewOnly).toBe(false);
+    expect(root.querySelector('#strip-who')?.textContent).toBe(
+      'Private. Shared by sam@example.com.'
+    );
+  });
+
   test('opened receipts follow verified opens and carry the reader signature', async () => {
     const relicId = freshRelicId();
     const world = await sealedWorld(relicId);

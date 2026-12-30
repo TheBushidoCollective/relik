@@ -4,7 +4,11 @@
  * that tap and signs the access request with it.
  */
 
-import type { AccessRole, RelicSettingsJSON } from '@relic/format/private';
+import type {
+  AccessLevel,
+  AccessRole,
+  RelicSettingsJSON,
+} from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import {
   nowMs,
@@ -19,7 +23,10 @@ import { privateKeysOf } from './ops.ts';
 export interface AccessView {
   readonly role: AccessRole;
   readonly ownerEmail: string | null;
-  readonly expiresAt: string;
+  /** Null when the relik never expires. */
+  readonly expiresAt: string | null;
+  /** Null when the service names none, which is comment. */
+  readonly level: AccessLevel | 'owner' | null;
   readonly currentVersion: number;
   readonly sealedVersion: number | null;
   readonly readableVersions: readonly number[];
@@ -65,15 +72,23 @@ export async function loadAccess(
   const currentVersion = readField(body, 'current_version');
   if (
     !Array.isArray(readable) ||
-    typeof expiresAt !== 'string' ||
+    (expiresAt !== null && typeof expiresAt !== 'string') ||
     typeof currentVersion !== 'number'
   ) {
     throw new TypeError('access response');
   }
+  const level = readField(readField(body, 'me'), 'level');
   return {
     role: accessRole(readField(readField(body, 'me'), 'role')),
     ownerEmail: typeof ownerEmail === 'string' ? ownerEmail : null,
     expiresAt,
+    level:
+      level === 'view' ||
+      level === 'comment' ||
+      level === 'edit' ||
+      level === 'owner'
+        ? level
+        : null,
     currentVersion,
     sealedVersion: nullableNumber(readField(body, 'sealed_version')),
     readableVersions: readable.filter(

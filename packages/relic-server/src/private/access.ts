@@ -13,8 +13,11 @@ import type {
   GrantRow,
   IdentityRecord,
   InviteRow,
+  LinkRow,
   RelicRow,
 } from '../store.ts';
+import { normalizeEmail } from '@relic/format';
+import type { RelicConfig } from '../config.ts';
 import { ProblemError } from '../problems.ts';
 import { DAY_MS, type PrivateEnv, sameString, sha256Hex } from './context.ts';
 import { randomHexId } from './ids.ts';
@@ -36,8 +39,11 @@ export interface ServedWrap {
   readonly ct: string;
 }
 
-/** Grants include their selected versions and all subsequently sealed versions. */
-export function grantCovers(grant: GrantRow, version: number): boolean {
+/** Grants and links include their selected versions and all subsequently sealed versions. */
+export function grantCovers(
+  grant: Pick<GrantRow, 'versions'>,
+  version: number
+): boolean {
   return (
     grant.versions.length > 0 &&
     (grant.versions.includes(version) || version > Math.max(...grant.versions))
@@ -64,19 +70,31 @@ export async function ownerRecord(
   return owner;
 }
 
+/** A link that is neither turned off nor expired. */
+export function linkLive(link: LinkRow, now: number): boolean {
+  return (
+    link.revokedAt === undefined &&
+    (link.expiresAt === undefined || link.expiresAt > now)
+  );
+}
+
 /**
  * The recipient set R for a relic at this moment (plan 4.12): the owner's
  * key, every owner device that is not revoked and not expired, the recovery
- * identity when designated and current, and every grantee whose grant is
- * not revoked and whose identity is current. Sorted, lowercase hex, unique.
- * `exceptGrantee` leaves one grant out, to ask what a revocation of it would
- * still leave current.
+ * identity when designated and current, every grantee whose grant is not
+ * revoked and whose identity is current, and every live link. Sorted,
+ * lowercase hex, unique. `exceptGrantee` leaves one grant out, to ask what a
+ * revocation of it would still leave current. `withoutLinks` leaves links
+ * out, for the coverage a backfill can repair.
  */
 export async function recipientCoverage(
   env: PrivateEnv,
   row: RelicRow,
   owner: IdentityRecord,
-  options: { readonly exceptGrantee?: string } = {}
+  options: {
+    readonly exceptGrantee?: string;
+    readonly withoutLinks?: boolean;
+  } = {}
 ): Promise<ReadonlyMap<string, (version: number) => boolean>> {
   const allVersions = () => true;
   const keys = new Map<string, (version: number) => boolean>([
@@ -106,6 +124,13 @@ export async function recipientCoverage(
       !keys.has(grantee.kemKeyId)
     ) {
       keys.set(grantee.kemKeyId, (version) => grantCovers(grant, version));
+    }
+  }
+  if (options.withoutLinks !== true) {
+    for (const link of await env.store.listLinks(row.id)) {
+      if (linkLive(link, env.now) && !keys.has(link.kemKeyId)) {
+        keys.set(link.kemKeyId, (version) => grantCovers(link, version));
+      }
     }
   }
   return keys;
@@ -345,6 +370,33 @@ export async function requireRead(
     throw new ProblemError('private_access_denied', { relic_id: row.id });
   }
   return wrap;
+}
+
+/** Whether an address may make links, set levels and edit (sharing-links D10). */
+export function sharingAllowed(config: RelicConfig, email: string): boolean {
+  return (
+    config.sharingLinks === 'all' ||
+    config.sharingLinks.includes(normalizeEmail(email))
+  );
+}
+
+export interface SharingJSON {
+  readonly links: boolean;
+  readonly link_publish: RelicConfig['linkPublish'];
+}
+
+/** What a client reads to know whether sharing is on for an owner. */
+export function sharingJson(config: RelicConfig, email: string): SharingJSON {
+  return {
+    links: sharingAllowed(config, email),
+    link_publish: config.linkPublish,
+  };
+}
+
+export function requireSharing(env: PrivateEnv, owner: IdentityRecord): void {
+  if (!sharingAllowed(env.config, owner.email)) {
+    throw new ProblemError('sharing_unavailable');
+  }
 }
 
 /** A publish-token bearer, compared in constant time. */

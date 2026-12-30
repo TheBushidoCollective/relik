@@ -23,12 +23,11 @@ import {
   deviceIdOf,
   fingerprintsEqual,
   type HpkeRecipient,
-  type IdentityPublicJSON,
   identityIdOf,
   type KeyJSON,
   keyCommitment,
+  type OwnerPartyJSON,
   parseStatement,
-  type PartyJSON,
   type SealJSON,
   type SealStatement,
   statementBytes,
@@ -43,6 +42,7 @@ import {
   type RelicContent,
 } from '../content.ts';
 import { ciphertextBlob } from './ciphertext-blob.ts';
+import type { LinkOpener } from './link-session.ts';
 import { mint, type MintResponse, type ViewerDeps } from '../viewer.ts';
 import { inviteKeyBody } from './invite-wire.ts';
 import {
@@ -87,6 +87,18 @@ export interface PinnedOwner {
   readonly email: string;
   readonly firstSeen: number;
 }
+
+/**
+ * A reader who has no identity of their own here: an invitation's key, or a
+ * sharing link's. Either names the owner the version must be signed under.
+ */
+export type KeyOpener =
+  | {
+      readonly inviteId: string;
+      readonly recipient: HpkeRecipient;
+      readonly ownerId: string;
+    }
+  | LinkOpener;
 
 /** The unwrapped key for a version, with the parsed key response it came from. */
 export interface VerifiedKey {
@@ -205,22 +217,22 @@ function recordOf(value: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value));
 }
 
-function parseIdentityPublic(value: unknown): IdentityPublicJSON {
+/** `redacted` accepts a null address, which only a link caller is served. */
+function parseParty(value: unknown, redacted: boolean): OwnerPartyJSON {
+  const address = redacted ? nullableString : requireString;
+  const identity = readField(value, 'identity');
   return {
-    identity_id: requireString(readField(value, 'identity_id')),
-    email: requireString(readField(value, 'email')),
-    kem_public_key: requireString(readField(value, 'kem_public_key')),
-    sig_public_key: requireString(readField(value, 'sig_public_key')),
-    created_at: requireString(readField(value, 'created_at')),
-    retired_at: nullableString(readField(value, 'retired_at')),
-  };
-}
-
-function parseParty(value: unknown): PartyJSON {
-  return {
-    email: requireString(readField(value, 'email')),
-    identity: parseIdentityPublic(readField(value, 'identity')),
-  };
+    email: address(readField(value, 'email')),
+    identity: {
+      identity_id: requireString(readField(identity, 'identity_id')),
+      email: address(readField(identity, 'email')),
+      kem_public_key: requireString(readField(identity, 'kem_public_key')),
+      sig_public_key: requireString(readField(identity, 'sig_public_key')),
+      created_at: requireString(readField(identity, 'created_at')),
+      retired_at: nullableString(readField(identity, 'retired_at')),
+    },
+    // The parser enforced that the two addresses are both strings unless redacted.
+  } as OwnerPartyJSON;
 }
 
 function parseDevice(value: unknown): DevicePublicJSON {
@@ -270,12 +282,14 @@ function parseSigner(value: unknown): KeyJSON['signer'] {
 /**
  * The key response, parsed field by field. Any unexpected shape is refused,
  * including an answer that does not name the owner: a signed-in reader's does.
+ * Only a link caller's answer may leave the owner's address out.
  */
 function parseKey(
   value: unknown,
   relicId: string,
-  version: number
-): KeyJSON & { readonly owner: PartyJSON } {
+  version: number,
+  redacted: boolean
+): KeyJSON {
   if (
     requireString(readField(value, 'relic_id')) !== relicId ||
     requireNumber(readField(value, 'version')) !== version
@@ -298,7 +312,7 @@ function parseKey(
     },
     seal: parseSeal(readField(value, 'seal')),
     signer: parseSigner(readField(value, 'signer')),
-    owner: parseParty(readField(value, 'owner')),
+    owner: parseParty(readField(value, 'owner'), redacted),
   };
 }
 
@@ -359,21 +373,21 @@ export async function verifyVersionKey(
   deps: ViewerDeps,
   relicId: string,
   version: number,
-  identity: UnlockedIdentity,
-  invite?: {
-    readonly inviteId: string;
-    readonly recipient: HpkeRecipient;
-    readonly ownerId: string;
-  }
+  identity: UnlockedIdentity | undefined,
+  opener?: KeyOpener
 ): Promise<VerifiedKey> {
+  const link = opener !== undefined && 'linkKeyId' in opener;
+  const inviteId =
+    opener !== undefined && 'inviteId' in opener ? opener.inviteId : undefined;
   const keyJson = parseKey(
     await postJson(
       deps,
       `/api/relics/${encodeURIComponent(relicId)}/versions/${version}/key`,
-      invite === undefined ? {} : inviteKeyBody(invite.inviteId)
+      inviteId === undefined ? {} : inviteKeyBody(inviteId)
     ),
     relicId,
-    version
+    version,
+    link
   );
 
   const ownerKem = decodeBase64url(keyJson.owner.identity.kem_public_key);
@@ -382,14 +396,17 @@ export async function verifyVersionKey(
   if ((await identityIdOf(ownerKem, ownerSig)) !== ownerId) {
     throw new SealMismatchError('owner_keys');
   }
-  if (invite !== undefined && invite.ownerId !== ownerId)
-    throw new SealMismatchError('invite_owner');
+  if (opener !== undefined && opener.ownerId !== ownerId) {
+    throw new SealMismatchError(link ? 'link_owner' : 'invite_owner');
+  }
 
   const pinned = pinnedOwnerFor(relicId);
+  const ownerEmail = keyJson.owner.identity.email;
   if (pinned !== undefined && pinned.identityId !== ownerId) {
+    if (ownerEmail === null) throw new SealMismatchError('link_owner');
     throw new OwnerChangedError(pinned, {
       identityId: ownerId,
-      email: keyJson.owner.identity.email,
+      email: ownerEmail,
     });
   }
 
@@ -420,8 +437,17 @@ export async function verifyVersionKey(
   // version and the recipient, so unwrapping it proves that the holder of the
   // version key addressed it. The seal is not consulted for membership: a
   // grant made after a version was sealed writes its wrap without re-sealing.
-  const myKeyId =
-    invite === undefined ? hex(identity.kemKeyId) : invite.inviteId;
+  let myKeyId: string;
+  let recipient: HpkeRecipient;
+  if (opener !== undefined) {
+    myKeyId = 'linkKeyId' in opener ? opener.linkKeyId : opener.inviteId;
+    recipient = opener.recipient;
+  } else if (identity !== undefined) {
+    myKeyId = hex(identity.kemKeyId);
+    recipient = recipientOf(identity);
+  } else {
+    throw new RecipientMissingError('recipient');
+  }
   if (keyJson.wrap.recipient_key_id !== myKeyId) {
     throw new RecipientMissingError('recipient');
   }
@@ -429,7 +455,7 @@ export async function verifyVersionKey(
   let key: Uint8Array;
   try {
     key = await unwrapVersionKey({
-      recipient: invite?.recipient ?? recipientOf(identity),
+      recipient,
       relicId,
       version,
       enc: keyJson.wrap.enc,
@@ -447,10 +473,11 @@ export async function verifyVersionKey(
     throw new SealMismatchError('key_commitment');
   }
 
-  if (pinned === undefined) {
+  // A link names its owner itself, and its reader is told no address to pin.
+  if (pinned === undefined && !link && ownerEmail !== null) {
     pinOwner(relicId, {
       identityId: ownerId,
-      email: keyJson.owner.identity.email,
+      email: ownerEmail,
       firstSeen: Date.now(),
     });
   }
@@ -486,21 +513,22 @@ export async function fetchAndDecryptVersion(
   deps: ViewerDeps,
   relicId: string,
   version: number,
-  identity: UnlockedIdentity,
-  invite?: {
-    readonly inviteId: string;
-    readonly recipient: HpkeRecipient;
-    readonly ownerId: string;
-  }
+  identity: UnlockedIdentity | undefined,
+  opener?: KeyOpener
 ): Promise<OpenedVersion> {
   const verified = await verifyVersionKey(
     deps,
     relicId,
     version,
     identity,
-    invite
+    opener
   );
-  const minted = await mint(relicId, deps, version, invite?.inviteId);
+  const minted = await mint(
+    relicId,
+    deps,
+    version,
+    opener !== undefined && 'inviteId' in opener ? opener.inviteId : undefined
+  );
   if ('dead' in minted) throw new VersionUnavailableError(minted.dead.code);
   const signed: MintResponse = minted.mint;
   if (signed.version !== version) {

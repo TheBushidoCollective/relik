@@ -533,7 +533,8 @@ function base64(bytes: Uint8Array): string {
 export async function uploadPublishCover(
   serviceOrigin: string,
   relicId: string,
-  publishToken: string,
+  /** Undefined for a private relik's owner, whose session authorises it. */
+  publishToken: string | undefined,
   preview: CoverPreview,
   fetcher: (
     input: RequestInfo | URL,

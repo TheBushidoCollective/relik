@@ -61,7 +61,7 @@ export const PUBLIC_COPY_LIMIT = 20;
  * The ciphertext `customTime` of a copy that stopped expiring. An object's
  * custom time cannot move earlier or be cleared, so "never" is a far date.
  */
-const NEVER_ERASED = Date.UTC(2200, 0, 1);
+export const NEVER_ERASED = Date.UTC(2200, 0, 1);
 
 /** Writes before a lifetime or marker that keeps changing is given up on. */
 const SETTLE_PASSES = 5;
