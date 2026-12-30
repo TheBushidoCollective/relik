@@ -88,17 +88,17 @@ All are JSON POSTs, rate limited, and refused on a tombstoned or expired relik.
 | Route | Body | Who |
 |---|---|---|
 | `/api/relics/{id}/state/list` | `{share_proof? \| publish_token?, since?}` | Link: share proof or publish token, as for decisions. Private: `privateReach` |
-| `/api/relics/{id}/state` | `{version, share_proof?, writes:[{slot, base_rev, ciphertext}]}` | Session cookie plus `requireOwnerOrigin`. Link also needs the share proof; private needs reach to `version` |
-| `/api/relics/{id}/state/carry` | `{version, entries:[{slot, ciphertext, from_epoch, from_slot, from_rev}]}` | Publish token, or owner session. Private only |
+| `/api/relics/{id}/state` | `{version, reset, account, share_proof?, writes:[{slot, base_rev, ciphertext, op, replaces?}]}` | Session cookie plus `requireOwnerOrigin`. Link also needs the share proof; private needs reach to `version` |
+| `/api/relics/{id}/state/carry` | `{version, reset, entries:[{slot, ciphertext, from_epoch, from_slot, from_rev}]}` | Publish token, or owner session. Private only |
 | `/api/relics/{id}/state/clear` | `{}` | Owner session, or publish token |
 
-- `list` returns `{relic_id, current_version, cursor, older_hidden, can_write, epochs:[{epoch, rev, complete, entries}]}`, or `{unchanged:true, cursor}`.
+- `list` returns `{relic_id, current_version, reset, cursor, older_hidden, can_write, epochs:[{epoch, rev, complete, entries}]}`, or `{unchanged:true, cursor}`.
 - For private reliks, `list` returns the current epoch and earlier reachable ones, stopping after the first `complete` document.
 - `write` refuses a publish token; agents only read.
 - `write` refuses any `version` other than the current one (current sealed one, if private) with `state_version_stale`.
 - `write` returns `{cursor, results:[{slot, status:'saved'|'conflict', entry}]}`.
 - `carry` is insert-only. The server copies `author` and `updatedAt` from the source row; the client cannot supply them.
-- New problem codes: `invalid_state`, `state_closed`, `state_full`, `state_version_stale`, `state_busy` (503, retryable).
+- New problem codes: `invalid_state`, `state_closed`, `state_full`, `state_version_stale`, `state_busy` (503, retryable), `state_reset` and `state_account_changed` (both 409). `service.md` §15 has the fences they belong to.
 - `settings.comments === false` returns `state_closed` for everyone but the owner. The kill switch refuses writes.
 
 ### 3.5 Conflicts and polling
@@ -151,11 +151,11 @@ I tested the gesture gate in headless Chrome 156 with a cross-site sandboxed fra
 
 **Consent.** The first write from an HTML or JSX page opens a bar in Relik's own chrome:
 
-> "Save your changes as jason@example.com? The publisher and everyone who can open this relik will see them."
+> "Save your changes as jason@example.com? This page's own code chooses what gets saved, including anything you type in it. The publisher and everyone who can open this relik will see it. Your yes covers this whole version."
 
 - Buttons: Save my changes, Not now.
 - Nothing is sent before the click. Require a trusted click and reuse the `LinkConfirmGate` reading delay.
-- Remember it per relik and version with a new versioned `save-state` kind in `vw/confirm-prefs.ts`. New code asks again, as links do.
+- Remember it per account, relik and version with a new versioned `save-state` kind in `vw/confirm-prefs.ts`. New code asks again, as links do, and so does another account.
 - Markdown needs no consent, because the click itself is the act.
 
 ### 3.7 Limits

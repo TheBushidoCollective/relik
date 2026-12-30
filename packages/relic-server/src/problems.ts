@@ -152,7 +152,9 @@ export type ProblemCode =
   | 'state_full'
   | 'state_version_stale'
   | 'state_rate_limited'
-  | 'state_busy';
+  | 'state_busy'
+  | 'state_reset'
+  | 'state_account_changed';
 
 const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_error_report: 400,
@@ -269,6 +271,8 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   state_version_stale: 409,
   state_rate_limited: 429,
   state_busy: 503,
+  state_reset: 409,
+  state_account_changed: 409,
 };
 
 /** `title` SHOULD NOT change from occurrence to occurrence, per RFC 9457. */
@@ -391,6 +395,8 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   state_version_stale: 'A newer version exists',
   state_rate_limited: 'Too many saved value requests',
   state_busy: 'Saved values are busy, try again',
+  state_reset: 'Saved values were cleared',
+  state_account_changed: 'You are signed in as someone else',
 };
 
 /**
@@ -435,6 +441,8 @@ export interface ProblemExtensions {
   readonly comment_id?: string;
   readonly cover_validation_failure?: CoverValidationFailure;
   readonly current_version?: number;
+  /** Saved values' clear count, on `state_reset`. */
+  readonly reset?: number;
   readonly grantee_identity_id?: string;
   readonly reason?: string;
   readonly email?: string;

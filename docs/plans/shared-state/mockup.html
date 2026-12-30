@@ -832,7 +832,7 @@ dialog.sheet::backdrop { background: rgb(16 19 20 / 45%); }
     if (M.ask === 'consent')
       return shell(
         'Save your changes',
-        `<p class="link-confirm-title">Save your changes as ${ME.email}?</p><p class="link-confirm-note">The publisher and everyone who can open this relik will see them.</p><p class="link-confirm-status" aria-live="polite">${M.ready ? '' : 'Save my changes becomes available after a moment.'}</p>`,
+        `<p class="link-confirm-title">Save your changes as ${ME.email}?</p><p class="link-confirm-note">This page's own code chooses what gets saved, including anything you type in it. The publisher and everyone who can open this relik will see it. Your yes covers this whole version.</p><p class="link-confirm-status" aria-live="polite">${M.ready ? '' : 'Save my changes becomes available after a moment.'}</p>`,
         b('Not now', 'notnow', 'is-quiet') +
           b('Save my changes', 'agree', 'is-primary', !M.ready)
       );

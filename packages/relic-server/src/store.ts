@@ -190,6 +190,8 @@ export interface RelicRow {
   readonly sealedVersion?: number | undefined;
   /** Versions the owner deleted. The row keeps the number so it is never reused. */
   readonly deletedVersions?: readonly number[] | undefined;
+  /** Rises each time saved values are cleared; older saves are refused. */
+  readonly stateReset?: number | undefined;
 }
 
 export interface SettingsChangeRow {
@@ -871,6 +873,8 @@ export interface StateDoc {
   readonly rev: number;
   /** False while earlier epochs still hold values this one has not carried. */
   readonly complete: boolean;
+  /** The row's `stateReset` this was written under; any other is cleared. */
+  readonly reset?: number;
   readonly entries: Readonly<Record<string, StateRow>>;
 }
 
@@ -880,14 +884,18 @@ export interface RelicStore {
   /** The epochs that hold a document, ascending. */
   listStateEpochs(id: string): Promise<readonly number[]>;
   /**
-   * Compare-and-swap one document. `change` may run more than once; returning
-   * undefined writes nothing and throwing aborts. Refuses a removed relik or a
-   * deleted version, leaving no document behind.
+   * Compare-and-swap one document. `change` may run more than once, each time
+   * with the relik's row as just read; returning undefined writes nothing and
+   * throwing aborts. Refuses a removed relik or a deleted version, leaving no
+   * document behind.
    */
   mergeState(
     id: string,
     epoch: number,
-    change: (current: StateDoc | undefined) => StateDoc | undefined
+    change: (
+      current: StateDoc | undefined,
+      row: RelicRow
+    ) => StateDoc | undefined
   ): Promise<StateDoc | undefined>;
   /** Deletes one epoch, or every epoch. Returns how many documents went. */
   deleteState(id: string, epoch?: number): Promise<number>;
@@ -1463,16 +1471,21 @@ export class MemoryStore implements RelicStore {
   async mergeState(
     id: string,
     epoch: number,
-    change: (current: StateDoc | undefined) => StateDoc | undefined
+    change: (
+      current: StateDoc | undefined,
+      row: RelicRow
+    ) => StateDoc | undefined
   ): Promise<StateDoc | undefined> {
     this.requireLiveSigningRelic(id);
-    if (this.relics.get(id)?.deletedVersions?.includes(epoch) === true) {
+    const row = this.relics.get(id)!;
+    if (row.deletedVersions?.includes(epoch) === true) {
       throw new ProblemError('version_deleted', { version: epoch });
     }
     const key = `${id}/${epoch}`;
     const current = this.states.get(key);
     const next = change(
-      current === undefined ? undefined : structuredClone(current)
+      current === undefined ? undefined : structuredClone(current),
+      structuredClone(row)
     );
     if (next !== undefined) this.states.set(key, structuredClone(next));
     return next ?? (await this.readState(id, epoch));

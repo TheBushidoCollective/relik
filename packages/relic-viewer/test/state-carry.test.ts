@@ -180,6 +180,7 @@ describe('the owner carries saved values to the current version', () => {
     const done = await carryState({
       relicId: RELIC_ID,
       version: 2,
+      reset: 0,
       epochs: [earlier],
       keysFor: async (version) => {
         if (version === 1) throw new Error('no wrap for this version');

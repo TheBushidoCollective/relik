@@ -953,7 +953,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
             liveStateRow(id, epoch),
             get<StateDoc>(name),
           ]);
-          const next = change(current?.value);
+          const next = change(current?.value, row);
           if (next === undefined) return current?.value;
           let written: boolean;
           try {

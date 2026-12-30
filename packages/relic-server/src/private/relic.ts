@@ -88,6 +88,7 @@ import { ownerParty } from './context.ts';
 import { verifyOwnerBind } from './devices.ts';
 import { copyRef, destroyCopy, sweepCopies } from './public-copy.ts';
 import { DAY_MS, type BudgetCharge } from './context.ts';
+import { purgeStateVersions } from '../state.ts';
 
 // ---------------------------------------------------------------- helpers
 
@@ -1933,6 +1934,8 @@ export async function deleteRelic(
       version,
     });
   }
+  // Copies a carry put in later versions go too.
+  await purgeStateVersions(env.store, row.id, list, env.now);
   return { deleted_versions: list, relic_deleted: false };
 }
 

@@ -12,6 +12,8 @@ import {
   StateDecryptFailedError,
   type StateRecord,
   sealState,
+  STATE_ENTRIES_PER_EPOCH,
+  stateCarryEntries,
   stateSlot,
 } from '../src/state.ts';
 
@@ -239,5 +241,39 @@ describe('shared state sealing', () => {
         moved.ciphertext
       )
     ).toEqual(record);
+  });
+});
+
+describe('carrying to a new version', () => {
+  test('takes the newest values that fit and leaves the rest', async () => {
+    const keys = await deriveStateKeys(contentKey);
+    const entries = Object.fromEntries(
+      await Promise.all(
+        Array.from({ length: STATE_ENTRIES_PER_EPOCH + 1 }, async (_, i) => {
+          const { slot, ciphertext } = await sealState(
+            keys,
+            { relicId, epoch: 1 },
+            { v: 1, kind: 'state', key: `k${i}`, value: i }
+          );
+          const row = {
+            rev: i + 1,
+            author: 'a@example.com',
+            updatedAt: i,
+            version: 1,
+            ciphertext,
+          };
+          return [slot, row] as const;
+        })
+      )
+    );
+    const carried = await stateCarryEntries({
+      relicId,
+      version: 2,
+      epochs: [{ epoch: 1, rev: 1, complete: true, entries }],
+      keysFor: async () => keys,
+    });
+    expect(carried).toHaveLength(STATE_ENTRIES_PER_EPOCH);
+    // The one saved first is the one that stays behind.
+    expect(carried!.map((entry) => entry.from_rev)).not.toContain(1);
   });
 });

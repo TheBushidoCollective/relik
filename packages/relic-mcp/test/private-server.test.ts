@@ -455,9 +455,12 @@ describe('saved values across private versions', () => {
       await session(owner.email),
       {
         version: 2,
+        reset: 0,
+        account: owner.email,
         writes: [
           {
             base_rev: 0,
+            op: 'owner-change-000001',
             ...(await sealState(keys, { relicId: relic_id, epoch: 2 }, RECORD)),
           },
         ],

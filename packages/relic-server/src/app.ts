@@ -9387,11 +9387,12 @@ value carries the address of the person who saved it, the time and the version,
 and Relik hands all three to anyone who can open the relik, signed in or not.
 
 **The publisher and every other reader can read what you save.** In Markdown,
-ticking a box is the act. An HTML or JSX page is its author's code, so Relik asks
-in its own bar first, and saves nothing from that page until you choose Save my
-changes. Your browser remembers that answer for that relik and version. After
-that, the page's code can save something other than what you did, within about
-five seconds of a click or key press. So a value saved from such a page means it
+ticking a box is the act. An HTML or JSX page is its author's code, and that
+code chooses what gets saved, including anything you type in the page. So Relik
+asks in its own bar first, and saves nothing from that page until you choose Save
+my changes. Your browser remembers that answer for your account, that relik and
+that version. After that, the page's code can save something other than what you
+did, within about five seconds of a click or key press. So a value saved from such a page means it
 was saved while you were signed in, not that you chose it. Password, file and
 hidden fields, card fields and one-time codes are not captured automatically,
 but that does not stop code written to send them. **Do not type a secret into a
@@ -9420,9 +9421,12 @@ values again under the new key, keeping who saved each and when. So a reader let
 into only the new version sees them, with those addresses. Whoever carries them
 could change a value on the way.
 
-The owner can clear every saved value from the relik's settings. Deleting a relik
-deletes them, deleting a private relik's version deletes the values saved on it,
-and a relik with a lifetime erases them with it. Soft-deleted bytes persist for 7
+The owner can clear every saved value from the relik's settings, and a change
+made before the clear is not saved after it. Deleting a relik deletes them,
+deleting a private relik's version deletes the values saved on it, including
+copies carried to later versions, and a relik with a lifetime erases them with
+it. If a new version's values would pass the most a version holds, the oldest
+are not carried: they stay with their own version and are no longer shown. Soft-deleted bytes persist for 7
 days.
 
 ## The key can leave without us doing anything wrong

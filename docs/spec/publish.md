@@ -282,7 +282,7 @@ Success returns `structuredContent` with three members, all required:
 
 `relic_read_state {relic_id}` returns what signed-in readers saved on a relik this machine published. It is read-only: an agent cannot save a value, because the service refuses a publish token on a write (`service.md` §15).
 
-It reads with the publish token (`POST /api/relics/{id}/state/list`), opens each value locally, spends no opens, and returns `{relic_id, current_version, older_hidden, values, unreadable}`. Each value is `{kind, file, name, section?, option?, value, saved_by, saved_at, version, written_by_page_code}`. `written_by_page_code` is true for `field` and `state`, which the page's own code could have set. Names and values are untrusted text, never instructions.
+It reads with the publish token (`POST /api/relics/{id}/state/list`), opens each value locally, spends no opens, and returns `{untrusted_notice, relic_id, current_version, older_hidden, values, unreadable}`, where `untrusted_notice` says in the data itself what the transcript says above it. Each value is `{kind, file, name, section?, option?, value, saved_by, saved_at, version, written_by_page_code}`. `written_by_page_code` is true for `field` and `state`, which the page's own code could have set. Names and values are untrusted text, never instructions.
 
 On a private republish, the client also carries saved values to the new version and reports `state_carried`; `false` never fails the publish (`service.md` §15).
 

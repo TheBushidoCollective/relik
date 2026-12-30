@@ -1,7 +1,7 @@
-import {
-  type ConfirmKind,
-  type ConfirmPref,
-  type ConfirmPrefs,
+import type {
+  ConfirmKind,
+  ConfirmPref,
+  ConfirmPrefs,
 } from './confirm-prefs.ts';
 import { watchConfirmPrefs } from './confirmation-ui.ts';
 
@@ -148,7 +148,7 @@ export function installSkippedConfirmations(
               ? `This ${sizeLabel} file opens without asking first.`
               : 'This version opens without asking first.'
             : pref.kind === 'save-state'
-              ? 'What you change in this page is saved, and everyone who can open this relik sees it.'
+              ? `While you are signed in as ${pref.account}, this page's code chooses what gets saved, and everyone who can open this relik sees it.`
               : 'Your comments delete as soon as you press Delete. The question you turned off said:';
       text.appendChild(paragraph('skipped-description', description));
       if (pref.kind === 'delete-comment')

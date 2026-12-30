@@ -2220,6 +2220,7 @@ export const READ_STATE_TOOL_DEFINITION = {
   outputSchema: {
     type: 'object',
     properties: {
+      untrusted_notice: { type: 'string' },
       relic_id: { type: 'string' },
       current_version: { type: 'integer' },
       older_hidden: { type: 'boolean' },
@@ -2255,6 +2256,7 @@ export const READ_STATE_TOOL_DEFINITION = {
       unreadable: { type: 'integer' },
     },
     required: [
+      'untrusted_notice',
       'relic_id',
       'current_version',
       'older_hidden',

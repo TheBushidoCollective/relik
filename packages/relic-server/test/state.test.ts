@@ -46,8 +46,15 @@ function sealed(label: string): string {
   return label.padEnd(60, 'A');
 }
 
+let ops = 0;
 function change(index: number, label = `value-${index}`, base_rev = 0) {
-  return { slot: slot(index), base_rev, ciphertext: sealed(label) };
+  ops += 1;
+  return {
+    slot: slot(index),
+    base_rev,
+    ciphertext: sealed(label),
+    op: `test-change-${String(ops).padStart(8, '0')}`,
+  };
 }
 
 /**
@@ -178,7 +185,14 @@ function harness(
     ) =>
       call(
         base,
-        { version: 1, share_proof: PROOF, writes, ...extra },
+        {
+          version: 1,
+          reset: 0,
+          account: cookie?.slice('relic_session=session-'.length) ?? READER,
+          share_proof: PROOF,
+          writes,
+          ...extra,
+        },
         { cookie, ...options }
       ),
     list: (body: unknown = { share_proof: PROOF }, cookie?: string) =>
@@ -362,16 +376,18 @@ for (const backend of backends) {
         { publish_token: PUBLISH_TOKEN },
         { origin: null }
       );
-      expect<object>(cleared.body).toEqual({ cleared: 1 });
+      expect<object>(cleared.body).toEqual({ cleared: 1, reset: 1 });
       expect(await app.store.listStateEpochs(RELIC_ID)).toEqual([]);
-      const conflict = await app.save(cookie, [change(1, 'late', stale)]);
+      const conflict = await app.save(cookie, [change(1, 'late', stale)], {
+        reset: 1,
+      });
       expect(conflict.body.results[0]!).toEqual({
         slot: slot(1),
         status: 'conflict',
         entry: null,
       });
 
-      await app.save(cookie, [change(1, 'fresh')]);
+      await app.save(cookie, [change(1, 'fresh')], { reset: 1 });
       const again = await app.list({
         share_proof: PROOF,
         since: listed.body.cursor,
@@ -516,7 +532,7 @@ for (const backend of backends) {
         {},
         { cookie: owner }
       );
-      expect<object>(cleared.body).toEqual({ cleared: 1 });
+      expect<object>(cleared.body).toEqual({ cleared: 1, reset: 1 });
     });
 
     test('a full document refuses a new slot and still takes a change', async () => {
@@ -608,6 +624,7 @@ for (const backend of backends) {
       const carry = (entries: unknown[], extra = {}) =>
         app.call(`/api/relics/${RELIC_ID}/state/carry`, {
           version: 2,
+          reset: 0,
           entries,
           publish_token: PUBLISH_TOKEN,
           ...extra,
@@ -646,6 +663,152 @@ for (const backend of backends) {
       ).toEqual([2]);
     });
 
+    const clearAll = (app: ReturnType<typeof harness>) =>
+      app.call(
+        `/api/relics/${RELIC_ID}/state/clear`,
+        { publish_token: PUBLISH_TOKEN },
+        { origin: null }
+      );
+
+    test('a save made before a clear is refused, new slot or not', async () => {
+      const app = harness(backend.make);
+      await app.linkRelik();
+      const cookie = await app.signIn(READER);
+      await app.save(cookie, [change(1)]);
+      await clearAll(app);
+      const late = await app.save(cookie, [change(1)]);
+      expect([late.status, late.body.code]).toEqual([409, 'state_reset']);
+      expect(await app.store.listStateEpochs(RELIC_ID)).toEqual([]);
+      const listed = await app.list();
+      expect((listed.body as unknown as { reset: number }).reset).toBe(1);
+    });
+
+    test('a save is refused when the cookie is not who agreed to it', async () => {
+      const app = harness(backend.make);
+      await app.linkRelik();
+      const cookie = await app.signIn(READER);
+      const reply = await app.save(cookie, [change(1)], {
+        account: 'first@example.com',
+      });
+      expect([reply.status, reply.body.code]).toEqual([
+        409,
+        'state_account_changed',
+      ]);
+      expect(await app.store.readState(RELIC_ID, 0)).toBeUndefined();
+    });
+
+    test('a change sent again after a lost reply is saved once', async () => {
+      const app = harness(backend.make);
+      await app.linkRelik();
+      const cookie = await app.signIn(READER);
+      const other = await app.signIn('other@example.com');
+      const first = change(1, 'mine');
+      const held = (await app.save(cookie, [first])).body.results[0]!.entry!;
+
+      const again = await app.save(cookie, [first]);
+      expect(again.body.results[0]!).toEqual({
+        slot: slot(1),
+        status: 'saved',
+        entry: held,
+      });
+
+      // The next change replaces the one that may not have arrived.
+      const second = { ...change(1, 'next'), replaces: [first.op] };
+      expect((await app.save(cookie, [second])).body.results[0]!.status).toBe(
+        'saved'
+      );
+
+      // Someone else's change on top is a conflict, and a resend of an old
+      // change still counts as saved without overwriting theirs.
+      const theirs = (await app.save(cookie, [change(2)])).body;
+      expect(theirs.results[0]!.status).toBe('saved');
+      const rev = (await app.list()).body.epochs[0]!.entries[slot(1)]!.rev;
+      app.tick();
+      await app.save(other, [change(1, 'theirs', rev)]);
+      const late = await app.save(cookie, [first]);
+      expect(late.body.results[0]!.status).toBe('saved');
+      expect(late.body.results[0]!.entry!.ciphertext).toBe(sealed('theirs'));
+      const stale = await app.save(cookie, [
+        { ...change(1, 'clobber'), replaces: [second.op] },
+      ]);
+      expect(stale.body.results[0]!.status).toBe('conflict');
+    });
+
+    test('an incomplete version leaves room for what is still to be carried', async () => {
+      const app = harness(backend.make);
+      await app.privateRelik(2, [2]);
+      const reader = await app.signIn(READER);
+      await app.store.mergeState(RELIC_ID, 1, () =>
+        doc(
+          1,
+          Object.fromEntries(
+            Array.from({ length: 500 }, (_, i) => [
+              slot(i),
+              row(`v${i}`, READER, NOW - 500 + i),
+            ])
+          )
+        )
+      );
+      const added = await app.save(reader, [change(600)], { version: 2 });
+      expect([added.status, added.body.code]).toEqual([409, 'state_full']);
+    });
+
+    test('a carry over the cap takes the newest and completes', async () => {
+      const app = harness(backend.make);
+      await app.privateRelik(2, [2]);
+      await app.store.mergeState(RELIC_ID, 1, () =>
+        doc(
+          1,
+          Object.fromEntries(
+            Array.from({ length: 500 }, (_, i) => [
+              slot(i),
+              row(`v${i}`, READER, NOW - 500 + i),
+            ])
+          )
+        )
+      );
+      // Written on the new version before a gate kept room.
+      await app.store.mergeState(RELIC_ID, 2, () => ({
+        ...doc(2, { [slot(900)]: row('new', READER, NOW) }),
+        complete: false,
+      }));
+      const carried = await app.call(`/api/relics/${RELIC_ID}/state/carry`, {
+        version: 2,
+        reset: 0,
+        publish_token: PUBLISH_TOKEN,
+        entries: Array.from({ length: 500 }, (_, i) => ({
+          slot: slot(1000 + i),
+          ciphertext: sealed(`resealed-${i}`),
+          from_epoch: 1,
+          from_slot: slot(i),
+          from_rev: 5,
+        })),
+      });
+      expect([carried.status, carried.body.carried]).toEqual([200, 499]);
+      const after = (await app.store.readState(RELIC_ID, 2))!;
+      expect(after.complete).toBe(true);
+      // The oldest is the one left with its version.
+      expect(after.entries[slot(1000)]).toBeUndefined();
+      expect(after.entries[slot(1001)]).toBeDefined();
+    });
+
+    test('a value saved on a deleted version is not shown, wherever it is', async () => {
+      const app = harness(backend.make);
+      await app.privateRelik(3, []);
+      await app.store.mergeState(RELIC_ID, 3, () =>
+        doc(3, {
+          [slot(1)]: row('from-one', READER, NOW),
+          [slot(2)]: { ...row('from-three', READER, NOW), version: 3 },
+        })
+      );
+      await app.store.updateRelic(RELIC_ID, (held) => ({
+        ...held,
+        deletedVersions: [1],
+      }));
+      const listed = await app.list({ publish_token: PUBLISH_TOKEN });
+      expect(Object.keys(listed.body.epochs[0]!.entries)).toEqual([slot(2)]);
+    });
+
     test('a reader without the current version cannot save to it', async () => {
       const app = harness(backend.make);
       await app.privateRelik(2, [1]);
@@ -661,6 +824,110 @@ describe('shared state in the bucket', () => {
   const gcs = backends[1]!.make;
   const stateObjects = (fake: FakeGcs) =>
     [...fake.objects.keys()].filter((name) => name.startsWith(STATE_OBJECTS));
+
+  test('a clear that lands mid-write leaves nothing behind', async () => {
+    const app = harness(gcs);
+    await app.linkRelik();
+    const cookie = await app.signIn(READER);
+    app.fake!.beforeNextUpload(`${STATE_OBJECTS}0.json`, async () => {
+      await app.call(
+        `/api/relics/${RELIC_ID}/state/clear`,
+        { publish_token: PUBLISH_TOKEN },
+        { origin: null }
+      );
+    });
+    const reply = await app.save(cookie, [change(1)]);
+    expect(reply.body.code).toBe('state_reset');
+    expect((await app.list()).body.epochs).toEqual([]);
+    expect((await app.store.readState(RELIC_ID, 0))?.entries ?? {}).toEqual({});
+  });
+
+  test('a clear that lands mid-carry leaves nothing behind', async () => {
+    const app = harness(gcs);
+    await app.privateRelik(2, [2]);
+    await app.store.mergeState(RELIC_ID, 1, () =>
+      doc(1, { [slot(1)]: row('old', READER, NOW) })
+    );
+    app.fake!.beforeNextUpload(`${STATE_OBJECTS}2.json`, async () => {
+      await app.call(
+        `/api/relics/${RELIC_ID}/state/clear`,
+        { publish_token: PUBLISH_TOKEN },
+        { origin: null }
+      );
+    });
+    const reply = await app.call(`/api/relics/${RELIC_ID}/state/carry`, {
+      version: 2,
+      reset: 0,
+      publish_token: PUBLISH_TOKEN,
+      entries: [
+        {
+          slot: slot(11),
+          ciphertext: sealed('resealed'),
+          from_epoch: 1,
+          from_slot: slot(1),
+          from_rev: 5,
+        },
+      ],
+    });
+    expect(reply.body.code).toBe('state_reset');
+    expect((await app.store.readState(RELIC_ID, 2))?.entries ?? {}).toEqual({});
+  });
+
+  test.each([
+    [
+      'a new version',
+      'state_version_stale',
+      (row: RelicRow) => ({ ...row, version: 2 }),
+    ],
+    [
+      'closing comments',
+      'state_closed',
+      (row: RelicRow) => ({
+        ...row,
+        settings: {
+          comments: false,
+          suggestions: true,
+          notifications: true,
+        },
+      }),
+    ],
+  ])(
+    '%s that lands mid-write takes the save back',
+    async (_, code, change_) => {
+      const app = harness(gcs);
+      await app.linkRelik();
+      const cookie = await app.signIn(READER);
+      const first = await app.save(cookie, [change(1, 'before')]);
+      const rev = first.body.results[0]!.entry!.rev;
+      app.fake!.beforeNextUpload(`${STATE_OBJECTS}0.json`, async () => {
+        await app.stores[1]!.updateRelic(RELIC_ID, change_);
+      });
+      app.tick();
+      const reply = await app.save(cookie, [
+        change(1, 'after', rev),
+        change(2, 'added'),
+      ]);
+      expect(reply.body.code).toBe(code);
+      const { entries } = (await app.store.readState(RELIC_ID, 0))!;
+      expect(Object.keys(entries)).toEqual([slot(1)]);
+      expect(entries[slot(1)]!.ciphertext).toBe(sealed('before'));
+    }
+  );
+
+  test('a revocation that lands mid-write takes the save back', async () => {
+    const app = harness(gcs);
+    await app.privateRelik(1, [1]);
+    const cookie = await app.signIn(READER);
+    app.fake!.beforeNextUpload(`${STATE_OBJECTS}1.json`, async () => {
+      await app.stores[1]!.updateGrant(RELIC_ID, GRANTEE_ID, (held) => ({
+        ...held,
+        revokedAt: NOW,
+      }));
+    });
+    const reply = await app.save(cookie, [change(1)]);
+    expect(reply.body.code).toBe('private_access_denied');
+    expect((await app.store.readState(RELIC_ID, 1))?.entries ?? {}).toEqual({});
+  });
 
   test('a takedown that lands mid-write leaves no document', async () => {
     const app = harness(gcs);

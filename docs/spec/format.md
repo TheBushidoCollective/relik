@@ -624,6 +624,8 @@ The portable verifier is stricter on trailing authenticator data: it rejects ext
 
 `base` is the source marker when the value was saved.
 
+**Beside each ciphertext** the service stores the saver's address, the time, the version, a revision, and up to 8 change ids (`ops`, `service.md` §15), which are random and say nothing about the value.
+
 **Limits.** 500 values and 512 KiB of ciphertext per epoch, 25 writes per request, request body at most 300 KiB.
 
 

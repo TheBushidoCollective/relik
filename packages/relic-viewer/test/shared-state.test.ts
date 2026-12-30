@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { encodeKey } from '@relic/format';
 import { canonicalStateKey, type StateRecord } from '@relic/format/state';
 import { createApp } from '../../relic-server/src/app.ts';
@@ -28,41 +28,81 @@ async function service() {
   const proof = await decisionShareProof(KEY);
   await store.putRelic(
     relic({
+      publishTokenHash: await sha256Hex('publish-token'),
       shareVerifier: await sha256Hex(Buffer.from(proof, 'base64url')),
     })
   );
 
-  /** A browser: its own cookie, or none for a signed-out reader. */
-  const reader = async (email?: string): Promise<StateClient> => {
+  /**
+   * A browser: its own cookie, or none for a signed-out reader. `signIn`
+   * changes whose cookie it sends; `network` stands in front of the service.
+   */
+  const browser = async (email?: string) => {
     const headers: Record<string, string> = { origin: ORIGIN };
-    if (email !== undefined) {
-      const token = `session-${email}`;
+    const signIn = async (who: string): Promise<void> => {
+      const token = `session-${who}`;
       await store.putSession({
         tokenHash: await sha256Hex(token),
-        email,
+        email: who,
         createdAt: NOW,
         expiresAt: NOW + 3_600_000,
       });
       headers['cookie'] = `relic_session=${token}`;
-    }
-    const fetch = (async (url: string, init?: RequestInit) =>
+    };
+    if (email !== undefined) await signIn(email);
+    const send = async (url: string, init?: RequestInit) =>
       app.fetch(
         new Request(url, {
           ...init,
           headers: { ...(init?.headers as object), ...headers },
         })
-      )) as typeof globalThis.fetch;
-    const client = createStateClient({
+      );
+    const self = {
+      signIn,
+      network: (url: string, init?: RequestInit) => send(url, init),
+      fetch: (async (url: string, init?: RequestInit) =>
+        self.network(url, init)) as typeof globalThis.fetch,
+      send,
+    };
+    return self;
+  };
+
+  const client = async (
+    from: Awaited<ReturnType<typeof browser>>,
+    extra: Partial<Parameters<typeof createStateClient>[0]> = {}
+  ): Promise<StateClient> => {
+    const made = createStateClient({
       relicId: RELIC_ID,
-      deps: { fetch, serviceOrigin: ORIGIN },
+      deps: { fetch: from.fetch, serviceOrigin: ORIGIN },
       private: false,
       version: 1,
       keyFor: async () => KEY,
+      ...extra,
     });
-    await client.load();
-    return client;
+    await made.load();
+    return made;
   };
-  return { store, reader };
+  const reader = async (email?: string): Promise<StateClient> =>
+    client(await browser(email));
+
+  const clear = () =>
+    app.fetch(
+      new Request(`${ORIGIN}/api/relics/${RELIC_ID}/state/clear`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ publish_token: 'publish-token' }),
+      })
+    );
+  return { store, reader, browser, client, clear };
+}
+
+/** Real time: the client's own send timer and the service drive these. */
+async function until(done: () => unknown): Promise<void> {
+  const deadline = Date.now() + 4000;
+  while (!(await done())) {
+    if (Date.now() > deadline) throw new Error('timed out');
+    await Bun.sleep(10);
+  }
 }
 
 const tick = (item: TaskItem, value: boolean): StateRecord => ({
@@ -82,9 +122,12 @@ describe('shared state client', () => {
     const alice = await app.reader('alice@example.com');
     const bob = await app.reader('bob@example.com');
 
-    expect(await alice.save(tick(ITEM, true), { retryConflict: true })).toEqual(
-      { status: 'saved' }
-    );
+    expect(
+      await alice.save(tick(ITEM, true), {
+        retryConflict: true,
+        account: 'alice@example.com',
+      })
+    ).toEqual({ status: 'saved' });
     await bob.load();
 
     const seen = bob.snapshot().values.get(KEY_OF_ITEM);
@@ -101,16 +144,25 @@ describe('shared state client', () => {
     const bob = await app.reader('bob@example.com');
     const carol = await app.reader('carol@example.com');
 
-    await alice.save(tick(ITEM, true), { retryConflict: true });
+    await alice.save(tick(ITEM, true), {
+      retryConflict: true,
+      account: 'alice@example.com',
+    });
     const unasked = await carol.save(tick(ITEM, false), {
       retryConflict: false,
+      account: 'carol@example.com',
     });
     expect(unasked.status).toBe('conflict');
     expect(
       unasked.status === 'conflict' ? unasked.theirs?.author : undefined
     ).toBe('alice@example.com');
 
-    expect(await bob.save(tick(ITEM, false), { retryConflict: true })).toEqual({
+    expect(
+      await bob.save(tick(ITEM, false), {
+        retryConflict: true,
+        account: 'bob@example.com',
+      })
+    ).toEqual({
       status: 'saved',
     });
     await alice.load();
@@ -119,12 +171,152 @@ describe('shared state client', () => {
     for (const client of [alice, bob, carol]) client.dispose();
   });
 
+  const alice = { retryConflict: true, account: 'alice@example.com' };
+
+  test('a value cleared while a tick waited does not come back', async () => {
+    const app = await service();
+    const one = await app.reader('alice@example.com');
+    await one.save(tick(ITEM, true), alice);
+    expect((await app.clear()).status).toBe(200);
+
+    // It had read the value, so this is a change to a slot that is now empty.
+    expect(await one.save(tick(ITEM, false), alice)).toEqual({
+      status: 'local',
+    });
+    expect(await app.store.readState(RELIC_ID, 0)).toBeUndefined();
+    await until(() => one.snapshot().reset === 1);
+    expect(one.snapshot().values.size).toBe(0);
+    one.dispose();
+  });
+
+  test('a read that shows a clear cancels what was waiting to be sent', async () => {
+    const app = await service();
+    const from = await app.browser('alice@example.com');
+    const one = await app.client(from);
+    from.network = async (url, init) => {
+      if (url.endsWith('/state')) throw new Error('offline');
+      return from.send(url, init);
+    };
+    const waiting = one.save(tick(ITEM, true), alice);
+    await until(() => one.snapshot().net === 'offline');
+    await app.clear();
+    await one.load();
+    expect(await waiting).toEqual({ status: 'local' });
+    expect(one.snapshot().pending.size).toBe(0);
+    one.dispose();
+  });
+
+  test('a change is never sent under another account', async () => {
+    const app = await service();
+    const from = await app.browser('alice@example.com');
+    let changed = 0;
+    const one = await app.client(from, { onSessionChange: () => changed++ });
+    await from.signIn('bob@example.com');
+
+    expect(await one.save(tick(ITEM, true), alice)).toEqual({
+      status: 'local',
+    });
+    expect(await app.store.readState(RELIC_ID, 0)).toBeUndefined();
+    expect(changed).toBe(1);
+    one.dispose();
+  });
+
+  test('a save whose reply was lost is not a conflict with itself', async () => {
+    const app = await service();
+    const from = await app.browser('alice@example.com');
+    const one = await app.client(from);
+    let lose = true;
+    from.network = async (url, init) => {
+      const reply = await from.send(url, init);
+      if (lose && url.endsWith('/state')) {
+        lose = false;
+        throw new Error('reply lost');
+      }
+      return reply;
+    };
+    // As a page's updater sends it: a conflict would run the updater again.
+    const saving = one.save(tick(ITEM, true), {
+      retryConflict: false,
+      account: 'alice@example.com',
+    });
+    await until(() => one.snapshot().net === 'offline');
+    one.retryNow();
+    expect(await saving).toEqual({ status: 'saved' });
+    one.dispose();
+  });
+
+  test('a value that did not open is read again', async () => {
+    const app = await service();
+    const writer = await app.reader('alice@example.com');
+    await writer.save(tick(ITEM, true), alice);
+    let calls = 0;
+    const one = await app.client(await app.browser(), {
+      // The first call is the share proof, the second the value's key.
+      keyFor: async () => {
+        calls += 1;
+        if (calls === 2) throw new Error('key not to be had just now');
+        return KEY;
+      },
+    });
+    expect(one.snapshot().unreadable).toBe(1);
+    await one.load();
+    expect(one.snapshot().unreadable).toBe(0);
+    expect(one.snapshot().values.get(KEY_OF_ITEM)?.record.value).toBe(true);
+    writer.dispose();
+    one.dispose();
+  });
+
+  test('an old revision is not kept once a newer one is read', async () => {
+    const app = await service();
+    const writer = await app.reader('alice@example.com');
+    await writer.save(tick(ITEM, true), alice);
+    const from = await app.browser();
+    let first: string | undefined;
+    let replay = false;
+    from.network = async (url, init) => {
+      if (replay) return new Response(first);
+      const reply = await from.send(url, init);
+      if (url.endsWith('/list')) first ??= await reply.clone().text();
+      return reply;
+    };
+    const one = await app.client(from);
+    await writer.save(tick(ITEM, false), alice);
+    await one.load();
+
+    const decrypt = spyOn(crypto.subtle, 'decrypt');
+    replay = true;
+    await one.load();
+    // Opened afresh, because nothing of the replaced value was held.
+    expect(decrypt).toHaveBeenCalledTimes(1);
+    decrypt.mockRestore();
+    writer.dispose();
+    one.dispose();
+  });
+
+  test('losing access drops what was read with it', async () => {
+    const app = await service();
+    const writer = await app.reader('alice@example.com');
+    await writer.save(tick(ITEM, true), alice);
+    const from = await app.browser();
+    const one = await app.client(from);
+    expect(one.snapshot().values.size).toBe(1);
+    from.network = async () =>
+      Response.json({ code: 'private_access_denied' }, { status: 403 });
+    await one.load();
+    expect(one.snapshot().values.size).toBe(0);
+    writer.dispose();
+    one.dispose();
+  });
+
   test('a signed-out reader saves nothing', async () => {
     const app = await service();
     const visitor = await app.reader();
     expect(visitor.snapshot().canWrite).toBe(false);
     expect(
-      await visitor.save(tick(ITEM, true), { retryConflict: true })
+      await visitor.save(tick(ITEM, true), {
+        retryConflict: true,
+        account: 'visitor@example.com',
+      })
     ).toEqual({ status: 'local' });
     expect(await app.store.readState(RELIC_ID, 0)).toBeUndefined();
     visitor.dispose();
@@ -136,9 +328,12 @@ describe('shared state client', () => {
     const row = await app.store.getRelic(RELIC_ID);
     await app.store.putRelic({ ...row!, version: 2 });
 
-    expect(await alice.save(tick(ITEM, true), { retryConflict: true })).toEqual(
-      { status: 'local' }
-    );
+    expect(
+      await alice.save(tick(ITEM, true), {
+        retryConflict: true,
+        account: 'alice@example.com',
+      })
+    ).toEqual({ status: 'local' });
     expect(alice.snapshot().currentVersion).toBe(2);
     expect(await app.store.readState(RELIC_ID, 0)).toBeUndefined();
     alice.dispose();
@@ -147,7 +342,10 @@ describe('shared state client', () => {
   test('what the service holds names no item', async () => {
     const app = await service();
     const alice = await app.reader('alice@example.com');
-    await alice.save(tick(ITEM, true), { retryConflict: true });
+    await alice.save(tick(ITEM, true), {
+      retryConflict: true,
+      account: 'alice@example.com',
+    });
     expect(
       JSON.stringify(await app.store.readState(RELIC_ID, 0))
     ).not.toContain('Do X');

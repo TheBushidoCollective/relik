@@ -28,6 +28,10 @@ export const STATE_ENTRIES_PER_EPOCH = 500;
 export const STATE_EPOCH_CIPHERTEXT_LIMIT_CHARS = 512 * 1024;
 export const STATE_WRITES_PER_REQUEST = 25;
 export const STATE_REQUEST_LIMIT_BYTES = 300 * 1024;
+/** One change's own id, the same however often it is sent. */
+export const STATE_OP_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
+/** How many ids a value remembers, to recognise a save whose reply was lost. */
+export const STATE_OPS_KEPT = 8;
 /** 16 bytes as unpadded base64url, in canonical form. */
 export const STATE_SLOT_PATTERN = /^[A-Za-z0-9_-]{21}[AQgw]$/;
 
@@ -116,6 +120,8 @@ export interface StateRow {
   /** The relik version it was saved on. */
   readonly version: number;
   readonly ciphertext: string;
+  /** The ids of the latest changes to this value, its own last. */
+  readonly ops?: readonly string[];
 }
 
 /** One epoch of the list response. Epoch 0 is a link relik. */
@@ -131,6 +137,8 @@ export type StateListResponse =
   | {
       readonly relic_id: string;
       readonly current_version: number;
+      /** Rises each time the values are cleared. Saves and carries name it. */
+      readonly reset: number;
       readonly cursor: string;
       readonly older_hidden: boolean;
       readonly can_write: boolean;
@@ -142,6 +150,12 @@ export interface StateWrite {
   /** The `rev` this change was made against; 0 for a new slot. */
   readonly base_rev: number;
   readonly ciphertext: string;
+  readonly op: string;
+  /**
+   * Ids of this writer's earlier changes that may or may not have arrived. If
+   * one of them is what the slot holds, this replaces it without a conflict.
+   */
+  readonly replaces?: readonly string[];
 }
 
 export interface StateWriteResult {
@@ -167,6 +181,11 @@ export interface StateCarryEntry {
 export interface StateCarryResponse {
   readonly cursor: string;
   readonly carried: number;
+}
+
+export interface StateClearResponse {
+  readonly cleared: number;
+  readonly reset: number;
 }
 
 export interface StateKeys {
@@ -388,6 +407,9 @@ export async function resealState(
  * value winning. `undefined` when there is nothing to carry. A value that does
  * not open with its epoch's key opens for nobody, so it is left behind. A key
  * that cannot be had rejects, because a carry marks the version complete.
+ *
+ * No more than the version has room for: the most recently saved go first, and
+ * the rest stay with their own version.
  */
 export async function stateCarryEntries(input: {
   readonly relicId: string;
@@ -405,7 +427,7 @@ export async function stateCarryEntries(input: {
   const to = { keys: await input.keysFor(version), epoch: version };
   // A slot is its key's, so a slot already taken holds a newer value.
   const taken = new Set(Object.keys(current?.entries ?? {}));
-  const carried: StateCarryEntry[] = [];
+  const found: { entry: StateCarryEntry; savedAt: number }[] = [];
   for (const { epoch, entries } of earlier) {
     const rows = Object.entries(entries);
     if (rows.length === 0) continue;
@@ -419,22 +441,40 @@ export async function stateCarryEntries(input: {
             to
           );
           return {
-            slot: moved.slot,
-            ciphertext: moved.ciphertext,
-            from_epoch: epoch,
-            from_slot: slot,
-            from_rev: row.rev,
+            entry: {
+              slot: moved.slot,
+              ciphertext: moved.ciphertext,
+              from_epoch: epoch,
+              from_slot: slot,
+              from_rev: row.rev,
+            },
+            savedAt: row.updatedAt,
           };
         } catch {
           return undefined;
         }
       })
     );
-    for (const entry of sealed) {
-      if (entry === undefined || taken.has(entry.slot)) continue;
-      taken.add(entry.slot);
-      carried.push(entry);
+    for (const value of sealed) {
+      if (value === undefined || taken.has(value.entry.slot)) continue;
+      taken.add(value.entry.slot);
+      found.push(value);
     }
+  }
+  const held = Object.values(current?.entries ?? {});
+  let count = held.length;
+  let chars = held.reduce((total, row) => total + row.ciphertext.length, 0);
+  const carried: StateCarryEntry[] = [];
+  for (const { entry } of found.sort((a, b) => b.savedAt - a.savedAt)) {
+    if (
+      count + 1 > STATE_ENTRIES_PER_EPOCH ||
+      chars + entry.ciphertext.length > STATE_EPOCH_CIPHERTEXT_LIMIT_CHARS
+    ) {
+      continue;
+    }
+    count += 1;
+    chars += entry.ciphertext.length;
+    carried.push(entry);
   }
   return carried;
 }

@@ -40,6 +40,8 @@ export interface FrameStateOutcome {
 }
 
 export interface FrameStateStore {
+  /** A newer version exists, so what is saved now is not this document's. */
+  superseded(): boolean;
   /**
    * Saved values, opened and merged across epochs, one per slot. Task records,
    * and field records of other files, are ignored.
@@ -82,6 +84,8 @@ export interface FrameStateHost {
   onMessage(data: unknown): boolean;
   /** Offers the declined changes again, from the reader's way back. */
   retry(): void;
+  /** Drops every change not yet sent, so none is saved later. */
+  forget(): void;
   dispose(): void;
 }
 
@@ -147,8 +151,9 @@ export function createFrameStateHost({
   };
 
   const pushValues = (to: Session): void => {
+    const stale = store.superseded();
     const entries: FrameStateEntry[] = [];
-    for (const record of store.records()) {
+    for (const record of stale ? [] : store.records()) {
       // Built field by field: nothing else about a record may cross.
       if (record.kind === 'state') {
         entries.push({
@@ -166,8 +171,9 @@ export function createFrameStateHost({
     }
     const message: FrameStateValuesMessage = {
       type: 'relic:state-values',
-      full: true,
-      writable: store.writable(),
+      // Not full once superseded: the frame keeps what it has and gets no more.
+      full: !stale,
+      writable: !stale && store.writable(),
       entries,
     };
     const serialized = JSON.stringify(message);
@@ -349,6 +355,11 @@ export function createFrameStateHost({
     },
     retry() {
       if (session) void ask(session);
+    },
+    forget() {
+      session?.queued.clear();
+      session?.held.clear();
+      session?.resends.clear();
     },
     dispose,
   };

@@ -11,12 +11,15 @@ import {
   openState,
   STATE_WRITES_PER_REQUEST,
   sealState,
+  STATE_OPS_KEPT,
+  type StateClearResponse,
   type StateKeys,
   type StateListResponse,
   type StateRecord,
   type StateRow,
   type StateWriteResponse,
 } from '@relic/format/state';
+import { encodeBase64url } from '@relic/format/private';
 import { decisionShareProof } from '../decisions.ts';
 import { carryState } from './carry.ts';
 import type { ViewerDeps } from '../viewer.ts';
@@ -26,6 +29,8 @@ export const STATE_SAVE_INTERVAL_MS = 1000;
 export const STATE_POLL_INTERVAL_MS = 10_000;
 /** Polling stops once the reader has done nothing for this long. */
 export const STATE_IDLE_AFTER_MS = 600_000;
+/** Reads that try again to open a value before leaving it unreadable. */
+const OPEN_ATTEMPTS = 3;
 
 export interface SavedValue {
   readonly record: StateRecord;
@@ -56,6 +61,8 @@ export interface StateSnapshot {
   readonly canWrite: boolean;
   /** The newest version, as the service last said. */
   readonly currentVersion: number;
+  /** How many times the values have been cleared, as last heard. */
+  readonly reset: number;
   readonly olderHidden: boolean;
   /** Why this relik cannot save at all, when it cannot. */
   readonly unavailable: string | undefined;
@@ -84,6 +91,8 @@ export interface StateClientOptions {
   readonly version: number;
   readonly keyFor: (version: number) => Promise<Uint8Array>;
   readonly now?: () => number;
+  /** A save found the reader signed out, or signed in as someone else. */
+  readonly onSessionChange?: () => void;
 }
 
 export interface StateClient {
@@ -94,13 +103,16 @@ export interface StateClient {
   snapshot(): StateSnapshot;
   subscribe(listener: () => void): () => void;
   /**
-   * Save one value. With `retryConflict`, a change someone else beat is sent
-   * once more against theirs, which is right for a tick and wrong for text.
+   * Save one value for `account`, who agreed to it: it is never sent under any
+   * other. With `retryConflict`, a change someone else beat is sent once more
+   * against theirs, which is right for a tick and wrong for text.
    */
   save(
     record: StateRecord,
-    options: { readonly retryConflict: boolean }
+    options: { readonly retryConflict: boolean; readonly account: string }
   ): Promise<SaveResult>;
+  /** Drop every unsent change that is not `account`'s. */
+  forget(account: string | undefined): void;
   /** Send a failed value again. */
   retry(key: string): void;
   /** Stop waiting out a lost connection. */
@@ -115,6 +127,14 @@ interface Job {
   record: StateRecord;
   /** The revision this change was made against. */
   base: number;
+  /** Who agreed to save it, and the clear count it was made after. */
+  readonly account: string;
+  readonly reset: number;
+  /** This change's id, and those of changes it supersedes that were sent. */
+  op: string;
+  replaces: string[];
+  /** Cancelled while in flight: its answer is ignored. */
+  dropped: boolean;
   readonly retryConflict: boolean;
   retried: boolean;
   readonly waiters: ((result: SaveResult) => void)[];
@@ -125,7 +145,14 @@ interface Problem {
   readonly detail?: string;
   readonly retry_after_seconds?: number;
   readonly current_version?: number;
+  readonly reset?: number;
 }
+
+const newOp = (): string =>
+  encodeBase64url(crypto.getRandomValues(new Uint8Array(12)));
+
+const superseded = (...ops: readonly string[]): string[] =>
+  [...new Set(ops)].slice(-STATE_OPS_KEPT);
 
 export function createStateClient(options: StateClientOptions): StateClient {
   const { deps } = options;
@@ -146,10 +173,13 @@ export function createStateClient(options: StateClientOptions): StateClient {
   let values = new Map<string, SavedValue>();
   const changed = new Set<string>();
   let cursor: string | undefined;
+  let reset = 0;
+  /** Reads of one cursor that left a value unopened. */
+  let unopened = { cursor: '', reads: 0 };
 
   const queue = new Map<string, Job>();
   const inflight = new Map<string, Job>();
-  const stopped = new Map<string, PendingValue>();
+  const stopped = new Map<string, { job: Job; status: 'failed' | 'full' }>();
   const listeners = new Set<() => void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastSent = Number.NEGATIVE_INFINITY;
@@ -183,7 +213,12 @@ export function createStateClient(options: StateClientOptions): StateClient {
 
   let proof: Promise<string> | undefined;
   const shareProof = (): Promise<string> => {
-    proof ??= options.keyFor(options.version).then(decisionShareProof);
+    if (proof === undefined) {
+      proof = options.keyFor(options.version).then(decisionShareProof);
+      proof.catch(() => {
+        proof = undefined;
+      });
+    }
     return proof;
   };
 
@@ -202,24 +237,38 @@ export function createStateClient(options: StateClientOptions): StateClient {
     }
   };
 
-  /** Rows already opened, so a poll decrypts only what moved. */
-  const opened = new Map<string, Promise<StateRecord | undefined>>();
+  /**
+   * The open record of each value held now, so a poll decrypts only what
+   * moved. One entry per epoch and slot: no older revision is kept.
+   */
+  const opened = new Map<
+    string,
+    { rev: number; record: Promise<StateRecord | undefined> }
+  >();
   const open = async (
     epoch: number,
     slot: string,
     row: StateRow
   ): Promise<SavedValue | undefined> => {
-    const id = `${epoch}:${slot}:${row.rev}`;
-    let record = opened.get(id);
-    if (record === undefined) {
-      record = keysFor(epoch)
-        .then((keys) =>
-          openState(keys, { relicId, epoch, slot }, row.ciphertext)
-        )
-        .catch(() => undefined);
-      opened.set(id, record);
+    const id = `${epoch}:${slot}`;
+    let held = opened.get(id);
+    if (held?.rev !== row.rev) {
+      const next = {
+        rev: row.rev,
+        record: keysFor(epoch)
+          .then((keys) =>
+            openState(keys, { relicId, epoch, slot }, row.ciphertext)
+          )
+          .catch(() => {
+            // A failure is not remembered: a key may be had next time.
+            if (opened.get(id) === next) opened.delete(id);
+            return undefined;
+          }),
+      };
+      opened.set(id, next);
+      held = next;
     }
-    const value = await record;
+    const value = await held.record;
     return value === undefined
       ? undefined
       : {
@@ -230,6 +279,37 @@ export function createStateClient(options: StateClientOptions): StateClient {
           epoch,
           rev: row.rev,
         };
+  };
+
+  /** Cancel unsent and in-flight changes that `gone` picks out. */
+  const drop = (gone: (job: Job) => boolean): void => {
+    const all: Job[] = [];
+    for (const jobs of [inflight, queue]) {
+      for (const job of jobs.values()) {
+        if (job.dropped || !gone(job)) continue;
+        job.dropped = true;
+        all.push(job);
+        // An in-flight one stays until its answer, which holds the next send.
+        if (jobs === queue) queue.delete(job.key);
+      }
+    }
+    for (const [key, { job }] of stopped) {
+      if (gone(job)) stopped.delete(key);
+    }
+    for (const job of all) settle(job, { status: 'local' });
+  };
+
+  /** The values were cleared: nothing held or pending from before survives. */
+  const cleared = (next: number): void => {
+    if (next <= reset) return;
+    reset = next;
+    drop((job) => job.reset < next);
+    values = new Map();
+    unreadable = 0;
+    full = false;
+    changed.clear();
+    opened.clear();
+    cursor = undefined;
   };
 
   const fetchList = async (): Promise<void> => {
@@ -256,6 +336,15 @@ export function createStateClient(options: StateClientOptions): StateClient {
           problem.detail ?? 'Saving is not available on this relik.';
         loaded = true;
         emit();
+      } else if ([401, 403, 404, 410].includes(response.status)) {
+        // Access is gone, so what was read with it goes too.
+        drop(() => true);
+        values = new Map();
+        opened.clear();
+        changed.clear();
+        cursor = undefined;
+        canWrite = false;
+        emit();
       }
       return;
     }
@@ -269,14 +358,18 @@ export function createStateClient(options: StateClientOptions): StateClient {
       }
       return;
     }
+    // Read before the values were last cleared.
+    if (listed.reset < reset) return;
     const next = new Map<string, SavedValue>();
+    const present = new Set<string>();
     let failed = 0;
     // Newest epoch first, so the first value seen for a key is the live one.
     for (const epoch of listed.epochs) {
       const rows = await Promise.all(
-        Object.entries(epoch.entries).map(([slot, row]) =>
-          open(epoch.epoch, slot, row)
-        )
+        Object.entries(epoch.entries).map(([slot, row]) => {
+          present.add(`${epoch.epoch}:${slot}`);
+          return open(epoch.epoch, slot, row);
+        })
       );
       for (const value of rows) {
         if (value === undefined) {
@@ -289,6 +382,10 @@ export function createStateClient(options: StateClientOptions): StateClient {
     }
     // A save answered while this was in flight is newer than what it says.
     if (disposed || generation !== started || inflight.size > 0) return;
+    for (const id of opened.keys()) {
+      if (!present.has(id)) opened.delete(id);
+    }
+    cleared(listed.reset);
     if (loaded) {
       for (const [key, value] of next) {
         const held = values.get(key);
@@ -309,7 +406,20 @@ export function createStateClient(options: StateClientOptions): StateClient {
     if (canWrite) closed = false;
     currentVersion = listed.current_version;
     olderHidden = listed.older_hidden;
-    cursor = listed.cursor;
+    // A value that did not open is asked for again, a few times.
+    unopened = {
+      cursor: listed.cursor,
+      reads:
+        failed === 0
+          ? 0
+          : unopened.cursor === listed.cursor
+            ? unopened.reads + 1
+            : 1,
+    };
+    cursor =
+      unopened.reads > 0 && unopened.reads < OPEN_ATTEMPTS
+        ? undefined
+        : listed.cursor;
     emit();
     if (wasOffline) schedule();
     if (
@@ -322,6 +432,7 @@ export function createStateClient(options: StateClientOptions): StateClient {
       void carryState({
         relicId,
         version: listed.current_version,
+        reset: listed.reset,
         epochs: listed.epochs,
         keysFor,
         send: (body) => post(`${base}/carry`, body),
@@ -364,17 +475,29 @@ export function createStateClient(options: StateClientOptions): StateClient {
 
   const requeue = (jobs: readonly Job[]): void => {
     for (const job of jobs) {
+      if (job.dropped) continue;
       const newer = queue.get(job.key);
       if (newer === undefined) queue.set(job.key, job);
       else {
         newer.base = job.base;
+        newer.replaces = superseded(...newer.replaces, ...job.replaces, job.op);
         newer.waiters.push(...job.waiters.splice(0));
       }
     }
   };
 
   const fail = (job: Job, status: 'failed' | 'full'): void => {
-    stopped.set(job.key, { record: job.record, status });
+    if (!job.dropped) stopped.set(job.key, { job, status });
+  };
+
+  /** No answer arrived, so what was sent may or may not be saved. */
+  const lost = (jobs: readonly Job[]): void => {
+    net = 'offline';
+    blockedUntil = now() + STATE_POLL_INTERVAL_MS;
+    inflight.clear();
+    requeue(jobs);
+    emit();
+    schedule();
   };
 
   const flush = async (): Promise<void> => {
@@ -383,7 +506,13 @@ export function createStateClient(options: StateClientOptions): StateClient {
       abandon([]);
       return;
     }
-    const jobs = [...queue.values()].slice(0, STATE_WRITES_PER_REQUEST);
+    // One request is one account's, made after one clear.
+    const [head] = queue.values();
+    const jobs = [...queue.values()]
+      .filter(
+        (job) => job.account === head!.account && job.reset === head!.reset
+      )
+      .slice(0, STATE_WRITES_PER_REQUEST);
     for (const job of jobs) {
       queue.delete(job.key);
       inflight.set(job.key, job);
@@ -401,23 +530,31 @@ export function createStateClient(options: StateClientOptions): StateClient {
             job.record
           );
           sent.set(sealed.slot, job);
-          return { ...sealed, base_rev: job.base };
+          return {
+            ...sealed,
+            base_rev: job.base,
+            op: job.op,
+            ...(job.replaces.length === 0 ? {} : { replaces: job.replaces }),
+          };
         })
       );
       const body = {
         version: options.version,
+        reset: head!.reset,
+        account: head!.account,
         ...(options.private ? {} : { share_proof: await shareProof() }),
         writes,
       };
+      // Everything here may have been cancelled while it was sealed.
+      if (jobs.every((job) => job.dropped)) {
+        inflight.clear();
+        schedule();
+        return;
+      }
       try {
         response = await post(base, body);
       } catch {
-        net = 'offline';
-        blockedUntil = now() + STATE_POLL_INTERVAL_MS;
-        inflight.clear();
-        requeue(jobs);
-        emit();
-        schedule();
+        lost(jobs);
         return;
       }
     } catch {
@@ -434,7 +571,13 @@ export function createStateClient(options: StateClientOptions): StateClient {
       refused(jobs, response.status, await problemOf(response));
       return;
     }
-    const { results } = (await response.json()) as StateWriteResponse;
+    let results: StateWriteResponse['results'];
+    try {
+      ({ results } = (await response.json()) as StateWriteResponse);
+    } catch {
+      lost(jobs);
+      return;
+    }
     generation += 1;
     net = 'ok';
     const done: [Job, SaveResult][] = [];
@@ -443,10 +586,12 @@ export function createStateClient(options: StateClientOptions): StateClient {
       const job = sent.get(result.slot);
       if (job === undefined) continue;
       sent.delete(result.slot);
+      if (job.dropped) continue;
       const entry =
         result.entry === null
           ? undefined
           : await open(writeEpoch, result.slot, result.entry);
+      if (job.dropped) continue;
       if (entry === undefined) {
         if (values.get(job.key)?.epoch === writeEpoch) values.delete(job.key);
       } else values.set(job.key, entry);
@@ -461,7 +606,9 @@ export function createStateClient(options: StateClientOptions): StateClient {
         full = false;
         changed.delete(job.key);
         const queued = queue.get(job.key);
-        if (queued !== undefined && result.entry !== null) {
+        // A change made on top of this one starts from it, unless the reply
+        // only confirms an old save that someone has since changed.
+        if (queued !== undefined && result.entry?.ops?.at(-1) === job.op) {
           queued.base = result.entry.rev;
         }
         done.push([job, { status: 'saved' }]);
@@ -530,10 +677,26 @@ export function createStateClient(options: StateClientOptions): StateClient {
         closed = true;
         abandon(jobs);
         return;
-      case 'sign_in_required':
-        canWrite = false;
-        abandon(jobs);
+      case 'state_reset':
+        inflight.clear();
+        cleared(problem.reset ?? reset + 1);
+        emit();
+        for (const job of jobs) settle(job, { status: 'local' });
+        void load();
+        schedule();
         return;
+      case 'sign_in_required':
+      case 'state_account_changed': {
+        canWrite = false;
+        inflight.clear();
+        const account = jobs[0]?.account;
+        drop((job) => job.account === account);
+        emit();
+        for (const job of jobs) settle(job, { status: 'local' });
+        options.onSessionChange?.();
+        schedule();
+        return;
+      }
       default: {
         if (status === 502 || status === 503 || status === 504) {
           blockedUntil = now() + wait;
@@ -553,7 +716,12 @@ export function createStateClient(options: StateClientOptions): StateClient {
     schedule();
   };
 
-  const save: StateClient['save'] = (record, { retryConflict }) => {
+  const enqueue = (
+    record: StateRecord,
+    retryConflict: boolean,
+    account: string,
+    earlier: readonly string[] = []
+  ): Promise<SaveResult> => {
     if (disposed) return Promise.resolve({ status: 'local' });
     let key: string;
     try {
@@ -562,11 +730,20 @@ export function createStateClient(options: StateClientOptions): StateClient {
       return Promise.resolve({ status: 'local' });
     }
     lastActive = now();
+    const failed = stopped.get(key)?.job;
     stopped.delete(key);
     changed.clear();
+    const prior =
+      failed?.account === account
+        ? [...failed.replaces, failed.op, ...earlier]
+        : earlier;
     const { promise, resolve } = Promise.withResolvers<SaveResult>();
+    drop((job) => job.key === key && job.account !== account);
     const queued = queue.get(key);
     if (queued !== undefined) {
+      // A new value is a new change; the one it replaces may have been sent.
+      queued.replaces = superseded(...queued.replaces, ...prior, queued.op);
+      queued.op = newOp();
       queued.record = record;
       queued.waiters.push(resolve);
     } else {
@@ -577,6 +754,11 @@ export function createStateClient(options: StateClientOptions): StateClient {
         base:
           inflight.get(key)?.base ??
           (held?.epoch === writeEpoch ? held.rev : 0),
+        account,
+        reset,
+        op: newOp(),
+        replaces: superseded(...prior),
+        dropped: false,
         retryConflict,
         retried: false,
         waiters: [resolve],
@@ -635,11 +817,15 @@ export function createStateClient(options: StateClientOptions): StateClient {
     load,
     poll,
     snapshot() {
-      const pending = new Map<string, PendingValue>(stopped);
+      const pending = new Map<string, PendingValue>();
+      for (const [key, { job, status }] of stopped) {
+        pending.set(key, { record: job.record, status });
+      }
       const status: PendingStatus =
         net === 'ok' && blockedUntil <= now() ? 'saving' : 'waiting';
       for (const jobs of [inflight, queue]) {
         for (const job of jobs.values()) {
+          if (job.dropped) continue;
           pending.set(job.key, { record: job.record, status });
         }
       }
@@ -647,6 +833,7 @@ export function createStateClient(options: StateClientOptions): StateClient {
         loaded,
         canWrite,
         currentVersion,
+        reset,
         olderHidden,
         unavailable,
         closed,
@@ -665,11 +852,17 @@ export function createStateClient(options: StateClientOptions): StateClient {
         listeners.delete(listener);
       };
     },
-    save,
+    save: (record, { retryConflict, account }) =>
+      enqueue(record, retryConflict, account),
+    forget(account) {
+      drop((job) => job.account !== account);
+      emit();
+      schedule();
+    },
     retry(key) {
-      const failed = stopped.get(key);
+      const failed = stopped.get(key)?.job;
       if (failed === undefined) return;
-      void save(failed.record, { retryConflict: true });
+      void enqueue(failed.record, true, failed.account);
     },
     retryNow,
     async clear() {
@@ -680,13 +873,14 @@ export function createStateClient(options: StateClientOptions): StateClient {
         return false;
       }
       if (!response.ok) return false;
+      let next = reset + 1;
+      try {
+        next = ((await response.json()) as StateClearResponse).reset;
+      } catch {
+        // Cleared all the same; the next read says the count.
+      }
       generation += 1;
-      values = new Map();
-      unreadable = 0;
-      full = false;
-      cursor = undefined;
-      stopped.clear();
-      changed.clear();
+      cleared(next);
       emit();
       return true;
     },

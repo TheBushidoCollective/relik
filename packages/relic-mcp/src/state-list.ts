@@ -9,6 +9,7 @@ import { type PublishDeps, PublishError, postJson } from './publish.ts';
 
 export interface StateList {
   readonly current_version: number;
+  readonly reset: number;
   readonly older_hidden: boolean;
   readonly epochs: readonly StateEpochView[];
 }
@@ -54,6 +55,7 @@ export async function fetchStateList(
     !isObject(data) ||
     data['relic_id'] !== relicId ||
     !isCount(data['current_version']) ||
+    !isCount(data['reset']) ||
     typeof data['older_hidden'] !== 'boolean' ||
     !Array.isArray(data['epochs']) ||
     !data['epochs'].every(isStateEpoch)
@@ -66,6 +68,7 @@ export async function fetchStateList(
   }
   return {
     current_version: data['current_version'],
+    reset: data['reset'],
     older_hidden: data['older_hidden'],
     epochs: data['epochs'],
   };

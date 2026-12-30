@@ -418,11 +418,23 @@ const taskIs = (reader: Reader, text: string, ticked: boolean) =>
   );
 
 /** The reader's "Save my changes", which waits out its reading delay. */
-const consent = (reader: Reader) =>
-  press(
+const consent = async (reader: Reader) => {
+  const note = await until(`${reader.name}: the question`, () =>
+    page<string | null>(
+      reader,
+      `document.querySelector('.state-ask .link-confirm-note')?.textContent ?? null`
+    )
+  );
+  // What is agreed to is said beside the button, before it can be pressed.
+  assert.match(
+    note,
+    /code chooses what gets saved, including anything you type in it/
+  );
+  await press(
     reader,
     `[...document.querySelectorAll('.state-ask button')].find((b) => b.textContent === 'Save my changes')`
   );
+};
 
 const askButton = (label: string): string =>
   `[...document.querySelectorAll('.state-ask button')].find((b) => b.textContent === ${JSON.stringify(label)})`;

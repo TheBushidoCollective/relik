@@ -63,6 +63,7 @@ function openCase(options: CaseOptions): void {
   });
 
   const store: FrameStateStore = {
+    superseded: () => false,
     records: () => records,
     writable: () => true,
     subscribe(listener) {

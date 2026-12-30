@@ -82,6 +82,12 @@ export interface SharedState {
 
 type FrameIdentity = FieldStateIdentity | ValueStateIdentity;
 
+/** What a reader is told before agreeing that a rendered page may save. */
+export const CONSENT_NOTE =
+  "This page's own code chooses what gets saved, including anything you type " +
+  'in it. The publisher and everyone who can open this relik will see it. ' +
+  'Your yes covers this whole version.';
+
 /** A question put to the reader and not yet answered. */
 interface Question {
   readonly promise: Promise<boolean>;
@@ -239,6 +245,7 @@ function group(
 }
 
 const INERT_STORE: FrameStateStore = {
+  superseded: () => false,
   records: () => [],
   writable: () => false,
   subscribe: () => () => {},
@@ -260,6 +267,8 @@ class Page implements StatePage {
   readonly #listeners = new Set<() => void>();
   readonly #conflicts = new Map<string, Conflict>();
   #used = false;
+  /** The clear count last seen, once the values have been read. */
+  #reset: number | undefined;
   #consent: Question | undefined;
   #ask: 'consent' | 'signin' | undefined;
   /** A change made after a newer version, which will not be saved. */
@@ -339,6 +348,8 @@ class Page implements StatePage {
   #shows(snapshot: StateSnapshot): boolean {
     return (
       this.#current &&
+      // Once a newer version is out, what is read is that version's.
+      !this.#newer(snapshot) &&
       snapshot.loaded &&
       snapshot.unavailable === undefined &&
       !this.#shut(snapshot)
@@ -348,20 +359,19 @@ class Page implements StatePage {
   #writable(): boolean {
     const snapshot = this.#snapshot();
     return (
-      this.#shows(snapshot) &&
-      !this.#newer(snapshot) &&
-      snapshot.canWrite &&
-      this.#email() !== undefined
+      this.#shows(snapshot) && snapshot.canWrite && this.#email() !== undefined
     );
   }
 
+  /** Whether the account signed in now has agreed for this version. */
   #agreed(): boolean {
     return this.#shared.options
       .prefs()
       .has(
         'save-state',
         this.#shared.options.relicId,
-        this.#view.currentVersion
+        this.#view.currentVersion,
+        this.#email()
       );
   }
 
@@ -433,6 +443,13 @@ class Page implements StatePage {
   /** Something that decides what is drawn has moved. */
   changed(): void {
     if (this.#closed) return;
+    const read = this.#shared.peek()?.snapshot();
+    if (read?.loaded) {
+      const before = this.#reset;
+      this.#reset = read.reset;
+      // Cleared: what was typed or asked before then is not to be saved.
+      if (before !== undefined && before !== read.reset) this.forgetUnsaved();
+    }
     for (const listener of [...this.#listeners]) listener();
     if (this.#wrap === undefined) return;
     // A page with no items and nothing read yet has nothing to draw.
@@ -442,6 +459,20 @@ class Page implements StatePage {
     this.#paintChip();
     this.#paintPanel();
     this.#paintAsk();
+  }
+
+  /**
+   * The values were cleared, or the reader is no longer who they were: nothing
+   * asked or typed before then carries over.
+   */
+  forgetUnsaved(): void {
+    this.frame?.forget();
+    const conflicts = [...this.#conflicts.values()];
+    this.#conflicts.clear();
+    for (const conflict of conflicts) {
+      this.#settle(conflict, { status: 'local' });
+    }
+    this.#decide(false);
   }
 
   close(): void {
@@ -480,7 +511,6 @@ class Page implements StatePage {
       return;
     }
     const { byItem } = matchTasks(this.#items, snapshot.values, this.#path);
-    const disabled = this.#newer(snapshot);
     paintTasks(
       prose,
       this.#items.map((item, index): TaskPaint => {
@@ -506,7 +536,7 @@ class Page implements StatePage {
         }
         return {
           checked,
-          disabled,
+          disabled: false,
           who,
           save: status,
           changed:
@@ -534,7 +564,8 @@ class Page implements StatePage {
       return;
     }
     if (target !== box || box.disabled) return;
-    if (this.#email() === undefined) {
+    const account = this.#email();
+    if (account === undefined) {
       // Signed out, a tick asks who is ticking and changes nothing.
       event.preventDefault();
       this.#openPopover('Sign in to tick this', box);
@@ -542,7 +573,7 @@ class Page implements StatePage {
     }
     void client.save(
       { v: 1, ...item.identity, value: box.checked, base: item.source },
-      { retryConflict: true }
+      { retryConflict: true, account }
     );
   };
 
@@ -939,11 +970,15 @@ class Page implements StatePage {
 
   #stopSaving(): void {
     this.#shared.declined = true;
-    this.#shared.options.prefs().forget({
-      kind: 'save-state',
-      relicId: this.#shared.options.relicId,
-      version: this.#view.currentVersion,
-    });
+    const account = this.#email();
+    if (account !== undefined) {
+      this.#shared.options.prefs().forget({
+        kind: 'save-state',
+        relicId: this.#shared.options.relicId,
+        version: this.#view.currentVersion,
+        account,
+      });
+    }
     this.changed();
   }
 
@@ -999,7 +1034,8 @@ class Page implements StatePage {
     const theirs = conflict && this.#snapshot().values.get(conflict.key);
     const sign =
       this.#ask !== undefined
-        ? this.#ask
+        ? // The question names an account, so another one is another question.
+          `${this.#ask}\n${this.#ask === 'consent' ? this.#email() : ''}`
         : conflict
           ? `${conflict.key}|${theirs?.rev}|${JSON.stringify(conflict.mine)}`
           : '';
@@ -1039,6 +1075,7 @@ class Page implements StatePage {
   }
 
   #consentBar(): HTMLElement {
+    const account = this.#email();
     const status = el(
       'p',
       'link-confirm-status',
@@ -1052,10 +1089,12 @@ class Page implements StatePage {
         // Only the reader's own click: a script cannot make a trusted one.
         const proof = readerConfirmed(event);
         if (proof === undefined || agree.disabled) return;
+        if (account === undefined || this.#email() !== account) return;
         this.#shared.options.prefs().remember(proof, {
           kind: 'save-state',
           relicId: this.#shared.options.relicId,
           version: this.#view.currentVersion,
+          account,
         });
         this.#decide(true);
       }
@@ -1068,12 +1107,8 @@ class Page implements StatePage {
     return this.#askShell(
       'Save your changes',
       [
-        el('p', 'link-confirm-title', `Save your changes as ${this.#email()}?`),
-        el(
-          'p',
-          'link-confirm-note',
-          'The publisher and everyone who can open this relik will see them.'
-        ),
+        el('p', 'link-confirm-title', `Save your changes as ${account}?`),
+        el('p', 'link-confirm-note', CONSENT_NOTE),
         status,
       ],
       [
@@ -1167,7 +1202,11 @@ class Page implements StatePage {
   async #keepMine(conflict: Conflict): Promise<void> {
     this.#conflicts.delete(conflict.key);
     this.changed();
-    const result = await this.#send(conflict.identity, conflict.mine, true);
+    const account = this.#email();
+    const result: SaveResult =
+      account === undefined
+        ? { status: 'local' }
+        : await this.#send(conflict.identity, conflict.mine, true, account);
     if (result.status === 'saved') {
       this.#shared.mine.set(conflict.key, conflict.mine);
     }
@@ -1181,10 +1220,11 @@ class Page implements StatePage {
   #send(
     identity: FrameIdentity,
     value: StateJson,
-    retryConflict: boolean
+    retryConflict: boolean,
+    account: string
   ): Promise<SaveResult> {
     const record = { v: 1, ...identity, value } as StateRecord;
-    return this.#shared.client().save(record, { retryConflict });
+    return this.#shared.client().save(record, { retryConflict, account });
   }
 
   async #save(
@@ -1192,7 +1232,9 @@ class Page implements StatePage {
     value: StateJson,
     meta: { readonly text: boolean; readonly seen?: string }
   ): Promise<FrameStateOutcome> {
-    if (!this.#writable()) {
+    // Whoever agreed is who every send of this change is made as.
+    const account = this.#email();
+    if (!this.#writable() || account === undefined || !this.#agreed()) {
       if (meta.text && this.#newer(this.#snapshot())) {
         this.#unsent = `text in ${nameOf(identity)}`;
         this.changed();
@@ -1218,7 +1260,7 @@ class Page implements StatePage {
         return this.#raise(key, identity, value);
       }
     }
-    let result = await this.#send(identity, value, false);
+    let result = await this.#send(identity, value, false, account);
     if (result.status === 'conflict' && meta.text) {
       const theirs = result.theirs?.record.value;
       if (theirs === value) {
@@ -1230,7 +1272,7 @@ class Page implements StatePage {
       ) {
         return this.#raise(key, identity, value);
       } else {
-        result = await this.#send(identity, value, true);
+        result = await this.#send(identity, value, true, account);
       }
     }
     if (result.status === 'saved') {
@@ -1252,6 +1294,7 @@ class Page implements StatePage {
 
   #store(): FrameStateStore {
     return {
+      superseded: () => this.#newer(this.#snapshot()),
       records: () => {
         const snapshot = this.#snapshot();
         return this.#shows(snapshot)
@@ -1293,6 +1336,7 @@ export function createSharedState(options: SharedStateOptions): SharedState {
         owner: first.access === 'private' && first.manage === true,
         version: first.currentVersion,
         keyFor: keyForView(first),
+        onSessionChange: () => void shared.refreshSession(),
       });
       client.subscribe(() => page?.changed());
     }
@@ -1307,7 +1351,19 @@ export function createSharedState(options: SharedStateOptions): SharedState {
     declined: false,
     mine: new Map(),
     async refreshSession() {
-      shared.session = await readSession(deps);
+      const next = await readSession(deps);
+      const before =
+        shared.session.kind === 'verified' ? shared.session.email : undefined;
+      // A read that failed says nothing about who is signed in.
+      if (before !== undefined && next.kind === 'unknown') return;
+      shared.session = next;
+      const after = next.kind === 'verified' ? next.email : undefined;
+      if (before !== undefined && before !== after) {
+        shared.declined = false;
+        shared.mine.clear();
+        client?.forget(after);
+        page?.forgetUnsaved();
+      }
       page?.changed();
     },
     start() {

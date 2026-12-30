@@ -1197,7 +1197,11 @@ async function carrySharedState(
   version: number
 ): Promise<boolean> {
   try {
-    const { epochs } = await fetchStateList(relicId, state.publish_token, deps);
+    const { epochs, reset } = await fetchStateList(
+      relicId,
+      state.publish_token,
+      deps
+    );
     const entries = await stateCarryEntries({
       relicId,
       version,
@@ -1209,7 +1213,7 @@ async function carrySharedState(
       await postJson(
         deps,
         `${deps.serviceOrigin}/api/relics/${relicId}/state/carry`,
-        { publish_token: state.publish_token, version, entries }
+        { publish_token: state.publish_token, version, reset, entries }
       );
     }
     return true;
