@@ -447,7 +447,7 @@ try {
   await poll('settings saved', 25000, async () =>
     (
       await web.evaluate<string>(
-        `document.querySelector('#settings-panel form [role="status"]')?.textContent ?? ''`
+        `document.querySelector('#settings-panel form > [role="status"]')?.textContent ?? ''`
       )
     ).includes('Saved')
       ? true

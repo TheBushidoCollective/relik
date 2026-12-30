@@ -186,3 +186,22 @@ describe('reader confirmations', () => {
     expect(store.list('r1')).toEqual([]);
   });
 });
+
+describe('agreeing to save', () => {
+  const pref = { kind: 'save-state', relicId: 'r1', version: 1 } as const;
+
+  test('belongs to the account that agreed', () => {
+    const store = createConfirmPrefs(undefined);
+    store.remember(trustedProof(), { ...pref, account: 'a@example.com' });
+    expect(store.has('save-state', 'r1', 1, 'a@example.com')).toBe(true);
+    expect(store.has('save-state', 'r1', 1, 'b@example.com')).toBe(false);
+    expect(store.has('save-state', 'r1', 1)).toBe(false);
+  });
+
+  test('a stored choice that names no account agrees for nobody', () => {
+    expect(parseConfirmPrefs(JSON.stringify([pref]))).toEqual([]);
+    expect(createConfirmPrefs(undefined).remember(trustedProof(), pref)).toBe(
+      false
+    );
+  });
+});

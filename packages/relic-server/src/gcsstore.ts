@@ -60,6 +60,7 @@ import {
   updateSigningStatus,
   type SettingsChangeRow,
   type RelicStore,
+  type StateDoc,
   type SealRow,
   type SessionRow,
   type ShareRow,
@@ -84,6 +85,13 @@ export interface GcsStoreOptions {
 }
 
 const DEFAULT_HOST = 'https://storage.googleapis.com';
+/** Attempts for a state document another instance keeps rewriting. */
+const STATE_CAS_ATTEMPTS = 8;
+
+/** GCS takes about one write a second to one object name. */
+class GcsWriteLimited extends Error {
+  override readonly name = 'GcsWriteLimited';
+}
 
 /** A document plus the generation it was read at, for compare-and-swap. */
 interface Versioned<T> {
@@ -283,9 +291,10 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
     if (response.status === 412) return false;
 
     if (!response.ok) {
-      throw new Error(
-        `gcs put ${name} returned ${response.status}: ${await response.text()}`
-      );
+      const message = `gcs put ${name} returned ${response.status}: ${await response.text()}`;
+      throw response.status === 429
+        ? new GcsWriteLimited(message)
+        : new Error(message);
     }
     return true;
   }
@@ -589,21 +598,58 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
     );
   }
 
-  async function finishSigningWrite(id: string, name: string): Promise<void> {
+  async function finishSigningWrite(
+    id: string,
+    name: string,
+    live: () => Promise<RelicRow> = () => liveSigningRow(id)
+  ): Promise<void> {
     try {
       for (let attempt = 0; attempt < casAttempts; attempt++) {
-        const row = await liveSigningRow(id);
+        const row = await live();
         const wanted = signingCustomTime(row);
         await reconcileSigningTime(name, wanted);
-        const latest = await liveSigningRow(id);
+        const latest = await live();
         if (signingCustomTime(latest) === wanted) return;
       }
       throw new Error(`gcs signing lifetime changed ${casAttempts} times`);
     } catch (error) {
-      if (error instanceof ProblemError && error.code === 'relic_removed')
+      if (
+        error instanceof ProblemError &&
+        (error.code === 'relic_removed' || error.code === 'version_deleted')
+      )
         await remove(name);
       throw error;
     }
+  }
+
+  const stateName = (id: string, epoch: number): string =>
+    key('state', id, `${epoch}.json`);
+
+  /** A version delete leaves no tombstone, so the row is what says it is gone. */
+  async function liveStateRow(id: string, epoch: number): Promise<RelicRow> {
+    const row = await liveSigningRow(id);
+    if (row.deletedVersions?.includes(epoch) === true)
+      throw new ProblemError('version_deleted', { version: epoch });
+    return row;
+  }
+
+  /**
+   * Writers in this process take turns on one document, so compare-and-swap
+   * only ever races other instances.
+   */
+  const stateTurns = new Map<string, Promise<void>>();
+  function inTurn<T>(name: string, run: () => Promise<T>): Promise<T> {
+    const turn = (stateTurns.get(name) ?? Promise.resolve()).then(run);
+    const settled: Promise<void> = turn
+      .then(
+        () => {},
+        () => {}
+      )
+      .then(() => {
+        if (stateTurns.get(name) === settled) stateTurns.delete(name);
+      });
+    stateTurns.set(name, settled);
+    return turn;
   }
 
   async function putSigningObject(
@@ -778,6 +824,8 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       const names = [
         ...(await listObjectNames(`${key('signing', id)}/`)),
         ...(await listObjectNames(`${key('receipt', id)}/`)),
+        // Saved values are what readers typed, so a finite relik erases them.
+        ...(await listObjectNames(`${key('state', id)}/`)),
       ];
       const wanted =
         expiresAt === undefined ? undefined : new Date(expiresAt).toISOString();
@@ -824,6 +872,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         'settings',
         'signing',
         'receipt',
+        'state',
       ];
       const reverse = ['author_relic', 'grant-by-grantee', 'owner-relic'];
       const names = new Set<string>();
@@ -877,6 +926,61 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
     },
     async getRelic(id: string): Promise<RelicRow | undefined> {
       return (await get<RelicRow>(key('relic', `${id}.json`)))?.value;
+    },
+
+    async readState(id, epoch) {
+      return (await get<StateDoc>(stateName(id, epoch)))?.value;
+    },
+    async listStateEpochs(id) {
+      const under = `${key('state', id)}/`;
+      return (await listObjectNames(under))
+        .map((name) => Number(name.slice(under.length, -'.json'.length)))
+        .sort((a, b) => a - b);
+    },
+    async mergeState(id, epoch, change) {
+      const name = stateName(id, epoch);
+      return inTurn(name, async () => {
+        for (let attempt = 0; attempt < STATE_CAS_ATTEMPTS; attempt++) {
+          if (attempt > 0) {
+            await new Promise((resolve) =>
+              setTimeout(
+                resolve,
+                Math.random() * Math.min(1000, 25 * 2 ** attempt)
+              )
+            );
+          }
+          const [row, current] = await Promise.all([
+            liveStateRow(id, epoch),
+            get<StateDoc>(name),
+          ]);
+          const next = change(current?.value, row);
+          if (next === undefined) return current?.value;
+          let written: boolean;
+          try {
+            written = await put(
+              name,
+              next,
+              current?.generation ?? '0',
+              signingCustomTime(row)
+            );
+          } catch (error) {
+            if (error instanceof GcsWriteLimited) continue;
+            throw error;
+          }
+          if (written) {
+            await finishSigningWrite(id, name, () => liveStateRow(id, epoch));
+            return next;
+          }
+        }
+        throw new ProblemError('state_busy', { retry_after_seconds: 1 });
+      });
+    },
+    async deleteState(id, epoch) {
+      const names = (await listObjectNames(`${key('state', id)}/`)).filter(
+        (name) => epoch === undefined || name === stateName(id, epoch)
+      );
+      for (const name of names) await remove(name);
+      return names.length;
     },
 
     async putRelic(row: RelicRow): Promise<void> {

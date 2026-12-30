@@ -1050,6 +1050,10 @@ export function threadCountLabel(count: number): string {
  * Exact rather than fuzzy: a shifted paragraph is shown as detached in the
  * tray instead of highlighting the wrong sentence. Returns whether it found
  * the quote.
+ *
+ * "First" is document order. A quote lies in one text node, or inside one task
+ * item: its hidden marker is its own node, so a quote that covers it, such as
+ * `[ ] Do X`, spans two.
  */
 export function wrapTextQuote(
   root: ParentNode,
@@ -1057,24 +1061,23 @@ export function wrapTextQuote(
   id: string
 ): boolean {
   if (quote.length === 0) return false;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let node = walker.nextNode();
-  while (node !== null) {
-    const text = node as Text;
-    const index = text.data.indexOf(quote);
-    if (index !== -1) {
-      const end = index + quote.length;
-      const target =
-        index === 0 && end === text.data.length ? text : text.splitText(index);
-      if (target.data.length > quote.length) target.splitText(quote.length);
-      const mark = document.createElement('mark');
-      mark.className = 'relic-text-mark';
-      mark.dataset.commentId = id;
-      target.parentNode?.insertBefore(mark, target);
-      mark.appendChild(target);
-      return true;
+  const { spans, fullText } = textSpans(root);
+  for (
+    let at = fullText.indexOf(quote);
+    at !== -1;
+    at = fullText.indexOf(quote, at + 1)
+  ) {
+    const end = at + quote.length;
+    const first = spans.find((span) => span.end > at);
+    const last = spans.find((span) => span.end >= end);
+    if (first === undefined || last === undefined) break;
+    if (
+      first !== last &&
+      first.node.parentElement?.closest('li.task')?.contains(last.node) !== true
+    ) {
+      continue;
     }
-    node = walker.nextNode();
+    return markRange(spans, at, end, id);
   }
   return false;
 }
@@ -1177,22 +1180,8 @@ export function wrapTextQuoteWithContext(
 ): boolean {
   if (quote.exact.length === 0) return false;
 
-  const textNodes = walkContentTextNodes(root);
-  if (textNodes.length === 0) return false;
-
-  interface NodeSpan {
-    readonly node: Text;
-    readonly start: number;
-    readonly end: number;
-  }
-
-  const spans: NodeSpan[] = [];
-  let fullText = '';
-  for (const node of textNodes) {
-    const start = fullText.length;
-    fullText += node.data;
-    spans.push({ node, start, end: fullText.length });
-  }
+  const { spans, fullText } = textSpans(root);
+  if (spans.length === 0) return false;
 
   const exact = quote.exact;
   const candidates: number[] = [];
@@ -1243,9 +1232,37 @@ export function wrapTextQuoteWithContext(
     }
   }
 
-  const matchStart = bestIndex;
-  const matchEnd = matchStart + exact.length;
+  return markRange(spans, bestIndex, bestIndex + exact.length, id);
+}
 
+/** One text node and where its text sits in the content flow. */
+interface NodeSpan {
+  readonly node: Text;
+  readonly start: number;
+  readonly end: number;
+}
+
+function textSpans(root: ParentNode): {
+  spans: NodeSpan[];
+  fullText: string;
+} {
+  const spans: NodeSpan[] = [];
+  let fullText = '';
+  for (const node of walkContentTextNodes(root)) {
+    const start = fullText.length;
+    fullText += node.data;
+    spans.push({ node, start, end: fullText.length });
+  }
+  return { spans, fullText };
+}
+
+/** Mark the slice of every node that `matchStart` to `matchEnd` overlaps. */
+function markRange(
+  spans: readonly NodeSpan[],
+  matchStart: number,
+  matchEnd: number,
+  id: string
+): boolean {
   let markedAny = false;
   for (const span of spans) {
     if (span.end <= matchStart || span.start >= matchEnd) {

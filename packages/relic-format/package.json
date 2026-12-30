@@ -20,6 +20,7 @@
     "./presence": "./src/presence.ts",
     "./private": "./src/private.ts",
     "./signing": "./src/signing.ts",
+    "./state": "./src/state.ts",
     "./renderer-class": "./src/renderer-class.ts",
     "./suggestions": "./src/suggestions.ts",
     "./subtitles": "./src/subtitles.ts",

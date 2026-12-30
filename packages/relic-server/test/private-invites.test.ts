@@ -2186,6 +2186,49 @@ test('version deletion strips invitation versions and claimant wraps', async () 
   expect(await store.listWraps(RELIC_ID, 1)).toEqual([]);
 });
 
+test('version deletion removes the saved values a carry copied from it', async () => {
+  const owner = await person('owner@example.com');
+  await registerIdentity(owner);
+  await sealedPrivateRelic(owner);
+  await store.updateRelic(RELIC_ID, (row) => ({ ...row, version: 2 }));
+  const value = (version: number) => ({
+    rev: 1,
+    author: 'owner@example.com',
+    updatedAt: now,
+    version,
+    ciphertext: 'A'.repeat(60),
+  });
+  await store.mergeState(RELIC_ID, 2, () => ({
+    relicId: RELIC_ID,
+    epoch: 2,
+    rev: 1,
+    complete: true,
+    entries: {
+      AAAAAAAAAAAAAAAAAAAAAA: value(1),
+      BBBBBBBBBBBBBBBBBBBBBA: value(2),
+    },
+  }));
+  const attestation = await attest(owner, 'delete', RELIC_ID, [
+    {
+      kind: 'delete',
+      statement: {
+        at: now,
+        owner_identity_id: owner.identityId,
+        relic_id: RELIC_ID,
+        versions: [1],
+      },
+    },
+  ]);
+  const response = await send(
+    `/api/relics/${RELIC_ID}/delete`,
+    post({ attestation }, owner.cookie)
+  );
+  expect(response.status).toBe(200);
+  expect(Object.keys((await store.readState(RELIC_ID, 2))!.entries)).toEqual([
+    'BBBBBBBBBBBBBBBBBBBBBA',
+  ]);
+});
+
 test('open, claimed and confirmed invitation records do not alter recipients', async () => {
   const owner = await person('owner@example.com');
   await registerIdentity(owner);

@@ -1,0 +1,1371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relik shared state: clickable mock</title>
+<!--
+  A clickable mock of shared state (docs/plans/shared-state/plan.md, slice 0).
+  Nothing here talks to a service. Every id, person, date and address is made up.
+
+  The outer page is a review frame: a list of states, a width and a theme. The
+  product sits in the template below and runs in its own frame, so the viewer's
+  real width rules apply. #C1 opens a state; #C1/phone/dark sets width and theme.
+
+  In the product styles, rules above "New for shared state" are the viewer's
+  own. Rules below it are what this feature adds.
+-->
+<style>
+/* The review frame around the mock. None of this is product. */
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); background: #24292a; color: #dfe3e1; font: 0.84rem/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.review { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #111; }
+.review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 0.9rem; border-bottom: 1px solid #3a4143; }
+.review-head p { flex: 1 1 100%; margin: 0; font-weight: 600; }
+.seg { display: inline-flex; border: 1px solid #59625f; }
+button, select { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; }
+.seg button { min-height: 1.9rem; padding: 0 0.55rem; }
+.seg button[aria-pressed="true"] { background: #dfe3e1; color: #1b1f20; }
+#list-toggle { min-height: 1.9rem; padding: 0 0.55rem; border: 1px solid #59625f; }
+#pick { display: none; min-height: 2.75rem; flex: 1 1 100%; min-width: 0; padding: 0 0.5rem; border: 1px solid #59625f; background: #24292a; }
+nav { overflow-y: auto; padding: 0.4rem 0 1.5rem; }
+nav h2 { margin: 0.8rem 0.9rem 0.2rem; font-size: 0.76rem; font-weight: 600; color: #a9b2af; }
+nav button { display: grid; grid-template-columns: 1.7rem 1fr; width: 100%; padding: 0.28rem 0.9rem; text-align: left; }
+nav button span:first-child { font-family: ui-monospace, Menlo, monospace; color: #a9b2af; }
+nav button:hover { background: #323839; }
+nav button[aria-current="true"] { background: #dfe3e1; color: #1b1f20; }
+nav button[aria-current="true"] span { color: inherit; }
+button:focus-visible, select:focus-visible { outline: 2px solid #7fd0c4; outline-offset: -2px; }
+.screen { min-width: 0; min-height: 0; display: grid; place-items: center; overflow: auto; }
+iframe { display: block; width: 100%; height: 100%; border: 0; background: #f1f2f0; }
+body[data-width="phone"] iframe { width: 390px; height: min(844px, 100%); }
+body[data-list="off"] nav { display: none; }
+body[data-list="off"] .review { border: 0; }
+body[data-list="off"] .review-head p { flex: 0 1 auto; margin-right: auto; }
+@media (max-width: 760px) {
+  body, body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .review { border: 0; }
+  nav, #list-toggle, #widths { display: none; }
+  .review-head p { flex: 1 1 0; }
+  .review-head { padding: 0.5rem 0.7rem; }
+  #pick { display: block; }
+  body[data-width="phone"] iframe { width: 100%; height: 100%; }
+}
+</style>
+</head>
+<body data-list="on" data-width="desktop">
+<aside class="review" aria-label="Mock states, not product">
+  <div class="review-head">
+    <p>Shared state mock</p>
+    <div class="seg" id="widths" role="group" aria-label="Width"><button type="button" data-width-to="desktop">Desktop</button><button type="button" data-width-to="phone">Phone</button></div>
+    <div class="seg" role="group" aria-label="Theme"><button type="button" data-theme-to="light">Light</button><button type="button" data-theme-to="dark">Dark</button></div>
+    <button type="button" id="list-toggle">Hide</button>
+    <select id="pick" aria-label="State"></select>
+  </div>
+  <nav aria-label="States"></nav>
+</aside>
+<div class="screen"><iframe title="Relik, mocked"></iframe></div>
+
+<template id="product">
+<style>
+/* Copied from packages/relic-viewer/src/styles.css: the rules this mock uses. */
+:root { color-scheme: light; --ground: #f1f2f0; --surface: #fbfbfa; --ink: #16191a; --ink-soft: #5a6163; --rule: #d2d5d2; --rule-strong: #b3b8b4; --patina: #1f6b64; --patina-ink: #0f3b37; --oxide: #8c4a2f; --diff-added: #dfeeea; --diff-added-strong: #a7d6ca; --diff-removed: #f3e5df; --diff-removed-strong: #ddb6a6; --serif: Charter, "Iowan Old Style", "Source Serif Pro", Palatino, "Palatino Linotype", Georgia, serif; --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --bar-height: 3.25rem; }
+:root[data-theme="dark"] { color-scheme: dark; --ground: #101314; --surface: #171b1c; --ink: #e6e9e7; --ink-soft: #969e9d; --rule: #2a3032; --rule-strong: #3b4345; --patina: #4fb3a6; --patina-ink: #a7ded6; --oxide: #c98058; --diff-added: #15332f; --diff-added-strong: #24564e; --diff-removed: #34231d; --diff-removed-strong: #684331; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; padding: 0; height: 100%; }
+body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.55; -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+.relic-row { position: relative; display: flex; flex: 1 1 auto; min-height: 0; }
+.stage-wrap { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; }
+.popover { position: absolute; z-index: 8; background: var(--surface); color: var(--ink); border: 1px solid var(--rule-strong); box-shadow: 0 6px 18px rgb(0 0 0 / 14%); font-family: var(--sans); }
+.popover-card { width: min(22rem, calc(100vw - 2rem)); max-width: calc(100% - 1rem); padding: 0.55rem 0.7rem 0.5rem; }
+.popover-action { padding: 0.4rem 0.7rem; background: none; border: 0; color: var(--ink); font: inherit; font-size: 0.82rem; white-space: nowrap; cursor: pointer; }
+.popover-action:hover { background: color-mix(in srgb, var(--patina) 12%, transparent); }
+.popover-action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.popover-action:disabled { color: var(--ink-soft); cursor: default; }
+.popover-tools { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; padding-top: 0.45rem; border-top: 1px solid var(--rule); }
+.popover-card .popover-action { padding: 0.2rem 0.55rem; border: 1px solid var(--rule-strong); font-size: 0.8rem; }
+.popover-card .popover-action.is-primary { background: var(--patina); border-color: var(--patina); color: var(--surface); }
+.popover-card .popover-action.is-quiet { border-color: transparent; color: var(--ink-soft); }
+.bar { position: sticky; top: 0; z-index: 10; display: flex; align-items: stretch; gap: 0; flex: none; min-height: var(--bar-height); background: var(--surface); border-bottom: 1px solid var(--rule-strong); }
+.mark { display: flex; align-items: center; padding: 0 1rem; font-family: var(--mono); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.01em; color: var(--ink); border-right: 1px solid var(--rule); white-space: nowrap; }
+.identity { display: flex; flex-direction: column; justify-content: center; gap: 0.1rem; padding: 0.4rem 1rem; min-width: 0; flex: 1; }
+.filename { flex: 0 0 auto; font-size: 0.9rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.accession { font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
+.identity-meta { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
+.identity-meta .accession { min-width: 0; flex: 0 1 auto; }
+.version { position: relative; flex: none; }
+.version-label { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0; padding: 0.05rem 0.35rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink-soft); font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; white-space: nowrap; }
+.version-trigger { cursor: pointer; font: inherit; font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; }
+.version-trigger:hover { border-color: var(--patina); color: var(--patina-ink); }
+.version-trigger:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.version-trigger .icon { width: 10px; height: 10px; }
+.version-short { display: none; }
+.version-list { position: absolute; top: calc(100% + 0.3rem); left: 0; z-index: 20; min-width: 8rem; max-height: 14rem; overflow-y: auto; border: 1px solid var(--rule-strong); background: var(--surface); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.version-option { padding: 0.4rem 0.7rem; color: var(--ink); font-family: var(--mono); font-size: 0.72rem; white-space: nowrap; cursor: pointer; }
+.version-option + .version-option { border-top: 1px solid var(--rule); }
+.version-option:hover { background: var(--ground); color: var(--patina-ink); }
+.version-option:focus { outline: 2px solid var(--patina); outline-offset: -2px; }
+.version-option[aria-selected='true'] { border-left: 3px solid var(--patina); font-weight: 700; }
+.actions { display: flex; align-items: stretch; border-left: 1px solid var(--rule); }
+.action { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0 0.9rem; border: 0; border-right: 1px solid var(--rule); background: transparent; color: var(--ink); font: inherit; font-size: 0.82rem; text-decoration: none; cursor: pointer; white-space: nowrap; }
+.actions .action:last-child { border-right: 0; }
+.action:hover { background: var(--ground); color: var(--patina-ink); }
+.action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.action.primary { background: var(--patina); color: var(--surface); border: 0; padding: 0.55rem 1rem; align-self: flex-start; }
+.action.primary:hover { background: var(--patina-ink); color: var(--surface); }
+.icon { width: 14px; height: 14px; flex: none; fill: currentColor; }
+.action-count { min-width: 1.1rem; padding: 0 0.25rem; border: 1px solid var(--rule-strong); color: var(--ink-soft); font-family: var(--mono); font-size: 0.68rem; line-height: 1.4; text-align: center; }
+.action:hover .action-count { border-color: var(--patina); color: var(--patina-ink); }
+@media (max-width: 34rem) {
+  .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open, .dashboard-layout) span) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  .action span.action-count { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip-path: none; white-space: normal; display: inline-block; }
+  .action { padding: 0 0.75rem; }
+  .mark { display: none; }
+  .version-long { display: none; }
+  .version-short { display: inline; }
+  .identity { padding: 0.4rem 0.7rem; }
+  .identity-meta { gap: 0.4rem; }
+}
+@media (max-width: 24rem) {
+  .action-comments, .action-relics { display: none; }
+}
+.stage { padding: 2rem 1.25rem 5rem; }
+.doc { max-width: 46rem; margin: 0 auto; }
+.stage-markdown .doc { max-width: 8.5in; }
+.prose { font-family: var(--serif); font-size: 1.06rem; line-height: 1.7; }
+.prose h1, .prose h2, .prose h3 { font-family: var(--sans); line-height: 1.25; margin: 2rem 0 0.6rem; letter-spacing: -0.01em; }
+.prose h1 { font-size: 1.7rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--rule); }
+.prose h2 { font-size: 1.32rem; }
+.prose h3 { font-size: 1.1rem; }
+.prose p { margin: 0 0 1.1rem; }
+.prose a { color: var(--patina-ink); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.doc-html { max-width: none; }
+.usercontent-frame { width: 100%; border: 1px solid var(--rule); background: #fff; }
+relic-frame-slot { display: contents; }
+.stage-sandboxed-html { display: flex; flex-direction: column; height: 100%; padding: 0; }
+.stage-sandboxed-html .doc { flex: 1 1 auto; min-height: 0; margin: 0; position: relative; }
+.stage-sandboxed-html .usercontent-frame { display: block; height: 100%; border: 0; }
+.link-confirm { position: absolute; top: 0; left: 0; right: 0; z-index: 9; display: flex; flex-wrap: wrap; gap: 0.6rem 1rem; align-items: flex-start; margin: 0; padding: 0.7rem 0.9rem; background: var(--surface); color: var(--ink); border-left: 3px solid var(--patina); border-bottom: 1px solid var(--rule); font-family: var(--sans); font-size: 0.86rem; }
+.link-confirm[hidden] { display: none; }
+.link-confirm-text { flex: 1 1 18rem; min-width: 0; }
+.link-confirm-title { margin: 0 0 0.3rem; font-weight: 600; }
+.link-confirm-note { margin: 0.35rem 0 0; color: var(--ink-soft); font-size: 0.8rem; }
+.link-confirm-status { min-height: 1.1em; margin: 0.25rem 0 0; color: var(--ink-soft); font-size: 0.78rem; }
+.link-confirm-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-left: auto; }
+.link-confirm .popover-action { padding: 0.2rem 0.55rem; border: 1px solid var(--rule-strong); font-size: 0.8rem; }
+.link-confirm .popover-action.is-primary { background: var(--patina); border-color: var(--patina); color: var(--surface); }
+.link-confirm .popover-action.is-quiet { border-color: transparent; color: var(--ink-soft); }
+.link-confirm .popover-action:disabled { background: none; border-color: var(--rule); color: var(--ink-soft); cursor: default; }
+@media (max-width: 480px) {
+  .link-confirm-actions { width: 100%; margin-left: 0; }
+  .link-confirm-actions .popover-action { flex: 1 1 auto; }
+}
+.thread-note { margin: 0 0 0.75rem; color: var(--ink-soft); font-size: 0.86rem; line-height: 1.55; }
+.compose-fine { margin: 0; color: var(--ink-soft); font-size: 0.78rem; line-height: 1.5; }
+.compose-field { display: grid; gap: 0.3rem; }
+.compose-field > span { font-family: var(--sans); font-size: 0.76rem; font-weight: 600; letter-spacing: 0.02em; }
+.compose-input { width: 100%; padding: 0.5rem 0.6rem; background: var(--ground); border: 1px solid var(--rule-strong); color: var(--ink); font: inherit; font-size: 0.9rem; }
+.compose-input:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.share-panel { position: fixed; inset: var(--share-top, var(--bar-height)) 0 auto auto; width: min(28rem, 100vw); max-width: 100vw; max-height: calc(100dvh - var(--share-top, var(--bar-height))); margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; color: var(--ink); font-family: var(--sans); background: var(--surface); border: 1px solid var(--rule-strong); border-top: 2px solid var(--patina); border-right: 0; box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.share-panel::backdrop { background: rgb(16 19 20 / 28%); }
+.share-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 2.75rem; padding: 0 0.4rem 0 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+.share-title { margin: 0; font-size: 1rem; font-weight: 600; }
+.share-title:focus { outline: none; }
+.share-body { display: grid; gap: 0.75rem; padding: 1.1rem 1.25rem 1.4rem; }
+.share-body > * { min-width: 0; }
+.share-body > .action { justify-self: start; }
+.share-body .thread-note { margin: 0; }
+.share-panel .action { justify-content: center; padding: 0.5rem 0.85rem; border: 1px solid var(--rule-strong); }
+.share-panel .action.primary { border: 1px solid var(--patina); }
+.share-panel .action:disabled { color: var(--ink-soft); background: var(--ground); border-color: var(--rule); cursor: default; }
+.share-panel .action span { display: inline; }
+@media (max-width: 34rem) {
+  .share-panel { width: 100vw; border-left: 0; }
+  .share-head { padding-left: 1rem; }
+  .share-body { padding: 1rem 1rem 1.25rem; }
+}
+.toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 2rem); padding: 0.7rem 1rem; background: var(--ink); color: var(--ground); font-size: 0.84rem; border-left: 3px solid var(--patina); z-index: 30; }
+@media (prefers-reduced-motion: no-preference) {
+  .toast { animation: rise 180ms ease-out; }
+  @keyframes rise { from { opacity: 0; transform: translate(-50%, 0.5rem); } }
+}
+.bar .action[data-action="copy-link"][aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); box-shadow: inset 0 -2px 0 var(--patina); }
+.identity { min-width: 12rem; }
+@media (max-width: 110rem) {
+  .bar .actions > .action.marker > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 88rem) {
+  .bar .actions > .action-relics > span:not([class]), .bar .actions > .action-download > span:not([class]), .bar .actions > .action-report > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 70rem) {
+  .bar .actions > .action > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 52rem) {
+  .identity { min-width: 8rem; padding: 0.4rem 0.7rem; }
+  .identity-meta { gap: 0.4rem; }
+  .mark, .version-long { display: none; }
+  .version-short { display: inline; }
+  .actions .action { padding: 0 0.6rem; }
+}
+.band-more-wrap { position: relative; display: none; }
+.band-more-list { position: absolute; top: calc(100% + 0.3rem); right: 0; left: auto; z-index: 20; width: max-content; min-width: 12rem; max-width: calc(100vw - 1rem); max-height: none; overflow-y: auto; border: 1px solid var(--rule-strong); background: var(--surface); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.bar .band-more-list .action { display: flex; align-items: flex-start; width: 100%; padding: 0.6rem 0.85rem; border: 0; white-space: normal; text-align: left; }
+.band-more-list .action + .action { border-top: 1px solid var(--rule); }
+.band-more-list .action .icon { margin-top: 0.2rem; }
+.band-more-list .action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.action-more[aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); }
+@media (max-width: 34rem) {
+  .identity { min-width: 5.5rem; }
+  .bar .actions > .action.marker, .bar .actions > .action-relics, .bar .actions > .action-download, .bar .actions > .action-report { display: none; }
+  .band-more-wrap { display: flex; }
+}
+@media (max-width: 34rem) {
+  .action-relics { display: none; }
+  .actions .action { padding: 0 0.6rem; }
+}
+@media (max-width: 24rem) {
+  .actions .action { padding: 0 0.4rem; }
+}
+.passkey-sign-in { display: grid; gap: 0.6rem; justify-items: start; }
+.passkey-or { display: flex; align-items: center; gap: 0.6rem; width: 100%; margin: 0.15rem 0 0; color: var(--ink-soft); font-family: var(--mono); font-size: 0.72rem; line-height: 1; }
+.passkey-or::after { flex: 1 1 auto; content: ""; border-top: 1px solid var(--rule); }
+.passkey-sign-in .action.passkey-button { position: relative; gap: 0.5rem; padding: 0.55rem 1rem; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-strong); }
+.passkey-sign-in .action.passkey-button .icon { color: var(--patina); }
+.passkey-sign-in .action.passkey-button:hover { color: var(--patina-ink); background: var(--ground); border-color: var(--patina); }
+.passkey-sign-in .action.passkey-button:disabled { cursor: progress; }
+@media (max-width: 34rem) {
+  .passkey-sign-in .action.passkey-button[type="button"] > span { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip-path: none; white-space: nowrap; }
+}
+.sign-in-code { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 0.75rem; width: 100%; margin: 0.75rem 0 0; color: var(--ink); }
+.sign-in-code-field { flex: 1 1 9rem; min-width: 0; max-width: 12rem; }
+.sign-in-code .sign-in-code-input { padding: 0.45rem 0.6rem; font-family: var(--mono); font-size: 1.15rem; font-variant-numeric: tabular-nums; line-height: 1.5rem; letter-spacing: 0.3em; }
+.sign-in-code .sign-in-code-input:disabled { color: var(--ink-soft); opacity: 1; -webkit-text-fill-color: currentColor; cursor: progress; }
+.sign-in-code .action.primary.sign-in-code-submit { flex: none; align-self: flex-end; min-height: calc(2.4rem + 2px); margin-top: 0.6rem; border: 1px solid transparent; }
+.sign-in-code .action.primary.sign-in-code-submit:disabled { background: var(--patina); opacity: 0.55; cursor: default; }
+.sign-in-code[data-state="checking"] .action.primary.sign-in-code-submit:disabled { cursor: progress; }
+.sign-in-code[data-state="rejected"] .sign-in-code-input { border-color: var(--oxide); }
+.sign-in-code[data-state="rejected"] .sign-in-code-input:focus-visible { outline-color: var(--oxide); }
+.sign-in-code[data-state="rate-limited"] .action.primary.sign-in-code-submit { color: var(--ink-soft); background: var(--surface); border: 1px dashed var(--rule-strong); }
+.sign-in-code[data-state="rate-limited"] .action.primary.sign-in-code-submit:hover { color: var(--patina-ink); border-color: var(--patina); }
+.sign-in-code[data-state="verified"] .sign-in-code-input:disabled { color: var(--ink); border-color: var(--patina); cursor: default; }
+.btn { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink); font: inherit; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+.btn:hover { border-color: var(--patina); color: var(--patina-ink); background: var(--ground); }
+.btn.is-small { padding: 0.35rem 0.75rem; font-size: 0.78rem; }
+.btn.is-danger:hover { border-color: var(--oxide); color: var(--oxide); background: var(--diff-removed); }
+.signin { display: grid; gap: 1rem; }
+.private-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; padding: 0.6rem 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); font-size: 0.82rem; color: var(--ink-soft); }
+.private-strip strong { color: var(--ink); font-weight: 500; }
+@media (max-width: 34rem) {
+  .private-strip { padding: 0.6rem 0.75rem; }
+}
+.bar > [data-action="open-access-panel"] .icon { fill: none; }
+@media (max-width: 95rem) {
+  .bar:has(> [data-action="open-access-panel"]) :is(.action-relics, .action-history, .action-report, .action-upload) > span { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+@media (max-width: 80rem) {
+  .bar:has(> [data-action="open-access-panel"]) .actions .action > span:not(.action-count, .decision-tally) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+}
+.access-panel { position: fixed; top: var(--panel-top, var(--bar-height)); right: 0; z-index: 8; width: min(28rem, 100%); max-height: calc(100dvh - var(--panel-top, var(--bar-height))); overflow-y: auto; overscroll-behavior: contain; background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px double var(--ink); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+.panel-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 2.75rem; padding: 0 0.4rem 0 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+.panel-title { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; margin: 0; font-size: 1rem; font-weight: 600; }
+.panel-title .accession { font-weight: 400; }
+.panel-close { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0; border: 0; background: none; color: var(--ink-soft); cursor: pointer; }
+.panel-close:hover { color: var(--patina-ink); background: var(--ground); }
+.panel-close:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.panel-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding: 1.1rem 1.25rem 1.5rem; }
+.panel-lead { margin: 0; font-size: 0.86rem; color: var(--ink-soft); }
+.panel-section { display: grid; gap: 0.6rem; }
+.panel-section > h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; margin: 0; padding-bottom: 0.35rem; border-bottom: 1px solid var(--rule); font-size: 0.78rem; font-family: var(--mono); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+.panel-empty { margin: 0; font-size: 0.86rem; color: var(--ink-soft); }
+.panel-notice { margin: 0; padding: 0.6rem 0.75rem; font-size: 0.86rem; background: var(--ground); border-left: 3px solid var(--patina); }
+.panel-notice p { margin: 0; }
+.panel-notice p + p { margin-top: 0.4rem; }
+.panel-foot { margin: 0; padding-top: 0.85rem; border-top: 1px solid var(--rule); font-size: 0.82rem; color: var(--ink-soft); }
+@media (min-width: 64rem) {
+  :root[data-panel-open] .private-strip { padding-right: calc(28rem + 1.25rem); }
+}
+.is-mono { font-family: var(--mono); }
+.lifetime { display: grid; gap: 0.35rem; padding: 0.65rem 0.75rem; background: var(--ground); border: 1px solid var(--rule); }
+.access-panel .action.primary:disabled { color: var(--ink-soft); background: var(--ground); box-shadow: inset 0 0 0 1px var(--rule-strong); cursor: default; }
+.access-panel .btn:disabled { color: var(--ink-soft); border-color: var(--rule); background: var(--surface); cursor: default; }
+dialog.sheet { width: min(32rem, calc(100vw - 1.5rem)); max-height: calc(100dvh - 2rem); padding: 0; overflow-y: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px solid var(--oxide); box-shadow: 0 10px 30px rgb(0 0 0 / 28%); }
+dialog.sheet::backdrop { background: rgb(16 19 20 / 45%); }
+.prose a:not([href]) { cursor: help; }
+:root { --peer-1: #7b4a8c; --peer-2: #8a6514; --peer-3: #33598a; --peer-4: #8c4a2f; }
+:root[data-theme="dark"] { color-scheme: dark; --peer-1: #c8a0dc; --peer-2: #dbb45e; --peer-3: #93b4e0; --peer-4: #d58f68; }
+.sheet h2:focus { outline: none; }
+.btn:focus-visible, .sheet input:focus-visible, .access-panel input:focus-visible, .access-panel a:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.access-panel a, .sheet a { color: var(--patina-ink); text-underline-offset: 2px; }
+.sheet .btn:disabled, .sheet .action:disabled { opacity: 0.7; }
+.access-panel input[type="checkbox"] { accent-color: var(--patina); }
+#settings-panel .panel-section > .btn { justify-self: start; }
+@media (max-width: 34rem) {
+  #settings-panel .panel-section > .btn { min-height: 2.75rem; justify-content: center; }
+}
+
+/* ---- New for shared state. Everything above is the viewer's own. ---- */
+
+/* A saved item says who and when through attributes and generated content, never
+   text nodes, so comment quotes and suggestion offsets do not move. The box is the
+   only target: clicking the words still selects them for a comment. */
+.task-mark, .state-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.prose ul:has(> .task) { margin: 0 0 1.4rem; padding-left: 1.9rem; list-style: none; }
+.prose .task { position: relative; isolation: isolate; padding: 0.22rem 13rem 0.22rem 0; }
+.task > input { appearance: none; position: absolute; left: -1.9rem; top: 0.58rem; width: 1.15rem; height: 1.15rem; margin: 0; border: 1px solid var(--ink-soft); border-radius: 0; background: var(--surface); cursor: pointer; }
+.task > input::after { content: ''; position: absolute; inset: -0.5rem -0.7rem; }
+.task > input:hover:enabled { border-color: var(--patina); box-shadow: 0 0 0 1px var(--patina); }
+.task > input:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.task > input:checked { border-color: var(--patina); background: var(--patina); }
+.task > input:checked::before { content: ''; position: absolute; left: 0.33rem; top: 0.08rem; width: 0.3rem; height: 0.62rem; border: solid var(--surface); border-width: 0 2px 2px 0; transform: rotate(42deg); }
+.task > input:disabled { border-color: var(--rule-strong); background: var(--ground); cursor: default; }
+.task > input:disabled:checked { border-color: var(--ink-soft); background: var(--ink-soft); }
+/* On its way: hatched, the same mark the viewer uses for a step in progress. */
+.task[data-save="saving"] > input, .task[data-save="waiting"] > input { border-color: var(--patina); background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--patina) 45%, transparent) 0 1px, var(--surface) 1px 4px); }
+.task[data-save="saving"] > input:checked::before, .task[data-save="waiting"] > input:checked::before { border-color: var(--patina-ink); }
+.task[data-save="failed"] > input, .task[data-save="full"] > input { border-color: var(--oxide); background: var(--surface); }
+.task[data-save="failed"] > input:checked::before { border-color: var(--oxide); }
+.task[data-who]::after { content: attr(data-who); position: absolute; right: 0; top: 0.5rem; width: 12.5rem; overflow: hidden; color: var(--ink-soft); font: 0.76rem/1.6 var(--mono); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.task[data-save="full"]::after { color: var(--oxide); }
+/* Somebody else's change, just landed. */
+.task[data-changed]::before { content: ''; position: absolute; z-index: -1; inset: 0 -0.6rem 0 -2.5rem; border-left: 3px solid var(--patina); background: var(--diff-added); }
+.task[data-changed]::after { color: var(--patina-ink); font-weight: 600; }
+.task-retry { position: absolute; right: 0; top: 0.25rem; min-height: 1.9rem; padding: 0; border: 0; background: none; color: var(--oxide); font: 0.76rem/1.6 var(--mono); cursor: pointer; }
+.task-retry::before { content: 'Not saved. '; white-space: pre; }
+.task-retry::after { content: 'Try again'; text-decoration: underline; text-underline-offset: 3px; }
+.task-retry:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+@media (forced-colors: active) {
+  .task > input { appearance: auto; }
+  .task > input::before { display: none; }
+}
+
+/* The chip. Its word changes, its count is what is saved, its glyph carries both when the word is gone. */
+.state-chip .icon, .state-chip .icon * { fill: none; stroke: currentColor; }
+.state-chip[data-tone="busy"] .icon { stroke-dasharray: 2 1.6; }
+.state-chip[data-tone="bad"] { color: var(--oxide); }
+.state-chip[aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); box-shadow: inset 0 -2px 0 var(--patina); }
+
+/* One strip under the band: a condition that holds for the whole page. */
+.state-strip { flex: none; justify-content: space-between; border-left: 3px solid var(--rule-strong); }
+.state-strip p { flex: 1 1 18rem; margin: 0; color: var(--ink); }
+.state-strip[data-tone="bad"] { border-left-color: var(--oxide); }
+.state-strip[data-tone="go"] { border-left-color: var(--patina); }
+
+/* A question over the frame, in the link bar's place. The page cannot draw here. */
+.state-ask .link-confirm-title { overflow-wrap: anywhere; }
+.state-ask .popover-action { min-height: 2.25rem; }
+.state-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem 1.25rem; margin: 0.5rem 0 0; }
+.state-sides dt { color: var(--ink-soft); font-size: 0.8rem; }
+.state-sides dd { max-height: 7.5rem; margin: 0.15rem 0 0; padding-left: 0.55rem; overflow-y: auto; border-left: 1px solid var(--rule-strong); overflow-wrap: anywhere; white-space: pre-line; }
+
+/* Sign-in, on the box that asked for it. */
+.popover.state-signin { width: min(22rem, calc(100% - 1.5rem)); max-width: none; padding: 0.9rem 1rem 1rem; }
+.state-signin form { display: grid; gap: 0.65rem; }
+.state-signin p { margin: 0; }
+.state-signin form > .action { justify-self: start; }
+.state-signin .state-title { font-size: 0.95rem; font-weight: 600; }
+.state-signin .state-close { position: absolute; top: 0.3rem; right: 0.3rem; }
+.state-signin .state-title { padding-right: 2rem; }
+
+/* What is saved. */
+.state-rows { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+.state-rows li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.1rem 1rem; padding: 0.65rem 0; border-bottom: 1px solid var(--rule); font-size: 0.9rem; }
+.state-rows .state-name { overflow-wrap: anywhere; }
+.state-rows .state-value { font-weight: 600; text-align: right; }
+.state-rows .is-text .state-value { grid-column: 1 / -1; max-height: 6.2rem; overflow-y: auto; font-weight: 400; text-align: left; white-space: pre-line; overflow-wrap: anywhere; padding-left: 0.6rem; border-left: 1px solid var(--rule-strong); }
+.state-rows .state-by { grid-column: 1 / -1; color: var(--ink-soft); font: 0.74rem/1.5 var(--mono); overflow-wrap: anywhere; }
+.state-group { display: grid; gap: 0.5rem; }
+.state-group h3 { margin: 0; font-size: 0.86rem; font-weight: 600; }
+.state-panel .panel-body { gap: 1.25rem; }
+.state-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1rem; }
+.state-foot p { flex: 1 1 12rem; margin: 0; }
+.panel-section > .btn { justify-self: start; }
+.state-clear .popover-tools { flex-wrap: wrap; }
+
+@media (min-width: 64rem) {
+  :root[data-panel-open] .stage-wrap { padding-right: 28rem; }
+}
+/* Narrow by its own column, so an open panel counts too. */
+.prose:has(.task) { container-type: inline-size; }
+@container (max-width: 40rem) {
+  .prose .task { padding: 0.5rem 0; }
+  .task > input { top: 0.86rem; }
+  .task > input::after { inset: -0.82rem -0.75rem; }
+  .task[data-who]::after { position: static; display: block; width: auto; text-align: left; }
+  .task-retry { position: static; display: block; min-height: 2.75rem; }
+}
+@media (max-width: 34rem) {
+  .state-ask .link-confirm-actions { flex-direction: row-reverse; justify-content: flex-end; }
+  .state-ask .popover-action, .state-signin .action.action.action, .state-strip .btn, .state-panel .btn, .panel-section > .btn { min-height: 2.75rem; }
+  .state-ask .popover-action { flex: 1 1 auto; padding: 0.2rem 0.8rem; }
+  .state-sides { grid-template-columns: minmax(0, 1fr); }
+  .state-sides dd { max-height: 5rem; }
+  .bar .state-chip .state-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-width: 24rem) {
+  .bar .actions > .action-share { display: none; }
+}
+</style>
+<header class="bar"></header>
+<div id="strip" style="display:contents"></div>
+<div class="relic-row"><div class="stage-wrap"><div id="stage" style="display:contents"></div><div id="pop"></div></div></div>
+<div id="panel"></div>
+<div id="layer"></div>
+<div id="live" class="state-sr" role="status" aria-live="polite"></div>
+<script>
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+  const esc = (s) =>
+    String(s).replace(
+      /[&<>"]/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]
+    );
+
+  /* Icons: the viewer's own paths, then the three the chip adds. */
+  const P = {
+  "source": "M5.7 3.3 2 7l3.7 3.7.7-.7L3.4 7l3-3-.7-.7zm4.6 0-.7.7 3 3-3 3 .7.7L14 7l-3.7-3.7z",
+  "grid": "M2 2h4.5v4.5H2V2zm7.5 0H14v4.5H9.5V2zM2 9.5h4.5V14H2V9.5zm7.5 0H14V14H9.5V9.5z",
+  "comment": "M2 2h12v9H7.5L4 14v-3H2V2zm1 1v7h2v2.1L7.1 10H13V3H3z",
+  "copy": "M5 2h7a1 1 0 0 1 1 1v8h-1V3H5V2zM3 4h7a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 1v8h7V5H3z",
+  "share": "M1.5 3h13v10h-13zm1.3 1L8 7.6 13.2 4zM2.5 5.2V12h11V5.2L8 9z",
+  "download": "M7.5 1h1v7.3l2.6-2.6.7.7L8 10.2 4.2 6.4l.7-.7 2.6 2.6V1zM2 12h12v1H2v-1z",
+  "flag": "M3 1h1v14H3V1zm2 1h8l-2 3 2 3H5V2z",
+  "more": "M2.5 7h2.2v2.2H2.5zm4.4 0h2.2v2.2H6.9zm4.4 0h2.2v2.2h-2.2z",
+  "chevron": "M3.4 5.7 8 10.3l4.6-4.6-.7-.7L8 8.9 4.1 5l-.7.7z",
+  "close": "M4.2 3.5 8 7.3l3.8-3.8.7.7L8.7 8l3.8 3.8-.7.7L8 8.7l-3.8 3.8-.7-.7L7.3 8 3.5 4.2z"
+};
+  const svg = (d) =>
+    `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" class="icon"><path d="${d}"/></svg>`;
+  const box = (inner, w = 1.3) =>
+    `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" class="icon" stroke-width="${w}"><path d="M2.5 2.5h11v11h-11z"/>${inner}</svg>`;
+  const CHIP = {
+    ok: box('<path stroke-width="1.7" d="M5 8.3l2.2 2.2L11.2 5.8"/>'),
+    busy: box(''),
+    bad: box('<path stroke-width="1.7" d="M8 4.9v3.9M8 10.3v1.3"/>'),
+    off: box('<path stroke-width="1.5" d="M2.5 13.5l11-11"/>'),
+    none: box(''),
+  };
+
+  /* Fixtures. Every id, person and address here is made up. */
+  const ID = 'k7v2m9q4x1c8n5r3t6w0b2hyzj';
+  const ME = { name: 'Jason', email: 'jason@example.com' };
+  const NOW = { who: ME.name, at: '29 Dec', full: '29 Dec 2026, 14:32' };
+  const LEAD =
+    'Saturday 13 March 2027. Doors open at 10:00 and the last pull is at 16:00. Tick an item when it is done, so nobody does it twice.';
+  const SECTIONS = {
+    3: [
+      ['Before the day', ['bay', 'trolley', 'paper', 'safety']],
+      ['Press room', ['ink', 'rope', 'ears']],
+      ['Front desk', ['signin', 'cards', 'aid']],
+    ],
+    4: [
+      ['Before the day', ['bay', 'trolley', 'paper4', 'route']],
+      ['Press room', ['safety', 'ink', 'rope', 'ears']],
+      ['Front desk', ['signin', 'cards', 'aid']],
+    ],
+  };
+  SECTIONS[2] = [
+    SECTIONS[3][0],
+    SECTIONS[3][1],
+    ['Front desk', ['signin', 'cards']],
+  ];
+  const ITEM = {
+    bay: 'Confirm the loading bay with the building manager',
+    trolley: 'Book the long trolley for the type cabinets',
+    paper: 'Order 300 sheets of 300 gsm cotton paper',
+    paper4: 'Order 400 sheets of 300 gsm cotton paper',
+    safety: 'Print a safety card for each press',
+    route: 'Walk the step-free route from the car park',
+    ink: 'Ink the Vandercook and pull one test sheet',
+    rope: 'Move the guillotine behind the rope and lock the blade',
+    ears: 'Put ear defenders at both platen presses',
+    signin: 'Print the sign-in sheet in large type',
+    cards: 'Charge both card readers',
+    aid: 'Put the first aid kit under the desk',
+  };
+  const row = (v, who, at, time) => ({
+    v,
+    who,
+    at,
+    full: `${at} 2026, ${time}`,
+  });
+  const TICKS = () => ({
+    bay: row(true, 'Jason', '2 Dec', '09:12'),
+    trolley: row(true, 'Dana', '9 Dec', '16:40'),
+    paper: row(true, 'priya@example.com', '28 Dec', '11:05'),
+    safety: row(true, 'Jason', '21 Dec', '08:57'),
+    rope: row(false, 'Dana', '28 Dec', '17:21'),
+  });
+  const FIELD = {
+    paper: 'paper',
+    sheets: 'sheets',
+    delivery: 'delivery',
+    trim: 'trim',
+    notes: 'notes',
+  };
+  const FIELDS = () => ({
+    paper: row('Cotton, 300 gsm', 'Dana', '9 Dec', '16:52'),
+    sheets: row('300', 'priya@example.com', '28 Dec', '11:03'),
+    delivery: row('Loading bay', 'Dana', '9 Dec', '16:53'),
+    notes: row(
+      'Ring the bell on Alder Street. The bay door sticks.',
+      'Dana',
+      '9 Dec',
+      '16:55'
+    ),
+  });
+  const MINE =
+    'Ring the bell on Alder Street and ask for Jason. Leave the pallet flat.';
+  const THEIRS =
+    'The bay is closed until 11:00 that day. Use the front door on Alder Street.';
+
+  /* ================== states ================== */
+  const GROUPS = [];
+  const STATES = [];
+  const group = (title) => GROUPS.push(title);
+  const S = (key, title, set) =>
+    STATES.push({ key, title, group: GROUPS.length - 1, set });
+  const base = () => ({
+    page: 'md',
+    ver: 3,
+    latest: 3,
+    old: false,
+    me: true,
+    owner: false,
+    vals: null,
+    closed: false,
+    net: 'ok',
+    failing: false,
+    older: false,
+    consent: false,
+    declined: false,
+    ask: null,
+    ready: false,
+    pop: null,
+    panel: null,
+    sheet: false,
+    said: '',
+    more: false,
+    versions: false,
+    draft: null,
+  });
+  const HTML = { page: 'html' };
+  const ON = { page: 'html', consent: true };
+  group('Checklist');
+  S('A1', 'Signed out', { me: false });
+  S('A2', 'Nothing saved yet', { vals: {} });
+  S('A3', 'Saving', { edit: { ink: { v: true, st: 'saving' } }, hold: true });
+  S('A4', 'Saved, with who and when', {});
+  S('A5', 'Changed by someone else', {
+    edit: {
+      ears: {
+        v: true,
+        who: 'Dana',
+        at: '29 Dec',
+        full: '29 Dec 2026, 14:31',
+        changed: true,
+      },
+    },
+  });
+  S('A6', 'Failed, with a retry', { edit: { ink: { v: true, st: 'failed' } } });
+  S('A7', 'Closed by the owner', { closed: true });
+  S('A8', 'An old version', { ver: 2, old: true });
+  group('Sign in');
+  S('B1', 'From a tick', { me: false, pop: { id: 'ink', step: 'email' } });
+  S('B2', 'Typing the code', { me: false, pop: { id: 'ink', step: 'code' } });
+  S('B3', 'From a page with fields', {
+    ...HTML,
+    me: false,
+    ask: 'signin',
+    draft: 'sheets',
+  });
+  group('Agreeing to save, HTML and JSX');
+  S('C1', 'The question, as it opens', {
+    ...HTML,
+    ask: 'consent',
+    draft: 'sheets',
+    hold: true,
+  });
+  S('C2', 'The question, ready', {
+    ...HTML,
+    ask: 'consent',
+    ready: true,
+    draft: 'sheets',
+  });
+  S('C3', 'After Not now', { ...HTML, declined: true, draft: 'sheets' });
+  S('C4', 'Saving is on', { ...ON });
+  group('Saved values list');
+  S('D1', 'For a checklist', {
+    panel: 'values',
+    edit: {
+      gone: { v: true, who: 'Dana', at: '30 Nov', full: '30 Nov 2026, 10:18' },
+    },
+  });
+  S('D2', 'For a page with fields', { ...ON, panel: 'values' });
+  S('D3', 'Nothing saved', { vals: {}, panel: 'values' });
+  group('Two people, one text field');
+  S('E1', 'Keep mine or use theirs', {
+    ...ON,
+    ask: 'conflict',
+    draft: 'notes',
+  });
+  group('A newer version is published');
+  S('F1', 'Checklist open', { latest: 4 });
+  S('F2', 'Fields open, text not saved', { ...ON, latest: 4, draft: 'notes' });
+  S('F3', 'Version 4 opened', { ver: 4, latest: 4 });
+  group('Limits and connection');
+  S('G1', 'Full', { net: 'full', edit: { ink: { v: false, st: 'full' } } });
+  S('G2', 'Rate limited', {
+    net: 'rate',
+    edit: {
+      ink: { v: true, st: 'waiting' },
+      cards: { v: true, st: 'waiting' },
+    },
+  });
+  S('G3', 'Offline', {
+    net: 'offline',
+    edit: {
+      ink: { v: true, st: 'waiting' },
+      cards: { v: true, st: 'waiting' },
+    },
+  });
+  group('Private relik');
+  S('H1', 'Earlier values not shown yet', {
+    older: true,
+    vals: { ink: row(true, 'Dana', '29 Dec', '13:48') },
+  });
+  group('Owner');
+  S('I1', 'Settings, clear saved values', { owner: true, panel: 'settings' });
+  S('I2', 'Confirm clearing', { owner: true, panel: 'settings', sheet: true });
+  S('I3', 'Cleared', {
+    owner: true,
+    panel: 'settings',
+    vals: {},
+    said: 'Saved values cleared.',
+  });
+
+  let M = base();
+  let key = 'A4';
+  let run = 0;
+  const tell = (msg) => {
+    if (parent !== window) parent.postMessage(msg, '*');
+  };
+  const later = (ms, fn) => {
+    const r = run;
+    setTimeout(() => {
+      if (r === run) fn();
+    }, ms);
+  };
+  function go(k) {
+    const s = STATES.find((x) => x.key === k) || STATES[3];
+    run++;
+    key = s.key;
+    M = { ...base(), ...structuredClone(s.set) };
+    M.vals ??= M.page === 'md' ? TICKS() : FIELDS();
+    Object.assign(M.vals, M.edit);
+    $('#stage').dataset.was = '';
+    draw();
+    $('.stage-wrap').scrollTop = 0;
+  const seen = $('.task[data-save], .task[data-changed]');
+  if (seen && seen.getBoundingClientRect().bottom > innerHeight - 40) seen.scrollIntoView({ block: 'center' });
+    if (M.ask === 'consent' && !M.ready) arm(M.hold ? 4000 : 1000);
+    if (key === 'A3') later(4000, () => settle('ink'));
+    tell({ state: key });
+  }
+
+  /* ================== what the page says ================== */
+  const off = () => M.closed || M.old || M.latest > M.ver;
+  const names = () => (M.page === 'md' ? 'open-day.md' : 'paper-order.html');
+  const saved = () => Object.values(M.vals).filter((x) => x.who).length;
+  const waiting = () =>
+    Object.values(M.vals).filter((x) => x.st === 'waiting').length;
+  const has = (st) => Object.values(M.vals).some((x) => x.st === st);
+  const many = (n, one, more) => `${n} ${n === 1 ? one : more}`;
+
+  function chip() {
+    if (M.closed || M.old) return '';
+    const [tone, word] =
+      M.net === 'offline'
+        ? ['off', 'Offline']
+        : M.net === 'full'
+          ? ['bad', 'Full']
+          : has('failed') || M.ask === 'conflict'
+            ? ['bad', 'Not saved']
+            : has('waiting')
+              ? ['busy', 'Waiting']
+              : has('saving')
+                ? ['busy', 'Saving']
+                : M.latest > M.ver
+                  ? ['off', 'Paused']
+                  : M.page === 'html' && !M.consent && M.me
+                    ? ['off', 'Not saving']
+                    : saved()
+                      ? ['ok', 'Saved']
+                      : ['none', 'Nothing saved'];
+    const n = saved();
+    const label = `${word}. ${many(n, 'saved value', 'saved values')}. Show the list`;
+    return `<button type="button" class="action state-chip" data-tone="${tone}" data-do="values" aria-expanded="${M.panel === 'values'}" aria-label="${label}" title="Saved values">${CHIP[tone]}<span class="state-word">${word}</span>${n ? `<span class="action-count">${n}</span>` : ''}</button>`;
+  }
+
+  function bar() {
+    const act = (label, path, cls = '', attrs = 'data-do="outside"') =>
+      `<button type="button" class="action ${cls}" ${attrs} title="${label}">${svg(path)}<span>${label}</span></button>`;
+    const marker =
+      M.page === 'md'
+        ? 'Rendered as text, no author code'
+        : 'Runs author code, saves if you agree';
+    const versions = Array.from({ length: M.latest }, (_, i) => M.latest - i);
+    return `<div class="mark">relik.link</div>
+  <div class="identity"><div class="filename" title="${names()}">${names()}</div><div class="identity-meta"><div class="accession">${ID}</div>
+    <div class="version"><button type="button" class="version-label version-trigger" data-do="versions" aria-haspopup="listbox" aria-expanded="${M.versions}" aria-label="Version ${M.ver} of ${M.latest}. Choose a version to view"><span class="version-long">Version ${M.ver} of ${M.latest}</span><span class="version-short" aria-hidden="true">v${M.ver}/${M.latest}</span>${svg(P.chevron)}</button>
+    <div class="version-list" role="listbox" aria-label="Version to view" ${M.versions ? '' : 'hidden'}>${versions.map((v) => `<div class="version-option" role="option" tabindex="0" data-do="version" data-v="${v}" aria-selected="${v === M.ver}">Version ${v}${v === M.latest ? ', current' : ''}</div>`).join('')}</div></div></div></div>
+  <div class="actions">
+    <a class="action marker" data-do="outside" href="#" title="${marker}. What Relik knows.">${svg(P.source)}<span>${marker}</span></a>
+    <a class="action action-relics" data-do="outside" href="#" title="Reliks list">${svg(P.grid)}<span>Reliks</span></a>
+    ${M.closed ? '' : `<button type="button" class="action action-comments" data-do="outside" title="2 comments">${svg(P.comment)}<span>Comments</span><span class="action-count">2</span></button>`}
+    ${chip()}
+    ${act('Copy link', P.copy)}${act('Share', P.share, 'action-share')}${act('Download', P.download, 'action-download')}
+    <a class="action action-report" data-do="outside" href="#" title="Report">${svg(P.flag)}<span>Report</span></a>
+    <div class="band-more-wrap"><button type="button" class="action action-more" data-do="more" aria-expanded="${M.more}" aria-controls="band-more" title="More">${svg(P.more)}<span>More</span></button>
+      <div class="band-more-list" id="band-more" ${M.more ? '' : 'hidden'}><a class="action" data-do="outside" href="#">${svg(P.source)}<span>${marker}</span></a><a class="action" data-do="outside" href="#">${svg(P.grid)}<span>Reliks</span></a>${act('Download', P.download)}<a class="action" data-do="outside" href="#">${svg(P.flag)}<span>Report</span></a></div></div>
+  </div>
+  ${M.owner ? `<button type="button" class="action" data-do="settings" aria-expanded="${M.panel === 'settings'}">Settings</button>` : ''}`;
+  }
+
+  /* One strip at a time. The first condition that holds is the one that matters most. */
+  function strip() {
+    const line = (tone, text, act = '') =>
+      `<div class="private-strip state-strip" data-tone="${tone}" role="status"><p>${text}</p>${act}</div>`;
+    const btn = (label, what) =>
+      `<button type="button" class="btn is-small" data-do="${what}">${label}</button>`;
+    if (M.closed)
+      return line(
+        '',
+        'The owner has closed comments and saved values. The boxes show the file as it was published.'
+      );
+    if (M.old)
+      return line(
+        '',
+        `Version ${M.ver} is shown as it was published. Saved values are on version ${M.latest}.`,
+        btn('View current', 'current')
+      );
+    if (M.latest > M.ver) {
+      return M.draft === 'notes'
+        ? line(
+            'go',
+            `Version ${M.latest} is published, so nothing more is saved here. Your text in <span class="is-mono">notes</span> is not saved. Copy it before you open the new version.`,
+            btn(`Open version ${M.latest}`, 'current')
+          )
+        : line(
+            'go',
+            `Version ${M.latest} is published, so nothing more is saved here. ${M.page === 'md' ? 'Saved ticks carry over, except on items that were reworded.' : 'Saved values carry over.'}`,
+            btn(`Open version ${M.latest}`, 'current')
+          );
+    }
+    if (M.net === 'offline')
+      return line(
+        'bad',
+        `You are offline. ${many(waiting(), 'change', 'changes')} will be saved when you are back. Keep this page open.`,
+        btn('Try now', 'online')
+      );
+    if (M.net === 'rate')
+      return line(
+        'bad',
+        `Too many changes from here. ${many(waiting(), 'change', 'changes')} will be saved in about 4 minutes. Keep this page open.`
+      );
+    if (M.net === 'full')
+      return line(
+        'bad',
+        'This relik has no room for more saved values. You can still change the ones it has.'
+      );
+    if (M.older)
+      return line(
+        '',
+        'Some saved values from earlier versions are not shown yet.'
+      );
+    if (M.declined)
+      return line(
+        '',
+        'Your changes stay on this page and are lost when you close it.',
+        btn('Save my changes', 'ask')
+      );
+    return '';
+  }
+
+  /* ================== the relik ================== */
+  function item(id) {
+    const x = M.closed || M.old ? undefined : M.vals[id];
+    const st = x?.st;
+    const who =
+      st === 'saving'
+        ? 'Saving'
+        : st === 'waiting'
+          ? 'Waiting to save'
+          : st === 'full'
+            ? 'Not saved, no room'
+            : st === 'failed'
+              ? ''
+              : x?.who
+                ? `${x.who}, ${x.at}`
+                : '';
+    const on = x?.v === true;
+    return `<li class="task" data-id="${id}" ${st ? `data-save="${st}"` : ''} ${who ? `data-who="${esc(who)}"` : ''} ${x?.changed ? 'data-changed' : ''}><input type="checkbox" data-tick="${id}" aria-label="${esc(ITEM[id])}" ${who ? `aria-description="${esc(who)}"` : ''} ${on ? 'checked' : ''} ${off() ? 'disabled' : ''}><span class="task-mark" aria-hidden="true">[ ] </span>${esc(ITEM[id])}${st === 'failed' ? `<button type="button" class="task-retry" data-do="retry" data-id="${id}" aria-label="Not saved. Try again"></button>` : ''}</li>`;
+  }
+  function stage() {
+    if (M.page === 'md')
+      return `<main class="stage stage-markdown"><div class="doc prose"><h1>Print shop open day</h1><p>${LEAD}</p>${SECTIONS[M.ver].map(([h, ids]) => `<h2>${h}</h2><ul>${ids.map(item).join('')}</ul>`).join('')}</div></main>`;
+    return `<main class="stage stage-sandboxed-html"><div class="doc doc-html"><div id="ask"></div><relic-frame-slot><iframe class="usercontent-frame" title="Version ${M.ver} of paper-order.html"></iframe></relic-frame-slot></div></main>`;
+  }
+
+  function ask() {
+    const shell = (label, body, acts) =>
+      `<section class="link-confirm state-ask" role="region" aria-label="${label}"><div class="link-confirm-text">${body}</div><div class="link-confirm-actions">${acts}</div></section>`;
+    const b = (label, what, cls, dis) =>
+      `<button type="button" class="popover-action ${cls}" data-do="${what}" ${dis ? 'disabled' : ''}>${label}</button>`;
+    if (M.ask === 'consent')
+      return shell(
+        'Save your changes',
+        `<p class="link-confirm-title">Save your changes as ${ME.email}?</p><p class="link-confirm-note">This page's own code chooses what gets saved, including anything you type in it. The publisher and everyone who can open this relik will see it. Your yes covers this whole version.</p><p class="link-confirm-status" aria-live="polite">${M.ready ? '' : 'Save my changes becomes available after a moment.'}</p>`,
+        b('Not now', 'notnow', 'is-quiet') +
+          b('Save my changes', 'agree', 'is-primary', !M.ready)
+      );
+    if (M.ask === 'signin')
+      return shell(
+        'Sign in to save',
+        '<p class="link-confirm-title">Sign in to save your changes.</p><p class="link-confirm-note">Until you do, they stay on this page and are lost when you close it.</p>',
+        b('Not now', 'dismiss', 'is-quiet') +
+          b('Sign in', 'signin', 'is-primary')
+      );
+    if (M.ask === 'conflict')
+      return shell(
+        'Two versions of notes',
+        `<p class="link-confirm-title">Dana changed <span class="is-mono">notes</span> while you were typing.</p><dl class="state-sides"><div><dt>Yours, not saved</dt><dd>${esc(MINE)}</dd></div><div><dt>Dana, 29 Dec, 14:31</dt><dd>${esc(THEIRS)}</dd></div></dl>`,
+        b('Use theirs', 'theirs', '') + b('Keep mine', 'mine', 'is-primary')
+      );
+    return '';
+  }
+
+  function pop() {
+    if (!M.pop) return '';
+    const { step } = M.pop;
+    const close = `<button type="button" class="panel-close state-close" data-do="closepop" aria-label="Close">${svg(P.close)}</button>`;
+    const what =
+      M.page === 'md' ? 'Sign in to tick this' : 'Sign in to save your changes';
+    const body =
+      step === 'email'
+        ? `<p class="state-title" id="pop-title">${what}</p><p class="compose-fine">Everyone who can open this relik will see what you save and that it was you.</p><label class="compose-field"><span>Email</span><input class="compose-input" type="email" required autocomplete="username webauthn" placeholder="you@example.com"></label><p class="compose-fine">Sending the sign-in email means handling your address in the clear.</p><button type="submit" class="action primary">Email me a code</button><div class="passkey-sign-in"><p class="passkey-or">or</p><button type="button" class="action passkey-button" data-do="passkey">Sign in with passkey</button></div>`
+        : `<p class="state-title" id="pop-title">${what}</p><p class="thread-note">If ${ME.email} can receive mail, an email with a code and a link is on its way.</p><div class="sign-in-code"><label class="compose-field sign-in-code-field"><span>Code from the email</span><input class="compose-input sign-in-code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label><button type="submit" class="action primary sign-in-code-submit">Sign in</button></div>`;
+    return `<section class="popover popover-card state-signin" role="dialog" aria-labelledby="pop-title">${close}<form data-step="${step}">${body}</form></section>`;
+  }
+
+  /* ================== panels ================== */
+  const said = (v) =>
+    v === true
+      ? M.page === 'md'
+        ? 'Ticked'
+        : 'Yes'
+      : v === false
+        ? M.page === 'md'
+          ? 'Not ticked'
+          : 'No'
+        : esc(v);
+  function valueRow(name, x) {
+    const text = typeof x.v === 'string' && x.v.length > 24;
+    return `<li class="${text ? 'is-text' : ''}"><span class="state-name ${M.page === 'html' ? 'is-mono' : ''}">${esc(name)}</span><span class="state-value">${said(x.v)}</span><span class="state-by">${esc(x.who)}, ${x.full}</span></li>`;
+  }
+  function values() {
+    const got = Object.entries(M.vals).filter(([, x]) => x.who);
+    let body;
+    if (!got.length)
+      body = `<p class="panel-empty">${M.page === 'md' ? 'Nothing is saved on this relik yet. A box you tick appears here, with your name and the time.' : 'Nothing is saved on this relik yet.'}</p>`;
+    else if (M.page === 'md') {
+      const here = new Set();
+      const groups = SECTIONS[M.ver].map(([h, ids]) => {
+        const rows = ids.filter((id) => M.vals[id]?.who);
+        rows.forEach((id) => here.add(id));
+        return rows.length
+          ? `<section class="state-group"><h3>${h}</h3><ul class="state-rows">${rows.map((id) => valueRow(ITEM[id], M.vals[id])).join('')}</ul></section>`
+          : '';
+      });
+      const rest = got.filter(([id]) => !here.has(id));
+      if (rest.length)
+        groups.push(
+          `<section class="state-group"><h3>No longer in the file</h3><ul class="state-rows">${rest.map(([id, x]) => valueRow(ITEM[id] || 'Hire a second type cabinet', x)).join('')}</ul></section>`
+        );
+      body = groups.join('');
+    } else
+      body = `<ul class="state-rows">${got.map(([id, x]) => valueRow(FIELD[id], x)).join('')}</ul><p class="panel-lead">This page runs its publisher's code, which can save something other than what you typed. Check your entries here.</p>`;
+    const older = M.older
+      ? '<p class="panel-notice">Some saved values from earlier versions are not shown yet. They appear after the owner opens this version.</p>'
+      : '';
+    const foot =
+      M.page === 'html' && M.consent && M.me
+        ? `<div class="panel-foot state-foot"><p>Saving your changes as ${ME.email}.</p><button type="button" class="btn is-small" data-do="stop">Stop saving</button></div>`
+        : '';
+    return `<aside class="access-panel state-panel" role="dialog" aria-labelledby="values-title"><div class="panel-head"><h2 class="panel-title" id="values-title" tabindex="-1">Saved values</h2><button type="button" class="panel-close" data-do="closepanel" aria-label="Close saved values">${svg(P.close)}</button></div><div class="panel-body">${older}${body}${foot}</div></aside>`;
+  }
+  function settings() {
+    const sw = (label, lead, on = true) =>
+      `<section class="panel-section"><label><input type="checkbox" role="switch" ${on ? 'checked' : ''}> ${label}</label>${lead ? `<p class="panel-lead">${lead}</p>` : ''}</section>`;
+    const n = saved();
+    const people = new Set(Object.values(M.vals).map((x) => x.who)).size;
+    return `<aside class="access-panel" id="settings-panel" role="dialog" aria-labelledby="settings-title"><div class="panel-head"><h2 class="panel-title" id="settings-title" tabindex="-1">Settings</h2><button type="button" class="panel-close" data-do="closepanel" aria-label="Close settings">${svg(P.close)}</button></div>
+  <form class="panel-body"><section class="panel-section"><h3>Saved values</h3><p class="panel-lead">${n ? `${many(n, 'value', 'values')} saved by ${many(people, 'person', 'people')}.` : 'Nothing is saved on this relik.'}</p>${n ? '<button type="button" class="btn is-danger" data-do="clear">Clear saved values</button>' : ''}${M.said ? `<p class="panel-notice" role="status">${M.said}</p>` : ''}</section>
+  <p class="panel-lead">Changes apply without publishing a new version.</p>
+  ${sw('Suggested edits', 'Turning this off applies when someone opens the relik; a page already open can still send one until it reloads.')}
+  ${sw('Comments and saved values', 'Turning this off also stops suggestions.')}
+  ${sw('Decisions')}${sw('Notification emails')}
+  <section class="panel-section"><h3>Lifetime</h3><p class="panel-lead">Currently never expires.</p><select aria-label="Lifetime"><option>Keep current lifetime</option><option>Never expires</option><option>Days from today</option></select></section>
+  <button type="submit" class="btn">Save with passkey</button></form><div class="panel-body"><section class="panel-section"><h3>Delete</h3><p class="panel-lead">Remove the encrypted file from storage now, rather than waiting for the lifetime to run out. Everyone with the link loses access. It can’t be undone.</p><button type="button" class="btn is-danger" data-do="outside">Delete the relik</button></section></div></aside>`;
+  }
+  const sheet = () =>
+    `<dialog class="share-panel comment-delete-dialog state-clear" aria-labelledby="clear-title" aria-describedby="clear-what"><div class="share-head"><p class="share-title" id="clear-title">Clear saved values?</p></div><div class="share-body"><p class="thread-note" id="clear-what">This removes ${saved() === 1 ? 'the 1 saved value' : `all ${saved()} saved values`} for everyone. The file and its comments stay. Relik has no undo.</p><div class="popover-tools"><button type="button" class="action comment-delete-cancel" data-do="keep" autofocus>Cancel</button><button type="button" class="action comment-delete-confirm" data-do="doclear">Clear saved values</button></div></div></dialog>`;
+
+  /* ================== drawing: each part changes only when its markup does ================== */
+  function put(host, html) {
+    if (host.dataset.was === html) return false;
+    host.dataset.was = html;
+    host.innerHTML = html;
+    return true;
+  }
+  function draw() {
+    const a = document.activeElement;
+    const back = a?.dataset?.tick
+      ? `[data-tick="${a.dataset.tick}"]`
+      : a?.dataset?.do
+        ? `[data-do="${a.dataset.do}"]`
+        : null;
+    put($('.bar'), bar());
+    put($('#strip'), strip());
+    if (put($('#stage'), stage()) && M.page === 'html') mount();
+    if ($('#ask')) put($('#ask'), ask());
+    if (put($('#pop'), pop()) && M.pop) place();
+    put(
+      $('#panel'),
+      M.panel === 'values' ? values() : M.panel === 'settings' ? settings() : ''
+    );
+    root.toggleAttribute('data-panel-open', !!M.panel);
+  const under = ($('.state-strip') || $('.bar')).getBoundingClientRect().bottom;
+  root.style.setProperty('--panel-top', `${under}px`);
+  root.style.setProperty('--share-top', `${$('.bar').getBoundingClientRect().bottom}px`);
+    if (put($('#layer'), M.sheet ? sheet() : '') && M.sheet)
+      $('dialog').showModal();
+    const word = $('.state-chip')?.getAttribute('aria-label') || '';
+    if ($('#live').textContent !== word) $('#live').textContent = word;
+    if (
+      back &&
+      !document.activeElement?.closest('.bar, .stage-wrap, aside, dialog')
+    )
+      $(back)?.focus({ preventScroll: true });
+  }
+  function place() {
+    const el = $('.state-signin');
+    const wrap = $('.stage-wrap');
+    const w = wrap.getBoundingClientRect();
+    const b = M.pop.id
+      ? $(`[data-tick="${M.pop.id}"]`)?.getBoundingClientRect()
+      : null;
+    const left = b
+      ? Math.max(
+          12,
+          Math.min(b.left - w.left - 14, w.width - el.offsetWidth - 12)
+        )
+      : 12;
+    const top = b ? b.bottom - w.top + wrap.scrollTop + 10 : 12;
+    Object.assign(el.style, { left: `${left}px`, top: `${top}px` });
+    $('input', el).focus({ preventScroll: true });
+    if (el.getBoundingClientRect().bottom > innerHeight)
+      requestAnimationFrame(() => el.scrollIntoView({ block: 'end' }));
+  }
+  const toast = (text) => {
+    $('.toast')?.remove();
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      `<div class="toast" role="status">${esc(text)}</div>`
+    );
+    const el = $('.toast');
+    setTimeout(() => el.remove(), 4000);
+  };
+
+  /* ================== the HTML relik: the publisher's page, in its own frame ================== */
+  const AUTHOR = "<\u0021doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Paper order<\/title><style>\n:root{color-scheme:light}*{box-sizing:border-box}\nbody{margin:0;padding:clamp(1.4rem,4vw,2.6rem) clamp(1.1rem,6vw,5rem) 4rem;background:#fff;color:#1d2440;font:1rem/1.5 \"Gill Sans\",\"Gill Sans Nova\",Optima,Candara,sans-serif}\nform{max-width:44rem;display:grid;grid-template-columns:11rem minmax(0,1fr);border-top:6px solid #1d2f7a}\nh1{grid-column:1/-1;margin:1rem 0 .1rem;font-size:clamp(1.9rem,5vw,2.9rem);line-height:1.05;font-weight:600;color:#1d2f7a}\nform>p{grid-column:1/-1;margin:0 0 1.4rem}\n.k,.v{padding:.8rem 0;border-top:1px solid #b9c0dc}.k{font-weight:600}\ninput,select,textarea{font:inherit;color:inherit}\nselect,input[type=number],textarea{width:100%;padding:.45rem .55rem;border:1px solid #7480b3;border-radius:0;background:#f6f7fc}\ninput[type=number]{width:8rem}textarea{min-height:6.5rem;resize:vertical;display:block}\n.v label{display:flex;gap:.6rem;align-items:center;min-height:2rem}.v input[type=radio],.v input[type=checkbox]{width:1.1rem;height:1.1rem;margin:0;accent-color:#1d2f7a}\noutput{font-size:1.5rem;font-weight:600;color:#1d2f7a}\n:focus-visible{outline:3px solid #c8452d;outline-offset:1px}\n@media(max-width:560px){form{grid-template-columns:minmax(0,1fr)}.v{border:0;padding-top:0}.k{padding-bottom:.3rem}.v label{min-height:2.75rem}select,input[type=number]{min-height:2.75rem}}\n<\/style><\/head><body><form>\n<h1>Paper order<\/h1><p>For the open day on Saturday 13 March 2027. One order, shared by the whole shop.<\/p>\n<label class=\"k\" for=\"p\">Paper<\/label><div class=\"v\"><select id=\"p\" name=\"paper\"><option data-c=\"0.62\">Cotton, 300 gsm<\/option><option data-c=\"0.48\">Cotton, 220 gsm<\/option><option data-c=\"0.31\">Newsprint<\/option><\/select><\/div>\n<label class=\"k\" for=\"s\">Sheets<\/label><div class=\"v\"><input id=\"s\" type=\"number\" name=\"sheets\" min=\"0\" step=\"50\" value=\"100\"><\/div>\n<div class=\"k\" id=\"d\">Delivery<\/div><div class=\"v\" role=\"radiogroup\" aria-labelledby=\"d\"><label><input type=\"radio\" name=\"delivery\" value=\"Loading bay\" checked>Loading bay<\/label><label><input type=\"radio\" name=\"delivery\" value=\"We collect\">We collect<\/label><\/div>\n<div class=\"k\">Trimming<\/div><div class=\"v\"><label><input type=\"checkbox\" name=\"trim\">Trim to 5 by 7 inches<\/label><\/div>\n<label class=\"k\" for=\"n\">Notes for the driver<\/label><div class=\"v\"><textarea id=\"n\" name=\"notes\"><\/textarea><\/div>\n<div class=\"k\">Total<\/div><div class=\"v\"><output name=\"total\"><\/output><\/div>\n<\/form><\u0073cript>\nconst f=document.forms[0];const sum=()=>{f.elements.total.value='$'+(f.elements.sheets.value*f.elements.paper.selectedOptions[0].dataset.c+(f.elements.trim.checked?18:0)).toFixed(2)};f.addEventListener('input',sum);f.addEventListener('submit',e=>e.preventDefault());sum();\n<\/script><\/body><\/html>\n";
+  const fdoc = () => $('.usercontent-frame')?.contentDocument;
+  function setField(id, v) {
+    const f = fdoc()?.forms[0];
+    if (!f) return;
+    const c = f.elements[id];
+    if (id === 'trim') c.checked = v;
+    else c.value = v;
+    f.dispatchEvent(new Event('input'));
+  }
+  function mount() {
+    const frame = $('.usercontent-frame');
+    frame.addEventListener('load', () => {
+      if (!fdoc()?.forms[0]) return;
+      for (const [id, x] of Object.entries(M.vals)) setField(id, x.v);
+      if (M.draft === 'sheets') setField('sheets', '350');
+      if (M.draft === 'notes') setField('notes', MINE);
+      fdoc().addEventListener('input', (e) => {
+        if (e.target.name) edited(e.target.name);
+      });
+      frame.dataset.ready = '';
+    });
+    frame.srcdoc = AUTHOR;
+  }
+  function fieldValue(id) {
+    const c = fdoc().forms[0].elements[id];
+    return id === 'trim' ? c.checked : c.value;
+  }
+  function edited(id) {
+    M.draft = id;
+    if (off()) return draw();
+    if (!M.me) {
+      M.ask ??= 'signin';
+      return draw();
+    }
+    if (!M.consent) {
+      if (!M.declined && M.ask !== 'consent') openConsent();
+      return;
+    }
+    if (M.ask === 'conflict' && id === 'notes') return;
+    save(id, fieldValue(id));
+  }
+  function arm(ms) {
+    later(ms, () => {
+      if (M.ask === 'consent') {
+        M.ready = true;
+        draw();
+      }
+    });
+  }
+  function openConsent() {
+    M.ask = 'consent';
+    M.ready = false;
+    draw();
+    arm(1000);
+  }
+
+  /* ================== saving ================== */
+  const serial = {};
+  function save(id, v) {
+    const had = M.vals[id];
+    const mine = (serial[id] = (serial[id] || 0) + 1);
+    if (M.net === 'full' && !had?.who) {
+      M.vals[id] = { v: false, st: 'full' };
+      return draw();
+    }
+    const wait = M.net === 'offline' || M.net === 'rate';
+    M.vals[id] = { ...had, v, st: wait ? 'waiting' : 'saving', changed: false };
+    draw();
+    if (!wait)
+      later(900, () => {
+        if (serial[id] === mine) settle(id);
+      });
+  }
+  function settle(id) {
+    if (!M.vals[id]?.st) return;
+    M.vals[id] = { v: M.vals[id].v, ...NOW };
+    if (M.draft === id) M.draft = null;
+    draw();
+  }
+
+  function signedIn() {
+    const { id } = M.pop;
+    Object.assign(M, { me: true, pop: null });
+    if (M.page === 'html') openConsent();
+    else {
+      draw();
+      $(`[data-tick="${id}"]`)?.focus();
+    }
+    toast(
+      M.page === 'html'
+        ? `Signed in as ${ME.email}.`
+        : `Signed in as ${ME.email}. Tick the box to save it.`
+    );
+  }
+  const DO = {
+    outside: () => toast('Not part of this mock.'),
+    versions: () => {
+      M.versions = !M.versions;
+      M.more = false;
+    },
+    version: (b) => {
+      M.ver = +b.dataset.v;
+      M.old = M.ver < M.latest;
+      Object.assign(M, {
+        versions: false,
+        ask: null,
+        pop: null,
+        panel: null,
+        draft: null,
+      });
+      if (M.page === 'html') $('#stage').dataset.was = '';
+    },
+    more: () => {
+      M.more = !M.more;
+      M.versions = false;
+    },
+    current: () => {
+      Object.assign(M, { ver: M.latest, old: false, draft: null });
+      if (M.page === 'html') $('#stage').dataset.was = '';
+      $('.stage-wrap').scrollTop = 0;
+    },
+    values: () => {
+      M.panel = M.panel === 'values' ? null : 'values';
+      M.pop = null;
+    },
+    settings: () => {
+      M.panel = M.panel === 'settings' ? null : 'settings';
+      M.said = '';
+    },
+    closepanel: () => {
+      M.panel = null;
+    },
+    retry: (b) => save(b.dataset.id, M.vals[b.dataset.id].v),
+    online: () => {
+      M.net = 'ok';
+      for (const [id, x] of Object.entries(M.vals))
+        if (x.st === 'waiting') save(id, x.v);
+    },
+    ask: () => {
+      M.declined = false;
+      openConsent();
+    },
+    notnow: () => {
+      M.ask = null;
+      M.declined = true;
+    },
+    dismiss: () => {
+      M.ask = null;
+    },
+    agree: () => {
+      Object.assign(M, { ask: null, consent: true, declined: false });
+      if (M.draft) save(M.draft, fieldValue(M.draft));
+    },
+    stop: () => {
+      M.consent = false;
+      M.declined = true;
+    },
+    signin: () => {
+      M.ask = null;
+      M.pop = { id: null, step: 'email' };
+    },
+    passkey: () => signedIn(),
+    closepop: () => {
+      const { id } = M.pop;
+      M.pop = null;
+      draw();
+      if (id) $(`[data-tick="${id}"]`)?.focus();
+    },
+    mine: () => {
+      M.ask = null;
+      save('notes', MINE);
+    },
+    theirs: () => {
+      M.ask = null;
+      M.draft = null;
+      M.vals.notes = {
+        v: THEIRS,
+        who: 'Dana',
+        at: '29 Dec',
+        full: '29 Dec 2026, 14:31',
+      };
+      setField('notes', THEIRS);
+    },
+    clear: () => {
+      M.sheet = true;
+    },
+    keep: () => {
+      M.sheet = false;
+      draw();
+      $('[data-do="clear"]')?.focus();
+    },
+    doclear: () => {
+      M.sheet = false;
+      M.vals = {};
+      M.said = 'Saved values cleared.';
+      draw();
+      $('#settings-title').focus();
+    },
+  };
+  document.addEventListener('click', (e) => {
+    const tick = e.target.closest('[data-tick]');
+    if (tick) {
+      const id = tick.dataset.tick;
+      if (!M.me) {
+        e.preventDefault();
+        M.pop = { id, step: 'email' };
+        setTimeout(draw);
+        return;
+      }
+      const v = tick.checked;
+      for (const x of Object.values(M.vals)) x.changed = false;
+      return save(id, v);
+    }
+    const b = e.target.closest('[data-do]');
+    if (b) {
+      if (b.tagName === 'A') e.preventDefault();
+      DO[b.dataset.do](b);
+      draw();
+      return;
+    }
+    if (
+      (M.more || M.versions) &&
+      !e.target.closest('.band-more-list, .version-list')
+    ) {
+      M.more = M.versions = false;
+      draw();
+    }
+  });
+  document.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (e.target.dataset.step === 'email') {
+      M.pop.step = 'code';
+      draw();
+    } else if (e.target.dataset.step === 'code') {
+      signedIn();
+    } else toast('Not part of this mock.');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.matches('.version-option'))
+      return e.target.click();
+    if (e.key !== 'Escape') return;
+    if (M.sheet) {
+      e.preventDefault();
+      return DO.keep();
+    }
+    if (M.pop) return DO.closepop();
+    if (M.ask === 'consent') DO.notnow();
+    else if (M.ask === 'signin') M.ask = null;
+    else if (M.more || M.versions) M.more = M.versions = false;
+    else if (M.panel) M.panel = null;
+    draw();
+  });
+  addEventListener('resize', () => {
+  draw();
+    if (M.pop) place();
+  });
+  addEventListener('message', (e) => {
+    if (e.source !== parent) return;
+    if (e.data.go) go(e.data.go);
+    if (e.data.theme) root.dataset.theme = e.data.theme;
+  });
+  tell({
+    index: GROUPS.map((title, i) => ({
+      title,
+      states: STATES.filter((s) => s.group === i).map(
+        ({ key: k, title: t }) => ({ key: k, title: t })
+      ),
+    })),
+  });
+  go(root.dataset.start || 'A4');
+})();
+</script>
+</template>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  /* #C1 opens a state. #C1/phone/dark also sets the width and theme. */
+  const parts = location.hash.slice(1).split('/');
+  const start = /^[A-I]\d$/.test(parts[0]) ? parts[0] : 'A4';
+  let theme = parts.includes('dark')
+    ? 'dark'
+    : parts.includes('light')
+      ? 'light'
+      : matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+  let width = parts.includes('phone') ? 'phone' : 'desktop';
+  let state = start;
+  const frame = $('iframe');
+  const send = (msg) => frame.contentWindow.postMessage(msg, '*');
+  const nav = $('nav');
+  const pick = $('#pick');
+  function paint() {
+    document.body.dataset.width = width;
+    for (const b of document.querySelectorAll('[data-width-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.widthTo === width));
+    for (const b of document.querySelectorAll('[data-theme-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.themeTo === theme));
+    for (const b of nav.querySelectorAll('button'))
+      b.setAttribute('aria-current', String(b.dataset.key === state));
+    if (pick.options.length) pick.value = state;
+    document.body.dataset.state = state;
+    try {
+      history.replaceState(
+        null,
+        '',
+        `#${state}${width === 'phone' ? '/phone' : ''}${theme === 'dark' ? '/dark' : ''}`
+      );
+    } catch {
+      /* sandboxed */
+    }
+  }
+  addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow) return;
+    if (e.data.index) {
+      for (const g of e.data.index) {
+        const h = document.createElement('h2');
+        h.textContent = g.title;
+        nav.append(h);
+        const og = document.createElement('optgroup');
+        og.label = g.title;
+        for (const s of g.states) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.dataset.key = s.key;
+          for (const t of [s.key, s.title]) {
+            const span = document.createElement('span');
+            span.textContent = t;
+            b.append(span);
+          }
+          b.onclick = () => send({ go: s.key });
+          nav.append(b);
+          og.append(new Option(`${s.key}  ${s.title}`, s.key));
+        }
+        pick.append(og);
+      }
+    }
+    if (e.data.state) state = e.data.state;
+    paint();
+    if (e.data.index)
+      nav
+        .querySelector('[aria-current="true"]')
+        ?.scrollIntoView({ block: 'nearest' });
+  });
+  pick.onchange = () => send({ go: pick.value });
+  for (const b of document.querySelectorAll('[data-width-to]'))
+    b.onclick = () => {
+      width = b.dataset.widthTo;
+      paint();
+    };
+  for (const b of document.querySelectorAll('[data-theme-to]'))
+    b.onclick = () => {
+      theme = b.dataset.themeTo;
+      send({ theme });
+      paint();
+    };
+  $('#list-toggle').onclick = (e) => {
+    const off = document.body.dataset.list !== 'off';
+    document.body.dataset.list = off ? 'off' : 'on';
+    e.currentTarget.textContent = off ? 'Show states' : 'Hide';
+  };
+  addEventListener('hashchange', () => {
+    const k = location.hash.slice(1).split('/')[0];
+    if (k && k !== state) send({ go: k });
+  });
+  paint();
+  frame.srcdoc = `<!doctype html><html lang="en" data-theme="${theme}" data-start="${start}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Relik</title></head><body>${$('#product').innerHTML}</body></html>`;
+})();
+</script>
+</body>
+</html>
