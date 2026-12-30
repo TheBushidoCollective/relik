@@ -1008,6 +1008,14 @@ try {
         `[location.pathname, document.querySelector('.state-strip')?.textContent, document.querySelector('.state-ask')?.textContent, document.querySelector('.state-chip')?.getAttribute('aria-label'), document.body.innerText.slice(0, 300)].join(' | ')`
       ).catch((reason) => String(reason))
     );
+    // Whether a press reached the rendered relik at all.
+    console.error(
+      `[${reader.name} frame]`,
+      await frame<string>(
+        reader,
+        `document.body.innerText.slice(0, 300)`
+      ).catch((reason) => String(reason))
+    );
   }
   process.exitCode = 1;
 } finally {
