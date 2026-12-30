@@ -63,6 +63,7 @@ import {
   turnOffLink,
 } from './links-section.ts';
 import { rekeyFolder } from './rekey-folder.ts';
+import { signedDeviceRevocationAt } from './open.ts';
 import { privateKeysOf } from './ops.ts';
 import { VerificationRefusedError } from './refusal.ts';
 import { observeRosterFloor } from './roster-floor.ts';
@@ -288,29 +289,6 @@ async function verifiedDesignation(
   };
 }
 
-/** A device's revocation the owner signed for this device, verified: its time, or undefined. */
-async function signedDeviceRevocationAt(
-  owner: RosterOwner,
-  device: DevicePublicJSON
-): Promise<number | undefined> {
-  if (device.revocation === undefined || device.revocation === null) {
-    return undefined;
-  }
-  const statement = await verifySignedStatement(
-    'device_revocation',
-    device.revocation,
-    owner.sigPublicKey
-  );
-  if (
-    statement === undefined ||
-    statement.device_id !== device.device_id ||
-    statement.owner_identity_id !== owner.identityId
-  ) {
-    return undefined;
-  }
-  return statement.at;
-}
-
 /** A device's certificate, checked against this owner and the device it names. Refused when any part does not verify. */
 async function verifiedDeviceCert(
   owner: RosterOwner,
@@ -498,7 +476,11 @@ export async function verifiedRecipients(
     live: { deviceId: string; at: number; recipient: Recipient }[];
   } = { marks: {}, live: [] };
   for (const device of parts.devices) {
-    const revokedAt = await signedDeviceRevocationAt(identity, device);
+    const revokedAt = await signedDeviceRevocationAt(
+      identity.sigPublicKey,
+      identity.identityId,
+      device
+    );
     if (revokedAt !== undefined) {
       devices.marks[device.device_id] = { at: revokedAt, revoked: true };
       continue;

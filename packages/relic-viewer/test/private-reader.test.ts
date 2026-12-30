@@ -270,6 +270,11 @@ interface WorldOptions {
   readonly device?: {
     readonly notAfter: number;
     readonly recordLabel?: string;
+    /** The service flags the device revoked; `signedAt` adds the owner's statement. */
+    readonly revoked?: {
+      readonly signedAt?: number;
+      readonly signer?: IdentityKeys;
+    };
   };
 }
 
@@ -277,7 +282,7 @@ interface WorldOptions {
 async function deviceFor(
   owner: IdentityKeys,
   ownerId: string,
-  options: { readonly notAfter: number; readonly recordLabel?: string }
+  options: NonNullable<WorldOptions['device']>
 ): Promise<{
   readonly keys: IdentityKeys;
   readonly deviceId: string;
@@ -320,9 +325,41 @@ async function deviceFor(
       backend: 'file',
       not_after: options.notAfter,
       certified_at: '2026-11-11T00:00:00Z',
-      revoked_at: null,
+      revoked_at: options.revoked ? '2026-11-12T00:00:00Z' : null,
       cert: { statement: certStatement, identity_signature: certSignature },
+      revocation:
+        options.revoked?.signedAt === undefined
+          ? null
+          : await revocationFor(owner, ownerId, deviceId, options.revoked),
     },
+  };
+}
+
+async function revocationFor(
+  owner: IdentityKeys,
+  ownerId: string,
+  deviceId: string,
+  revoked: { readonly signedAt?: number; readonly signer?: IdentityKeys }
+) {
+  const statement = {
+    at: revoked.signedAt ?? NOW,
+    device_id: deviceId,
+    owner_identity_id: ownerId,
+  };
+  return {
+    kind: 'device_revocation' as const,
+    statement,
+    identity_signature: await signStatement(
+      async (message) =>
+        new Uint8Array(
+          await crypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            (revoked.signer ?? owner).sig.privateKey,
+            new Uint8Array(message)
+          )
+        ),
+      statementBytes('device_revocation', statement)
+    ),
   };
 }
 
@@ -1500,6 +1537,34 @@ describe('a version that does not verify is refused', () => {
 });
 
 describe('a device signer is checked against its certificate', () => {
+  const open = async (
+    revoked: NonNullable<NonNullable<WorldOptions['device']>['revoked']>
+  ) => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId, {
+      device: { notAfter: NOW + 86_400_000, revoked },
+    });
+    const { deps } = readerDeps(world);
+    const identity = await unlock(deps, await loadIdentityState(deps));
+    return fetchVersionKey(deps, relicId, 1, identity);
+  };
+
+  test('a device revoked after it sealed a version still opens it', async () => {
+    await expect(open({ signedAt: NOW + 1 })).resolves.toBeDefined();
+  });
+
+  test('a seal made at or after the revocation is refused', async () => {
+    await expect(open({ signedAt: NOW })).rejects.toBeInstanceOf(
+      SealMismatchError
+    );
+  });
+
+  test('a revocation the owner did not sign is refused', async () => {
+    await expect(open({})).rejects.toBeInstanceOf(SealMismatchError);
+    await expect(
+      open({ signedAt: NOW + 1, signer: await generateIdentityKeys() })
+    ).rejects.toBeInstanceOf(SealMismatchError);
+  });
   test('a certificate that expired before the seal was made is refused', async () => {
     const world = await sealedWorld(freshRelicId(), {
       device: { notAfter: NOW - 1 },

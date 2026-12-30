@@ -32,6 +32,8 @@ import {
   type SealStatement,
   statementBytes,
   unwrapVersionKey,
+  type SignedStatementBody,
+  verifySignedStatement,
   verifyStatement,
   WrapOpenError,
 } from '@relic/format/private';
@@ -255,7 +257,43 @@ function parseDevice(value: unknown): DevicePublicJSON {
       statement: recordOf(readField(cert, 'statement')),
       identity_signature: requireString(readField(cert, 'identity_signature')),
     },
+    revocation: parseRevocation(value),
   };
+}
+
+function parseRevocation(value: unknown): SignedStatementBody | null {
+  const revocation = readField(value, 'revocation');
+  if (revocation === undefined || revocation === null) return null;
+  return {
+    statement: recordOf(readField(revocation, 'statement')),
+    identity_signature: requireString(
+      readField(revocation, 'identity_signature')
+    ),
+  };
+}
+
+/** A device's revocation the owner signed for this device, verified: its time, or undefined. */
+export async function signedDeviceRevocationAt(
+  ownerSigKey: Uint8Array,
+  ownerIdentityId: string,
+  device: DevicePublicJSON
+): Promise<number | undefined> {
+  if (device.revocation === undefined || device.revocation === null) {
+    return undefined;
+  }
+  const statement = await verifySignedStatement(
+    'device_revocation',
+    device.revocation,
+    ownerSigKey
+  );
+  if (
+    statement === undefined ||
+    statement.device_id !== device.device_id ||
+    statement.owner_identity_id !== ownerIdentityId
+  ) {
+    return undefined;
+  }
+  return statement.at;
 }
 
 function parseSeal(value: unknown): SealJSON {
@@ -319,9 +357,10 @@ function parseKey(
 /**
  * Confirms a device certificate is the pinned owner's, names this device and
  * this record, and was still in force when the seal was made. Mirrors relic-mcp's
- * `verifyDeviceCert` and adds the expiry check against the seal's time. A
- * revocation the service reports is honoured here, and no more: it is the
- * service's word.
+ * `verifyDeviceCert` and adds the expiry and revocation checks against the
+ * seal's time. Revoking a device ends what it may seal from then on, not what it
+ * sealed before, and only the owner's signature says when that was: a bare flag
+ * from the service is refused.
  */
 async function verifyDeviceCert(
   device: DevicePublicJSON,
@@ -342,10 +381,19 @@ async function verifyDeviceCert(
     statement.kem_public_key !== device.kem_public_key ||
     statement.sig_public_key !== device.sig_public_key ||
     statement.label !== device.label ||
-    statement.not_after !== device.not_after ||
-    device.revoked_at !== null
+    statement.not_after !== device.not_after
   ) {
     throw new SealMismatchError('device_cert_scope');
+  }
+  const revokedAt = await signedDeviceRevocationAt(
+    ownerSigKey,
+    ownerIdentityId,
+    device
+  );
+  if (
+    revokedAt === undefined ? device.revoked_at !== null : revokedAt <= sealedAt
+  ) {
+    throw new SealMismatchError('device_cert_revoked');
   }
   if (statement.not_after <= sealedAt) {
     throw new SealMismatchError('device_cert_expired');
