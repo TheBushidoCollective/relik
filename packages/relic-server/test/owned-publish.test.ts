@@ -21,8 +21,11 @@ import {
   statementBytes,
 } from '@relic/format/private';
 import { createApp } from '../src/app.ts';
-import { DEFAULT_CONFIG, type RelicConfig } from '../src/config.ts';
-import { parsePublishIdentity } from '../src/index.ts';
+import {
+  assertConfig,
+  DEFAULT_CONFIG,
+  type RelicConfig,
+} from '../src/config.ts';
 import { MemoryStorage } from '../src/storage.ts';
 import { MemoryStore, type RelicRow, type RelicStore } from '../src/store.ts';
 import { fakeAuthenticator } from './fake-authenticator.ts';
@@ -1014,10 +1017,17 @@ test('a private republish keeps the owner index’s erasure time on GCS', async 
   expect(erasure()).toBe(expected);
 });
 
-test('the flag parses empty or off as off, required, and nothing else', () => {
-  expect(parsePublishIdentity(undefined)).toBe('off');
-  expect(parsePublishIdentity('')).toBe('off');
-  expect(parsePublishIdentity('off')).toBe('off');
-  expect(parsePublishIdentity('required')).toBe('required');
-  expect(() => parsePublishIdentity('on')).toThrow('RELIC_PUBLISH_IDENTITY');
+test('production refuses to start with publish identity off', () => {
+  const before = process.env['NODE_ENV'];
+  process.env['NODE_ENV'] = 'production';
+  try {
+    const config = { ...DEFAULT_CONFIG, revision: '0'.repeat(40) };
+    expect(() => assertConfig(config)).toThrow('publishIdentity');
+    expect(() =>
+      assertConfig({ ...config, publishIdentity: 'required' })
+    ).not.toThrow();
+  } finally {
+    if (before === undefined) delete process.env['NODE_ENV'];
+    else process.env['NODE_ENV'] = before;
+  }
 });

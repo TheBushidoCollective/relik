@@ -33,9 +33,10 @@ export interface RelicConfig {
    */
   readonly publicCopies: 'all' | readonly string[];
   /**
-   * Whether publishing needs a verified publisher. `off` records the owner
-   * when a publish proves one and never blocks; `required` refuses a grant or
-   * republish that proves none.
+   * Whether publishing needs a verified publisher. `required` refuses a grant
+   * or republish that proves none, and is what the server boots with. `off`
+   * records an owner only when one is proved and never blocks; it exists for
+   * tests and local harnesses, and `assertConfig` refuses it in production.
    */
   readonly publishIdentity: 'off' | 'required';
 
@@ -384,6 +385,12 @@ export function assertConfig(config: RelicConfig): void {
     }
   } else if (!/^[0-9a-f]{40}$(?![\s\S])/.test(config.revision)) {
     throw new Error('RELIC_REVISION must be a 40-character lowercase git SHA');
+  }
+  if (
+    config.publishIdentity === 'off' &&
+    process.env['NODE_ENV'] === 'production'
+  ) {
+    throw new Error("publishIdentity must be 'required' in production");
   }
   for (const [name, budget] of [
     ['errorReportRateLimit', config.errorReportRateLimit],

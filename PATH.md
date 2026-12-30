@@ -337,8 +337,8 @@ All proof writes target the local in-memory service. The browser is an isolated 
 # Publish from the browser
 
 Publishing in the browser needs a signed-in session (2026-12-29). The path runs
-with `RELIC_PUBLISH_IDENTITY=required`, and before the reader confirms, the only
-requests allowed are `/api/auth/*` and `/api/identity`, none carrying the
+with verified identity required, as the server boots, and before the reader
+confirms, the only requests allowed are `/api/auth/*` and `/api/identity`, none carrying the
 filename.
 
 A visitor opens `/publish`, drops a file or folder, reviews it and its link-preview title, and gets a link whose key never reached the service. The public title defaults to the original source name and stays separate from the editable encrypted filename, including when ZIP expansion is toggled. A cleared title sends no title and no filename. Folder and ZIP enumeration can be cancelled. A file over the page's ceiling is refused before any grant. A file dropped on any relik page, including one that fills the window with a sandboxed frame, opens the same publisher in a dialog over it and makes a new relik, and a relik that takes file drops itself keeps them. The homepage takes a drop the same way, and every page's top bar ends in an Upload button that opens a file chooser and the same dialog.
@@ -394,7 +394,7 @@ Not proven here: the loopback upload is same-origin, so the browser's cross-orig
 
 # Owned publishing
 
-With `RELIC_PUBLISH_IDENTITY=required`, no publish or republish succeeds without
+No publish or republish succeeds without
 a verified owner. This path runs the built MCP bundle and headless Chrome against
 such a server: unsigned grants and republishes are refused with no state change,
 a new person enrolls a machine through the browser and publishes, an old
@@ -411,9 +411,8 @@ bun run --cwd packages/relic-viewer build
 RELIC_CHROME_PATH=<isolated-headless-shell> bun packages/relic-mcp/test/owned-publish-path.ts
 ```
 
-It runs on the memory store and memory object storage. After the flag is turned on
-in production, prove there: an unsigned grant returns 401, a publish from an
-approved machine reports its owner, an existing ownerless link still opens, and a
+It runs on the memory store and memory object storage. In production, prove:
+an unsigned grant returns 401, a publish from an approved machine reports its owner, an existing ownerless link still opens, and a
 signed-in web publish succeeds.
 
 # Multi-file codec

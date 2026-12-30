@@ -156,8 +156,7 @@ After that, publishing and republishing take no prompt, and the relik appears
 under your dashboard. Use `relic-mcp` 0.26.1 or later. CI and other unattended
 hosts need an approved device file, supplied through `RELIC_DEVICE_KEYS`. The
 service stores the verified address or identity of who published each new relik.
-On your own deployment, `RELIC_PUBLISH_IDENTITY` is `off` by default and
-`required` enforces this.
+A deployment of your own enforces this too.
 
 It also exposes `relic_republish`, which posts a new version of a file to an
 existing relik's URL. It takes the relik id and a path (with an optional
