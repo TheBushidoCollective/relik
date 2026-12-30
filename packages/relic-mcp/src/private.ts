@@ -45,6 +45,7 @@ import {
   type WrapJSON,
   type SealJSON,
 } from '@relic/format/private';
+import { deriveStateKeys, stateCarryEntries } from '@relic/format/state';
 import {
   admittedDevices,
   assertOwnerPin,
@@ -87,6 +88,7 @@ import {
   explainPublisherRefusal,
   postAsPublisher,
 } from './publisher.ts';
+import { fetchStateList } from './state-list.ts';
 import {
   loadPrivateInventory,
   loadPrivatePublishState,
@@ -171,6 +173,8 @@ export interface PrivateRepublishResult {
   readonly report_url: string;
   readonly disclosure_url: string;
   readonly notify: boolean;
+  /** False when saved values were not carried onto this version. */
+  readonly state_carried: boolean;
   readonly recipients: readonly PrivateRecipientOutput[];
   readonly shape: 'file' | 'folder';
   readonly folder?: FolderReport | undefined;
@@ -1083,7 +1087,7 @@ export async function republishPrivate(
     state.publish_token,
     session.pin
   );
-  await writeState(input.relic_id, {
+  const published: PrivatePublishState = {
     ...state,
     shape: source.shape,
     version: first.version,
@@ -1099,7 +1103,8 @@ export async function republishPrivate(
     filename,
     content_sha256: digest,
     updated_at: new Date().toISOString(),
-  });
+  };
+  await writeState(input.relic_id, published);
 
   await putContainer(
     deps,
@@ -1168,10 +1173,49 @@ export async function republishPrivate(
     report_url: String(grant['report_url']),
     disclosure_url: String(grant['disclosure_url']),
     notify: input.notify !== false,
+    state_carried: await carrySharedState(
+      deps,
+      input.relic_id,
+      published,
+      first.version
+    ),
     recipients: recipientOutput(first.readers),
     shape: source.shape,
     folder: source.folder,
   };
+}
+
+/**
+ * Seal the saved values of earlier versions again under the new version's key,
+ * so a reader granted only that version still sees them. It never fails the
+ * publish: the owner's next visit in a browser carries what this could not.
+ */
+async function carrySharedState(
+  deps: PublishDeps,
+  relicId: string,
+  state: PrivatePublishState,
+  version: number
+): Promise<boolean> {
+  try {
+    const { epochs } = await fetchStateList(relicId, state.publish_token, deps);
+    const entries = await stateCarryEntries({
+      relicId,
+      version,
+      epochs,
+      keysFor: async (epoch) =>
+        deriveStateKeys(await privateVersionKey(deps, relicId, state, epoch)),
+    });
+    if (entries !== undefined) {
+      await postJson(
+        deps,
+        `${deps.serviceOrigin}/api/relics/${relicId}/state/carry`,
+        { publish_token: state.publish_token, version, entries }
+      );
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

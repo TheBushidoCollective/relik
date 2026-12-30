@@ -18,6 +18,7 @@ import {
   type StateWriteResponse,
 } from '@relic/format/state';
 import { decisionShareProof } from '../decisions.ts';
+import { carryState } from './carry.ts';
 import type { ViewerDeps } from '../viewer.ts';
 
 /** At most one write request per tab in this long. */
@@ -77,6 +78,8 @@ export interface StateClientOptions {
   readonly relicId: string;
   readonly deps: Pick<ViewerDeps, 'fetch' | 'serviceOrigin'>;
   readonly private: boolean;
+  /** The reader owns this private relik, so their visit may carry values. */
+  readonly owner?: boolean;
   /** The version the page opened as current. Saves name it. */
   readonly version: number;
   readonly keyFor: (version: number) => Promise<Uint8Array>;
@@ -151,6 +154,8 @@ export function createStateClient(options: StateClientOptions): StateClient {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastSent = Number.NEGATIVE_INFINITY;
   let blockedUntil = 0;
+  /** One carry per open: a refused one waits for the owner's next visit. */
+  let carried = false;
   /** Bumped by every write response, so a list older than one is dropped. */
   let generation = 0;
   let loading: Promise<void> | undefined;
@@ -287,9 +292,14 @@ export function createStateClient(options: StateClientOptions): StateClient {
     if (loaded) {
       for (const [key, value] of next) {
         const held = values.get(key);
-        if (held?.rev !== value.rev || held.epoch !== value.epoch) {
-          changed.add(key);
-        }
+        // A carried value moved epoch but is the same save.
+        const same =
+          held !== undefined &&
+          (held.epoch === value.epoch
+            ? held.rev === value.rev
+            : held.author === value.author &&
+              held.updatedAt === value.updatedAt);
+        if (!same) changed.add(key);
       }
     }
     values = next;
@@ -302,6 +312,21 @@ export function createStateClient(options: StateClientOptions): StateClient {
     cursor = listed.cursor;
     emit();
     if (wasOffline) schedule();
+    if (
+      !carried &&
+      options.owner === true &&
+      listed.current_version === options.version &&
+      !listed.older_hidden
+    ) {
+      carried = true;
+      void carryState({
+        relicId,
+        version: listed.current_version,
+        epochs: listed.epochs,
+        keysFor,
+        send: (body) => post(`${base}/carry`, body),
+      }).then((done) => (done && !disposed ? load() : undefined));
+    }
   };
 
   const load = (): Promise<void> => {

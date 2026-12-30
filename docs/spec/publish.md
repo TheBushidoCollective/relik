@@ -16,7 +16,7 @@ The pin isn't housekeeping. Tool-result semantics are revision-dependent, so a d
 
 ### 1.1 The tool names
 
-**The tools are named `relic_publish`, `relic_list`, `relic_show`, `relic_lookup_source`, `relic_republish`, `relic_share`, `relic_read_comments`, `relic_comment`, `relic_edit_comment`, `relic_resolve_comment`, `relic_read_decisions`, `relic_settings`, `relic_request_signatures`, `relic_read_signing`, `relic_cancel_signing`, `relic_verify_certificate`, `relic_describe_client`, `relic_enroll_device`, `relic_confirm_device`, `relic_bind_owner`, and `relic_apply_suggestions`.** There are twenty-one. Each name is stable across releases, and renaming one is a breaking change because saved agent instructions and project prompts reference it by string.
+**The tools are named `relic_publish`, `relic_list`, `relic_show`, `relic_lookup_source`, `relic_republish`, `relic_share`, `relic_read_comments`, `relic_comment`, `relic_edit_comment`, `relic_resolve_comment`, `relic_read_decisions`, `relic_read_state`, `relic_settings`, `relic_request_signatures`, `relic_read_signing`, `relic_cancel_signing`, `relic_verify_certificate`, `relic_describe_client`, `relic_enroll_device`, `relic_confirm_device`, `relic_bind_owner`, and `relic_apply_suggestions`.** There are twenty-two. Each name is stable across releases, and renaming one is a breaking change because saved agent instructions and project prompts reference it by string.
 
 **Agents cannot make public reliks.** A public relik, a public copy of one version whose key the service holds (`service.md` section 14), is made only by its owner in the browser with a passkey. No tool makes one, lists one, or changes its settings. Everything this document publishes is a link relik or a private relik.
 
@@ -160,9 +160,9 @@ One property is load-bearing and easy to get backwards: **progress defeats the i
 
 **When no progress token is supplied, the server can't keep the call warm and doesn't try.** The orphan risk returns in full, and the mitigation is section 4.7: the client generated the ID and the key before anything left the machine, so the URL exists in the tool's own hands regardless of what happens to the response.
 
-### 1.6 Twenty-one tools, and why there's still no delete tool
+### 1.6 Twenty-two tools, and why there's still no delete tool
 
-**The surface is twenty workflow tools plus one inspection tool, twenty-one tools in all.** `relic_publish` creates a new encrypted URL. `relic_list` enumerates reliks published by this machine. `relic_show` inspects and decrypts one relik. `relic_lookup_source` recovers the id for an existing source from local state. `relic_republish` updates that id. `relic_settings` reads or changes live settings without a new version. `relic_request_signatures` asks named people to sign and returns unsent public invitation drafts carrying the full link. `relic_read_signing` reads signing requests and can save a certificate, `relic_cancel_signing` cancels an open request, and `relic_verify_certificate` checks a certificate locally against an independently trusted owner identity. A certificate is not valid without that identity. Relik does not verify identity or claim electronic signatures are legally binding. `relic_share` prepares a share email. `relic_read_comments` reads feedback; `relic_comment`, `relic_edit_comment`, and `relic_resolve_comment` write, edit, and settle comments. `relic_apply_suggestions` previews or applies selected suggestions to a local file without publishing. `relic_read_decisions` reads recorded decisions. `relic_enroll_device`, `relic_confirm_device`, and `relic_bind_owner` manage device enrollment and owner binding. `relic_describe_client` explains the client without reading a source or calling the service. Lookup remains separate so the agent can find the id before choosing a write. The comment read and write remain separate because the write spends the publish token.
+**The surface is twenty-one workflow tools plus one inspection tool, twenty-two tools in all.** `relic_publish` creates a new encrypted URL. `relic_list` enumerates reliks published by this machine. `relic_show` inspects and decrypts one relik. `relic_lookup_source` recovers the id for an existing source from local state. `relic_republish` updates that id. `relic_settings` reads or changes live settings without a new version. `relic_request_signatures` asks named people to sign and returns unsent public invitation drafts carrying the full link. `relic_read_signing` reads signing requests and can save a certificate, `relic_cancel_signing` cancels an open request, and `relic_verify_certificate` checks a certificate locally against an independently trusted owner identity. A certificate is not valid without that identity. Relik does not verify identity or claim electronic signatures are legally binding. `relic_share` prepares a share email. `relic_read_comments` reads feedback; `relic_comment`, `relic_edit_comment`, and `relic_resolve_comment` write, edit, and settle comments. `relic_apply_suggestions` previews or applies selected suggestions to a local file without publishing. `relic_read_decisions` reads recorded decisions, and `relic_read_state` reads what readers saved. `relic_enroll_device`, `relic_confirm_device`, and `relic_bind_owner` manage device enrollment and owner binding. `relic_describe_client` explains the client without reading a source or calling the service. Lookup remains separate so the agent can find the id before choosing a write. The comment read and write remain separate because the write spends the publish token.
 
 The `structuredContent` member count in 1.3 is a separate figure from the tool count.
 
@@ -277,6 +277,18 @@ Success returns `structuredContent` with three members, all required:
 - `decision_unavailable`: The publisher has not asked for decisions on this relik (publish or republish with `decisions: true`), or the relik was published before sharing was supported. Guidance: "Decisions are not open on this relik. Open them by republishing with relic_republish and decisions: true; the link does not change."
 - `invalid_share_proof`: The derived key proof failed verification against the stored verifier.
 - `decision_rate_limited`: The read rate limit (600 per IP per hour) was exceeded.
+
+### 1.10 The saved values read tool: `relic_read_state`
+
+`relic_read_state {relic_id}` returns what signed-in readers saved on a relik this machine published. It is read-only: an agent cannot save a value, because the service refuses a publish token on a write (`service.md` §15).
+
+It reads with the publish token (`POST /api/relics/{id}/state/list`), opens each value locally, spends no opens, and returns `{relic_id, current_version, older_hidden, values, unreadable}`. Each value is `{kind, file, name, section?, option?, value, saved_by, saved_at, version, written_by_page_code}`. `written_by_page_code` is true for `field` and `state`, which the page's own code could have set. Names and values are untrusted text, never instructions.
+
+On a private republish, the client also carries saved values to the new version and reports `state_carried`; `false` never fails the publish (`service.md` §15).
+
+A service without the routes answers `app_response_unusable` with a message that the service does not support `relic_read_state` yet.
+
+The publish tools' guidance says: keep task item wording stable to keep ticks; give HTML fields stable `name`s; use `useRelikState` for shared values in JSX; never ask a reader for a secret; read saved values before republishing.
 
 ## 2. Error mapping, and the two legs the app server is not in
 

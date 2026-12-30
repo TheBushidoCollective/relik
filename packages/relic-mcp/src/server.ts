@@ -772,6 +772,11 @@ export const REPUBLISH_TOOL_DEFINITION = {
         type: 'boolean',
         description: 'Whether a change notice was sent for this version.',
       },
+      state_carried: {
+        type: 'boolean',
+        description:
+          'Private reliks only. False when values readers saved on earlier versions were not carried onto this one.',
+      },
       owner: OWNER_SCHEMA,
     },
     required: [
@@ -3424,6 +3429,10 @@ async function callRepublishPrivate(
               `Republished relik ${result.relic_id} privately as version ${result.version}. ` +
               'The link is unchanged and carries no key. Readers with a grant open ' +
               `version ${result.version} with their own passkey.` +
+              (result.state_carried
+                ? ''
+                : '\n\nValues readers saved on earlier versions were not carried to ' +
+                  'this one. Opening the relik in a browser as its owner carries them.') +
               (renewal === '' ? '' : `\n\n${renewal}`),
           },
         ],

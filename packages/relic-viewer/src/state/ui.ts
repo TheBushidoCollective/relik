@@ -1283,6 +1283,7 @@ export function createSharedState(options: SharedStateOptions): SharedState {
         relicId,
         deps,
         private: first.access === 'private',
+        owner: first.access === 'private' && first.manage === true,
         version: first.currentVersion,
         keyFor: keyForView(first),
       });

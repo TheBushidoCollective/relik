@@ -604,6 +604,28 @@ The portable verifier is stricter on trailing authenticator data: it rejects ext
 
 **What the verifier cannot check offline.** A receipt's `key_commitment` is checked against the seal by the service. The certificate does not carry the seal, so the verifier does not check it. The passkey's binding to an identity is checked by the service at registration, not by the certificate.
 
+### 3.22 Saved values
+
+`@relic/format/state` seals what readers save on a relik. The routes are `service.md` §15; what the viewer does with them is `viewer.md` §4.1.
+
+**Keys.** From the content key (the link's key, or a private version's key), HKDF-SHA-256 with an empty salt derives `K_state` (info `relic/state/v1`, 16 bytes) and `K_slot` (info `relic/state-slot/v1`, 32 bytes).
+
+**Slot.** `slot = base64url(HMAC-SHA256(K_slot, canonicalKey)[0..16])`, so the service never sees a field name or item text. Canonical keys are `["task", path, section, text, nth]`, `["field", path, form, name, option, nth]` and `["state", key]`, where `path` is the folder manifest path or `''` for a single file. A canonical key is at most 512 bytes; longer task text is hashed, and such an item cannot be adopted after a move.
+
+**Sealing.** `base64url(nonce(12) || AES-128-GCM)`, with additional data `relic/state/v1\n{relicId}\n{epoch}\n{slot}`. A ciphertext moved to another relik, epoch or slot does not open. Epoch is `0` for a link relik and the version number for a private one. The service can still replace a value with an older one for the same slot; the format does not detect that, and this is an accepted limit.
+
+**Record.** Strictly validated JSON, at most 8,192 bytes before sealing (10,960 ciphertext characters):
+
+```
+{ v: 1, kind: 'task',  path, section, text, nth, value: boolean, base: boolean }
+{ v: 1, kind: 'field', path, form, name, option: string | null, nth, value: string | boolean | string[] }
+{ v: 1, kind: 'state', key, value: JSON }
+```
+
+`base` is the source marker when the value was saved.
+
+**Limits.** 500 values and 512 KiB of ciphertext per epoch, 25 writes per request, request body at most 300 KiB.
+
 
 ## 4. Routed to `shape`
 

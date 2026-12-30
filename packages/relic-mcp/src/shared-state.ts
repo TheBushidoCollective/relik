@@ -12,7 +12,6 @@ import {
   canonicalStateKey,
   deriveStateKeys,
   openState,
-  type StateEpochView,
   type StateJson,
   type StateKeys,
   type StateRecord,
@@ -20,12 +19,8 @@ import {
 } from '@relic/format/state';
 import { type LocalRelic, localRelic } from './comments.ts';
 import { privateVersionKey } from './private.ts';
-import {
-  type PublishDeps,
-  PublishError,
-  postJson,
-  ServerRefusal,
-} from './publish.ts';
+import { type PublishDeps, PublishError, ServerRefusal } from './publish.ts';
+import { fetchStateList, type StateList } from './state-list.ts';
 import { jsonLine } from './untrusted-text.ts';
 
 export interface SavedValue {
@@ -50,33 +45,6 @@ export interface ReadStateResult {
   readonly values: readonly SavedValue[];
   /** Saved values this machine could not open. */
   readonly unreadable: number;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isCount(value: unknown): value is number {
-  return Number.isSafeInteger(value) && (value as number) >= 0;
-}
-
-function isStateRow(value: unknown): value is StateRow {
-  return (
-    isObject(value) &&
-    typeof value['author'] === 'string' &&
-    isCount(value['updatedAt']) &&
-    isCount(value['version']) &&
-    typeof value['ciphertext'] === 'string'
-  );
-}
-
-function isStateEpoch(value: unknown): value is StateEpochView {
-  return (
-    isObject(value) &&
-    isCount(value['epoch']) &&
-    isObject(value['entries']) &&
-    Object.values(value['entries']).every(isStateRow)
-  );
 }
 
 function savedValue(record: StateRecord, row: StateRow): SavedValue {
@@ -135,15 +103,9 @@ export async function readSharedState(
 ): Promise<ReadStateResult> {
   const local = await localRelic(relicId);
 
-  let data: unknown;
+  let data: StateList;
   try {
-    // The publish token reads both kinds of relik, including a link relik too
-    // old to have a share proof.
-    data = await postJson(
-      deps,
-      `${deps.serviceOrigin}/api/relics/${relicId}/state/list`,
-      { publish_token: local.state.publish_token }
-    );
+    data = await fetchStateList(relicId, local.state.publish_token, deps);
   } catch (error) {
     if (
       error instanceof ServerRefusal &&
@@ -159,24 +121,9 @@ export async function readSharedState(
     throw error;
   }
 
-  if (
-    !isObject(data) ||
-    data['relic_id'] !== relicId ||
-    !isCount(data['current_version']) ||
-    typeof data['older_hidden'] !== 'boolean' ||
-    !Array.isArray(data['epochs']) ||
-    !data['epochs'].every(isStateEpoch)
-  ) {
-    throw new PublishError(
-      'app_response_unusable',
-      'The service returned an invalid saved state response shape.',
-      { relic_id: relicId }
-    );
-  }
-
   // Newest epoch first, so a carried or re-saved value hides its older copy.
   // Slots differ between epochs, so the record's own key is what matches them.
-  const epochs = [...data['epochs']].sort((a, b) => b.epoch - a.epoch);
+  const epochs = [...data.epochs].sort((a, b) => b.epoch - a.epoch);
   const seen = new Set<string>();
   const values: SavedValue[] = [];
   let unreadable = 0;
@@ -209,8 +156,8 @@ export async function readSharedState(
 
   return {
     relic_id: relicId,
-    current_version: data['current_version'],
-    older_hidden: data['older_hidden'],
+    current_version: data.current_version,
+    older_hidden: data.older_hidden,
     values,
     unreadable,
   };

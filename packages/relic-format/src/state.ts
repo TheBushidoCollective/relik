@@ -382,6 +382,63 @@ export async function resealState(
   return { ...sealed, record };
 }
 
+/**
+ * What `version` of a private relik is missing: every value held only by an
+ * earlier epoch, sealed again for it. `epochs` is the list response, newest
+ * value winning. `undefined` when there is nothing to carry. A value that does
+ * not open with its epoch's key opens for nobody, so it is left behind. A key
+ * that cannot be had rejects, because a carry marks the version complete.
+ */
+export async function stateCarryEntries(input: {
+  readonly relicId: string;
+  readonly version: number;
+  readonly epochs: readonly StateEpochView[];
+  readonly keysFor: (epoch: number) => Promise<StateKeys>;
+}): Promise<StateCarryEntry[] | undefined> {
+  const { relicId, version } = input;
+  const current = input.epochs.find((doc) => doc.epoch === version);
+  const earlier = input.epochs
+    .filter((doc) => doc.epoch < version)
+    .sort((a, b) => b.epoch - a.epoch);
+  if (current?.complete === true || earlier.length === 0) return undefined;
+
+  const to = { keys: await input.keysFor(version), epoch: version };
+  // A slot is its key's, so a slot already taken holds a newer value.
+  const taken = new Set(Object.keys(current?.entries ?? {}));
+  const carried: StateCarryEntry[] = [];
+  for (const { epoch, entries } of earlier) {
+    const rows = Object.entries(entries);
+    if (rows.length === 0) continue;
+    const keys = await input.keysFor(epoch);
+    const sealed = await Promise.all(
+      rows.map(async ([slot, row]) => {
+        const from = { relicId, epoch, slot, keys };
+        try {
+          const moved = await resealState(
+            { ...from, ciphertext: row.ciphertext },
+            to
+          );
+          return {
+            slot: moved.slot,
+            ciphertext: moved.ciphertext,
+            from_epoch: epoch,
+            from_slot: slot,
+            from_rev: row.rev,
+          };
+        } catch {
+          return undefined;
+        }
+      })
+    );
+    for (const entry of sealed) {
+      if (entry === undefined || taken.has(entry.slot)) continue;
+      taken.add(entry.slot);
+      carried.push(entry);
+    }
+  }
+  return carried;
+}
+
 /** Strictly validate a decoded record. Unknown fields are refused. */
 export function parseStateRecord(value: unknown): StateRecord {
   if (!isRecord(value) || Array.isArray(value) || value['v'] !== 1) {
