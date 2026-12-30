@@ -1,4 +1,4 @@
-import { directoryEntry } from '@relic/format';
+import { directoryEntry, VERSION_MARKER } from '@relic/format';
 import type { FolderRelic } from './folder-relic.ts';
 import type { MarkdownResolver } from './markdown.ts';
 
@@ -73,6 +73,31 @@ export function resolveFolderReference(
       directoryEntry(entries, joined) ??
       (joined === '' ? defaultIndex : undefined);
   return index === undefined ? undefined : { index, fragment, search };
+}
+
+/**
+ * The folder-root reference named by a link to this relik's own address,
+ * `<origin>/<id>#/docs/a.html`, with or without the key before the path.
+ * Nothing when the link goes anywhere else.
+ */
+export function ownEntryReference(
+  href: string,
+  origin: string,
+  relicId: string
+): string | undefined {
+  const url = new URL(href);
+  if (
+    url.origin !== origin ||
+    url.pathname !== `/${relicId}` ||
+    url.search !== ''
+  )
+    return undefined;
+  const slash = url.hash.indexOf('/');
+  if (slash < 0) return undefined;
+  const head = url.hash.slice(1, slash);
+  return head === '' || head.startsWith(VERSION_MARKER)
+    ? url.hash.slice(slash)
+    : undefined;
 }
 
 /**

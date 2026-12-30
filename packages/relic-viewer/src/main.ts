@@ -330,6 +330,7 @@ import {
   folderMarkdown,
   frameOpenBudget,
   resolveFolderReference,
+  ownEntryReference,
   scrollToFolderFragment,
 } from './folder-links.ts';
 import type { FolderAddress, FolderRelic } from './folder-relic.ts';
@@ -1910,8 +1911,32 @@ export function sandboxFrame(
     if (isFrameOpenLinkMessage(data)) {
       // The frame's request is offered to the reader, never acted on here.
       const destination = describeLinkRequest(data.href);
-      if (destination !== undefined)
-        linkBar.request(destination, data.scripted === true);
+      if (destination === undefined) return;
+      // A folder page that names this relik's own address means a sibling file.
+      const own =
+        view.folder && view.relicId !== undefined
+          ? ownEntryReference(
+              destination.href,
+              window.location.origin,
+              view.relicId
+            )
+          : undefined;
+      if (
+        own !== undefined &&
+        view.folder &&
+        resolveFolderReference(view.folder, own)
+      )
+        frame.dispatchEvent(
+          new CustomEvent('relic:frame-open-entry', {
+            detail: {
+              type: 'relic:open-entry',
+              target: own,
+              replace: false,
+            } satisfies FrameOpenEntryMessage,
+            bubbles: true,
+          })
+        );
+      else linkBar.request(destination, data.scripted === true);
       return;
     }
     if (isFrameScrollMessage(data)) {

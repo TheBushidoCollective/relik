@@ -366,8 +366,13 @@ document.addEventListener('input', () => parent.postMessage({probe: 'typed',
       // one would be too.
       await page.click(30, 35 + 6 * 40);
       await page.type('ok');
-      const seen = await page.until((now) =>
-        sets(now).some((set) => set.json === '"ok"')
+      // The write is posted before the page's own probe of the same keystroke,
+      // so both have to have arrived.
+      const seen = await page.until(
+        (now) =>
+          sets(now).some((set) => set.json === '"ok"') &&
+          (now.probes.at(-1)?.['values'] as string[] | undefined)?.at(-1) ===
+            'ok'
       );
       expect(seen.probes.at(-1)?.['values']).toEqual([...secrets, 'ok']);
       // Everything but the tree of the published page.
