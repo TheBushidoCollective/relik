@@ -14,6 +14,10 @@ Written against `8405d05d`. Paths: `srv/` = `packages/relic-server/src/`, `vw/` 
 - New private reliks have no expiry unless one is set.
 - Setup prompts for a second passkey or a recovery holder. The prompt can be skipped.
 - Editors publish new versions in a browser first. Their agents come later.
+- A link can carry an optional name, sealed to the owner so only they can read it.
+- Removing a person also blocks them from editing through any link (an owner-signed `editor_block`). The link keeps working for others.
+- Each private relik title is sealed to the owner, so their dashboard shows names.
+- The keyless page accepts a link or its 12 words. An editor can cancel their own unfinished upload. The bar names the new-relik upload "New relik".
 
 ### Limits of these decisions
 
