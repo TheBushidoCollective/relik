@@ -6,6 +6,7 @@ import {
   folderMarkdown,
   frameOpenBudget,
   resolveFolderReference,
+  ownEntryReference,
 } from '../src/folder-links.ts';
 import { renderMarkdown } from '../src/markdown.ts';
 
@@ -21,6 +22,30 @@ const folder = {
     ],
   },
 } as unknown as FolderRelic;
+
+describe('links to the relik’s own address', () => {
+  const own = (href: string): string | undefined =>
+    ownEntryReference(href, 'https://relik.link', 'abc');
+
+  test('name the entry, with or without the key', () => {
+    expect([
+      own('https://relik.link/abc#/docs/a.md'),
+      own('https://relik.link/abc#r1AAAAAAAAAAAAAAAAAAAAAA/docs/a.md'),
+    ]).toEqual(['/docs/a.md', '/docs/a.md']);
+  });
+
+  test('leave every other address to the confirmation', () => {
+    for (const href of [
+      'https://relik.link/abd#/docs/a.md',
+      'https://evil.example/abc#/docs/a.md',
+      'https://relik.link/abc?access=share#/docs/a.md',
+      'https://relik.link/abc#section/a',
+      'https://relik.link/abc#r1AAAAAAAAAAAAAAAAAAAAAA',
+      'https://relik.link/abc',
+    ])
+      expect(own(href)).toBeUndefined();
+  });
+});
 
 describe('page-driven opens', () => {
   test('run out however far apart, until the reader acts', () => {
