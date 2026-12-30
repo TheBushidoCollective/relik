@@ -280,6 +280,7 @@ S0 to S5 land as one PR with flags off. Fix 0 lands first and S6 follows. `vw/ma
 ### S1. Server
 - **Files:** `srv/{app,store,gcsstore,config,index,problems,state,signing}.ts`, `srv/private/{access,relic,attest,publish,context,devices}.ts`, new `srv/private/{caller,links}.ts`, server tests, `deploy/terraform/**`, `deploy.yml`.
 - **Change:** D3 to D7, D8 items 1 and 2, server side of D9, D10, and policy page copy.
+- **From S0:** re-adding a person also records an `access_level`, which lifts an earlier block (a `grant` carries an email and is never served to link callers); the `revoke` purpose may carry one `editor_block`; `/recipients` returns blocks; link callers get `recovery: null`.
 - **Non-goals:** `/edits`, old link reliks, the 200-open cap.
 - **Acceptance, on both stores:**
   - Every row of the D4 table is refused one level down and allowed at its level.
@@ -347,6 +348,8 @@ Independent security review is required for S0, S1 and S6, one round covering al
 | S6 | Editor seal accepted after downgrade | Race test on both stores |
 
 **Accepted residuals:**
+- A seal dated between two blocks of the same editor passes the client check, because the floor keeps only the latest block. The server refuses such a seal when it is made.
+- Sealed names and titles are not authenticated (HPKE base mode), so a dishonest service could substitute one. Include in the security review.
 - A machine's label is inside its signed certificate, so link readers' browsers receive it.
 - A stolen machine key plus a dishonest service could backdate a link.
 - A view-link holder with a modified browser could join presence, because the relay does not authenticate (`srv/presence.ts:50`).
