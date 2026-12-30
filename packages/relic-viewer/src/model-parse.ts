@@ -1,5 +1,10 @@
-export type ModelFormat = 'stl' | 'obj';
-export type ModelWarning = 'geometry-only' | 'color-ignored';
+export type ModelFormat = 'stl' | 'obj' | '3mf';
+export type ModelWarning =
+  | 'geometry-only'
+  | 'color-ignored'
+  | 'materials-ignored'
+  | 'paint-ignored'
+  | 'helpers-hidden';
 export type ModelErrorCode =
   | 'invalid-format'
   | 'invalid-data'
@@ -18,6 +23,25 @@ export interface ParsedModel {
   positions: Float32Array;
   bounds: ModelBounds;
   warnings: ModelWarning[];
+  /** Set when the format declares its unit and positions are converted. */
+  unit?: 'mm';
+  /**
+   * A 3MF places copies of shared meshes: `positions` then holds each mesh
+   * once, `draws` names its vertex range, and `placements` holds 15 floats per
+   * copy (3x4 placement, then linear RGB). `bounds` are of the placed model.
+   */
+  draws?: ModelDraw[];
+  placements?: Float32Array;
+  /** Whether copy and vertex colors come from the file. */
+  tinted?: boolean;
+  /** Linear RGB per vertex, normalized, for faces that carry their own color. */
+  colors?: Uint16Array;
+}
+
+export interface ModelDraw {
+  start: number;
+  count: number;
+  copies: number;
 }
 
 export interface ModelParseRequest {
@@ -864,6 +888,7 @@ function parseObj(bytes: Uint8Array): ParsedModel {
   return { positions, bounds, warnings: ['geometry-only'] };
 }
 
+/** STL and OBJ. A 3MF is a compressed package, read by `parse3mf`. */
 export function parseModel(
   format: ModelFormat,
   bytes: Uint8Array

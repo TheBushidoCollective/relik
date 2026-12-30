@@ -1124,6 +1124,17 @@ Authorized by Jason Waldrip on 2026-11-10.
   egress ceiling must be reviewed against this change; this record does not
   claim that an external monitor was changed.
 
+## 2026-12-29: 3MF preview, with its own limits
+
+- 3MF is a `model` format beside STL and OBJ, and takes the same generic public
+  card.
+- STL and OBJ keep their limits. 3MF admits a 32 MiB package, 192 MiB of
+  inflated XML, 2,000,000 distinct triangles and 16,000,000 placed triangles,
+  so that ordinary Bambu Studio projects open: the requester's own files ran to
+  1.8 million distinct and 10.7 million placed triangles.
+- Per-triangle paint and textures are not drawn. The view says so rather than
+  showing a guess.
+
 ## 2026-11-10: OpenTimelineIO timelines render locally into the archive as a program, with focus-only fallback
 
 The publisher and viewer paths are implemented on PR 155. Release remains blocked on playback proof: one legacy cold start measured 411.3 ms against the 350 ms limit, and active external audio prevented the program's cold-device qualification. `packages/relic-mcp/PATH.md` lists the release checks. (Status superseded on 2026-11-13: see "The OpenTimelineIO proof splits into a blocking slice and a reported one" below.)

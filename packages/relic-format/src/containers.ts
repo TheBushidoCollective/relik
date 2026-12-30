@@ -1,6 +1,12 @@
 import { assertSafeZipPath, indexZip, type ZipSource } from './zip-index.ts';
 
-export type ZipContainerKind = 'otio' | 'docx' | 'xlsx' | 'epub' | 'archive';
+export type ZipContainerKind =
+  | 'otio'
+  | 'docx'
+  | 'xlsx'
+  | 'epub'
+  | '3mf'
+  | 'archive';
 
 const LIMITS = {
   maxArchiveBytes: Number.MAX_SAFE_INTEGER,
@@ -9,6 +15,7 @@ const LIMITS = {
   maxTotalBytes: 200 * 1024 * 1024,
 };
 const EPUB_TYPE = 'application/epub+zip';
+const MODEL_PART = /^3D\/[^/]+\.model$/i;
 
 function fromNames(
   names: ReadonlySet<string>,
@@ -21,6 +28,8 @@ function fromNames(
     const excel = names.has('xl/workbook.xml');
     if (word && !excel) return 'docx';
     if (excel && !word) return 'xlsx';
+    if (!word && !excel && [...names].some((name) => MODEL_PART.test(name)))
+      return '3mf';
   }
   return 'archive';
 }
@@ -133,11 +142,29 @@ export async function zipContainerKind(
 ): Promise<ZipContainerKind> {
   signal?.throwIfAborted();
   try {
-    const result = await indexZip(source, LIMITS, undefined, signal);
+    // A 3MF mesh part can be far larger than the Office limits, and only the
+    // names are read here, so the size limits apply to every other kind below.
+    const result = await indexZip(
+      source,
+      {
+        ...LIMITS,
+        maxEntryBytes: Number.MAX_SAFE_INTEGER,
+        maxTotalBytes: Number.MAX_SAFE_INTEGER,
+      },
+      undefined,
+      signal
+    );
     signal?.throwIfAborted();
     if (!result.ok) return 'archive';
     const entries = result.index.entries;
     const names = new Set(entries.keys());
+    if (fromNames(names, false) === '3mf') return '3mf';
+    let total = 0;
+    for (const entry of entries.values()) {
+      if (entry.size > LIMITS.maxEntryBytes) return 'archive';
+      total += entry.size;
+    }
+    if (total > LIMITS.maxTotalBytes) return 'archive';
     const mimetype = entries.get('mimetype');
     let epub = false;
     if (

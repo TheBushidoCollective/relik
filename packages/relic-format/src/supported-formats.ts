@@ -93,11 +93,11 @@ export const HOMEPAGE_FORMATS: readonly HomepageFormat[] = [
   },
   {
     id: 'model',
-    label: 'STL, OBJ',
+    label: 'STL, OBJ, 3MF',
     description: 'A rotatable 3D view.',
     classes: ['model'],
     structuredKinds: [],
-    extensions: ['stl', 'obj'],
+    extensions: ['stl', 'obj', '3mf'],
   },
   {
     id: 'media',

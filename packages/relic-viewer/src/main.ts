@@ -2362,7 +2362,9 @@ export function buildCurrentStage(
           const format =
             sniffModelFormat(prefix, view.content.size) ??
             modelFormatFromFilename(view.filename) ??
-            modelFormatFromMime(view.declaredMimetype);
+            modelFormatFromMime(view.declaredMimetype) ??
+            // Routed here by its ZIP directory, past what this prefix holds.
+            (prefix[0] === 0x50 && prefix[1] === 0x4b ? '3mf' : undefined);
           if (root.dataset['disposed'] === 'true') return;
           if (!format) throw new Error('Unrecognized model');
           dispose = module.mountModelView(root, format, view.content);

@@ -9180,7 +9180,7 @@ site data for this origin removes every remembered key.
   default; link previews use a generic card carrying the publisher-declared title
   and format label, preventing referenced media frames and track metadata from
   leaking into unencrypted cover previews.
-  STL and OBJ models also use a generic card, rather than exposing geometry in a preview.
+  STL, OBJ and 3MF models also use a generic card, rather than exposing geometry in a preview.
 This moves us from knowing nothing to knowing what kind of thing you published
 and roughly how often it was fetched. It is metadata. It is never content,
 except for a public relik, whose content we can read.

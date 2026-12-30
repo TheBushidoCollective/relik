@@ -366,6 +366,7 @@ export function sniffContentClass(content: Uint8Array): RendererClass {
         if (kind === 'otio') return 'otio';
         if (kind === 'docx' || kind === 'epub') return 'document';
         if (kind === 'xlsx') return 'spreadsheet';
+        if (kind === '3mf') return 'model';
       }
       return signature.cls;
     }
@@ -446,6 +447,16 @@ export function deriveRendererClass(
         if (kind === 'otio') return 'otio';
         if (kind === 'docx' || kind === 'epub') return 'document';
         if (kind === 'xlsx') return 'spreadsheet';
+        if (kind === '3mf') {
+          // As with STL and OBJ: the name must agree, or say nothing.
+          const extension = filenameExtension(filename);
+          return modelFormatFromFilename(filename) === '3mf' ||
+            extension === undefined ||
+            (modelFormatFromFilename(filename) === undefined &&
+              EXTENSIONS[extension] === undefined)
+            ? 'model'
+            : 'archive';
+        }
       }
       return signature.cls;
     }

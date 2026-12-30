@@ -9,7 +9,12 @@ import {
   DirectionalLight,
   DoubleSide,
   HemisphereLight,
+  Color,
+  Group,
+  InstancedMesh,
+  Matrix4,
   Mesh,
+  MeshBasicMaterial,
   MeshStandardMaterial,
   MOUSE,
   PerspectiveCamera,
@@ -29,16 +34,27 @@ import type {
 } from './model-parse.ts';
 import type { RelicContent } from './content.ts';
 
-const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
-const MAX_TRIANGLES = 250_000;
+/** Source size, mesh and parse-time ceilings. A 3MF is a packed project. */
+const MESH_CAPS = {
+  maxBytes: 16 * 1024 * 1024,
+  maxTriangles: 250_000,
+  deadline: 10_000,
+} as const;
+const PACKAGE_CAPS = {
+  maxBytes: 32 * 1024 * 1024,
+  maxTriangles: 2_000_000,
+  deadline: 60_000,
+} as const;
+const MAX_DRAWN_TRIANGLES = 16_000_000;
+const MAX_COPIES = 10_000;
+const PLACEMENT = 15;
 const MAX_BACKING_PIXELS = 4_000_000;
-const PARSER_DEADLINE_MS = 10_000;
 const ROTATION_STEP = Math.PI / 12;
 
 const PARSE_ERRORS: Record<ModelErrorCode, readonly [string, string]> = {
   'invalid-format': [
     'Unsupported model format',
-    'Interactive viewing supports STL and OBJ polygon meshes.',
+    'Interactive viewing supports STL, OBJ and 3MF polygon meshes.',
   ],
   'invalid-data': [
     'Malformed model',
@@ -70,7 +86,15 @@ const WARNINGS: Record<ModelWarning, string> = {
   'geometry-only':
     'Geometry only. Materials, textures and colors are not shown.',
   'color-ignored': 'Geometry only. Color extensions are not shown.',
+  'materials-ignored': 'Textures and blended materials are not shown.',
+  'paint-ignored':
+    'Painted colors are not shown. Each part has its assigned filament color.',
+  'helpers-hidden':
+    'Modifier, negative and support-blocker volumes are not drawn.',
 };
+
+const PACKAGE_LIMIT_DETAIL =
+  'Interactive 3MF viewing stops at 32 MiB of file, 192 MiB of unzipped XML, 2,000,000 distinct triangles, 16,000,000 placed triangles and 10,000 placed parts.';
 
 const ARROWS = {
   left: 'M10 3 5 8l5 5',
@@ -91,15 +115,62 @@ type Graphics = {
   scene: Scene;
   camera: PerspectiveCamera;
   controls: OrbitControls;
-  geometry: BufferGeometry;
+  geometries: BufferGeometry[];
   material: MeshStandardMaterial;
+  /** Flat shading has no normal along a line, so 3MF wireframe is unlit. */
+  wire: MeshBasicMaterial | null;
+  meshes: Mesh[];
   radius: number;
   maxWidth: number;
   maxHeight: number;
 };
 
+/** The draws must partition the positions, and the copies the placements. */
+function validDraws(data: Record<string, unknown>, length: number): boolean {
+  const { draws, placements, colors, tinted } = data;
+  if (
+    !Array.isArray(draws) ||
+    !(placements instanceof Float32Array) ||
+    typeof tinted !== 'boolean' ||
+    (colors !== undefined &&
+      (!(colors instanceof Uint16Array) || colors.length !== length))
+  )
+    return false;
+  let vertex = 0;
+  let copies = 0;
+  let drawn = 0;
+  for (const draw of draws) {
+    if (typeof draw !== 'object' || draw === null) return false;
+    const { start, count, copies: placed } = draw as Record<string, unknown>;
+    if (
+      start !== vertex ||
+      typeof count !== 'number' ||
+      typeof placed !== 'number' ||
+      !Number.isSafeInteger(count) ||
+      !Number.isSafeInteger(placed) ||
+      count <= 0 ||
+      count % 3 !== 0 ||
+      placed <= 0
+    )
+      return false;
+    vertex += count;
+    copies += placed;
+    drawn += (count / 3) * placed;
+  }
+  return (
+    vertex * 3 === length &&
+    copies <= MAX_COPIES &&
+    drawn <= MAX_DRAWN_TRIANGLES &&
+    placements.length === copies * PLACEMENT &&
+    placements.every(Number.isFinite)
+  );
+}
+
 /** Check the data-only worker envelope without rendering worker error text. */
-function modelResponse(value: unknown): ModelParseResponse | null {
+function modelResponse(
+  value: unknown,
+  maxTriangles: number
+): ModelParseResponse | null {
   if (typeof value !== 'object' || value === null) return null;
   const data = value as Record<string, unknown>;
   if (data['type'] !== 'result' || data['id'] !== 1) return null;
@@ -111,7 +182,7 @@ function modelResponse(value: unknown): ModelParseResponse | null {
   }
   if (data['ok'] !== true || !Array.isArray(data['warnings'])) return null;
   if (
-    data['warnings'].length > 2 ||
+    data['warnings'].length > Object.keys(WARNINGS).length ||
     !data['warnings'].every(
       (code) => typeof code === 'string' && Object.hasOwn(WARNINGS, code)
     )
@@ -126,10 +197,13 @@ function modelResponse(value: unknown): ModelParseResponse | null {
     positions.byteLength !== positions.buffer.byteLength ||
     positions.length === 0 ||
     positions.length % 9 !== 0 ||
-    positions.length > MAX_TRIANGLES * 9
+    positions.length > maxTriangles * 9
   ) {
     return null;
   }
+  if (data['unit'] !== undefined && data['unit'] !== 'mm') return null;
+  if (data['draws'] !== undefined && !validDraws(data, positions.length))
+    return null;
   const bounds = data['bounds'];
   if (typeof bounds !== 'object' || bounds === null) return null;
   const { min, max } = bounds as Record<string, unknown>;
@@ -170,6 +244,7 @@ export function mountModelView(
   const events = new AbortController();
   const signal = events.signal;
   const id = `model-help-${++nextViewId}`;
+  const caps = format === '3mf' ? PACKAGE_CAPS : MESH_CAPS;
   let disposed = false;
   let failed = false;
   let worker: Worker | null = null;
@@ -355,8 +430,9 @@ export function mountModelView(
     const current = graphics;
     graphics = null;
     current.controls.dispose();
-    current.geometry.dispose();
+    for (const geometry of current.geometries) geometry.dispose();
     current.material.dispose();
+    current.wire?.dispose();
     current.scene.clear();
     current.renderer.renderLists.dispose();
     current.renderer.dispose();
@@ -417,7 +493,13 @@ export function mountModelView(
 
   function failParse(code: ModelErrorCode): void {
     const [title, detail] = PARSE_ERRORS[code];
-    fail(code, title, detail);
+    fail(
+      code,
+      title,
+      code === 'limit-exceeded' && format === '3mf'
+        ? PACKAGE_LIMIT_DETAIL
+        : detail
+    );
   }
 
   function resize(current: Graphics): boolean {
@@ -527,9 +609,15 @@ export function mountModelView(
     }
   }
 
+  let wireframed = false;
+
   function setWireframe(enabled: boolean): void {
     if (!active() || !graphics || !firstDraw) return;
-    graphics.material.wireframe = enabled;
+    wireframed = enabled;
+    const { material, wire, meshes } = graphics;
+    if (wire)
+      for (const mesh of meshes) mesh.material = enabled ? wire : material;
+    else material.wireframe = enabled;
     solid.setAttribute('aria-pressed', String(!enabled));
     wireframe.setAttribute('aria-pressed', String(enabled));
     scheduleRender();
@@ -601,18 +689,24 @@ export function mountModelView(
     scheduleRender();
   }
 
+  // A colored model keeps the file's colors in either theme.
+  let tinted = false;
+
   function paintMaterial(): void {
-    if (!active() || !graphics) return;
+    if (!active() || !graphics || tinted) return;
     const color = win!
       .getComputedStyle(root)
       .getPropertyValue('--ink-soft')
       .trim();
-    if (color) graphics.material.color.setStyle(color);
+    if (color) {
+      graphics.material.color.setStyle(color);
+      graphics.wire?.color.setStyle(color);
+    }
     scheduleRender();
   }
 
   function mountGeometry(data: ParsedModel): void {
-    const { positions, bounds } = data;
+    const { positions, bounds, colors, draws, placements } = data;
     const extent = [
       bounds.max[0] - bounds.min[0],
       bounds.max[1] - bounds.min[1],
@@ -626,7 +720,8 @@ export function mountModelView(
     const scale = 2 / span;
     const center = bounds.min.map((value, axis) => value + extent[axis]! / 2);
     // Normalize the transferred positions in place, avoiding another mesh copy.
-    for (let index = 0; index < positions.length; index++) {
+    // Placed copies share geometry, so they are normalized as a group instead.
+    for (let index = 0; !draws && index < positions.length; index++) {
       const axis = index % 3;
       const value = positions[index]!;
       if (
@@ -640,7 +735,9 @@ export function mountModelView(
       positions[index] = (value - center[axis]!) * scale;
     }
     let renderer: WebGLRenderer | null = null;
-    let geometry: BufferGeometry | null = null;
+    const geometries: BufferGeometry[] = [];
+    const meshes: Mesh[] = [];
+    let wire: MeshBasicMaterial | null = null;
     let material: MeshStandardMaterial | null = null;
     let controls: OrbitControls | null = null;
     let gl: WebGL2RenderingContext | null = null;
@@ -669,19 +766,92 @@ export function mountModelView(
         stencil: false,
       });
       renderer.setClearColor(0x000000, 0);
-      geometry = new BufferGeometry();
-      geometry.setAttribute('position', new BufferAttribute(positions, 3));
-      geometry.computeVertexNormals();
-      geometry.computeBoundingSphere();
       const radius = Math.hypot(...extent) / span;
+      // Flat shading is what face normals on unshared vertices give, without
+      // storing a second array the size of the mesh. It also holds up under
+      // the mirrored copies a 3MF may place.
       material = new MeshStandardMaterial({
-        color: 0x969e9d,
+        // Scales the file's colors so white filament keeps its shading under
+        // these lights and stays apart from a light page.
+        color: data.tinted ? 0xd2d2d2 : 0x969e9d,
+        vertexColors: colors !== undefined,
+        flatShading: draws !== undefined,
         roughness: 0.75,
         metalness: 0,
         side: DoubleSide,
       });
+      const model = new Group();
+      if (!draws) {
+        const geometry = new BufferGeometry();
+        geometries.push(geometry);
+        geometry.setAttribute('position', new BufferAttribute(positions, 3));
+        geometry.computeVertexNormals();
+        model.add(new Mesh(geometry, material));
+      } else {
+        // Grey rather than white, so white filament still shows as lines.
+        wire = new MeshBasicMaterial({
+          color: data.tinted ? 0xb0b0b0 : 0x969e9d,
+          vertexColors: colors !== undefined,
+          wireframe: true,
+        });
+        const placed = new Group();
+        placed.scale.setScalar(scale);
+        placed.position
+          .set(center[0]!, center[1]!, center[2]!)
+          .multiplyScalar(-scale);
+        const matrix = new Matrix4();
+        const tint = new Color();
+        let copy = 0;
+        for (const { start, count, copies } of draws) {
+          const geometry = new BufferGeometry();
+          geometries.push(geometry);
+          const from = start * 3;
+          const to = (start + count) * 3;
+          geometry.setAttribute(
+            'position',
+            new BufferAttribute(positions.subarray(from, to), 3)
+          );
+          if (colors)
+            geometry.setAttribute(
+              'color',
+              new BufferAttribute(colors.subarray(from, to), 3, true)
+            );
+          const mesh = new InstancedMesh(geometry, material, copies);
+          for (let index = 0; index < copies; index++, copy++) {
+            const at = copy * PLACEMENT;
+            const v = placements!.subarray(at, at + PLACEMENT);
+            // 3MF writes row vectors; Matrix4.set takes column-vector rows.
+            matrix.set(
+              v[0]!,
+              v[3]!,
+              v[6]!,
+              v[9]!,
+              v[1]!,
+              v[4]!,
+              v[7]!,
+              v[10]!,
+              v[2]!,
+              v[5]!,
+              v[8]!,
+              v[11]!,
+              0,
+              0,
+              0,
+              1
+            );
+            mesh.setMatrixAt(index, matrix);
+            if (data.tinted)
+              mesh.setColorAt(index, tint.setRGB(v[12]!, v[13]!, v[14]!));
+          }
+          meshes.push(mesh);
+          placed.add(mesh);
+        }
+        // 3MF builds up along Z; the camera orbits about Y.
+        model.rotation.x = -Math.PI / 2;
+        model.add(placed);
+      }
       const scene = new Scene();
-      scene.add(new Mesh(geometry, material));
+      scene.add(model);
       scene.add(new HemisphereLight(0xffffff, 0x4a5453, 2));
       const key = new DirectionalLight(0xffffff, 2.5);
       key.position.set(3, 5, 4);
@@ -710,8 +880,10 @@ export function mountModelView(
         scene,
         camera,
         controls,
-        geometry,
+        geometries,
         material,
+        wire,
+        meshes,
         radius,
         maxWidth: Math.min(viewportLimits[0]!, textureLimit, renderbufferLimit),
         maxHeight: Math.min(
@@ -720,15 +892,19 @@ export function mountModelView(
           renderbufferLimit
         ),
       };
-      triangles.textContent = `${(positions.length / 9).toLocaleString()} triangles`;
+      const total = draws
+        ? draws.reduce((sum, draw) => sum + (draw.count / 3) * draw.copies, 0)
+        : positions.length / 9;
+      triangles.textContent = `${total.toLocaleString()} triangles`;
       const number = new Intl.NumberFormat(undefined, {
         maximumSignificantDigits: 6,
       });
-      extents.textContent = `${extent.map((value) => number.format(value)).join(' × ')} file units`;
+      extents.textContent = `${extent.map((value) => number.format(value)).join(' × ')} ${data.unit ?? 'file units'}`;
       const codes = new Set(data.warnings);
       for (const code of codes)
         warnings.appendChild(element('p', '', WARNINGS[code]));
       warnings.hidden = codes.size === 0;
+      tinted = data.tinted === true;
       paintMaterial();
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(scheduleRender);
@@ -738,8 +914,9 @@ export function mountModelView(
     } catch {
       if (!graphics) {
         controls?.dispose();
-        geometry?.dispose();
+        for (const geometry of geometries) geometry.dispose();
         material?.dispose();
+        wire?.dispose();
         renderer?.dispose();
         renderer?.forceContextLoss();
         if (!renderer) gl?.getExtension('WEBGL_lose_context')?.loseContext();
@@ -819,7 +996,7 @@ export function mountModelView(
           break;
         case 'w':
         case 'W':
-          setWireframe(!graphics.material.wireframe);
+          setWireframe(!wireframed);
           break;
         default:
           return;
@@ -830,12 +1007,12 @@ export function mountModelView(
     { signal }
   );
 
-  if (format !== 'stl' && format !== 'obj') {
+  if (format !== 'stl' && format !== 'obj' && format !== '3mf') {
     failParse('invalid-format');
-  } else if (content.size > MAX_SOURCE_BYTES) {
+  } else if (content.size > caps.maxBytes) {
     failParse('limit-exceeded');
   } else {
-    void content.readWhole(MAX_SOURCE_BYTES).then(
+    void content.readWhole(caps.maxBytes).then(
       (bytes) => {
         if (!active()) return;
         if (!bytes || bytes.byteLength !== content.size) {
@@ -849,7 +1026,7 @@ export function mountModelView(
           worker.onmessage = (event: MessageEvent<unknown>) => {
             if (!active()) return;
             stopWorker();
-            const response = modelResponse(event.data);
+            const response = modelResponse(event.data, caps.maxTriangles);
             if (!response) failParse('internal-error');
             else if (!response.ok) failParse(response.error);
             else mountGeometry(response);
@@ -865,7 +1042,7 @@ export function mountModelView(
               'Model parsing timed out',
               'The model parser exceeded its interactive limit.'
             );
-          }, PARSER_DEADLINE_MS);
+          }, caps.deadline);
           const copy = bytes.slice().buffer;
           const request: ModelParseRequest = {
             type: 'parse',
