@@ -39,6 +39,9 @@ export async function seedEnrolledDevice(input: {
   process.env['RELIC_DEVICE_KEYS'] = input.keysPath;
   try {
     const entry = await pinDevice(input.origin, owner, device);
+    // An approved device always carries its certificate, which the device
+    // context answers with.
+    if (entry.cert === undefined) throw new Error('pinned without a cert');
     await input.store.putDevice({
       deviceId: device.deviceId,
       ownerIdentityId: owner.identityId,
@@ -49,7 +52,16 @@ export async function seedEnrolledDevice(input: {
       backend: 'file',
       notAfter: Date.now() + 365 * DAY_MS,
       certifiedAt: Date.now(),
-      cert: attestation(),
+      cert: {
+        ...attestation(),
+        statements: [
+          {
+            kind: 'device_cert',
+            statement: entry.cert.statement,
+            identitySignature: entry.cert.identity_signature,
+          },
+        ],
+      },
     });
   } finally {
     if (previous === undefined) delete process.env['RELIC_DEVICE_KEYS'];

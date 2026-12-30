@@ -265,6 +265,9 @@ jobs:
       - name: Private shares path
         shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/private-shares-path.ts
+      - name: Link sharing path
+        shell: stoop sh {0}
+        run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/link-sharing-path.ts
       - name: Settings path
         shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/settings-path.ts

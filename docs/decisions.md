@@ -1430,3 +1430,15 @@ This reverses an earlier position: a rendered HTML or JSX page could send nothin
 - **Existing HTML reliks with forms start offering to save**, since nothing is sent without consent.
 - **A publisher's changed `[ ]` or `[x]`** beats a saved tick for that item only.
 - **Latest value and who saved it** is all that is kept. No history.
+
+## 2026-12-30: Sharing links
+
+Authorized by Jason Waldrip on 2026-12-30. The build plan is `docs/plans/sharing-links/plan.md`, which holds the contracts and the evidence. This entry records the decisions and what they reverse in "Private shares" below. Server and clients ship with `RELIC_SHARING_LINKS` (empty) and `RELIC_LINK_PUBLISH` (`allowed`) off by default.
+
+- **Decided.** Every new relik is private to the owner's passkey. A link is its own revocable grant at view, comment or edit; the content key never appears in it. Making a relik public makes a separate public copy. Agents make view or comment links when asked; edit links are made only by the owner in the browser. Existing link reliks keep working unchanged.
+- **Reversed: the forced private profile.** Private reliks were regulated: no title, no cover, always expiring. A new private relik now has no expiry unless one is set, and `link_preview` opts a title and cover into link previews. A client that sends neither `lifetime` nor `ttl_days` still gets 30 days.
+- **Reversed: session-only web publishing.** An owner offered sharing publishes from `/publish` only with a passkey that returns PRF output. An email-code session alone no longer publishes, and `RELIC_LINK_PUBLISH=refused` closes new key-in-URL publishes from every client.
+- **Reversed: private links carrying no key.** The relik's own URL still has no fragment. A share link is `/{id}#s1<22 chars>`: a link secret from which the link ID, the proof sent to the server and the key that opens the link's wraps are derived. The server stores only the proof's hash and never receives the secret.
+- **Limits.** Turning a link off refuses its next request; it cannot recall what was already read, and a download URL already issued works for up to 15 minutes. Levels are enforced by the server, since every reader holds the content key. Making a link is not proof a person asked for it: machine-made links are labelled with the machine.
+- **Not built.** Publishing by an editor (the plan's S6).
+- **Proof.** `packages/relic-mcp/test/link-sharing-path.ts` runs the reader, level, revocation, republish, old-link and outdated-client cases against the real server, the built relic-mcp and a headless browser.

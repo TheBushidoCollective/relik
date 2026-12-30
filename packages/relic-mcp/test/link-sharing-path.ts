@@ -1,0 +1,733 @@
+/**
+ * Loopback end-to-end check for sharing links (`docs/plans/sharing-links`
+ * section I), over what the other paths do not cover: a private relik opened
+ * signed out by link, view against comment, turning a link off, a republish
+ * and a removal with a live link, an old link relik, and an outdated client.
+ *
+ *   RELIC_CHROME_PATH=<owned headless shell> bun packages/relic-mcp/test/link-sharing-path.ts
+ *
+ * Boots the real server (createApp, MemoryStore, MemoryStorage) on loopback
+ * with sharing on for the owner, serves the built viewer, drives isolated
+ * headless browsers and the real built relic-mcp over stdio. The outdated
+ * client is the republish request an installed client sends; set
+ * RELIC_OUTDATED_MCP to an old relic-mcp bundle to drive that bundle too.
+ * Prints one LINK_STEP receipt per step, then LINK_SHARING_PATH_OK.
+ */
+
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  decodeKey,
+  encodeKey,
+  encryptedSize,
+  keyToMnemonic,
+  normalizeEmail,
+  parseLinkFragment,
+} from '@relic/format';
+import {
+  deriveLinkSecrets,
+  encodeBase64url,
+  encodeLinkProof,
+  LINK_PROOF_HEADER,
+} from '@relic/format/private';
+import { createApp } from '@relic/server/src/app.ts';
+import { diskAssets } from '@relic/server/src/assets.ts';
+import { MemoryStorage } from '@relic/server/src/storage.ts';
+import { MemoryStore } from '@relic/server/src/store.ts';
+import { discoverChrome } from '../src/cover/chrome.ts';
+import {
+  deviceSigner,
+  loadDeviceEntry,
+  signDeviceRequest,
+} from '../src/device.ts';
+import { secureEnclaveHelper } from '../src/secure-enclave.ts';
+import {
+  launchProofBrowser,
+  type RunningProofBrowser,
+} from './decision-proof-steps.ts';
+import {
+  type Actor,
+  type CapturedMail,
+  click,
+  cookieHeader,
+  goto,
+  callMcpRaw,
+  launchActor,
+  localPrivateState,
+  type Mailbox,
+  openPanel,
+  poll,
+  type PrivateShareEnv,
+  setField,
+  stepSeven,
+  stepsFourAndFive,
+  stepsOneToThree,
+  submitForm,
+  waitForState,
+} from './private-shares-steps.ts';
+
+const viewerDist = fileURLToPath(
+  new URL('../../relic-viewer/dist/', import.meta.url)
+);
+const relicMcpBundle = fileURLToPath(
+  new URL('../dist/relic-mcp.js', import.meta.url)
+);
+
+const OWNER = 'owner+links@example.test';
+const INVITEE = 'invitee+links@example.test';
+const COMMENTER = 'commenter+links@example.test';
+const VERSION_ONE = 'Relik private shares proof document';
+const VERSION_TWO = 'Link sharing path, second version.';
+const LINK_COMMENT = 'A comment left through the comment link.';
+const OLD_ONE = 'An old link relik, first version.';
+const OLD_TWO = 'An old link relik, second version.';
+const OLD_COMMENT = 'A comment on the old link relik.';
+
+async function resolveChrome(): Promise<string> {
+  const envChrome = process.env['RELIC_CHROME_PATH'];
+  if (envChrome && envChrome !== 'none') return envChrome;
+  const discovered = await discoverChrome(undefined);
+  if (discovered.kind === 'found') return discovered.path;
+  throw new Error(
+    'RELIC_CHROME_PATH must name an owned headless Chrome or chrome-headless-shell binary'
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The service, with everything it receives, stores and logs kept             */
+/* -------------------------------------------------------------------------- */
+
+const chromePath = await resolveChrome();
+const scratch = await mkdtemp(join(tmpdir(), 'relic-link-sharing-path-'));
+const statePath = join(scratch, 'publish-state.json');
+
+/** Every request the service was sent: line, headers and raw body. */
+const received: string[] = [];
+/** Everything written to the console in this process, which is the server's log. */
+const logged: string[] = [];
+for (const name of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+  const write = console[name].bind(console);
+  console[name] = (...args: unknown[]) => {
+    logged.push(Bun.inspect(args));
+    write(...args);
+  };
+}
+
+const store = new MemoryStore();
+const mails: CapturedMail[] = [];
+const defects: string[] = [];
+
+let handler: ((request: Request) => Promise<Response>) | undefined;
+const service = Bun.serve({
+  hostname: '127.0.0.1',
+  port: 0,
+  async fetch(request) {
+    if (!handler) return new Response('Not ready', { status: 503 });
+    return handler(request);
+  },
+});
+const serviceOrigin = `http://localhost:${service.port}`;
+const storage = new MemoryStorage(`${serviceOrigin}/__storage`);
+
+const app = createApp({
+  config: {
+    serviceOrigin,
+    publishIdentity: 'required',
+    sharingLinks: [normalizeEmail(OWNER)],
+    linkPublish: 'allowed',
+  },
+  store,
+  storage,
+  now: () => Date.now(),
+  operatorTokens: new Map([['operator-token', 'test-operator-secret']]),
+  assets: diskAssets(viewerDist),
+  mailer: {
+    send: async (to, link, code) => {
+      mails.push({
+        to,
+        subject: 'sign-in',
+        text: link,
+        link,
+        ...(code === undefined ? {} : { code }),
+      });
+    },
+    sendMail: async (to, mail) => {
+      mails.push({ to, subject: mail.subject, text: mail.text });
+    },
+  },
+});
+
+handler = async (request: Request): Promise<Response> => {
+  const url = new URL(request.url);
+  const body = new Uint8Array(await request.clone().arrayBuffer());
+  received.push(
+    `${request.method} ${request.url}\n${JSON.stringify([...request.headers])}\n${Buffer.from(body).toString('latin1')}`
+  );
+  if (
+    url.pathname.startsWith('/__storage/upload/') &&
+    request.method === 'PUT'
+  ) {
+    storage.put(url.pathname.slice('/__storage/upload/'.length), body);
+    return new Response(null, { status: 200 });
+  }
+  if (url.pathname.startsWith('/__storage/o/') && request.method === 'GET') {
+    const bytes = await storage.read(
+      url.pathname.slice('/__storage/o/'.length)
+    );
+    if (!bytes) return new Response('Not found', { status: 404 });
+    return new Response(Buffer.from(bytes), {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream' },
+    });
+  }
+  return app.fetch(request);
+};
+
+const mailbox: Mailbox = {
+  mark: () => mails.length,
+  all: () => mails,
+  async await(to, since, match, label) {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const found = mails
+        .slice(since)
+        .find(
+          (mail) => mail.to.toLowerCase() === to.toLowerCase() && match(mail)
+        );
+      if (found) return found;
+      await Bun.sleep(50);
+    }
+    throw new Error(`${label} for ${to} did not arrive in the captured mailer`);
+  },
+};
+
+const env: PrivateShareEnv = {
+  serviceOrigin,
+  scratchDir: scratch,
+  statePath,
+  mcpCommand: ['node', relicMcpBundle],
+  chromePath,
+  owner: OWNER,
+  reader: INVITEE,
+  third: 'third+links@example.test',
+  noPrf: 'noprf+links@example.test',
+  mailbox,
+  store,
+  storage,
+  // The reused owner and invitee steps print their own receipts.
+  receipt: (_step, line) => console.log(line),
+  defect: (id, evidence) => {
+    defects.push(id);
+    console.error(`DEFECT ${id}: ${evidence}`);
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
+const browsers: RunningProofBrowser[] = [];
+
+async function newBrowser(): Promise<RunningProofBrowser> {
+  const browser = await launchProofBrowser(chromePath, serviceOrigin);
+  browsers.push(browser);
+  return browser;
+}
+
+/**
+ * Loads a URL as a new document. A link opened over its own stripped page
+ * differs only in the fragment, which would not load anything.
+ */
+async function load(browser: RunningProofBrowser, url: string): Promise<void> {
+  await goto(browser, 'about:blank');
+  await goto(browser, url);
+}
+
+/** Waits until a page expression is truthy, and shows the page when it never is. */
+async function see(
+  browser: RunningProofBrowser,
+  label: string,
+  expression: string
+): Promise<void> {
+  await poll(label, 25000, async () =>
+    (await browser.evaluate<boolean>(`!!(${expression})`)) ? true : undefined
+  ).catch(async (error: unknown) => {
+    const text = await browser.evaluate<string>(
+      'document.body.innerText.slice(0, 1200)'
+    );
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}; page=${JSON.stringify(text)}`
+    );
+  });
+}
+
+const showing = (text: string): string =>
+  `document.querySelector('.prose')?.textContent.includes(${JSON.stringify(text)})`;
+const stripText = `document.querySelector('#ready-strip')?.textContent ?? ''`;
+const linkDead = `document.querySelector('#relic-private[data-private-state="link-dead"]')`;
+
+async function mcp(
+  toolName: string,
+  args: Record<string, unknown>
+): Promise<{ structured: Record<string, unknown>; everything: string }> {
+  const result = await callMcpRaw(env, toolName, args);
+  assert.equal(result.isError, false, `${toolName} failed: ${result.text}`);
+  return {
+    structured: result.structured,
+    everything: `${result.text}\n${JSON.stringify(result.structured)}`,
+  };
+}
+
+interface Link {
+  readonly url: string;
+  readonly linkId: string;
+  readonly secret: Uint8Array;
+  readonly proof: string;
+}
+
+/** Makes a link with the built relic-mcp, and derives the proof its holder sends. */
+async function createLink(
+  relicId: string,
+  level: 'view' | 'comment'
+): Promise<Link> {
+  const { structured } = await mcp('relic_create_link', {
+    relic_id: relicId,
+    level,
+  });
+  const link = structured['link'] as { url: string; level: string };
+  assert.equal(link.level, level);
+  const url = new URL(link.url);
+  assert.equal(url.origin + url.pathname, `${serviceOrigin}/${relicId}`);
+  assert.match(url.hash, /^#s1/, 'the link does not carry a link secret');
+  const { secret } = parseLinkFragment(url.hash);
+  const { linkId, linkAuth } = await deriveLinkSecrets(secret, relicId);
+  return {
+    url: link.url,
+    linkId,
+    secret,
+    proof: encodeLinkProof(linkId, linkAuth),
+  };
+}
+
+async function call(
+  path: string,
+  init: {
+    readonly proof?: string;
+    readonly cookie?: string;
+    readonly body?: unknown;
+  } = {}
+): Promise<{ status: number; code: string | undefined; json: unknown }> {
+  const headers: Record<string, string> = { origin: serviceOrigin };
+  if (init.proof !== undefined) headers[LINK_PROOF_HEADER] = init.proof;
+  if (init.cookie !== undefined) headers['cookie'] = init.cookie;
+  if (init.body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${serviceOrigin}${path}`, {
+    method: init.body === undefined ? 'GET' : 'POST',
+    headers,
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  });
+  const json: unknown = await response.json().catch(() => undefined);
+  const code =
+    typeof json === 'object' && json !== null && 'code' in json
+      ? String(json.code)
+      : undefined;
+  return { status: response.status, code, json };
+}
+
+/**
+ * The republish an installed client sends, signed by this machine's approved
+ * device: no `recipients` and no `base_version`, so it would seal no link.
+ */
+async function republishAsOldClient(
+  relicId: string
+): Promise<{ status: number; code: string | undefined }> {
+  const size = Buffer.byteLength(VERSION_TWO);
+  const path = `/api/relics/${relicId}/republish`;
+  const body = {
+    publish_token: (await localPrivateState(env, relicId)).publishToken,
+    renderer_class: (await store.getRelic(relicId))?.rendererClass,
+    declared_size_bytes: size,
+    declared_ciphertext_bytes: encryptedSize(size),
+  };
+  process.env['RELIC_DEVICE_KEYS'] = join(scratch, 'device-keys.json');
+  const entry = await loadDeviceEntry(serviceOrigin);
+  assert.ok(entry, 'this machine holds no device for the service');
+  const device_auth = await signDeviceRequest(
+    await deviceSigner(entry, secureEnclaveHelper()),
+    path,
+    body
+  );
+  return call(path, { body: { ...body, device_auth } });
+}
+
+/** Email-code sign-in in the comment thread, then one comment, as a reader does it. */
+async function signInAndComment(
+  browser: RunningProofBrowser,
+  email: string,
+  text: string
+): Promise<void> {
+  const emailBox = '#comment-thread input[type="email"]';
+  await see(
+    browser,
+    'comment sign-in',
+    `document.querySelector('${emailBox}')`
+  );
+  const since = mailbox.mark();
+  await setField(browser, emailBox, email);
+  await browser.evaluate<void>(
+    `document.querySelector('${emailBox}').form.requestSubmit()`
+  );
+  const mail = await mailbox.await(
+    email,
+    since,
+    (m) => m.code !== undefined,
+    'comment sign-in code'
+  );
+  const codeBox = '#comment-thread input[autocomplete="one-time-code"]';
+  await see(browser, 'code box', `document.querySelector('${codeBox}')`);
+  await setField(browser, codeBox, mail.code ?? '');
+  const box = '#comment-thread .compose-textarea';
+  await see(browser, 'comment composer', `document.querySelector('${box}')`);
+  await setField(browser, box, text);
+  await submitForm(browser, '#comment-thread form.compose');
+  await see(
+    browser,
+    'the posted comment',
+    `document.querySelector('#comment-thread').textContent.includes(${JSON.stringify(text)})`
+  );
+}
+
+/** A link reader's page: no key left in the address, and the level in words. */
+async function openByLink(
+  browser: RunningProofBrowser,
+  link: Link,
+  relicId: string,
+  content: string,
+  may: 'view' | 'comment'
+): Promise<void> {
+  await load(browser, link.url);
+  await see(browser, `${may} link content`, showing(content));
+  assert.equal(
+    await browser.evaluate<string>('location.href'),
+    `${serviceOrigin}/${relicId}`,
+    'the link secret stayed in the address bar'
+  );
+  await see(
+    browser,
+    `${may} strip`,
+    `(${stripText}).includes('a link that lets you ${may}')`
+  );
+}
+
+/** A value and everything it holds, as text a secret could be found in. */
+function dump(value: unknown, seen = new Set<object>()): string {
+  if (typeof value === 'string') return `${value}\n`;
+  if (typeof value !== 'object' || value === null) return '';
+  if (seen.has(value)) return '';
+  seen.add(value);
+  if (value instanceof Uint8Array) {
+    const bytes = Buffer.from(value);
+    return `${bytes.toString('latin1')}\n${bytes.toString('hex')}\n${bytes.toString('base64url')}\n`;
+  }
+  const entries =
+    value instanceof Map
+      ? [...value].flat()
+      : value instanceof Set || Array.isArray(value)
+        ? [...value]
+        : Object.entries(value).flat();
+  return entries.map((entry) => dump(entry, seen)).join('');
+}
+
+/** Each way a 128 or 256 bit secret could be written down. */
+function formsOf(secret: Uint8Array): string[] {
+  const bytes = Buffer.from(secret);
+  return [
+    encodeBase64url(secret),
+    bytes.toString('hex'),
+    bytes.toString('base64').replace(/=+$/, ''),
+    bytes.toString('latin1'),
+    ...(secret.length === 16 ? [keyToMnemonic(secret).join(' ')] : []),
+  ];
+}
+
+/* -------------------------------------------------------------------------- */
+/* The steps of section I                                                     */
+/* -------------------------------------------------------------------------- */
+
+async function run(owner: Actor, invitee: Actor): Promise<void> {
+  const docPath = join(scratch, 'private-proof.md');
+
+  // 1. An approved machine publishes. A stranger's browser is refused.
+  await Bun.write(docPath, `${VERSION_ONE}\n`);
+  const published = await stepsOneToThree(env, owner, docPath);
+  const { relicId, relicUrl, ownerKeys } = published;
+  const api = `/api/relics/${relicId}`;
+  const stranger = await newBrowser();
+  await load(stranger, relicUrl);
+  await waitForState(stranger, ['signin'], 'stranger');
+  assert.equal(
+    await stranger.evaluate<boolean>(
+      `document.body.innerText.includes(${JSON.stringify(VERSION_ONE)})`
+    ),
+    false
+  );
+  const nobody = await call(`${api}/versions/1/key`, { body: {} });
+  assert.equal(nobody.status, 401, `stranger key: ${nobody.code}`);
+  console.log('LINK_STEP_1_PRIVATE_BY_DEFAULT stranger=refused');
+
+  // 2. The machine makes a comment link and a view link. Both open signed out.
+  const comment = await createLink(relicId, 'comment');
+  const view = await createLink(relicId, 'view');
+  const commenter = await newBrowser();
+  const viewer = await newBrowser();
+  await openByLink(commenter, comment, relicId, VERSION_ONE, 'comment');
+  await openByLink(viewer, view, relicId, VERSION_ONE, 'view');
+  // Reloading without the fragment still reads: the browser kept the link.
+  await load(viewer, relicUrl);
+  await see(viewer, 'view link after reload', showing(VERSION_ONE));
+  console.log('LINK_STEP_2_SIGNED_OUT comment=ok view=ok reload=ok');
+
+  // 3. A reader signs in by code and comments. The view link cannot read it.
+  await signInAndComment(commenter, COMMENTER, LINK_COMMENT);
+  assert.equal(
+    (await store.listComments(relicId))[0]?.author,
+    normalizeEmail(COMMENTER)
+  );
+  assert.equal(
+    await viewer.evaluate<boolean>(
+      `!!document.querySelector('#comment-thread, .action-comments, .action-share')`
+    ),
+    false,
+    'the view link page shows comment or share controls'
+  );
+  const read = await call(`${api}/comments`, { proof: comment.proof });
+  assert.equal(read.status, 200, `comment link read: ${read.code}`);
+  const hidden = await call(`${api}/comments`, { proof: view.proof });
+  assert.equal(
+    hidden.status,
+    403,
+    `the view link read the comments (${hidden.status} ${hidden.code})`
+  );
+  assert.equal(hidden.code, 'level_required');
+  // The same comment, sent again by a signed-in holder of the view link.
+  const posted = received.find(
+    (entry) =>
+      entry.startsWith(`POST ${serviceOrigin}${api}/comments\n`) &&
+      entry.includes(comment.proof)
+  );
+  assert.ok(posted, 'the comment post was not seen');
+  const written = await call(`${api}/comments`, {
+    proof: view.proof,
+    cookie: await cookieHeader(commenter),
+    body: JSON.parse(posted.slice(posted.lastIndexOf('\n') + 1)) as unknown,
+  });
+  assert.equal(
+    written.status,
+    403,
+    `the view link wrote a comment (${written.status} ${written.code})`
+  );
+  assert.equal(written.code, 'level_required');
+  assert.equal((await store.listComments(relicId)).length, 1);
+  console.log(
+    'LINK_STEP_3_LEVELS comment_link=reads_and_writes view_link=level_required'
+  );
+
+  // A person invited directly, for step 6 to remove.
+  const identity = await stepsFourAndFive(
+    env,
+    owner,
+    invitee,
+    relicId,
+    relicUrl,
+    ownerKeys
+  );
+  await stepSeven(env, owner, invitee, relicId, relicUrl, identity);
+
+  // 4. The machine republishes. Both URLs show version 2.
+  await Bun.write(docPath, `${VERSION_TWO}\n`);
+  const republished = await mcp('relic_republish', {
+    relic_id: relicId,
+    path: docPath,
+  });
+  assert.equal(republished.structured['version'], 2);
+  await openByLink(commenter, comment, relicId, VERSION_TWO, 'comment');
+  await openByLink(viewer, view, relicId, VERSION_TWO, 'view');
+  console.log('LINK_STEP_4_REPUBLISHED comment=v2 view=v2 urls=unchanged');
+
+  // An installed client that would leave the links out is refused first.
+  const old = await republishAsOldClient(relicId);
+  assert.equal(old.status, 409, `old republish: ${old.status} ${old.code}`);
+  assert.equal(old.code, 'client_outdated');
+  const oldBundle = process.env['RELIC_OUTDATED_MCP'];
+  if (oldBundle) {
+    // Changed content, so its own duplicate check does not answer first.
+    const changed = join(scratch, 'outdated-client.md');
+    await Bun.write(changed, 'What an old client tried to publish.\n');
+    const refused = await callMcpRaw(
+      { ...env, mcpCommand: ['node', oldBundle] },
+      'relic_republish',
+      { relic_id: relicId, path: changed }
+    );
+    assert.equal(refused.isError, true, 'the old client republished');
+    assert.match(refused.text, /client_outdated/);
+    console.log(`outdated client said: ${refused.text.split('\n')[0]}`);
+  }
+  assert.equal((await store.getRelic(relicId))?.version, 2);
+  console.log(
+    `LINK_STEP_OUTDATED_CLIENT code=client_outdated version=unchanged bundle=${oldBundle ? 'refused' : 'request_only'}`
+  );
+
+  // 5. The owner turns off the comment link. The view link still works.
+  await openPanel(owner, relicUrl, 'access=share');
+  await click(
+    owner.browser,
+    `[data-link="${comment.linkId}"] [data-action="turn-off"]`
+  );
+  await click(owner.browser, 'dialog[open] [data-action="confirm-off"]');
+  await poll('the link revoked', 25000, async () =>
+    (await store.listLinks(relicId)).find(
+      (link) => link.linkId === comment.linkId
+    )?.revokedAt === undefined
+      ? undefined
+      : true
+  );
+  for (const path of [`${api}/comments`, `${api}/access`]) {
+    const after = await call(path, { proof: comment.proof });
+    assert.equal(after.status, 410, `${path}: ${after.status} ${after.code}`);
+    assert.equal(after.code, 'link_revoked');
+  }
+  await load(commenter, comment.url);
+  await see(commenter, 'the turned off card', linkDead);
+  await openByLink(viewer, view, relicId, VERSION_TWO, 'view');
+  console.log('LINK_STEP_5_TURNED_OFF comment=link_revoked view=ok');
+
+  // 6. The owner removes a direct invitee. The view link opens version 3.
+  await openPanel(owner, relicUrl, 'access=share');
+  await click(
+    owner.browser,
+    `[data-action="revoke"][aria-label$="${normalizeEmail(INVITEE)}"]`
+  );
+  // The dialog is in the page before it opens, and a click then does nothing.
+  await click(owner.browser, 'dialog[open] [data-action="confirm-revoke"]');
+  await poll('version 3 sealed', 60000, async () =>
+    (await store.getRelic(relicId))?.sealedVersion === 3 ? true : undefined
+  );
+  await openByLink(viewer, view, relicId, VERSION_TWO, 'view');
+  const access = await call(`${api}/access`, { proof: view.proof });
+  assert.ok(
+    typeof access.json === 'object' &&
+      access.json !== null &&
+      'current_version' in access.json &&
+      access.json.current_version === 3,
+    'the view link does not read the version the removal made'
+  );
+  assert.ok(
+    received.some(
+      (entry) =>
+        entry.includes(`${api}/versions/3/key`) && entry.includes(view.proof)
+    ),
+    'the view link never asked for the version 3 key'
+  );
+  console.log('LINK_STEP_6_PERSON_REMOVED view_link=v3');
+
+  // 7. An old link relik opens, takes a comment and republishes as before.
+  const oldPath = join(scratch, 'old-link.md');
+  await Bun.write(oldPath, `${OLD_ONE}\n`);
+  const plain = await mcp('relic_publish', { path: oldPath, private: false });
+  const plainId = String(plain.structured['relic_id']);
+  const plainUrl = String(plain.structured['url']);
+  assert.match(new URL(plainUrl).hash, /^#r1/);
+  const passerby = await newBrowser();
+  await load(passerby, plainUrl);
+  await see(passerby, 'old link relik', showing(OLD_ONE));
+  await see(
+    passerby,
+    'comments control',
+    `document.querySelector('#comment-thread input[type="email"], .action-comments')`
+  );
+  await passerby.evaluate<void>(
+    `document.querySelector('#comment-thread input[type="email"]') || document.querySelector('.action-comments').click()`
+  );
+  await signInAndComment(passerby, COMMENTER, OLD_COMMENT);
+  await Bun.write(oldPath, `${OLD_TWO}\n`);
+  const [open] = await store.listComments(plainId);
+  assert.ok(open, 'the old link relik comment was not stored');
+  const again = await mcp('relic_republish', {
+    relic_id: plainId,
+    path: oldPath,
+    addresses: [{ comment_id: open.id, note: 'Second version published.' }],
+  });
+  assert.equal(again.structured['version'], 2);
+  await load(passerby, plainUrl);
+  await see(passerby, 'old link relik v2', showing(OLD_TWO));
+  console.log('LINK_STEP_7_OLD_LINK_RELIK open=ok comment=ok republish=v2');
+
+  // 8. The service never held a link secret or a content key.
+  const held = [
+    ['requests', received.join('\n')],
+    ['store', dump(store)],
+    ['storage', dump(storage)],
+    ['logs', logged.join('\n')],
+  ] as const;
+  // The search finds what the service was given, so a miss below means absent.
+  assert.ok(held[0][1].includes(comment.proof), 'requests were not captured');
+  assert.ok(held[1][1].includes(view.linkId), 'the store was not walked');
+  const keys = [
+    ...(await localPrivateState(env, relicId)).keys.map((key) =>
+      decodeKey(key)
+    ),
+    decodeKey(new URL(plainUrl).hash.slice(3)),
+  ];
+  // The two versions this machine sealed, and the old relik's own key.
+  assert.equal(keys.length, 3, 'the version keys were not read');
+  for (const secret of [comment.secret, view.secret, ...keys]) {
+    for (const form of formsOf(secret)) {
+      for (const [where, text] of held) {
+        assert.ok(!text.includes(form), `a secret is in the service ${where}`);
+      }
+    }
+  }
+  const later = await mcp('relic_revoke_link', {
+    relic_id: relicId,
+    link_id: view.linkId,
+  });
+  for (const output of [republished.everything, later.everything]) {
+    for (const link of [comment, view]) {
+      assert.ok(
+        !output.includes(encodeKey(link.secret)),
+        'a tool that returns no link put one in its output'
+      );
+    }
+  }
+  const gone = await call(`${api}/access`, { proof: view.proof });
+  assert.equal(gone.code, 'link_revoked');
+  console.log('LINK_STEP_8_SECRETS_KEPT service=none tool_output=none');
+}
+
+const actors: Actor[] = [];
+try {
+  const owner = await launchActor(env, 'owner', OWNER, true);
+  actors.push(owner);
+  const invitee = await launchActor(env, 'invitee', INVITEE, true);
+  actors.push(invitee);
+  await run(owner, invitee);
+  if (defects.length > 0) {
+    console.error(`LINK_SHARING_PATH_BLOCKED defects=${defects.join(',')}`);
+    process.exitCode = 1;
+  } else {
+    console.log('LINK_SHARING_PATH_OK');
+  }
+} catch (error) {
+  console.error(
+    `LINK_SHARING_PATH_FAILED ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
+  );
+  process.exitCode = 1;
+} finally {
+  for (const browser of [...actors.map((actor) => actor.browser), ...browsers])
+    await browser.close().catch(() => {});
+  service.stop(true);
+  await rm(scratch, { recursive: true, force: true }).catch(() => {});
+}

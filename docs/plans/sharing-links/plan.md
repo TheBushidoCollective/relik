@@ -360,7 +360,7 @@ Independent security review is required for S0, S1 and S6, one round covering al
 
 ## I. End-to-end check
 
-`link-sharing-path.ts`, then the same steps by hand in production:
+`packages/relic-mcp/test/link-sharing-path.ts`, run by `verify.yml`, then the same steps by hand in production. The path adds the direct invitee of step 6 before step 4, and after step 4 sends the republish an installed client sends, which must answer `client_outdated`. With `RELIC_OUTDATED_MCP` naming an old relic-mcp bundle it drives that too; the published 0.27.0 was refused (the npm registry's latest; 0.27.1 is tagged but not published there).
 
 1. An approved machine publishes. A stranger's browser is refused.
 2. The machine creates a comment link and a view link. Both open signed out.
