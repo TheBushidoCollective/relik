@@ -1,0 +1,2188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relik sharing links: clickable mock</title>
+<!--
+  A clickable mock of private-by-default sharing (docs/plans/sharing-links/plan.md,
+  section E). Nothing here talks to a service. Every person, id, link and phrase
+  is made up.
+
+  The outer page is a review frame: a list of states, a width and a theme. The
+  product sits in the template below and runs in its own frame, so the viewer's
+  real width rules apply. #2c opens a state; #2c/phone/dark sets width and theme.
+  State numbers follow the numbered list in section E.
+
+  In the product styles, rules above "New for sharing links" are the viewer's
+  own (packages/relic-viewer/src/styles.css and publish-view.css), cut down to
+  what the mock uses. Rules below it are what this feature adds.
+-->
+<style>
+/* The review frame around the mock. None of this is product. */
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); background: #24292a; color: #dfe3e1; font: 0.84rem/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.review { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #111; }
+.review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 0.9rem; border-bottom: 1px solid #3a4143; }
+.review-head p { flex: 1 1 100%; margin: 0; font-weight: 600; }
+.seg { display: inline-flex; border: 1px solid #59625f; }
+button, select { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; }
+.seg button { min-height: 1.9rem; padding: 0 0.55rem; }
+.seg button[aria-pressed="true"] { background: #dfe3e1; color: #1b1f20; }
+#list-toggle { min-height: 1.9rem; padding: 0 0.55rem; border: 1px solid #59625f; }
+#pick { display: none; min-height: 2.75rem; flex: 1 1 100%; min-width: 0; padding: 0 0.5rem; border: 1px solid #59625f; background: #24292a; }
+nav { overflow-y: auto; padding: 0.4rem 0 1.5rem; }
+nav h2 { margin: 0.8rem 0.9rem 0.2rem; font-size: 0.76rem; font-weight: 600; color: #a9b2af; }
+nav button { display: grid; grid-template-columns: 2.1rem 1fr; width: 100%; padding: 0.28rem 0.9rem; text-align: left; }
+nav button span:first-child { font-family: ui-monospace, Menlo, monospace; color: #a9b2af; }
+nav button:hover { background: #323839; }
+nav button[aria-current="true"] { background: #dfe3e1; color: #1b1f20; }
+nav button[aria-current="true"] span { color: inherit; }
+button:focus-visible, select:focus-visible { outline: 2px solid #7fd0c4; outline-offset: -2px; }
+.screen { min-width: 0; min-height: 0; display: grid; place-items: center; overflow: auto; }
+iframe { display: block; width: 100%; height: 100%; border: 0; background: #f1f2f0; }
+body[data-width="phone"] iframe { width: 390px; height: min(844px, 100%); }
+body[data-list="off"] nav { display: none; }
+body[data-list="off"] .review { border: 0; }
+body[data-list="off"] .review-head p { flex: 0 1 auto; margin-right: auto; }
+@media (max-width: 760px) {
+  body, body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .review { border: 0; }
+  nav, #list-toggle, #widths { display: none; }
+  .review-head p { flex: 1 1 0; }
+  .review-head { padding: 0.5rem 0.7rem; }
+  #pick { display: block; }
+  body[data-width="phone"] iframe { width: 100%; height: 100%; }
+}
+</style>
+</head>
+<body data-list="on" data-width="desktop">
+<aside class="review" aria-label="Mock states, not product">
+  <div class="review-head">
+    <p>Sharing links mock</p>
+    <div class="seg" id="widths" role="group" aria-label="Width"><button type="button" data-width-to="desktop">Desktop</button><button type="button" data-width-to="phone">Phone</button></div>
+    <div class="seg" role="group" aria-label="Theme"><button type="button" data-theme-to="light">Light</button><button type="button" data-theme-to="dark">Dark</button></div>
+    <button type="button" id="list-toggle">Hide</button>
+    <select id="pick" aria-label="State"></select>
+  </div>
+  <nav aria-label="States"></nav>
+</aside>
+<div class="screen"><iframe title="Relik, mocked"></iframe></div>
+
+<template id="product">
+<style>
+/* Copied from packages/relic-viewer/src/styles.css and publish-view.css. */
+:root { color-scheme: light; --ground: #f1f2f0; --surface: #fbfbfa; --ink: #16191a; --ink-soft: #5a6163; --rule: #d2d5d2; --rule-strong: #b3b8b4; --patina: #1f6b64; --patina-ink: #0f3b37; --oxide: #8c4a2f; --diff-added: #dfeeea; --diff-added-strong: #a7d6ca; --diff-removed: #f3e5df; --diff-removed-strong: #ddb6a6; --serif: Charter, "Iowan Old Style", "Source Serif Pro", Palatino, "Palatino Linotype", Georgia, serif; --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --bar-height: 3.25rem; }
+:root[data-theme="dark"] { color-scheme: dark; --ground: #101314; --surface: #171b1c; --ink: #e6e9e7; --ink-soft: #969e9d; --rule: #2a3032; --rule-strong: #3b4345; --patina: #4fb3a6; --patina-ink: #a7ded6; --oxide: #c98058; --diff-added: #15332f; --diff-added-strong: #24564e; --diff-removed: #34231d; --diff-removed-strong: #684331; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0px; padding: 0px; height: 100%; }
+body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.55; text-size-adjust: 100%; overflow-x: hidden; }
+.relic-row { position: relative; display: flex; flex: 1 1 auto; min-height: 0px; }
+.stage-wrap { position: relative; flex: 1 1 auto; min-width: 0px; min-height: 0px; overflow: auto; }
+.bar { position: sticky; top: 0px; z-index: 10; display: flex; align-items: stretch; gap: 0px; flex: 0 0 auto; min-height: var(--bar-height); background: var(--surface); border-bottom: 1px solid var(--rule-strong); }
+.mark { display: flex; align-items: center; padding: 0px 1rem; font-family: var(--mono); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.01em; color: var(--ink); border-right: 1px solid var(--rule); white-space: nowrap; }
+.identity { display: flex; flex-direction: column; justify-content: center; gap: 0.1rem; padding: 0.4rem 1rem; min-width: 0px; flex: 1 1 0%; }
+.filename { flex: 0 0 auto; font-size: 0.9rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.accession { font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
+.identity-meta { display: flex; align-items: center; gap: 0.6rem; min-width: 0px; }
+.identity-meta .accession { min-width: 0px; flex: 0 1 auto; }
+.version { position: relative; flex: 0 0 auto; }
+.version-label { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0px; padding: 0.05rem 0.35rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink-soft); font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; white-space: nowrap; }
+.version-short { display: none; }
+.actions { display: flex; align-items: stretch; border-left: 1px solid var(--rule); }
+.action { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0px 0.9rem; border-top: 0px; border-bottom: 0px; border-left: 0px; border-image: none; border-right: 1px solid var(--rule); background: none; color: var(--ink); font-style: inherit; font-variant: inherit; font-weight: inherit; font-stretch: inherit; line-height: inherit; font-family: inherit; font-optical-sizing: inherit; font-size-adjust: inherit; font-kerning: inherit; font-feature-settings: inherit; font-variation-settings: inherit; font-language-override: inherit; font-size: 0.82rem; text-decoration: none; cursor: pointer; white-space: nowrap; }
+.actions .action:last-child { border-right: 0px; }
+.action:hover { background: var(--ground); color: var(--patina-ink); }
+.action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.action.primary { background: var(--patina); color: var(--surface); border: 0px; padding: 0.55rem 1rem; align-self: flex-start; }
+.action.primary:hover { background: var(--patina-ink); color: var(--surface); }
+.icon { width: 14px; height: 14px; flex: 0 0 auto; fill: currentcolor; }
+.action-count { min-width: 1.1rem; padding: 0px 0.25rem; border: 1px solid var(--rule-strong); color: var(--ink-soft); font-family: var(--mono); font-size: 0.68rem; line-height: 1.4; text-align: center; }
+.action:hover .action-count { border-color: var(--patina); color: var(--patina-ink); }
+@media (max-width: 34rem) {
+  .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open, .dashboard-layout) span) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0px; }
+  .action span.action-count { position: static; width: auto; height: auto; margin: 0px; overflow: visible; clip-path: none; white-space: normal; display: inline-block; }
+  .action { padding: 0px 0.75rem; }
+  .mark { display: none; }
+  .version-long { display: none; }
+  .version-short { display: inline; }
+  .identity { padding: 0.4rem 0.7rem; }
+  .identity-meta { gap: 0.4rem; }
+}
+@media (max-width: 24rem) {
+  .action-comments, .action-relics { display: none; }
+}
+.stage { padding: 2rem 1.25rem 5rem; }
+.doc { max-width: 46rem; margin: 0px auto; }
+.stage-markdown .doc, .stage-markdown .notice { max-width: 8.5in; }
+.prose { font-family: var(--serif); font-size: 1.06rem; line-height: 1.7; }
+.prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 { font-family: var(--sans); line-height: 1.25; margin: 2rem 0px 0.6rem; letter-spacing: -0.01em; }
+.prose h1 { font-size: 1.7rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--rule); }
+.prose h2 { font-size: 1.32rem; }
+.prose p { margin: 0px 0px 1.1rem; }
+.card { max-width: 34rem; margin: 3rem auto; padding: 1.75rem; background: var(--surface); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 3px solid var(--rule-strong); }
+.card-title { font-family: var(--sans); font-size: 1.15rem; font-weight: 600; margin: 0px 0px 0.35rem; word-break: break-word; }
+.card-meta { font-family: var(--mono); font-size: 0.76rem; color: var(--ink-soft); margin-bottom: 1.25rem; word-break: break-word; }
+.card-note { margin: 1.25rem 0px 0px; font-size: 0.86rem; color: var(--ink-soft); }
+.card-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1.25rem; }
+.card-actions .action { padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); }
+.card-actions .action.primary { border-color: var(--patina); }
+.thread { display: none; flex: 0 0 auto; width: var(--thread-width, 22rem); max-width: 100%; margin: 0px; padding: 0px 1.25rem 1.5rem; overflow-y: auto; background: var(--surface); border-left: 1px solid var(--rule-strong); }
+.thread.is-open { display: block; }
+.thread-tab { position: relative; flex: 0 0 auto; align-self: center; z-index: 5; padding: 0.85rem 0.4rem; color: var(--ink); font-family: var(--sans); font-size: 0.76rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; writing-mode: vertical-rl; background: var(--surface); border-top-color: ; border-top-style: ; border-top-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-right: 0px; cursor: pointer; }
+.thread-tab:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.thread.is-open ~ .thread-tab { display: none; }
+.thread-title { position: sticky; top: 0px; z-index: 1; margin: 0px -1.25rem 1rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+.thread-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 2.75rem; padding: 0.65rem 1.25rem; color: var(--ink); font-family: var(--sans); font-size: 1rem; font-weight: 600; text-align: left; background: none; border: 0px; cursor: pointer; }
+.thread-toggle::after { width: 0.55rem; height: 0.55rem; content: ""; border-top: 1px solid; border-right: 1px solid; transform: rotate(45deg); }
+.thread-toggle:focus-visible { outline: 2px solid var(--patina); outline-offset: -4px; }
+@media (max-width: 44rem) {
+  .diff-row .thread, .thread.is-open { width: 100%; min-width: 0px; max-width: 100%; }
+}
+.thread-list { margin: 0px 0px 2rem; padding: 0px; list-style: none; }
+.comment { padding: 1rem 0px; border-top: 1px solid var(--rule); }
+.comment-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem; margin-bottom: 0.4rem; }
+.comment-author { font-family: var(--mono); font-size: 0.74rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+.comment-time { margin-left: auto; color: var(--ink-soft); font-family: var(--mono); font-size: 0.68rem; white-space: nowrap; }
+.comment-body { margin: 0px; font-family: var(--serif); font-size: 0.94rem; line-height: 1.55; overflow-wrap: anywhere; overflow-x: hidden; max-width: 100%; }
+.comment-body p { margin: 0px 0px 0.5rem; }
+.comment-body p:last-child { margin-bottom: 0px; }
+.compose { display: grid; gap: 0.75rem; padding: 1.25rem; background: var(--surface); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 2px solid var(--patina); }
+.compose-title { margin: 0px; font-family: var(--sans); font-size: 0.95rem; font-weight: 600; }
+.compose-identity { margin: 0px; font-size: 0.86rem; }
+.compose-identity strong { font-family: var(--mono); font-size: 0.8rem; overflow-wrap: anywhere; }
+.compose-note { margin: 0px; padding: 0.6rem 0.75rem; background: var(--ground); border-left: 2px solid var(--oxide); font-size: 0.84rem; line-height: 1.5; }
+.compose-field { display: grid; gap: 0.3rem; }
+.compose-field > span { font-family: var(--sans); font-size: 0.76rem; font-weight: 600; letter-spacing: 0.02em; }
+.compose-input, .compose-textarea { width: 100%; padding: 0.5rem 0.6rem; background: var(--ground); border: 1px solid var(--rule-strong); color: var(--ink); font-style: inherit; font-variant: inherit; font-weight: inherit; font-stretch: inherit; line-height: inherit; font-family: inherit; font-optical-sizing: inherit; font-size-adjust: inherit; font-kerning: inherit; font-feature-settings: inherit; font-variation-settings: inherit; font-language-override: inherit; font-size: 0.9rem; }
+.compose-textarea { font-family: var(--serif); line-height: 1.55; resize: vertical; }
+.compose-input:focus-visible, .compose-textarea:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.compose-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.compose-count { color: var(--ink-soft); font-family: var(--mono); font-size: 0.7rem; }
+.compose .action.primary { place-self: center start; }
+@media (max-width: 34rem) {
+  .thread { padding: 2rem 0.9rem 4rem; }
+  .compose { padding: 1rem; }
+  .comment-time { margin-left: 0px; }
+}
+.toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); width: max-content; max-width: calc(-2rem + 100vw); padding: 0.7rem 1rem; background: var(--ink); color: var(--ground); font-size: 0.84rem; border-left: 3px solid var(--patina); z-index: 30; }
+@media (prefers-reduced-motion: no-preference) {
+  .toast { animation: 180ms ease-out 0s 1 normal none running rise; }
+}
+.copy-row { display: grid; gap: 0.5rem; }
+.copy-row + .copy-row { padding-top: 1rem; border-top: 1px solid var(--rule); }
+.copy-label { margin: 0px; font-size: 0.76rem; font-weight: 600; letter-spacing: 0.02em; }
+.copy-value { margin: 0px; padding: 0.5rem 0.7rem; font-family: var(--mono); font-size: 0.8rem; line-height: 1.6; overflow-wrap: anywhere; background: var(--ground); border: 1px solid var(--rule); }
+.copy-link-key { display: inline-block; line-height: normal; color: var(--oxide); background: var(--diff-removed); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.copy-note { margin: 0px; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.5; }
+.copy-phrase { --copy-phrase-line: 2.25rem; --copy-phrase-rows: 4; counter-reset: copy-phrase 0; display: grid; grid-template-columns: repeat(3, minmax(max-content, 1fr)); margin: 0px; padding: 0px; list-style: none; background: var(--ground); border-top-color: ; border-top-style: ; border-top-width: ; border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-left: 2px solid var(--oxide); }
+.copy-phrase li { counter-increment: copy-phrase 1; display: flex; align-items: baseline; gap: 0.45rem; height: var(--copy-phrase-line); padding: 0.5rem 0.5rem 0px 0px; font-size: 0.9rem; font-weight: 500; line-height: 1.25rem; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+.copy-phrase li:nth-child(3n+1) { padding-left: 0.75rem; }
+.copy-phrase li:nth-last-child(-n+3) { border-bottom: 0px; }
+.copy-phrase li::before { content: counter(copy-phrase); min-width: 2ch; color: var(--ink-soft); font-family: var(--mono); font-size: 0.68rem; font-weight: 400; text-align: right; }
+@container copy-phrase (max-width: 20.5rem) {
+  .copy-phrase { --copy-phrase-rows: 6; grid-template-columns: repeat(2, minmax(max-content, 1fr)); }
+  .copy-phrase li:nth-child(3n+1) { padding-left: 0px; }
+  .copy-phrase li:nth-child(2n+1) { padding-left: 0.75rem; }
+  .copy-phrase li:nth-last-child(-n+3) { border-bottom: 1px solid var(--rule); }
+  .copy-phrase li:nth-last-child(-n+2) { border-bottom: 0px; }
+}
+.identity { min-width: 12rem; }
+@media (max-width: 88rem) {
+  .bar .actions > .action-relics > span:not([class]), .bar .actions > .action-history > span:not([class]), .bar .actions > .action-download > span:not([class]), .bar .actions > .action-report > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0px; }
+}
+@media (max-width: 70rem) {
+  .bar .actions > .action > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0px; }
+}
+@media (max-width: 52rem) {
+  .identity { min-width: 8rem; padding: 0.4rem 0.7rem; }
+  .identity-meta { gap: 0.4rem; }
+  .mark, .version-long { display: none; }
+  .version-short { display: inline; }
+  .actions .action { padding: 0px 0.6rem; }
+}
+.band-more-wrap { position: relative; display: none; }
+.band-more-list { position: absolute; top: calc(100% + 0.3rem); right: 0px; left: auto; z-index: 20; width: max-content; min-width: 12rem; max-width: calc(-1rem + 100vw); max-height: none; overflow-y: auto; border: 1px solid var(--rule-strong); background: var(--surface); box-shadow: rgba(0, 0, 0, 0.18) 0px 6px 18px; }
+.bar .band-more-list .action { display: flex; align-items: flex-start; width: 100%; padding: 0.6rem 0.85rem; border: 0px; white-space: normal; text-align: left; }
+.band-more-list .action + .action { border-top: 1px solid var(--rule); }
+.band-more-list .action .icon { margin-top: 0.2rem; }
+.band-more-list .action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.action-more[aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); }
+@media (max-width: 34rem) {
+  .identity { min-width: 5.5rem; }
+  .bar .actions > .action.marker, .bar .actions > .action-relics, .bar .actions > .action-download, .bar .actions > .action-report { display: none; }
+  .band-more-wrap { display: flex; }
+}
+.stage-dashboard { display: flex; justify-content: center; align-items: flex-start; padding: 2.5rem 1.5rem 5rem; width: 100%; overflow-y: auto; }
+.dashboard-container { max-width: 48rem; width: 100%; padding-bottom: 2rem; }
+.dashboard-title { font-family: var(--sans); font-size: 1.5rem; font-weight: 600; letter-spacing: -0.01em; margin: 0px 0px 1.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--rule-strong); color: var(--ink); }
+.dashboard-section { background: var(--surface); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 3px solid var(--patina); padding: 1.5rem; margin-bottom: 2rem; }
+.dashboard-section-title { font-family: var(--sans); font-size: 1.15rem; font-weight: 600; margin: 0px 0px 0.35rem; color: var(--ink); }
+.dashboard-section-note { margin: 0px 0px 1.25rem; font-size: 0.86rem; color: var(--ink-soft); line-height: 1.5; }
+@media (max-width: 34rem) {
+  .action-relics { display: none; }
+  .actions .action { padding: 0px 0.6rem; }
+}
+@media (max-width: 24rem) {
+  .actions .action { padding: 0px 0.4rem; }
+}
+.card.is-refusal { border-top-color: var(--oxide); }
+.btn { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink); font-style: inherit; font-variant: inherit; font-weight: inherit; font-stretch: inherit; line-height: inherit; font-family: inherit; font-optical-sizing: inherit; font-size-adjust: inherit; font-kerning: inherit; font-feature-settings: inherit; font-variation-settings: inherit; font-language-override: inherit; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+.btn:hover { border-color: var(--patina); color: var(--patina-ink); background: var(--ground); }
+.btn.is-small { padding: 0.35rem 0.75rem; font-size: 0.78rem; }
+.btn.is-danger:hover { border-color: var(--oxide); color: var(--oxide); background: var(--diff-removed); }
+.action.danger { background: var(--oxide); color: var(--surface); border: 0px; padding: 0.55rem 1rem; }
+.action.danger:hover { background: color-mix(in srgb, var(--oxide) 78%, var(--ink)); color: var(--surface); }
+.card-fine { margin: 0px; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.45; }
+.card > .disclosure { margin-top: 1.5rem; }
+.card, .dashboard-section, .found-party, .fp-field, .approval-steps > li { container-type: inline-size; }
+.fingerprint { display: grid; grid-template-columns: repeat(4, max-content); gap: 0.25rem 0.85em; margin: 0px; padding: 0.85rem 1rem; background: var(--ground); border-top-color: ; border-top-style: ; border-top-width: ; border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-left: 3px solid var(--patina); font-family: var(--mono); font-size: 1.12rem; font-weight: 600; letter-spacing: 0.08em; color: var(--ink); user-select: all; font-variant-numeric: tabular-nums; }
+.fingerprint.is-small { font-size: 0.86rem; padding: 0.55rem 0.75rem; gap: 0.15rem 0.75em; }
+.fingerprint + .btn, .fingerprint + .action { margin-top: 0.75rem; }
+@container (min-width: 36rem) {
+  .fingerprint, .fp-echo { grid-template-columns: repeat(8, max-content); }
+}
+.fp-caption { margin: 0px 0px 0.35rem; font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+.fp-instruction { margin: 0.85rem 0px 0px; padding: 0.75rem 0.9rem; border-top-color: ; border-top-style: ; border-top-width: ; border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-left: 3px solid var(--oxide); font-size: 0.92rem; }
+.fp-input { width: 100%; padding: 0.55rem 0.65rem; background: var(--ground); border-top-color: ; border-top-style: ; border-top-width: ; border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-left-width: 3px; color: var(--ink); font-family: var(--mono); font-size: 0.95rem; letter-spacing: 0.06em; text-transform: uppercase; }
+.fp-input::placeholder { color: var(--ink-soft); letter-spacing: 0.08em; text-transform: none; font-family: var(--sans); font-size: 0.86rem; }
+.fp-input:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.fp-status { margin: 0px; min-height: 1.3em; font-size: 0.8rem; color: var(--ink-soft); display: flex; gap: 0.35rem; align-items: flex-start; }
+.fp-status .icon { margin-top: 0.2rem; }
+.private-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; padding: 0.6rem 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); font-size: 0.82rem; color: var(--ink-soft); }
+.private-strip strong { color: var(--ink); font-weight: 500; }
+@media (max-width: 34rem) {
+  .private-strip { padding: 0.6rem 0.75rem; }
+}
+.bar > [data-action="open-access-panel"] .icon { fill: none; }
+@media (max-width: 95rem) {
+  .bar:has(> [data-action="open-access-panel"]) :is(.action-relics, .action-history, .action-report, .action-upload) > span { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0px; }
+}
+@media (max-width: 80rem) {
+  .bar:has(> [data-action="open-access-panel"]) .actions .action > span:not(.action-count, .decision-tally) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0px; }
+}
+.access-panel { position: fixed; top: var(--panel-top, var(--bar-height)); right: 0px; z-index: 8; width: min(28rem, 100%); max-height: calc(100dvh - var(--panel-top, var(--bar-height))); overflow-y: auto; overscroll-behavior: contain; background: var(--surface); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 3px double var(--ink); box-shadow: rgba(0, 0, 0, 0.18) 0px 6px 18px; }
+.panel-head { position: sticky; top: 0px; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 2.75rem; padding: 0px 0.4rem 0px 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+.panel-title { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0px; margin: 0px; font-size: 1rem; font-weight: 600; }
+.panel-title .accession { font-weight: 400; }
+.panel-close { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0px; border: 0px; background: none; color: var(--ink-soft); cursor: pointer; }
+.panel-close:hover { color: var(--patina-ink); background: var(--ground); }
+.panel-close:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+.panel-body { display: grid; grid-template-columns: minmax(0px, 1fr); gap: 1.5rem; padding: 1.1rem 1.25rem 1.5rem; }
+.panel-lead { margin: 0px; font-size: 0.86rem; color: var(--ink-soft); }
+.panel-section { display: grid; gap: 0.6rem; }
+.panel-section > h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; margin: 0px; padding-bottom: 0.35rem; border-bottom: 1px solid var(--rule); font-size: 0.78rem; font-family: var(--mono); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+.panel-empty { margin: 0px; font-size: 0.86rem; color: var(--ink-soft); }
+.panel-notice { margin: 0px; padding: 0.6rem 0.75rem; font-size: 0.86rem; background: var(--ground); border-left: 3px solid var(--patina); }
+.panel-notice.is-oxide { border-left-color: var(--oxide); }
+.panel-notice p { margin: 0px; }
+.panel-notice p + p { margin-top: 0.4rem; }
+.panel-foot { margin: 0px; padding-top: 0.85rem; border-top: 1px solid var(--rule); font-size: 0.82rem; color: var(--ink-soft); }
+.row-list { display: grid; margin: 0px; padding: 0px; list-style: none; border-top: 1px solid var(--rule); }
+.row-list > li { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem 1rem; padding: 0.7rem 0.25rem; border-bottom: 1px solid var(--rule); }
+.row-main { display: grid; gap: 0.1rem; min-width: 0px; }
+.row-main strong { font-weight: 500; font-size: 0.92rem; word-break: break-word; }
+.row-meta { font-size: 0.78rem; color: var(--ink-soft); word-break: break-word; }
+.row-meta.is-mono, .is-mono { font-family: var(--mono); }
+.row-kind { font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-soft); border: 1px solid var(--rule-strong); padding: 0px 0.3rem; white-space: nowrap; }
+.row-list > li:is([data-share-row], [data-invite]) { display: grid; grid-template-columns: auto minmax(0px, 1fr) auto; align-items: start; gap: 0.35rem 0.7rem; padding: 0.75rem 0.25rem; }
+:is([data-share-row], [data-invite]) > .row-main { grid-column: 2; gap: 0.15rem; }
+:is([data-share-row], [data-invite]) > .row-end { grid-column: 3; display: flex; align-items: center; gap: 0.4rem; }
+:is([data-share-row], [data-invite]) > .row-extra { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; }
+:is([data-share-row], [data-invite]) .row-meta { font-size: 0.8rem; }
+:is([data-share-row], [data-invite]) .row-kind { align-self: start; margin-top: 0.15rem; }
+.row-extra .fp-caption { margin: 0px; }
+.row-dot { display: inline-flex; width: 1rem; height: 1rem; margin-top: 0.2rem; color: var(--ink-soft); }
+.row-dot .icon, .row-end .btn .icon { fill: none; }
+.row-kind.is-patina { color: var(--patina); border-color: var(--patina); }
+.btn.is-icon { padding: 0.3rem 0.4rem; }
+.add-row { display: grid; grid-template-columns: minmax(0px, 1fr) auto; gap: 0.5rem; }
+.add-row .compose-input { padding: 0.45rem 0.6rem; font-size: 0.88rem; }
+.share-sum { margin: 0px; font-size: 0.82rem; color: var(--ink-soft); }
+.access-panel .action.primary:disabled, .invite-banner .action.primary:disabled { color: var(--ink-soft); background: var(--ground); box-shadow: inset 0 0 0 1px var(--rule-strong); cursor: default; }
+.access-panel .btn:disabled { color: var(--ink-soft); border-color: var(--rule); background: var(--surface); cursor: default; }
+.link-card { display: grid; gap: 0.5rem; padding: 0.75rem 0.85rem; background: var(--ground); border-top-color: ; border-top-style: ; border-top-width: ; border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-left: 3px solid var(--oxide); }
+.link-text { margin: 0px; padding: 0.45rem 0.55rem; background: var(--surface); border: 1px dashed var(--rule-strong); font-family: var(--mono); font-size: 0.72rem; line-height: 1.45; word-break: break-all; color: var(--ink); user-select: all; }
+.link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.link-actions .btn { text-decoration: none; }
+.invite-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1.25rem; padding: 0.75rem 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); border-left: 3px solid var(--patina); font-size: 0.9rem; }
+.invite-banner p { margin: 0px; min-width: 0px; }
+.invite-banner .action.primary { align-self: center; }
+@media (max-width: 34rem) {
+  .invite-banner { padding: 0.6rem 0.75rem; }
+}
+dialog.sheet { width: min(32rem, -1.5rem + 100vw); max-height: calc(100dvh - 2rem); padding: 0px; overflow-y: auto; color: var(--ink); background: var(--surface); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 3px solid var(--oxide); box-shadow: rgba(0, 0, 0, 0.28) 0px 10px 30px; }
+dialog.sheet::backdrop { background: rgba(16, 19, 20, 0.45); }
+.sheet-body { display: grid; gap: 0.9rem; padding: 1.4rem 1.5rem 1.5rem; }
+.sheet-body h2 { margin: 0px; font-size: 1.1rem; font-weight: 600; }
+.sheet-body p { margin: 0px; }
+.sheet-warning { padding: 0.75rem 0.9rem; background: var(--ground); border-left: 3px solid var(--oxide); font-size: 0.95rem; }
+.sheet-fine { font-size: 0.8rem; color: var(--ink-soft); }
+.sheet-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.25rem; }
+.sheet-actions .btn, .sheet-actions .action { padding: 0.55rem 1rem; }
+.rekey-steps { margin: 0px; padding: 0px; list-style: none; border-top: 1px solid var(--rule); }
+.rekey-steps li { display: grid; grid-template-columns: 1.1rem minmax(0px, 1fr); gap: 0.5rem; align-items: center; padding: 0.45rem 0.25rem; border-bottom: 1px solid var(--rule); font-family: var(--mono); font-size: 0.78rem; color: var(--ink-soft); }
+.rekey-steps li .tick { width: 0.9rem; height: 0.9rem; border: 1px solid var(--rule-strong); display: inline-flex; align-items: center; justify-content: center; }
+.rekey-steps li .tick .icon { width: 10px; height: 10px; visibility: hidden; }
+.rekey-steps li[data-step-state="done"] { color: var(--ink); }
+.rekey-steps li[data-step-state="done"] .tick { border-color: var(--patina); color: var(--patina); }
+.rekey-steps li[data-step-state="done"] .tick .icon { visibility: visible; }
+.rekey-steps li[data-step-state="active"] { color: var(--ink); font-weight: 600; background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--patina) 14%, transparent) 0 1px, transparent 1px 6px); }
+.rekey-steps li[data-step-state="active"] .tick { border-color: var(--patina); }
+.rekey-steps li[data-step-state="failed"] { color: var(--oxide); }
+.rekey-steps li[data-step-state="failed"] .tick { border-color: var(--oxide); color: var(--oxide); }
+.rekey-steps li[data-step-state="failed"] .tick .icon { visibility: visible; }
+.rekey-outcome { margin: 0px; padding: 0.6rem 0.75rem; font-size: 0.88rem; background: var(--ground); border-left: 3px solid var(--patina); }
+.dash-outcome { margin: 0.75rem 0px 0px; font-size: 0.86rem; color: var(--ink-soft); min-height: 1.3em; }
+.dash-outcome.is-ok { color: var(--patina); }
+.found-party { display: grid; gap: 0.75rem; margin-top: 1rem; padding: 0.9rem 1rem 1rem; background: var(--ground); border-top-color: ; border-top-style: ; border-top-width: ; border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-left: 3px solid var(--patina); }
+.found-party p { margin: 0px; font-size: 0.86rem; }
+.gap-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1rem; padding: 0.7rem 0.9rem; margin-bottom: 1rem; background: var(--ground); border-left: 3px solid var(--oxide); font-size: 0.86rem; }
+:root { --peer-1: #7b4a8c; --peer-2: #8a6514; --peer-3: #33598a; --peer-4: #8c4a2f; }
+:root[data-theme="dark"] { --peer-1: #c8a0dc; --peer-2: #dbb45e; --peer-3: #93b4e0; --peer-4: #d58f68; }
+.sheet h2:focus { outline: none; }
+.btn:focus-visible, .sheet input:focus-visible, .access-panel input:focus-visible, .access-panel a:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.access-panel a, .sheet a, .row-main a { color: var(--patina-ink); text-underline-offset: 2px; }
+.access-panel [data-waiting], .sheet [data-waiting] { cursor: progress; opacity: 0.7; }
+.sheet .btn:disabled, .sheet .action:disabled { opacity: 0.7; }
+.access-panel input[type="checkbox"] { accent-color: var(--patina); }
+.sheet-actions .action { border: 1px solid transparent; }
+.rekey-steps .icon, .btn .icon.is-line { fill: none; stroke: currentcolor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 34rem) {
+  .sheet-body { padding: 1.15rem 1.1rem 1.25rem; }
+  .sheet-actions .btn, .sheet-actions .action, #settings-panel .panel-section > .btn, .pc-copy .btn { min-height: 2.75rem; justify-content: center; }
+  .sheet-actions > * { flex: 1 1 auto; }
+}
+.panel-section > .btn { justify-self: start; }
+@media (max-width: 34rem) {
+  .state-ask .popover-action, .state-signin .action.action.action, .state-strip .btn, .state-panel .btn, .panel-section > .btn { min-height: 2.75rem; }
+}
+.pub { max-width: 40rem; margin: 1.5rem auto 0px; }
+.pub-drop { display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; padding: 3rem 1.75rem; background: var(--surface); border: 1px dashed var(--rule-strong); cursor: pointer; }
+.pub-drop:hover, .pub-drop.over { border-color: var(--patina); background: color-mix(in srgb, var(--patina) 7%, var(--surface)); }
+.pub-drop:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.pub-drop-icon { width: 28px; height: 28px; fill: var(--patina); }
+.pub-drop-title { margin: 0.4rem 0px 0px; font-family: var(--serif); font-size: 1.6rem; font-weight: 600; line-height: 1.25; }
+.pub-drop-note { margin: 0px; font-size: 0.9rem; color: var(--ink-soft); }
+.pub-card { padding: 1.75rem; background: var(--surface); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 3px solid var(--rule-strong); }
+.pub-card-title { font-family: var(--sans); margin: 0px 0px 0.35rem; font-size: 1.15rem; font-weight: 600; word-break: break-word; }
+.pub-meta { margin: 0.25rem 0px 0px; font-family: var(--mono); font-size: 0.76rem; color: var(--ink-soft); word-break: break-word; }
+.pub-help, .pub-review-status { margin: 0.4rem 0px 0px; color: var(--ink-soft); font-size: 0.86rem; overflow-wrap: anywhere; }
+.pub-group { min-inline-size: 0px; margin: 1.15rem 0px 0px; padding: 0.65rem 0px 0px; border-right: 0px; border-bottom: 0px; border-left: 0px; border-image: none; border-top: 1px solid var(--rule); }
+.pub-group legend { padding: 0px 0.6rem 0px 0px; color: var(--ink); font-size: 0.83rem; font-weight: 600; }
+.pub-group > :not(legend, [hidden]) ~ :not([hidden], .pub-help) { margin-top: 0.75rem; }
+.pub-group > .pub-help { margin-top: 0.25rem; }
+.pub-label { display: block; color: var(--ink); font-size: 0.86rem; font-weight: 600; }
+.pub-input { display: block; box-sizing: border-box; width: 100%; min-width: 0px; margin-top: 0.35rem; padding: 0.55rem 0.7rem; border: 1px solid var(--rule-strong); background: var(--ground); color: var(--ink); font: inherit; }
+.pub-input[aria-invalid="true"] { border-color: var(--oxide); }
+.pub-input:focus-visible, .pub-choice input:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.pub-choices { display: flex; flex-wrap: wrap; gap: 0px 1.4rem; }
+.pub-row { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1.25rem; }
+.pub .pub-card .action { max-width: 100%; }
+.pub .pub-row .action, .pub-setup > .action, .pub-account > .action, .pub-card > .action { padding: 0.55rem 0.9rem; border: 1px solid var(--rule); }
+.pub .pub-row .action.primary { border-color: var(--patina); }
+.pub .pub-row .action:disabled { border-color: var(--rule); background: var(--ground); color: var(--ink-soft); cursor: not-allowed; }
+.pub-card > .action { margin-top: 1.25rem; }
+.pub-link-row { display: flex; flex-wrap: wrap; align-items: stretch; margin-top: 1.25rem; border: 1px solid var(--rule-strong); }
+.pub-link { flex: 1 1 14rem; min-width: 0px; padding: 0.65rem 0.75rem; border: 0px; background: var(--ground); color: var(--ink); font-family: var(--mono); font-size: 0.78rem; line-height: 1.45; word-break: break-all; resize: none; }
+.pub-link-row .action, .pub-link-row .action.primary { align-self: stretch; padding: 0.55rem 0.9rem; border-top: 0px; border-right: 0px; border-bottom: 0px; border-image: none; border-left: 1px solid var(--rule-strong); }
+@media (max-width: 34rem) {
+  .pub-stage { padding-inline: 0.8rem; padding-top: 0.5rem; }
+  .pub-card { padding: 1rem; }
+}
+@keyframes rise { 0% { opacity: 0; transform: translate(-50%, 0.5rem); } }
+
+/* ---- New for sharing links. Everything above is copied from the viewer. ---- */
+h1:focus, h2:focus, .share-count:focus { outline: none; }
+@media (min-width: 64rem) { body:has(.access-panel) .relic-row { padding-right: 28rem; } }
+.access-panel { top: var(--panel-top, var(--bar-height)); }
+.share-status { display: grid; gap: 0.35rem; }
+.share-count { margin: 0; font-size: 1.3rem; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em; }
+.panel-section > h3 > span { letter-spacing: 0; font-weight: 400; }
+.panel-section > .dash-outcome { margin: 0; min-height: 0; }
+.panel-section > .dash-outcome:empty { display: none; }
+.panel-section > .btn, .panel-section > .action { justify-self: start; }
+/* The heading's own rule is the list's top edge. */
+.panel-section > h3 + .dash-outcome:empty + .row-list { border-top: 0; margin-top: -0.6rem; }
+.bar .action:is([data-do="share"], [data-do="upload"])[aria-expanded="true"] { background: var(--ground); color: var(--patina-ink); box-shadow: inset 0 -2px 0 var(--patina); }
+.panel-body .disclosure { font-size: 0.82rem; }
+.panel-body .disclosure summary, .card .disclosure summary { cursor: pointer; }
+.level-key { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.35rem 0.9rem; margin: 0.6rem 0 0; }
+.level-key dt { font-weight: 600; }
+.level-key dd { margin: 0; color: var(--ink-soft); }
+.level-key + p { margin: 0.6rem 0 0; color: var(--ink-soft); }
+
+/* A person or a link, and what it can do, on one line. */
+.level { position: relative; display: inline-flex; }
+.level select { appearance: none; min-height: 2rem; padding: 0.2rem 1.7rem 0.2rem 0.6rem; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--surface); color: var(--ink); font: 500 0.8rem/1.3 var(--sans); cursor: pointer; }
+.level select:hover { border-color: var(--patina); }
+.level select:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+.level .icon { position: absolute; right: 0.55rem; top: calc(50% - 5px); width: 10px; height: 10px; pointer-events: none; }
+.level[data-waiting] select { color: var(--ink-soft); cursor: progress; }
+.row-list > li[data-share-row] { padding: 0.85rem 0.25rem; }
+.row-list .row-extra .btn.is-small { min-height: 2rem; }
+.row-end .btn.is-icon { min-width: 2rem; min-height: 2rem; justify-content: center; }
+.row-main .is-mono { font-size: 0.86em; }
+.row-main strong { overflow-wrap: anywhere; word-break: normal; }
+.row-line { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4rem 0.75rem; }
+.row-line > .row-meta { flex: 1 1 6.5rem; }
+.row-line.is-long > .row-meta { flex-basis: 14rem; }
+.row-line > .row-end { display: flex; flex: none; align-items: center; gap: 0.4rem; }
+:is([data-share-row]) > .row-main:has(+ .row-line) { grid-column: 2 / -1; }
+.row-about { grid-column: 2 / -1; display: grid; gap: 0.1rem; margin-top: -0.35rem; }
+.row-list > li.is-off { opacity: 0.72; }
+.row-list > li.is-off strong { font-weight: 400; }
+.row-note { grid-column: 2 / -1; margin: 0; padding: 0.55rem 0.7rem; border-left: 2px solid var(--rule-strong); background: var(--ground); font-size: 0.8rem; color: var(--ink-soft); }
+.row-note .linkish { font-size: inherit; }
+.linkish { padding: 0; border: 0; background: none; color: var(--patina-ink); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.linkish:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+.joined { grid-column: 2 / -1; margin: 0; padding: 0; list-style: none; font-size: 0.8rem; color: var(--ink-soft); }
+.joined li { padding: 0.15rem 0; overflow-wrap: anywhere; }
+.joined b { font-weight: 500; color: var(--ink); }
+.row-list > li > .link-card { grid-column: 1 / -1; }
+.btn[data-waiting], .btn:disabled, .action[data-waiting] { cursor: progress; opacity: 0.75; }
+
+/* Making a link. */
+.link-form { display: grid; gap: 1rem; padding: 0.95rem 1rem 1rem; background: var(--ground); border: 1px solid var(--rule); border-left: 3px solid var(--patina); }
+.link-form h4, .link-card h4 { margin: 0; font-size: 0.95rem; font-weight: 600; }
+.link-form fieldset { display: grid; gap: 0.7rem; margin: 0; padding: 0; border: 0; min-width: 0; }
+.link-form legend { margin-bottom: 0.45rem; padding: 0; font-size: 0.82rem; font-weight: 600; }
+.pick-one { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: 0.05rem 0.6rem; cursor: pointer; }
+.pick-one input { width: 1rem; height: 1rem; margin: 0.18rem 0 0; accent-color: var(--patina); }
+.pick-one b { font-size: 0.88rem; font-weight: 600; }
+.pick-one small { grid-column: 2; font-size: 0.8rem; line-height: 1.45; color: var(--ink-soft); }
+.pick-one:has(input:focus-visible) { outline: 2px solid var(--patina); outline-offset: 3px; }
+.form-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4rem 1rem; font-size: 0.86rem; font-weight: 600; }
+.form-foot { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.form-foot .action.primary { align-self: auto; }
+.form-foot .btn, .form-foot .action, .link-actions .action { min-height: 2.3rem; padding: 0.45rem 0.95rem; }
+.link-card .copy-row { gap: 0.5rem; container-type: inline-size; }
+.link-card .copy-row + .copy-row { padding-top: 0.85rem; }
+.link-card .copy-phrase { background: var(--surface); }
+.link-card .copy-value { background: var(--surface); }
+.copy-phrase { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.link-actions .action.primary { align-self: auto; }
+
+/* What stops, and what does not. */
+.ledger { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.ledger > div { padding: 0.75rem 0.9rem 0.85rem 0; }
+.ledger > div + div { padding-left: 0.9rem; border-left: 1px solid var(--rule); }
+.ledger h3 { margin: 0 0 0.3rem; font-size: 0.86rem; font-weight: 600; }
+.ledger ul { margin: 0; padding: 0; list-style: none; font-size: 0.84rem; color: var(--ink-soft); }
+.ledger li { padding: 0.18rem 0; }
+.sheet .sheet-warning { font-size: 0.9rem; }
+.sheet h2 { overflow-wrap: anywhere; }
+.still { display: grid; gap: 0; margin: 0; padding: 0; border: 0; min-width: 0; }
+.still legend { margin: 0 0 0.35rem; padding: 0; font-size: 0.88rem; font-weight: 600; }
+.still label { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: 0.1rem 0.6rem; padding: 0.5rem 0; border-top: 1px solid var(--rule); font-size: 0.86rem; }
+.still label { cursor: pointer; }
+.still input { width: 1rem; height: 1rem; margin: 0.18rem 0 0; accent-color: var(--oxide); }
+.still small { grid-column: 2; font-size: 0.78rem; color: var(--ink-soft); }
+.sheet-check { display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: 0 0.6rem; padding: 0.55rem 0; border-top: 1px solid var(--rule); font-size: 0.9rem; font-weight: 600; cursor: pointer; }
+.sheet-check input { width: 1rem; height: 1rem; margin: 0.22rem 0 0; accent-color: var(--oxide); }
+.under-check { margin: 0; padding: 0 0 0 1.6rem; list-style: none; font-size: 0.82rem; color: var(--ink-soft); }
+.under-check li { padding: 0.12rem 0; overflow-wrap: anywhere; }
+
+/* The reader's side. */
+.invite-banner .banner-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.card .compose-field + .action, .card form .action { margin-top: 0; }
+.card form { display: grid; gap: 0.75rem; justify-items: start; margin-top: 1.1rem; }
+.card form .compose-field { width: 100%; }
+.card > .disclosure form { margin-top: 0.75rem; }
+.comment-body p { margin: 0; }
+
+/* Uploading a version. */
+.access-panel .pub-drop { width: 100%; padding: 1.6rem 1.15rem; color: inherit; font: inherit; text-align: left; }
+.access-panel .pub-drop-title { font-size: 1.2rem; }
+.new-version { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.4rem 1rem; margin: 0; padding: 0.8rem 0.25rem; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); font-size: 0.86rem; }
+.new-version dt { color: var(--ink-soft); }
+.new-version dd { margin: 0; overflow-wrap: anywhere; }
+.panel-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.panel-actions .action.primary { align-self: auto; }
+.panel-actions .btn, .panel-actions .action { min-height: 2.4rem; }
+
+/* Publishing. */
+.pub-choices.is-list { display: grid; gap: 0.75rem; }
+.pub-group .form-line { font-size: 0.88rem; }
+.pub-days { display: inline-flex; align-items: center; gap: 0.45rem; font-weight: 400; }
+.pub-days .pub-input { width: 4.5rem; margin: 0; padding: 0.3rem 0.5rem; font-family: var(--mono); font-size: 0.82rem; }
+.preview-card { margin-top: 0.65rem; max-width: 22rem; border: 1px solid var(--rule-strong); background: var(--ground); }
+.preview-shot { height: 9.5rem; overflow: hidden; padding: 1rem 1.2rem 0; background: var(--surface); border-bottom: 1px solid var(--rule); font: 0.6rem/1.6 var(--serif); }
+.preview-shot b { display: block; margin-bottom: 0.3rem; font: 600 1.05rem/1.25 var(--sans); }
+.preview-text { padding: 0.55rem 0.75rem 0.65rem; font-size: 0.8rem; color: var(--ink-soft); }
+.preview-text strong { display: block; color: var(--ink); font-size: 0.88rem; }
+.pub-card .link-card { margin-top: 1.1rem; }
+.pub-aside { margin-top: 1.25rem; padding: 0.9rem 1rem 1rem; border: 1px solid var(--rule); border-left: 3px solid var(--oxide); background: var(--ground); }
+.pub-aside p { margin: 0 0 0.7rem; font-size: 0.88rem; }
+.pub-aside strong { display: block; font-size: 0.95rem; }
+
+/* The dashboard and the second way in. */
+.row-list a.is-mono { color: var(--patina-ink); font-size: 0.82rem; overflow-wrap: anywhere; }
+.row-kind.is-plain { font-family: var(--sans); font-size: 0.76rem; letter-spacing: 0; text-transform: none; padding: 0.1rem 0.45rem; }
+.ways { display: grid; gap: 0; margin: 1.1rem 0 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+.ways > li { display: grid; gap: 0.35rem; justify-items: start; padding: 1rem 0; border-bottom: 1px solid var(--rule); }
+.ways strong { font-size: 0.98rem; font-weight: 600; }
+.ways p { margin: 0 0 0.35rem; font-size: 0.88rem; color: var(--ink-soft); }
+.card .fingerprint { margin-top: 0.4rem; }
+.fp-input { resize: none; line-height: 1.5; }
+.fp-status.is-match { color: var(--patina); font-weight: 500; }
+.found-party > .action { justify-self: start; }
+.card .found-party { margin-top: 0; width: 100%; }
+
+@media (max-width: 34rem) {
+  /* The viewer's heading is wider than its panel here, which scrolls it sideways. */
+  .thread { padding-top: 0; }
+  .thread-title { margin-inline: -0.9rem; }
+  .level select, .row-list .row-extra .btn.is-small, .form-foot .btn, .form-foot .action, .link-actions .action, .panel-actions .btn, .panel-actions .action { min-height: 2.6rem; }
+  .row-end .btn.is-icon { min-width: 2.6rem; min-height: 2.6rem; }
+  .ledger { grid-template-columns: 1fr; }
+  .ledger > div { padding-right: 0; }
+  .ledger > div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--rule); }
+  .link-form { padding: 0.85rem 0.85rem 0.95rem; }
+}
+</style>
+<script>
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  document.head.append(document.querySelector('style'));
+  const $ = (s, at = document) => at.querySelector(s);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const esc = (s) =>
+    String(s).replace(
+      /[&<>"]/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]
+    );
+  const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
+
+  /* ---------- glyphs: the viewer's own paths, plus a link ---------- */
+  const FILL = {
+    copy: 'M5 2h7a1 1 0 0 1 1 1v8h-1V3H5V2zM3 4h7a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 1v8h7V5H3z',
+    compare:
+      'M2 4h9L9 2l.7-.7L13 4.5 9.7 8 9 7.3l2-2H2V4zm12 8H5l2 2-.7.7L3 11.5 6.3 8l.7.7-2 2h9V12z',
+    download:
+      'M7.5 1h1v7.3l2.6-2.6.7.7L8 10.2 4.2 6.4l.7-.7 2.6 2.6V1zM2 12h12v1H2v-1z',
+    upload:
+      'M8 1.8l3.8 3.8-.7.7-2.6-2.6V11h-1V3.7L4.9 6.3l-.7-.7L8 1.8zM2 12h12v1H2v-1z',
+    source:
+      'M5.7 3.3 2 7l3.7 3.7.7-.7L3.4 7l3-3-.7-.7zm4.6 0-.7.7 3 3-3 3 .7.7L14 7l-3.7-3.7z',
+    flag: 'M3 1h1v14H3V1zm2 1h8l-2 3 2 3H5V2z',
+    chevron: 'M3.4 5.7 8 10.3l4.6-4.6-.7-.7L8 8.9 4.1 5l-.7.7z',
+    comment: 'M2 2h12v9H7.5L4 14v-3H2V2zm1 1v7h2v2.1L7.1 10H13V3H3z',
+    grid: 'M2 2h4.5v4.5H2V2zm7.5 0H14v4.5H9.5V2zM2 9.5h4.5V14H2V9.5zm7.5 0H14V14H9.5V9.5z',
+    close:
+      'M4.2 3.5 8 7.3l3.8-3.8.7.7L8.7 8l3.8 3.8-.7.7L8 8.7l-3.8 3.8-.7-.7L7.3 8 3.5 4.2z',
+    more: 'M2.5 7h2.2v2.2H2.5zm4.4 0h2.2v2.2H6.9zm4.4 0h2.2v2.2h-2.2z',
+    settings:
+      'M2 4h7v1H2V4zm10 0h2v1h-2V4zM9.5 2.8h2v3.4h-2V2.800zM2 11h2v1H2v-1zm5 0h7v1H7v-1zM4.500 9.800h2v3.400h-2V9.800z',
+    open: 'M9 2h5v5h-1V3.7L7.7 9 7 8.300 12.300 3H9V2zM3 4h4v1H4v7h7V9h1v4H3V4z',
+  };
+  const LINE = {
+    check: ['M3.5 8.5l3 3 6-6.5'],
+    warn: ['M8 2.5l6 11H2z', 'M8 6.5v3', 'M8 11.6v.4'],
+    cross: ['M4 4l8 8', 'M12 4l-8 8'],
+    clock: [
+      'M8 2.2a5.8 5.8 0 1 1 0 11.6a5.8 5.8 0 1 1 0-11.6z',
+      'M8 4.6V8l2.4 1.6',
+    ],
+    user: [
+      'M8 2.8a2.6 2.6 0 1 1 0 5.2a2.6 2.6 0 1 1 0-5.2z',
+      'M2.8 14c.6-2.8 2.6-4.2 5.2-4.2s4.6 1.4 5.2 4.2',
+    ],
+    users: [
+      'M6 3.3a2.3 2.3 0 1 1 0 4.6a2.3 2.3 0 1 1 0-4.6z',
+      'M1.8 13.5c.5-2.5 2.1-3.7 4.2-3.7s3.7 1.2 4.2 3.7',
+      'M10.6 3.6a2.2 2.2 0 0 1 0 4.2',
+      'M12.2 9.9c1 .5 1.7 1.7 2 3.6',
+    ],
+    link: [
+      'M6.6 9.4l2.8-2.8',
+      'M7.400 4.900l1.500-1.500a2.600 2.600 0 0 1 3.700 3.700l-1.500 1.500',
+      'M8.600 11.100l-1.500 1.500a2.600 2.600 0 0 1-3.700-3.700l1.500-1.500',
+    ],
+  };
+  const ic = (name) =>
+    LINE[name]
+      ? `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" style="fill:none;stroke:currentColor;stroke-width:1.3">${LINE[name].map((d) => `<path d="${d}"/>`).join('')}</svg>`
+      : `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="${FILL[name]}"/></svg>`;
+
+  /* ---------- made-up data ---------- */
+  const ID = 'mx4d1jbx14jjgy7fbtatd1g7bm';
+  const NAME = 'Studio lease, Unit 4B.md';
+  const ADDRESS = `relik.link/${ID}`;
+  const OWNER = 'ines@harborstudio.example';
+  const MARTIN = 'martin@keelproperty.example';
+  const DANA = 'dana@pikelaw.example';
+  const THEO = 'theo@harborstudio.example';
+  const NOOR = 'noor@keelproperty.example';
+  const SAM = 'sam@fixerwaste.example';
+  const PRIYA = 'priya@pikelaw.example';
+  const FP = {
+    [MARTIN]: 'K7QD 2MXA 9RTE 4HWN 6PZC VB3J 8YGK 5DFS',
+    [DANA]: 'T4NC 8JWE 3KPX 7QHA 9VMD 2RZG 6BYT 5FSK',
+    [PRIYA]: 'W9HB 6TKR 2XEN 8DQV 4GMZ 7CPA 3JYS 5NFT',
+    [OWNER]: 'E3PV 7XKM 5BQT 9NHD 2WGA 8RCZ 4YJF 6SKT',
+  };
+  const LEVELS = ['view', 'comment', 'edit'];
+  const CAN = { view: 'Can view', comment: 'Can comment', edit: 'Can edit' };
+  const LINK_C = {
+    id: '6cc6',
+    level: 'comment',
+    by: 'you',
+    made: '14 Dec 2026',
+    opened: 'Last opened today',
+    ends: 'Never expires',
+    versions: 'every version',
+    secret: 's1pRI6DhKOytbbOBzr-p2-MQ',
+    words:
+      'pink mushroom logic celery uncover hidden hollow adjust typical stay hurdle glory',
+  };
+  const LINK_V = {
+    id: 'd71b',
+    level: 'view',
+    by: 'studio-mac',
+    machine: true,
+    made: '22 Dec 2026',
+    opened: 'Not opened yet',
+    ends: 'Expires 21 Jan 2027',
+    versions: 'version 3 and later',
+    secret: 's1wTsF0MqrwLfNxW-aDJDStA',
+    words:
+      'scorpion subway injury next rose fossil damage pupil old goose cruise gym',
+  };
+  const LINK_E = {
+    id: 'd932',
+    level: 'edit',
+    by: 'you',
+    made: '18 Dec 2026',
+    opened: 'Last opened 29 Dec 2026',
+    ends: 'Never expires',
+    versions: 'version 3 and later',
+    joined: [PRIYA, DANA],
+    secret: 's1Gdu77FBxhY5fyQVDBq9NqQ',
+    words:
+      'border tape wild path blue shrimp left camera drink cube square fatigue',
+  };
+  const FRESH = {
+    id: 'ddc4',
+    by: 'you',
+    made: 'today',
+    opened: 'Not opened yet',
+    secret: 's1xNaEvuYXkGBYxLz0cWHG-w',
+    words:
+      'shadow reflect cook slow jungle coral glide nurse virtual mention immune water',
+  };
+  const PUBLISHED = 's1p4wVL8mnvXgBUepLh-X3qg';
+  const PUBLISHED_WORDS =
+    'pole gaze episode nation knock rose aim diary entire dish law february';
+  const PEOPLE = [
+    { email: MARTIN, level: 'view', since: 'Since 2 Dec 2026' },
+    { email: THEO, level: 'comment', since: 'Since 9 Dec 2026' },
+    { email: DANA, level: 'edit', since: 'Since 11 Dec 2026' },
+  ];
+  const DOC = `<h1>Studio lease, Unit 4B</h1>
+<p>This letter sits alongside the studio lease for Unit 4B and records what the Landlord and Harbor Studio LLC agreed about the darkroom before the term starts on 1 January 2027.</p>
+<h2>Drains and chemicals</h2><p>The Tenant may use the darkroom sink for rinse water only. Developer, fixer and any other chemical waste is collected in the sealed containers the Landlord supplies and taken away by the licensed contractor on the first Monday of each month.</p>
+<h2>Ventilation</h2><p>The Landlord services the extractor fan before the start date and every six months after that. The Tenant does not run the enlarger room with the fan off.</p>
+<h2>Keys</h2><p>Two keys to the darkroom are handed over with the studio keys. A lost key is replaced at the Tenant's cost, and the lock is changed if both are lost.</p>`;
+
+  /* ---------- state ---------- */
+  const base = () => ({
+    page: 'doc',
+    who: 'owner',
+    version: 3,
+    panel: null,
+    thread: false,
+    more: false,
+    people: [],
+    invites: [],
+    requests: [],
+    links: [],
+    off: [],
+    said: {},
+    adding: null,
+    sentInvite: null,
+    form: null,
+    made: null,
+    copied: null,
+    sheet: null,
+    comments: 2,
+    posted: null,
+    signed: null,
+    up: null,
+    pub: null,
+    dead: null,
+    reader: null,
+    dash: null,
+    setup: null,
+  });
+  const clone = (list) => list.map((x) => ({ ...x }));
+  let M = base();
+  let run = 0;
+  let here = '1b';
+  const tell = (msg) => parent !== window && parent.postMessage(msg, '*');
+  const at = (key) => {
+    here = key;
+    tell({ state: key });
+  };
+  function toast(text) {
+    $('.toast')?.remove();
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      `<div class="toast" role="status">${esc(text)}</div>`
+    );
+    const mine = $('.toast');
+    setTimeout(() => mine.remove(), 2600);
+  }
+  /* Every tap is shown the way the viewer shows it: the control waits, then acts. */
+  async function tap(el, ms = 900, words = 'Waiting for your passkey') {
+    const mine = run;
+    const said = el.innerHTML;
+    el.disabled = true;
+    el.setAttribute('data-waiting', '');
+    el.textContent = words;
+    await wait(ms);
+    if (el.isConnected) {
+      el.disabled = false;
+      el.removeAttribute('data-waiting');
+      el.innerHTML = said;
+    }
+    return mine === run;
+  }
+
+  /* ---------- small parts ---------- */
+  const btn = (label, act, cls = 'btn', extra = '') =>
+    `<button type="button" class="${cls}" data-do="${act}" ${extra}>${label}</button>`;
+  /* A long address breaks after the @ before it breaks anywhere else. */
+  const mail = (s) => esc(s).replace("@", "@<wbr>");
+  const words = (phrase) =>
+    `<ol class="copy-phrase" aria-label="Key phrase, 12 words" role="list">${phrase
+      .split(' ')
+      .map((w) => `<li>${w}</li>`)
+      .join('')}</ol>`;
+  const fullLink = (l) => `https://${ADDRESS}#${l.secret}`;
+  const linkValue = (secret) =>
+    `<p class="copy-value"><span>https://relik.link/<wbr>${ID}</span><wbr><span class="copy-link-key">#${secret}</span></p>`;
+  const fp = (email) =>
+    `<p class="fingerprint is-small">${FP[email]
+      .split(' ')
+      .map((g) => `<span>${g}</span>`)
+      .join(' ')}</p>`;
+  const levelPick = (value, name, act, i, opts = {}) =>
+    `<span class="level"><select data-do="${act}" data-i="${i}" aria-label="What ${esc(name)} can do">${LEVELS.map((l) => `<option value="${l}" ${l === value ? 'selected' : ''} ${opts.noEdit && l === 'edit' ? 'disabled' : ''}>${CAN[l]}${opts.after && l === 'edit' ? ' after you confirm' : ''}</option>`).join('')}</select>${ic('chevron')}</span>`;
+  const said = (where) =>
+    `<p class="dash-outcome ${M.said[where]?.bad ? 'is-bad' : 'is-ok'}" role="status">${M.said[where]?.text ?? ''}</p>`;
+  const status = () => {
+    const p = M.people.length;
+    const l = M.links.length;
+    if (!p && !l) return 'Only you';
+    return [p ? many(p, 'person', 'people') : '', l ? many(l, 'link') : '']
+      .filter(Boolean)
+      .join(', ');
+  };
+
+  /* The secret, in both forms it can travel in. */
+  const secretCard = (l, title, done) => `<div class="link-card">
+  <h4>${title}</h4>
+  <div class="copy-row">${linkValue(l.secret)}
+    <div class="link-actions">${btn(`${ic('copy')} Copy link`, 'copy-link', 'action primary', `data-secret="${l.secret}"`)}${done ? btn(done[0], done[1]) : ''}</div>
+    <p class="copy-note">Anyone who gets this link can use it, so send it only to people you mean to.</p></div>
+  <div class="copy-row"><p class="copy-label">Or say it in 12 words</p>${words(l.words)}
+    <div class="link-actions">${btn(`${ic('copy')} Copy phrase`, 'copy-words', 'btn', `data-words="${l.words}"`)}${btn('Copy address only', 'copy-address')}</div>
+    <p class="copy-note">Send the address by itself and read the words out. They type them in on the page that opens.</p></div>
+</div>`;
+
+  /* ---------- the taskbar ---------- */
+  function bar() {
+    const owner = M.who === 'owner';
+    const comments = owner || M.who !== 'view';
+    const edits = owner || M.who === 'editor';
+    const action = (label, icon, act, cls = '', extra = '') =>
+      `<button type="button" class="action ${cls}" data-do="${act}" title="${label}" ${extra}>${ic(icon)}<span>${label}</span>${cls.includes('action-comments') ? `<span class="action-count">${M.comments}</span>` : ''}</button>`;
+    return `<header class="bar"><div class="mark">Relik</div>
+  <div class="identity"><div class="filename">${NAME}</div><div class="identity-meta"><div class="accession">${ID}</div><div class="version"><span class="version-label"><span class="version-long">version ${M.version}</span><span class="version-short">v${M.version}</span></span></div></div></div>
+  <div class="actions">
+    ${action('Reliks', 'grid', 'dashboard', 'action-relics')}
+    ${comments ? action('Comments', 'comment', 'thread', 'action-comments', `aria-expanded="${M.thread}"`) : ''}
+    ${M.who === 'view' ? '' : action('Compare versions', 'compare', 'outside', 'action-history')}
+    ${owner ? '' : action('Copy link', 'copy', 'copy-mine')}
+    ${action('Download', 'download', 'outside', 'action-download')}
+    ${action('Report', 'flag', 'outside', 'action-report')}
+    ${edits ? action('Upload new version', 'upload', 'upload', 'action-new-version', `aria-expanded="${M.panel === 'upload'}"`) : ''}
+    ${owner ? action('Settings', 'settings', 'outside', 'action-settings') : ''}
+    <div class="band-more-wrap"><button type="button" class="action action-more" data-do="more" title="More" aria-expanded="${M.more}">${ic('more')}<span>More</span></button>
+      <div class="band-more-list" ${M.more ? '' : 'hidden'}>${action('Reliks', 'grid', 'dashboard')}${M.who === 'view' ? '' : action('Compare versions', 'compare', 'outside')}${action('Download', 'download', 'outside')}${action('Report', 'flag', 'outside')}</div></div>
+  </div>${owner ? `<button type="button" class="action" data-action="open-access-panel" data-do="share" title="Share" aria-expanded="${M.panel === 'share'}">${ic('users')}<span>Share</span>${M.requests.length + M.invites.filter((i) => i.accepted).length ? `<span class="action-count">${M.requests.length + M.invites.filter((i) => i.accepted).length}</span>` : ''}</button>` : ''}</header>`;
+  }
+  function strip() {
+    if (M.who === 'owner')
+      return `<div class="private-strip"><span><strong>Private.</strong> ${status() === 'Only you' ? 'Only you can open it.' : `Open to ${status().replace(', ', ' and ')}.`}</span></div>`;
+    if (M.who === 'editor')
+      return `<div class="private-strip"><span><strong>Private.</strong> You can edit, as ${M.signed}.</span></div>`;
+    if (M.who === 'edit')
+      return `<div class="invite-banner"><p>This link lets you edit. To upload a new version, confirm your email address and set up a passkey.</p><div class="banner-actions">${btn(`${ic('user')} Set up editing`, 'edit-setup', 'action primary')}</div></div>`;
+    return `<div class="private-strip"><span><strong>Private.</strong> You opened this with a link that lets you ${M.who}.</span></div>`;
+  }
+
+  /* ---------- comments ---------- */
+  const comment = (who, when, text) =>
+    `<li class="comment"><div class="comment-head"><span class="comment-author">${who}</span><time class="comment-time">${when}</time></div><div class="comment-body"><p>${text}</p></div></li>`;
+  function thread() {
+    if (M.who === 'view') return '';
+    const compose =
+      M.who === 'owner' || M.signed
+        ? `<form class="compose" data-form="comment"><h3 class="compose-title">Leave a comment</h3><p class="compose-identity">Commenting as <strong>${M.signed ?? OWNER}</strong></p><p class="compose-note">Your address is shown with your comment and in emails to people following the relik. When someone comments or a new version is published, Relik emails you, with a link to stop.</p><label class="compose-field"><span>Comment</span><textarea class="compose-textarea" rows="4" required></textarea></label><div class="compose-foot"><span class="compose-count"></span><button type="submit" class="action primary">Post comment</button></div></form>`
+        : M.reader === 'code'
+          ? `<form class="compose" data-form="code"><h3 class="compose-title">Enter your code</h3><p class="compose-note">If ${PRIYA} can receive mail, a code is on its way. This page stays open, and the link keeps working here.</p><label class="compose-field"><span>Code from the email</span><input class="compose-input code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" value="482913"></label><div class="compose-foot"><button type="submit" class="action primary">Continue</button>${btn('Use another address', 'signin-back')}</div></form>`
+          : `<form class="compose" data-form="signin"><h3 class="compose-title">Leave a comment</h3><p class="compose-note">Reading needs no account. To comment, confirm your email address. It is shown with your comment and in emails to people following the relik.</p><label class="compose-field"><span>Email address</span><input class="compose-input" type="email" required value="${PRIYA}"></label><button type="submit" class="action primary">Email me a code</button></form>`;
+    return `<aside class="thread ${M.thread ? 'is-open' : ''}" aria-labelledby="thread-title"><h2 class="thread-title" id="thread-title"><button type="button" class="thread-toggle" data-do="thread" aria-expanded="${M.thread}">${many(M.comments, 'comment')}</button></h2>
+  <ol class="thread-list">${comment(MARTIN, '23 Dec, 10:12', 'The first Monday in January is the 4th and the contractor is closed that week. Can we say the 11th for the first collection?')}${comment(DANA, '24 Dec, 09:40', 'Add who pays for the repair if the extractor fan fails its service.')}${M.posted ? comment(M.signed ?? OWNER, 'Just now', esc(M.posted)) : ''}</ol>
+  <div class="compose-slot">${compose}</div></aside><button type="button" class="thread-tab" data-do="thread">Comments</button>`;
+  }
+
+  /* ---------- the share panel ---------- */
+  function personRow(p, i) {
+    return `<li data-share-row><span class="row-dot">${ic('user')}</span><div class="row-main"><strong>${mail(p.email)}</strong></div><div class="row-line"><span class="row-meta">${p.since}</span><div class="row-end">${levelPick(p.level, p.email, 'person-level', i)}<button type="button" class="btn is-small is-icon" data-do="remove" data-i="${i}" aria-label="Remove ${esc(p.email)}" title="Remove">${ic('cross')}</button></div></div></li>`;
+  }
+  function inviteRow(p, i) {
+    if (p.accepted)
+      return `<li data-share-row><span class="row-dot">${ic('check')}</span><div class="row-main"><strong>${mail(p.email)}</strong></div><div class="row-line"><span class="row-meta">Accepted your invitation today. They can comment now, and edit once you confirm it's them.</span><div class="row-end"><span class="row-kind is-patina">Accepted</span></div></div><div class="row-extra"><span class="fp-caption">Their fingerprint</span>${fp(p.email)}${btn('Confirm editing with passkey', 'confirm-editor', 'action primary', `data-i="${i}"`)}${btn('Keep at comment', 'keep-comment', 'btn', `data-i="${i}"`)}</div></li>`;
+    return `<li data-share-row><span class="row-dot">${ic('clock')}</span><div class="row-main"><strong>${mail(p.email)}</strong></div><div class="row-line is-long"><span class="row-meta">Invited ${p.made}, open until ${p.until}.</span><div class="row-end">${levelPick(p.level, p.email, 'invite-level', i, { after: true })}<button type="button" class="btn is-small is-icon" data-do="cancel-invite" data-i="${i}" aria-label="Cancel the invitation to ${esc(p.email)}" title="Cancel invitation">${ic('cross')}</button></div></div>${p.level === 'edit' ? `<p class="row-note">They start by commenting. After they set up a passkey, you confirm it's them and they can edit.</p>` : ''}</li>`;
+  }
+  function linkRow(l, i) {
+    const note = l.machine
+      ? `<p class="row-note">This one can't be raised to edit. An agent on ${l.by} made it, so the agent and its chat have seen the link. ${btn('Make an edit link instead', 'new-edit-link', 'linkish')}</p>`
+      : '';
+    const joined =
+      l.joined?.length && l.level === 'edit'
+        ? `<ul class="joined"><li>${many(l.joined.length, 'person', 'people')} joined to edit:</li>${l.joined.map((j) => `<li><b>${j}</b></li>`).join('')}</ul>`
+        : '';
+    return `<li data-share-row data-link="${l.id}"><span class="row-dot">${ic('link')}</span><div class="row-main"><strong>Anyone with link <span class="is-mono">${l.id}</span></strong></div><div class="row-end">${levelPick(l.level, `anyone with link ${l.id}`, 'link-level', i, { noEdit: l.machine })}</div><div class="row-about"><span class="row-meta">Made by ${l.by}${l.machine ? ', an approved machine,' : ''} ${l.made === 'today' ? 'today' : `on ${l.made}`}. ${l.opened}.</span><span class="row-meta">${l.ends}. Opens ${l.versions}.</span></div>${joined}<div class="row-extra">${M.copied === l.id ? '' : btn(`${ic('copy')} Copy link`, 'copy-again', 'btn is-small', `data-i="${i}"`)}${btn('Turn off', 'turn-off', 'btn is-small is-danger', `data-i="${i}" aria-label="Turn off link ${l.id}"`)}</div>${note}${M.copied === l.id ? secretCard(l, `Link ${l.id}. Anyone with it ${CAN[l.level].toLowerCase()}.`, ['Hide', 'hide-copied']) : ''}</li>`;
+  }
+  const LEVEL_WORDS = {
+    view: ['View', 'Read and download the file. Comments stay hidden.'],
+    comment: [
+      'Comment',
+      'Also read comments, and add comments, suggestions and decisions after confirming an email address.',
+    ],
+    edit: [
+      'Edit',
+      'Also upload new versions, after confirming an email address and setting up a passkey.',
+    ],
+  };
+  function linkForm() {
+    const f = M.form;
+    return `<form class="link-form" data-form="link"><h4>New link</h4>
+  <fieldset><legend>Anyone with the link can</legend>${LEVELS.map((l) => `<label class="pick-one"><input type="radio" name="level" value="${l}" data-do="form-level" ${f.level === l ? 'checked' : ''}><b>${LEVEL_WORDS[l][0]}</b><small>${LEVEL_WORDS[l][1]}</small></label>`).join('')}</fieldset>
+  <label class="form-line">Link expires <span class="level"><select data-do="form-ends" aria-label="Link expires">${['Never', 'In 7 days', 'In 30 days', 'In 90 days'].map((o) => `<option ${o === f.ends ? 'selected' : ''}>${o}</option>`).join('')}</select>${ic('chevron')}</span></label>
+  <label class="pick-one"><input type="checkbox" data-do="form-earlier" ${f.earlier ? 'checked' : ''}><b>Include earlier versions</b><small>Versions 1 and 2. Version 3 and later ones are always included.</small></label>
+  <div class="form-foot"><button type="submit" class="action primary">${f.level === 'edit' ? 'Make edit link with passkey' : 'Make link'}</button>${btn('Cancel', 'form-close')}</div></form>`;
+  }
+  function addForm() {
+    const a = M.adding;
+    const row = (p, i) =>
+      p.key
+        ? `<li data-share-row><span class="row-dot">${ic('user')}</span><div class="row-main"><strong>${mail(p.email)}</strong></div><div class="row-line"><span class="row-meta">Has a Relik key. Check this fingerprint with them if you can.</span><div class="row-end">${levelPick(p.level, p.email, 'add-level', i)}</div></div><div class="row-extra">${fp(p.email)}</div></li>`
+        : `<li data-share-row><span class="row-dot">${ic('clock')}</span><div class="row-main"><strong>${mail(p.email)}</strong></div><div class="row-line"><span class="row-meta">No Relik key yet, so you'll get an invitation link to send them. It stays open for 14 days.</span><div class="row-end">${levelPick(p.level, p.email, 'add-level', i, { after: true })}</div></div></li>`;
+    const invites = a.rows.filter((r) => !r.key).length;
+    const shares = a.rows.length - invites;
+    return `<div class="link-form"><h4>Add people</h4><form class="add-row" data-form="add"><input class="compose-input" type="email" placeholder="name@example.com" aria-label="Email address to share with"><button type="submit" class="btn">Add</button></form>
+  ${a.rows.length ? `<ul class="row-list">${a.rows.map(row).join('')}</ul>` : ''}
+  <p class="share-sum">${a.rows.length ? `One passkey tap ${[shares ? `shares with ${many(shares, 'person', 'people')}` : '', invites ? `invites ${invites}` : ''].filter(Boolean).join(' and ')}.` : 'They open it with their own passkey. You can change or remove each person later.'}</p>
+  <div class="form-foot"><button type="button" class="action primary" data-do="share-now" ${a.rows.length ? '' : 'disabled'}>Share with passkey</button>${btn('Cancel', 'add-close')}</div></div>`;
+  }
+  function sharePanel() {
+    const only = status() === 'Only you';
+    const openInvites = M.invites.filter((i) => !i.accepted).length;
+    const people = [
+      ...M.requests.map(
+        (r, i) =>
+          `<li data-share-row><span class="row-dot">${ic('user')}</span><div class="row-main"><strong>${mail(r.email)}</strong></div><div class="row-line"><span class="row-meta">Asked for access today, after opening a link you turned off.</span><div class="row-end">${levelPick(r.level, r.email, 'request-level', i)}</div></div><div class="row-extra"><span class="fp-caption">Their fingerprint</span>${fp(r.email)}${btn('Let in with passkey', 'let-in', 'action primary', `data-i="${i}"`)}${btn('Decline', 'decline', 'btn', `data-i="${i}"`)}</div></li>`
+      ),
+      ...M.invites
+        .map((p, i) => [p, i])
+        .filter(([p]) => p.accepted)
+        .map(([p, i]) => inviteRow(p, i)),
+      ...M.people.map(personRow),
+      ...M.invites
+        .map((p, i) => [p, i])
+        .filter(([p]) => !p.accepted)
+        .map(([p, i]) => inviteRow(p, i)),
+    ];
+    return `<aside class="access-panel" role="dialog" aria-labelledby="panel-title"><div class="panel-head"><h2 class="panel-title" id="panel-title">Share <span class="accession">${ID}</span></h2><button type="button" class="panel-close" data-do="panel-close" aria-label="Close share">${ic('close')}</button></div>
+  <div class="panel-body">
+  <div class="share-status"><p class="share-count" tabindex="-1">${status()}</p>
+    <p class="panel-lead">${only ? 'Nobody else can open this relik. Its address works for you and shows everyone else a way to ask you.' : `Everyone else who opens its address can only ask you for access.${openInvites ? ` ${many(openInvites, 'invitation')} still open.` : ''}`} Your 2 approved machines can open it too, so agents can publish new versions.</p>
+    <details class="disclosure"><summary>What view, comment and edit allow</summary><dl class="level-key">${LEVELS.map((l) => `<dt>${LEVEL_WORDS[l][0]}</dt><dd>${LEVEL_WORDS[l][1]}</dd>`).join('')}</dl><p>None of these stop someone keeping or passing on a copy of what they opened. Only you can share, change settings or delete.</p></details></div>
+  <section class="panel-section" data-share-section><h3>People ${M.people.length ? `<span>${M.people.length}</span>` : ''}</h3>${said('people')}
+    ${people.length ? `<ul class="row-list">${people.join('')}</ul>` : M.adding ? '' : '<p class="panel-empty">Add someone by email and they open it with their own passkey.</p>'}
+    ${M.sentInvite ? `<div class="link-card"><h4>Send ${esc(M.sentInvite)} their invitation</h4><p class="link-text">https://${ADDRESS}?invite=8kq2v7#i1Vt0cJr5mQeKx2wYb9HsNdA</p><div class="link-actions">${btn(`${ic('copy')} Copy invitation`, 'copy-invite', 'action primary')}${btn("Done, I've sent it", 'invite-sent')}</div><p class="copy-note">Relik can't send this for you because it holds a key. It works once, only for that address, and is shown only now.</p></div>` : ''}
+    ${M.adding ? addForm() : btn('Add people', 'add-open')}</section>
+  <section class="panel-section" data-share-section><h3>Links ${M.links.length ? `<span>${M.links.length}</span>` : ''}</h3>${said('links')}
+    ${M.links.length ? `<ul class="row-list">${M.links.map(linkRow).join('')}</ul>` : M.form || M.made ? '' : '<p class="panel-empty">A link opens the relik for anyone who has it, with no account.</p>'}
+    ${M.made ? secretCard(M.made, `Link ${M.made.id} is ready. Anyone with it ${CAN[M.made.level].toLowerCase()}.`, ['Done', 'made-done']) + `<p class="copy-note">You can copy it again later from this list with your passkey.</p>` : ''}
+    ${M.form ? linkForm() : M.made ? '' : btn('Make a link', 'form-open')}
+    ${M.off.length ? `<details class="disclosure"><summary>${many(M.off.length, 'link')} turned off</summary><ul class="row-list" style="margin-top:.6rem">${M.off.map((l) => `<li data-share-row class="is-off"><span class="row-dot">${ic('cross')}</span><div class="row-main"><strong>Link <span class="is-mono">${l.id}</span></strong><span class="row-meta">Let people ${l.level}. Turned off ${l.offOn}.</span></div></li>`).join('')}</ul></details>` : ''}</section>
+  <section class="panel-section"><h3>Public copy</h3><p class="panel-empty">None. A public copy is a separate relik that anyone can open and search engines can list if you allow it. Later versions don't reach it.</p>${btn('Make a public copy', 'outside')}</section>
+  <p class="panel-foot">Machines, passkeys and recovery are on your <a href="#" data-do="dashboard">dashboard</a>.</p>
+  </div></aside>`;
+  }
+
+  /* ---------- uploading a version ---------- */
+  const STEPS = [
+    'Encrypting under a new key',
+    'Uploading version 4',
+    'Giving everyone who has access the new key',
+    'Signing version 4',
+  ];
+  function uploadPanel() {
+    const u = M.up;
+    const owner = M.who === 'owner';
+    const next = u.next ?? 4;
+    const bodies = {
+      pick: () =>
+        `<p class="panel-lead">The new file replaces version 3 for everyone who can open this relik. Version 3 stays in the history.</p><button type="button" class="pub-drop" data-do="file"><svg class="pub-drop-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="${FILL.upload}"/></svg><span class="pub-drop-title">Choose a file for version 4</span><span class="pub-drop-note">Or drop one here. It is encrypted in this browser before it is sent.</span></button>`,
+      review:
+        () => `<dl class="new-version"><dt>File</dt><dd>${NAME}, 3.1 KB</dd><dt>Becomes</dt><dd>Version ${next}, replacing version ${next - 1}</dd><dt>Opens for</dt><dd>The owner, 3 people and 3 links</dd>${owner ? '' : `<dt>Uploaded as</dt><dd>${M.signed}</dd>`}</dl>
+      <details class="disclosure"><summary>See everyone who gets it</summary><ul class="joined" style="margin-top:.5rem">${[OWNER, "studio-mac and ines-macbook, the owner's machines", MARTIN, THEO, DANA, 'Links 6cc6, d71b and d932'].map((w) => `<li>${w}</li>`).join('')}</ul>${owner ? '' : '<p class="copy-note">You see this because your browser gives each of them the new key.</p>'}</details>
+      <p class="panel-lead">The 2 comments stay on version ${M.version}.${owner ? '' : ' The owner sees that you uploaded this version.'}</p>
+      <div class="panel-actions">${btn(`Encrypt and upload`, 'send-version', 'action primary')}${btn('Choose another file', 'upload-again')}</div>`,
+      busy: () =>
+        `<ol class="rekey-steps" aria-label="Uploading">${STEPS.map((s, i) => `<li data-step-state="${i < u.step ? 'done' : i === u.step ? 'active' : 'pending'}"><span class="tick">${ic('check')}</span><span>${s}</span></li>`).join('')}</ol><p class="panel-lead">Keep this page open. Until it finishes, everyone still sees version 3.</p><div class="panel-actions">${btn('Stop', 'upload-again')}</div>`,
+      moved: () =>
+        `<div class="panel-notice is-oxide" role="alert"><p><strong>${owner ? DANA : 'The owner'} published version 4 while you were working.</strong></p><p>Your file was made from version 3, so uploading it now would drop what version 4 changed. Nothing was uploaded.</p></div><div class="panel-actions">${btn('Compare with version 4', 'outside', 'action primary')}${btn('Upload as version 5 anyway', 'anyway')}</div><p class="copy-note">Your file is still here. If you upload it, version 4 stays in the history.</p>`,
+      held: () =>
+        `<div class="panel-notice is-oxide" role="alert"><p><strong>Someone else is uploading a version.</strong></p><p>Only one can go in at a time. If theirs doesn't finish, you can upload after 15:35 UTC. Nothing was uploaded.</p></div><div class="panel-actions">${btn('Try again', 'send-version', 'action primary')}${btn('Close', 'panel-close')}</div><p class="copy-note">Your file is still here while this page stays open.</p>`,
+      done: () =>
+        `<div class="panel-notice" role="status"><p><strong>Version ${next} is live.</strong></p><p>The same links and people open it now. There is nothing to send again.</p></div><div class="panel-actions">${btn(`Read version ${next}`, 'panel-close', 'action primary')}${btn('Upload another', 'upload-again')}</div>`,
+    };
+    return `<aside class="access-panel" role="dialog" aria-labelledby="panel-title"><div class="panel-head"><h2 class="panel-title" id="panel-title">Upload new version</h2><button type="button" class="panel-close" data-do="panel-close" aria-label="Close upload">${ic('close')}</button></div><div class="panel-body">${bodies[u.stage]()}</div></aside>`;
+  }
+
+  /* ---------- dialogs ---------- */
+  function sheet() {
+    const s = M.sheet;
+    if (s.kind === 'remove') {
+      const p = M.people[s.i] ?? { email: DANA };
+      if (s.step !== undefined) {
+        const labels = [
+          'Decrypting version 3 in this browser',
+          'Encrypting it under a new key',
+          'Uploading version 4',
+          'Signing version 4',
+        ];
+        const done = s.step > 3;
+        return `<h2 tabindex="-1">Removing ${s.email}</h2><ol class="rekey-steps">${labels.map((t, i) => `<li data-step-state="${i < s.step ? 'done' : i === s.step ? 'active' : 'pending'}"><span class="tick">${ic('check')}</span><span>${t}</span></li>`).join('')}</ol>${done ? `<p class="rekey-outcome" role="status">${s.email} is removed. Version 4 has a key they never got.${s.kept ? ` ${many(s.kept, 'link')} still ${s.kept === 1 ? 'works' : 'work'}.` : ''}</p><div class="sheet-actions">${btn('Done', 'sheet-done', 'action primary')}</div>` : '<p class="sheet-fine">Keep this page open until it finishes.</p>'}`;
+      }
+      const joined = (l) => l.joined?.includes(p.email) && l.level === 'edit';
+      return `<h2 tabindex="-1">Remove ${esc(p.email)}?</h2><p class="sheet-warning">Relik stops opening this relik for them now, and republishes it as version 4 with a key they never get. They may have kept the file or its key from earlier versions.</p>
+    ${M.links.length ? `<fieldset class="still"><legend>${M.links.length === 1 ? 'This link still works' : `These ${M.links.length} links still work`}, and they may have ${M.links.length === 1 ? 'it' : 'them'}. Check any you want to turn off too.</legend>${M.links.map((l, i) => `<label><input type="checkbox" data-do="also-off" data-i="${i}" ${s.also.includes(l.id) ? 'checked' : ''}><span>Link <span class="is-mono">${l.id}</span>, ${CAN[l.level].toLowerCase()}</span><small>${joined(l) ? 'They joined this one to edit, so they can keep uploading through it.' : `${l.opened}.`}</small></label>`).join('')}</fieldset>` : ''}
+    <div class="sheet-actions">${btn('Remove with passkey', 'remove-yes', 'action danger')}${btn('Cancel', 'sheet-close')}</div>`;
+    }
+    if (s.kind === 'off') {
+      const l = M.links[s.i];
+      const n = l.level === 'edit' ? (l.joined?.length ?? 0) : 0;
+      return `<h2 tabindex="-1">Turn off link ${l.id}?</h2><p class="sheet-warning">Relik can't take back what people already opened. They may have kept the file or its key.</p>
+    <div class="ledger"><div><h3>Stops now</h3><ul><li>Opening or reloading the relik with this link</li>${l.level === 'view' ? '' : '<li>New comments through it</li>'}${n ? `<li>Editing by the ${many(n, 'person', 'people')} who joined through it</li>` : ''}</ul></div><div><h3>Doesn't change</h3><ul><li>Files already downloaded, and a download that started in the last 15 minutes</li><li>Other links and people you added</li>${l.level === 'view' ? '' : '<li>Comments already made</li>'}</ul></div></div>
+    <p class="sheet-fine">Version 3 keeps its key. New versions get a new one that this link never gets. A link can't be turned back on, but you can make another.</p>
+    <div class="sheet-actions">${btn('Turn off link', 'off-yes', 'action danger')}${btn('Cancel', 'sheet-close')}</div>`;
+    }
+    return `<h2 tabindex="-1">Revoke studio-mac?</h2><p class="sheet-warning">It can't publish, open your reliks or make links any more. Reliks it already published keep opening. Files it already read may still be on it.</p>
+  <div><label class="sheet-check"><input type="checkbox" data-do="machine-links" ${s.links ? 'checked' : ''}><span>Turn off the 2 links it made</span></label><ul class="under-check"><li>Link <span class="is-mono">d71b</span>, can view, on ${ID}. Not opened yet.</li><li>Link <span class="is-mono">a40e</span>, can comment, on hjjsfqzcjs7tjqjcdv770k3558. Last opened 28 Dec 2026.</li></ul></div>
+  ${s.links ? '<p class="sheet-fine">People who opened those links may have kept the file or its key.</p>' : '<p class="sheet-fine">Those links keep working. The machine keeps its copy of them, so anyone using it can still open those 2 reliks.</p>'}
+  <div class="sheet-actions">${btn('Revoke with passkey', 'machine-yes', 'action danger')}${btn('Cancel', 'sheet-close')}</div>`;
+  }
+
+  /* ---------- whole pages ---------- */
+  const plainBar = (title, sub, extra = '') =>
+    `<header class="bar"><div class="mark">Relik</div><div class="identity"><div class="filename">${title}</div><div class="identity-meta"><div class="accession">${sub}</div></div></div>${extra}</header>`;
+  const cardPage = (inner, cls = '') =>
+    `${plainBar('Private relik', ID)}<main class="stage"><div class="card ${cls}">${inner}</div></main>`;
+  const addressForm = (value, fine) =>
+    `<form data-form="${M.page === 'stranger' ? 'stranger' : 'dead'}"><label class="compose-field"><span>Email address</span><input class="compose-input" type="email" required value="${value}"></label><button type="submit" class="action primary">Request access</button><p class="card-fine">${fine}</p></form>`;
+  const STAGES = {
+    dead: () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">${M.dead === 'expired' ? 'This link expired' : 'This link was turned off'}</h1><p>${M.dead === 'expired' ? 'It stopped working on 21 Jan 2027.' : 'The owner turned it off, so it no longer opens this relik.'} You can ask the owner to let you in.</p>${addressForm(PRIYA, 'Relik emails you a code to confirm the address. Then you set up a passkey and the owner is asked.')}<p class="card-note">Already added by email? ${btn('Open with your passkey', 'own-access', 'linkish')}</p>`,
+        'is-refusal'
+      ),
+    'dead-code': () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">Enter your code</h1><p>If ${PRIYA} can receive mail, a code is on its way.</p><form data-form="dead-code"><label class="compose-field"><span>Code from the email</span><input class="compose-input code-input" inputmode="numeric" maxlength="6" value="482913"></label><button type="submit" class="action primary">Continue</button></form>`
+      ),
+    'dead-sent': () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">Request sent</h1><p class="card-meta">Signed in as ${PRIYA}</p><p class="fp-caption">Your fingerprint</p>${fp(PRIYA)}<p class="fp-instruction">The owner sees your email address and this fingerprint, and chooses whether you can view, comment or edit. Relik emails you when they let you in.</p>`
+      ),
+    stranger: () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">This relik is private</h1><p>Only people the owner lets in can open it.</p>${addressForm(PRIYA, 'Relik emails you a code to confirm the address. Then the owner is asked.')}<details class="disclosure" open><summary>I have a link or 12 words</summary><form data-form="phrase"><label class="compose-field"><span>Link or key phrase</span><input class="compose-input" placeholder="The 12 words, or the whole link"></label><button type="submit" class="btn">Open</button></form></details>`
+      ),
+    'edit-code': () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">Confirm your email address</h1><p>The owner sees this address, and it is recorded on each version you upload.</p><form data-form="edit-code"><label class="compose-field"><span>Email address</span><input class="compose-input" type="email" value="${PRIYA}" readonly></label><label class="compose-field"><span>Code from the email</span><input class="compose-input code-input" inputmode="numeric" maxlength="6" value="482913"></label><button type="submit" class="action primary">Continue</button></form><p class="card-note">${btn('Just read it', 'read-only', 'linkish')}</p>`
+      ),
+    'edit-key': () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">Set up a passkey to edit</h1><p class="card-meta">Signed in as ${PRIYA}</p><p>Your passkey protects a key made in this browser. It signs each version you upload, so everyone who opens it can check it came from you. Relik never sees the key.</p><div class="card-actions">${btn('Set up with passkey', 'edit-key', 'action primary')}${btn('Just read it', 'read-only')}</div>`
+      ),
+    'edit-refused': () =>
+      cardPage(
+        `<h1 class="card-title" tabindex="-1">This passkey can't hold a key</h1><p class="card-meta">Signed in as ${PRIYA}</p><p>Uploading needs a passkey provider or security key that supports the WebAuthn PRF extension. This one doesn't. Nothing was registered.</p><div class="card-actions">${btn('Try another passkey', 'edit-key', 'action primary')}${btn('Just read it', 'read-only')}</div><p class="card-note">You can still read the relik and comment on it.</p>`,
+        'is-refusal'
+      ),
+  };
+  function publishPage() {
+    const p = M.pub;
+    const shell = (inner) =>
+      `${plainBar('Publish a file', 'Encrypted here, stored as ciphertext', `<div class="actions"><button type="button" class="action" data-do="outside">${ic('source')}<span>What Relik knows</span></button></div>`)}<main class="stage pub-stage"><div class="pub">${inner}</div></main>`;
+    if (p.stage === 'refused')
+      return shell(
+        `<div class="pub-card"><h1 class="pub-card-title">This passkey can't hold a key</h1><p class="pub-help">Every relik you publish is private to your passkey, so publishing needs a provider or security key that supports the WebAuthn PRF extension. This one doesn't. Nothing was uploaded.</p><div class="pub-row">${btn('Try another passkey', 'pub-back', 'action primary')}</div></div>`
+      );
+    if (p.stage === 'done') {
+      const link = p.access !== 'me';
+      return shell(`<div class="pub-card"><h1 class="pub-card-title">Published</h1><p class="pub-help">${link ? `Anyone with this link can ${p.access}. You can turn it off or make others under Share.` : 'Only you can open it. To let someone in, open it and choose Share.'}</p>
+    ${link ? secretCard({ secret: PUBLISHED, words: PUBLISHED_WORDS }, 'Your link', ['Open', 'open-published']) : `<div class="pub-link-row"><p class="pub-link" style="margin:0">https://${ADDRESS}</p>${btn('Copy address', 'copy-address', 'action primary')}${btn('Open', 'open-published', 'action')}</div>`}
+    <p class="pub-meta">${p.life === 'never' ? 'Never expires' : `Expires in ${p.days} days`}. ${p.preview ? 'Link preview on.' : 'No link preview.'}</p>
+    <div class="pub-aside"><p><strong>One passkey opens this relik</strong>If you lose it, nobody can open what you published, and Relik can't reset it.</p>${btn('Set up a second way in', 'setup')}</div></div>`);
+    }
+    const radio = (v, t, help) =>
+      `<label class="pick-one"><input type="radio" name="access" value="${v}" data-do="pub-access" ${p.access === v ? 'checked' : ''}><b>${t}</b><small>${help}</small></label>`;
+    return shell(`<form class="pub-card pub-review" data-form="publish"><h1 class="pub-card-title">${NAME}</h1><p class="pub-meta">2.8 KB</p>
+  <fieldset class="pub-group"><legend>Who can open it</legend><div class="pub-choices is-list">${radio('me', 'Only me', 'You can add people or links at any time.')}${radio('view', 'Anyone with the link can view', 'They read and download the file. No account needed.')}${radio('comment', 'Anyone with the link can comment', 'They also read comments, and add their own after confirming an email address.')}</div></fieldset>
+  <fieldset class="pub-group"><legend>Link preview</legend><label class="pick-one"><input type="checkbox" data-do="pub-preview" ${p.preview ? 'checked' : ''}><b>Show a title and picture in chat apps</b><small>${p.preview ? 'Relik, chat apps and anyone who sees the address can read this title and picture, even without the link.' : 'Off, so the address shows a plain Relik card that says nothing about the file.'}</small></label>
+  ${p.preview ? `<div class="pub-field-row"><label class="pub-label" for="pt">Title</label><input class="pub-input" id="pt" value="Studio lease, Unit 4B"></div><div class="preview-card" aria-label="How the preview looks"><div class="preview-shot"><b>Studio lease, Unit 4B</b>This letter sits alongside the studio lease for Unit 4B and records what the Landlord and Harbor Studio LLC agreed about the darkroom before the term starts on 1 January 2027.<br><b style="font-size:.85rem;margin-top:.5rem">Drains and chemicals</b>The Tenant may use the darkroom sink for rinse water only.</div><div class="preview-text"><strong>Studio lease, Unit 4B</strong>relik.link</div></div>` : ''}</fieldset>
+  <fieldset class="pub-group"><legend>How long it lasts</legend><div class="form-line"><span class="level"><select data-do="pub-life" aria-label="How long it lasts"><option value="never" ${p.life === 'never' ? 'selected' : ''}>Never expires</option><option value="days" ${p.life === 'days' ? 'selected' : ''}>Expires after</option></select>${ic('chevron')}</span>${p.life === 'days' ? `<span class="pub-days"><input class="pub-input" inputmode="numeric" value="${p.days}" aria-label="Days"> days</span>` : ''}</div><p class="pub-help">${p.life === 'never' ? 'It stays until you delete it.' : 'Then it is deleted for everyone, you included.'}</p></fieldset>
+  <fieldset class="pub-group"><legend>Publisher</legend><p class="pub-help">Signed in as ${OWNER}.</p></fieldset>
+  <div class="pub-row"><button type="submit" class="action primary">Publish with passkey</button>${btn('Choose a different file', 'outside', 'action')}</div></form>`);
+  }
+  function dashboardPage() {
+    const d = M.dash;
+    const rows = [
+      [ID, 'v3 · never expires', '3 people, 2 links', 'open-mine'],
+      [
+        'hjjsfqzcjs7tjqjcdv770k3558',
+        'v1 · never expires',
+        d.revoked && d.revoked.links ? 'Only you' : '1 link',
+        'outside',
+      ],
+      [
+        '1r3xw4yfv60m39gpk1ys8cb13m',
+        'v2 · 1 waiting · never expires',
+        '1 person',
+        'outside',
+      ],
+      [
+        'q4kth9xggaervfe34v3a6ds0pm',
+        'v1 · never expires',
+        'Only you',
+        'outside',
+      ],
+      [
+        'dy237phss1dqnpgkgzkvvhv3er',
+        'v5 · expires 14 Jan 2027',
+        'Old-style link',
+        'outside',
+      ],
+    ];
+    if (d.revoked?.links) rows[0][2] = '3 people, 1 link';
+    return `${plainBar('Dashboard', 'CATALOGUE', `<div class="actions"><button type="button" class="action" data-do="publish">${ic('upload')}<span>Upload</span></button></div>`)}<main class="stage stage-dashboard"><div class="dashboard-container"><h1 class="dashboard-title">Relik Dashboard</h1>
+  ${d.one ? `<div class="gap-banner"><span>One passkey opens every private relik you own. If you lose it, nobody can open them.</span>${btn('Set up a second way in', 'setup', 'btn is-small')}</div>` : ''}
+  <section class="dashboard-section"><h2 class="dashboard-section-title">Reliks you own</h2><p class="dashboard-section-note">Listed by catalogue number. Open one to see what it is.</p><ul class="row-list">${rows.map(([id, meta, badge, act]) => `<li><span class="row-main"><a class="is-mono" href="#" data-do="${act}">${id}</a><span class="row-meta">${meta}</span></span><span class="row-kind is-plain ${/^\d/.test(badge) ? 'is-patina' : ''}">${badge}</span></li>`).join('')}</ul></section>
+  <section class="dashboard-section"><h2 class="dashboard-section-title">Machines</h2><p class="dashboard-section-note">Agents on these machines can publish for you, make view and comment links, and open every private relik you own.</p><ul class="row-list">
+    <li><span class="row-main"><strong>ines-macbook</strong><span class="row-meta">Approved 1 Dec 2026, until 1 Mar 2027. No links.</span></span>${btn('Revoke', 'outside', 'btn is-small is-danger')}</li>
+    <li><span class="row-main"><strong>studio-mac</strong><span class="row-meta">${d.revoked ? 'Revoked 30 Dec 2026.' : 'Approved 3 Dec 2026, until 3 Mar 2027. Made 2 links that work now.'}</span></span>${d.revoked ? '<span class="row-kind">Revoked</span>' : btn('Revoke', 'machine', 'btn is-small is-danger', 'aria-label="Revoke studio-mac"')}</li></ul>
+    ${d.revoked ? `<p class="dash-outcome is-ok" role="status">Revoked studio-mac${d.revoked.links ? ' and turned off the 2 links it made' : '. The 2 links it made still work'}.</p>` : ''}</section></div></main>`;
+  }
+  function setupPage() {
+    const s = M.setup;
+    const inner = {
+      ask: () =>
+        `<h1 class="card-title" tabindex="-1">Set up a second way in</h1><p>One passkey opens every private relik you own. If you lose it, nobody can open them, and Relik can't reset it.</p><ul class="ways"><li><strong>Add another passkey</strong><p>Use another passkey provider or a security key. A passkey that syncs between your devices still counts as one.</p>${btn('Add a passkey', 'second-passkey', 'action primary')}</li><li><strong>Name a recovery holder</strong><p>Someone you trust who has a Relik key. They can read every private relik you own, now and later.</p>${btn('Choose someone', 'holder')}</li></ul><p class="card-note">${btn('Skip for now', 'skip-setup', 'linkish')}. You can do this later from your dashboard.</p>`,
+      holder: () =>
+        `<h1 class="card-title" tabindex="-1">Name a recovery holder</h1><p>They can read every private relik you own, now and later. They can't share, change or delete anything.</p><form data-form="lookup"><label class="compose-field"><span>Their email address</span><input class="compose-input" type="email" required value="${THEO}"></label><button type="submit" class="btn">Look up</button></form>${s.found ? `<div class="found-party" style="margin-top:1rem"><p><strong>${THEO}</strong> has a Relik key. Ask them to read you their fingerprint, and type it here.</p><label class="compose-field"><span>Fingerprint they read to you</span><textarea class="fp-input" rows="2" spellcheck="false">H6RW 3VDK 9TXB 7MQE 2PZN 5CGA 8KJY 4SFT</textarea></label><p class="fp-status is-match">${ic('check')} Matches the key Relik has for them.</p>${btn('Name them with passkey', 'holder-yes', 'action primary')}</div>` : ''}<p class="card-note">${btn('Back', 'setup', 'linkish')}</p>`,
+      done: () =>
+        `<h1 class="card-title" tabindex="-1">${s.by === 'holder' ? `${THEO} can recover your reliks` : 'Two passkeys open your reliks'}</h1><p>${s.by === 'holder' ? 'Relik emailed them. If you lose your passkey, ask them for the files. You can change or remove them on your dashboard.' : 'Either one opens and shares every private relik you own. Keep them in different places.'}</p><div class="card-actions">${btn('Go to your dashboard', 'dashboard', 'action primary')}</div>`,
+    };
+    return `${plainBar('Your passkeys', OWNER)}<main class="stage"><div class="card">${inner[s.stage]()}</div></main>`;
+  }
+
+  /* ---------- drawing ---------- */
+  function draw() {
+    const scroll = $('.access-panel')?.scrollTop ?? 0;
+    const kept = {
+      page: document.body.dataset.page,
+      panel: document.body.dataset.panel,
+    };
+    const html =
+      M.page === 'doc'
+        ? `${bar()}${strip()}<div class="relic-row"><div class="stage-wrap"><main class="stage stage-markdown ready-stage"><article class="doc prose">${DOC}</article></main></div>${thread()}</div>${M.panel === 'share' ? sharePanel() : M.panel === 'upload' ? uploadPanel() : ''}`
+        : M.page === 'publish'
+          ? publishPage()
+          : M.page === 'dashboard'
+            ? dashboardPage()
+            : M.page === 'setup'
+              ? setupPage()
+              : STAGES[M.page]();
+    document.body.innerHTML = html;
+    document.body.dataset.page = M.page;
+    document.body.dataset.panel = M.panel ?? '';
+    const panel = $('.access-panel');
+    if (panel) {
+      const under = $('.private-strip, .invite-banner') ?? $('.bar');
+      const top =
+        innerWidth >= 1024
+          ? under.getBoundingClientRect().bottom
+          : $('.bar').getBoundingClientRect().bottom;
+      root.style.setProperty('--panel-top', `${Math.round(top)}px`);
+      if (kept.panel === M.panel) panel.scrollTop = scroll;
+    }
+    if (M.sheet) drawSheet();
+  }
+  function drawSheet() {
+    $('dialog.sheet')?.remove();
+    if (!M.sheet) return;
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      `<dialog class="sheet" aria-label="${M.sheet.kind}"><div class="sheet-body">${sheet()}</div></dialog>`
+    );
+    const d = $('dialog.sheet');
+    d.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      DO['sheet-close']();
+    });
+    d.showModal();
+    $('h2', d).focus();
+  }
+  const see = (sel) => $(sel)?.scrollIntoView({ block: 'nearest' });
+
+  /* ---------- the states ---------- */
+  const GROUPS = [
+    '1 Share panel',
+    '2 Make a link',
+    '3 Link rows',
+    '4 People',
+    '5 Remove a person',
+    '6 Turn off a link',
+    '7 Reader with a link',
+    '8 Dead link',
+    '9 Upload new version',
+    '10 Publish review',
+    '11 Dashboard',
+    '12 Second way in',
+  ];
+  const shared = (more = {}) => ({
+    ...base(),
+    panel: 'share',
+    people: clone(PEOPLE),
+    links: clone([LINK_C, LINK_V]),
+    ...more,
+  });
+  const all = (more = {}) =>
+    shared({
+      links: clone([LINK_C, LINK_V, LINK_E]),
+      off: [{ id: '07be', level: 'comment', offOn: '19 Dec 2026' }],
+      ...more,
+    });
+  const editor = (more = {}) => ({
+    ...base(),
+    who: 'editor',
+    signed: PRIYA,
+    panel: 'upload',
+    ...more,
+  });
+  const pub = (more) => ({
+    ...base(),
+    page: 'publish',
+    pub: {
+      stage: 'review',
+      access: 'me',
+      preview: false,
+      life: 'never',
+      days: 30,
+      ...more,
+    },
+  });
+  const STATES = [
+    ['1a', 'Only you', () => ({ ...base(), panel: 'share' })],
+    ['1b', '3 people, 2 links', () => shared()],
+    [
+      '2a',
+      'Choose what it allows',
+      () =>
+        shared({ form: { level: 'comment', ends: 'Never', earlier: false } }),
+      '.link-form',
+    ],
+    [
+      '2b',
+      'Edit needs your passkey',
+      () => shared({ form: { level: 'edit', ends: 'Never', earlier: false } }),
+      '.link-form',
+    ],
+    [
+      '2c',
+      'Copy it, or say 12 words',
+      () =>
+        shared({
+          made: {
+            ...FRESH,
+            level: 'comment',
+            ends: 'Never expires',
+            versions: 'version 3 and later',
+          },
+        }),
+      '.panel-section > .link-card',
+    ],
+    ['3a', 'Every kind of link', () => all(), '[data-link="6cc6"]'],
+    [
+      '3b',
+      'Copy a link again',
+      () => all({ copied: '6cc6' }),
+      '[data-link="6cc6"]',
+    ],
+    [
+      '3c',
+      'Edit lowered to comment',
+      () => {
+        const m = all({
+          said: {
+            links: {
+              text: "Link d932 can now comment. The 2 people who joined to edit can't upload any more.",
+            },
+          },
+        });
+        m.links[2].level = 'comment';
+        return m;
+      },
+      '.dash-outcome:not(:empty)',
+    ],
+    [
+      '4a',
+      'A level for each person',
+      () =>
+        shared({
+          invites: [
+            {
+              email: NOOR,
+              level: 'edit',
+              made: '28 Dec 2026',
+              until: '11 Jan 2027',
+            },
+            {
+              email: SAM,
+              level: 'view',
+              made: '29 Dec 2026',
+              until: '12 Jan 2027',
+            },
+          ],
+        }),
+    ],
+    [
+      '4b',
+      'Add people',
+      () => ({
+        ...base(),
+        panel: 'share',
+        links: clone([LINK_C]),
+        adding: {
+          rows: [
+            { email: MARTIN, level: 'comment', key: true },
+            { email: NOOR, level: 'edit' },
+          ],
+        },
+      }),
+      '.link-form',
+    ],
+    [
+      '4c',
+      'Send the invitation',
+      () => ({
+        ...base(),
+        panel: 'share',
+        links: clone([LINK_C]),
+        people: [{ email: MARTIN, level: 'comment', since: 'Added today' }],
+        invites: [
+          { email: NOOR, level: 'edit', made: 'today', until: '13 Jan 2027' },
+        ],
+        sentInvite: NOOR,
+        said: {
+          people: { text: `Shared with ${MARTIN}. Relik emailed them.` },
+        },
+      }),
+    ],
+    [
+      '4d',
+      'Confirm an editor',
+      () =>
+        shared({ invites: [{ email: PRIYA, level: 'edit', accepted: true }] }),
+    ],
+    [
+      '4e',
+      'Someone asks for access',
+      () => shared({ requests: [{ email: PRIYA, level: 'view' }] }),
+    ],
+    [
+      '5a',
+      'What still works',
+      () => all({ sheet: { kind: 'remove', i: 2, also: [] } }),
+    ],
+    [
+      '5b',
+      'Republishing',
+      () =>
+        all({
+          sheet: { kind: 'remove', i: 2, email: DANA, also: [], step: 2 },
+        }),
+    ],
+    [
+      '5c',
+      'Removed',
+      () =>
+        all({
+          sheet: {
+            kind: 'remove',
+            i: 2,
+            email: DANA,
+            also: [],
+            step: 4,
+            kept: 3,
+          },
+        }),
+    ],
+    ['6a', 'A comment link', () => all({ sheet: { kind: 'off', i: 0 } })],
+    [
+      '6b',
+      'An edit link people joined',
+      () => all({ sheet: { kind: 'off', i: 2 } }),
+    ],
+    [
+      '6c',
+      'Turned off',
+      () => {
+        const m = all({ said: { links: { text: 'Link 6cc6 is off.' } } });
+        m.off.unshift({ ...m.links.shift(), offOn: 'today' });
+        return m;
+      },
+      '.dash-outcome:not(:empty)',
+    ],
+    ['7a', 'View only', () => ({ ...base(), who: 'view' })],
+    [
+      '7b',
+      'Comment, signed out',
+      () => ({ ...base(), who: 'comment', thread: true }),
+    ],
+    [
+      '7c',
+      'Comment, code sent',
+      () => ({ ...base(), who: 'comment', thread: true, reader: 'code' }),
+    ],
+    [
+      '7d',
+      'Comment, signed in',
+      () => ({ ...base(), who: 'comment', thread: true, signed: PRIYA }),
+    ],
+    ['7e', 'Edit, before setup', () => ({ ...base(), who: 'edit' })],
+    ['7f', 'Edit, confirm address', () => ({ ...base(), page: 'edit-code' })],
+    ['7g', 'Edit, set up a passkey', () => ({ ...base(), page: 'edit-key' })],
+    [
+      '7h',
+      "Edit, passkey won't work",
+      () => ({ ...base(), page: 'edit-refused' }),
+    ],
+    ['7i', 'Edit, ready', () => ({ ...base(), who: 'editor', signed: PRIYA })],
+    ['7j', 'Address without the link', () => ({ ...base(), page: 'stranger' })],
+    ['8a', 'Turned off', () => ({ ...base(), page: 'dead', dead: 'off' })],
+    ['8b', 'Expired', () => ({ ...base(), page: 'dead', dead: 'expired' })],
+    ['8c', 'Confirm address', () => ({ ...base(), page: 'dead-code' })],
+    ['8d', 'Request sent', () => ({ ...base(), page: 'dead-sent' })],
+    ['9a', 'Pick a file', () => editor({ up: { stage: 'pick' } })],
+    ['9b', 'Review', () => editor({ up: { stage: 'review' } })],
+    ['9c', 'Uploading', () => editor({ up: { stage: 'busy', step: 2 } })],
+    ['9d', 'A newer version landed', () => editor({ up: { stage: 'moved' } })],
+    [
+      '9e',
+      'Someone else is uploading',
+      () => editor({ up: { stage: 'held' } }),
+    ],
+    ['9f', 'Done', () => editor({ version: 4, up: { stage: 'done' } })],
+    ['10a', 'Only me', () => pub({})],
+    [
+      '10b',
+      'Comment link, preview on',
+      () => pub({ access: 'comment', preview: true }),
+    ],
+    ['10c', 'Expires, view link', () => pub({ access: 'view', life: 'days' })],
+    [
+      '10d',
+      'Published with a link',
+      () => pub({ access: 'comment', stage: 'done' }),
+    ],
+    ['10e', 'Published, only me', () => pub({ stage: 'done' })],
+    ['10f', "Passkey won't work", () => pub({ stage: 'refused' })],
+    [
+      '11a',
+      'Who can open each relik',
+      () => ({ ...base(), page: 'dashboard', dash: {} }),
+    ],
+    [
+      '11b',
+      'Revoke a machine',
+      () => ({
+        ...base(),
+        page: 'dashboard',
+        dash: {},
+        sheet: { kind: 'machine', links: true },
+      }),
+    ],
+    [
+      '11c',
+      'Machine revoked',
+      () => ({
+        ...base(),
+        page: 'dashboard',
+        dash: { revoked: { links: true } },
+      }),
+      '.dash-outcome',
+    ],
+    [
+      '12a',
+      'Prompt',
+      () => ({ ...base(), page: 'setup', setup: { stage: 'ask' } }),
+    ],
+    [
+      '12b',
+      'Name a recovery holder',
+      () => ({
+        ...base(),
+        page: 'setup',
+        setup: { stage: 'holder', found: true },
+      }),
+    ],
+    [
+      '12c',
+      'Second passkey added',
+      () => ({
+        ...base(),
+        page: 'setup',
+        setup: { stage: 'done', by: 'passkey' },
+      }),
+    ],
+    [
+      '12d',
+      'Skipped',
+      () => ({ ...base(), page: 'dashboard', dash: { one: true } }),
+    ],
+  ];
+  function go(key) {
+    const s = STATES.find(([k]) => k === key) ?? STATES[1];
+    run++;
+    M = s[2]();
+    document.body.innerHTML = '';
+    document.body.dataset.panel = '';
+    draw();
+    scrollTo(0, 0);
+    if (s[3]) {
+      const el = $(s[3]);
+      const panel = el?.closest('.access-panel');
+      if (panel)
+        panel.scrollTop = Math.max(
+          0,
+          el.getBoundingClientRect().top -
+            panel.getBoundingClientRect().top -
+            96
+        );
+      else el?.scrollIntoView({ block: 'center' });
+    }
+    at(s[0]);
+  }
+
+  /* ---------- what the controls do ---------- */
+  const say = (where, text) => {
+    M.said = { [where]: { text } };
+  };
+  async function levelTap(el, act) {
+    const box = el.closest('.level');
+    box.setAttribute('data-waiting', '');
+    el.disabled = true;
+    const mine = run;
+    await wait(700);
+    if (mine === run) act();
+  }
+  async function steps(set, count, then) {
+    const mine = ++run;
+    for (let i = 0; i <= count; i++) {
+      set(i);
+      if (i < count) await wait(650);
+      if (mine !== run) return;
+    }
+    then();
+  }
+  const copied = async (text, note) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      /* framed */
+    }
+    toast(note);
+  };
+  const DO = {
+    outside: () => toast('This control is not part of the mock.'),
+    more() {
+      M.more = !M.more;
+      draw();
+    },
+    dashboard: () => go('11a'),
+    publish: () => go('10a'),
+    setup: () => go('12a'),
+    share() {
+      if (M.panel === 'share') return DO['panel-close']();
+      M.panel = 'share';
+      if (!M.people.length && !M.links.length && here !== '1a')
+        Object.assign(M, {
+          people: clone(PEOPLE),
+          links: clone([LINK_C, LINK_V]),
+        });
+      draw();
+      at(status() === 'Only you' ? '1a' : '1b');
+    },
+    'panel-close'() {
+      M.panel = null;
+      run++;
+      draw();
+    },
+    thread() {
+      M.thread = !M.thread;
+      draw();
+    },
+    'copy-mine': () =>
+      copied(
+        `https://${ADDRESS}#${LINK_C.secret}`,
+        'Link copied. Anyone you send it to can do what you can.'
+      ),
+    'copy-link': (t) =>
+      copied(`https://${ADDRESS}#${t.dataset.secret}`, 'Link copied.'),
+    'copy-words': (t) => copied(t.dataset.words, 'Key phrase copied.'),
+    'copy-address': () =>
+      copied(
+        `https://${ADDRESS}`,
+        'Address copied. It opens only for people you let in.'
+      ),
+    'copy-invite': () =>
+      copied(`https://${ADDRESS}?invite=8kq2v7`, 'Invitation copied.'),
+    'invite-sent'() {
+      M.sentInvite = null;
+      draw();
+    },
+    /* links */
+    'form-open'() {
+      M.form = { level: 'comment', ends: 'Never', earlier: false };
+      M.said = {};
+      draw();
+      see('.link-form');
+      at('2a');
+    },
+    'new-edit-link'() {
+      M.form = { level: 'edit', ends: 'Never', earlier: false };
+      draw();
+      see('.link-form');
+      at('2b');
+    },
+    'form-close'() {
+      M.form = null;
+      draw();
+      at(M.links.length ? '1b' : '1a');
+    },
+    'form-level'(t) {
+      M.form.level = t.value;
+      draw();
+      $(`.link-form [value="${t.value}"]`).focus();
+      at(t.value === 'edit' ? '2b' : '2a');
+    },
+    'form-ends'(t) {
+      M.form.ends = t.value;
+    },
+    'form-earlier'(t) {
+      M.form.earlier = t.checked;
+    },
+    'made-done'() {
+      M.links.unshift(M.made);
+      M.made = null;
+      draw();
+      at('1b');
+    },
+    async 'copy-again'(t) {
+      const l = M.links[+t.dataset.i];
+      if (!(await tap(t, 800))) return;
+      M.copied = l.id;
+      draw();
+      see(`[data-link="${l.id}"] .link-card`);
+      at('3b');
+    },
+    'hide-copied'() {
+      M.copied = null;
+      draw();
+      at('3a');
+    },
+    'link-level'(t) {
+      const l = M.links[+t.dataset.i];
+      const to = t.value;
+      levelTap(t, () => {
+        const was = l.level;
+        l.level = to;
+        say(
+          'links',
+          `Link ${l.id} ${CAN[to].toLowerCase().replace('can', 'can now')}.${was === 'edit' && l.joined ? ` The ${many(l.joined.length, 'person', 'people')} who joined to edit can't upload any more.` : ''}`
+        );
+        draw();
+        at(was === 'edit' ? '3c' : '3a');
+      });
+    },
+    'turn-off'(t) {
+      const i = +t.dataset.i;
+      M.sheet = { kind: 'off', i };
+      drawSheet();
+      at(M.links[i].level === 'edit' ? '6b' : '6a');
+    },
+    'off-yes'() {
+      const [l] = M.links.splice(M.sheet.i, 1);
+      M.off.unshift({ ...l, offOn: 'today' });
+      M.sheet = null;
+      M.copied = null;
+      say('links', `Link ${l.id} is off.`);
+      draw();
+      see('.dash-outcome:not(:empty)');
+      at('6c');
+    },
+    /* people */
+    'add-open'() {
+      M.adding = { rows: [] };
+      M.said = {};
+      draw();
+      see('.link-form');
+      $('.add-row input').focus();
+      at('4b');
+    },
+    'add-close'() {
+      M.adding = null;
+      draw();
+      at(status() === 'Only you' ? '1a' : '1b');
+    },
+    'add-level'(t) {
+      M.adding.rows[+t.dataset.i].level = t.value;
+    },
+    async 'share-now'(t) {
+      if (!(await tap(t))) return;
+      const rows = M.adding.rows;
+      const direct = rows.filter((r) => r.key);
+      const invited = rows.filter((r) => !r.key);
+      M.people.push(
+        ...direct.map((r) => ({
+          email: r.email,
+          level: r.level,
+          since: 'Added today',
+        }))
+      );
+      M.invites.push(
+        ...invited.map((r) => ({
+          email: r.email,
+          level: r.level,
+          made: 'today',
+          until: '13 Jan 2027',
+        }))
+      );
+      M.sentInvite = invited[0]?.email ?? null;
+      M.adding = null;
+      if (direct.length)
+        say(
+          'people',
+          `Shared with ${direct.map((r) => esc(r.email)).join(' and ')}. Relik emailed them.`
+        );
+      else M.said = {};
+      draw();
+      at('4c');
+    },
+    'person-level'(t) {
+      const p = M.people[+t.dataset.i];
+      const to = t.value;
+      levelTap(t, () => {
+        p.level = to;
+        say(
+          'people',
+          `${esc(p.email)} ${CAN[to].toLowerCase().replace('can', 'can now')}.`
+        );
+        draw();
+        at('4a');
+      });
+    },
+    'invite-level'(t) {
+      const p = M.invites[+t.dataset.i];
+      const to = t.value;
+      levelTap(t, () => {
+        p.level = to;
+        draw();
+        at('4a');
+      });
+    },
+    'request-level'(t) {
+      M.requests[+t.dataset.i].level = t.value;
+    },
+    'cancel-invite'(t) {
+      const [p] = M.invites.splice(+t.dataset.i, 1);
+      say(
+        'people',
+        `Invitation to ${esc(p.email)} cancelled. Its link no longer opens.`
+      );
+      draw();
+    },
+    async 'confirm-editor'(t) {
+      const i = +t.dataset.i;
+      if (!(await tap(t))) return;
+      const [p] = M.invites.splice(i, 1);
+      M.people.push({ email: p.email, level: 'edit', since: 'Added today' });
+      say('people', `${p.email} can now edit.`);
+      draw();
+      at('4a');
+    },
+    'keep-comment'(t) {
+      const [p] = M.invites.splice(+t.dataset.i, 1);
+      M.people.push({ email: p.email, level: 'comment', since: 'Added today' });
+      say('people', `${p.email} can comment.`);
+      draw();
+      at('4a');
+    },
+    async 'let-in'(t) {
+      const i = +t.dataset.i;
+      if (!(await tap(t))) return;
+      const [p] = M.requests.splice(i, 1);
+      M.people.push({ email: p.email, level: p.level, since: 'Added today' });
+      say(
+        'people',
+        `${p.email} ${CAN[p.level].toLowerCase().replace('can', 'can now')}. Relik emailed them.`
+      );
+      draw();
+      at('4a');
+    },
+    decline(t) {
+      const [p] = M.requests.splice(+t.dataset.i, 1);
+      say('people', `Declined ${p.email}.`);
+      draw();
+      at('1b');
+    },
+    remove(t) {
+      M.sheet = { kind: 'remove', i: +t.dataset.i, also: [] };
+      drawSheet();
+      at('5a');
+    },
+    'also-off'(t) {
+      const id = M.links[+t.dataset.i].id;
+      M.sheet.also = t.checked
+        ? [...M.sheet.also, id]
+        : M.sheet.also.filter((x) => x !== id);
+    },
+    async 'remove-yes'(t) {
+      if (!(await tap(t))) return;
+      const s = M.sheet;
+      s.email = M.people[s.i].email;
+      s.kept = M.links.length - s.also.length;
+      at('5b');
+      steps(
+        (i) => {
+          s.step = i;
+          drawSheet();
+        },
+        4,
+        () => at('5c')
+      );
+    },
+    'sheet-done'() {
+      const s = M.sheet;
+      M.people = M.people.filter((p) => p.email !== s.email);
+      M.off.unshift(
+        ...M.links
+          .filter((l) => s.also.includes(l.id))
+          .map((l) => ({ ...l, offOn: 'today' }))
+      );
+      M.links = M.links.filter((l) => !s.also.includes(l.id));
+      M.version = 4;
+      M.sheet = null;
+      say('people', `${s.email} was removed.`);
+      draw();
+      at('1b');
+    },
+    'sheet-close'() {
+      if (M.sheet?.step !== undefined && M.sheet.step < 4) return;
+      if (M.sheet?.step === 4) return DO['sheet-done']();
+      const k = M.sheet?.kind;
+      M.sheet = null;
+      $('dialog.sheet')?.remove();
+      at(k === 'machine' ? '11a' : k === 'off' ? '3a' : '4a');
+    },
+    /* readers */
+    'signin-back'() {
+      M.reader = null;
+      draw();
+      at('7b');
+    },
+    'edit-setup': () => go('7f'),
+    async 'edit-key'(t) {
+      if (await tap(t)) go('7i');
+    },
+    'read-only': () => go('7e'),
+    async 'own-access'(t) {
+      if (await tap(t)) {
+        go('7a');
+        M.who = 'comment';
+        M.signed = PRIYA;
+        draw();
+        at('7d');
+      }
+    },
+    /* a new version */
+    upload() {
+      if (M.panel === 'upload') return DO['panel-close']();
+      M.panel = 'upload';
+      M.up = { stage: 'pick' };
+      draw();
+      at('9a');
+    },
+    'upload-again'() {
+      run++;
+      M.up = { stage: 'pick' };
+      draw();
+      at('9a');
+    },
+    file() {
+      M.up = { stage: 'review' };
+      draw();
+      at('9b');
+    },
+    'send-version'() {
+      const next = M.up.next ?? 4;
+      at('9c');
+      steps(
+        (i) => {
+          M.up = { stage: 'busy', step: i, next };
+          draw();
+        },
+        4,
+        () => {
+          M.version = next;
+          M.up = { stage: 'done', next };
+          draw();
+          at('9f');
+        }
+      );
+    },
+    anyway() {
+      M.up = { stage: 'review', next: 5 };
+      M.version = 4;
+      draw();
+      at('9b');
+    },
+    /* publishing */
+    'pub-access'(t) {
+      M.pub.access = t.value;
+      draw();
+      $(`[name=access][value="${t.value}"]`).focus();
+      at(t.value === 'me' ? '10a' : t.value === 'comment' ? '10b' : '10c');
+    },
+    'pub-preview'(t) {
+      M.pub.preview = t.checked;
+      draw();
+      $('[data-do="pub-preview"]').focus();
+    },
+    'pub-life'(t) {
+      M.pub.life = t.value;
+      draw();
+      $('[data-do="pub-life"]').focus();
+    },
+    'pub-back': () => go('10a'),
+    'open-published'() {
+      const a = M.pub.access;
+      go(a === 'me' ? '1a' : '1b');
+      if (a !== 'me') {
+        M.people = [];
+        M.links = [
+          {
+            ...FRESH,
+            id: 'cb33',
+            secret: PUBLISHED,
+            words: PUBLISHED_WORDS,
+            level: a,
+            ends: 'Never expires',
+            versions: 'every version',
+          },
+        ];
+      }
+      M.version = 1;
+      M.comments = 0;
+      draw();
+    },
+    'open-mine': () => {
+      go('1b');
+    },
+    /* dashboard and setup */
+    machine() {
+      M.sheet = { kind: 'machine', links: true };
+      drawSheet();
+      at('11b');
+    },
+    'machine-links'(t) {
+      M.sheet.links = t.checked;
+      drawSheet();
+      $('[data-do="machine-links"]').focus();
+    },
+    async 'machine-yes'(t) {
+      if (!(await tap(t))) return;
+      M.dash.revoked = { links: M.sheet.links };
+      M.sheet = null;
+      draw();
+      $('.dash-outcome')?.scrollIntoView({ block: 'center' });
+      at('11c');
+    },
+    async 'second-passkey'(t) {
+      if (await tap(t, 800, 'Use the passkey you have')) {
+        const b = $('[data-do="second-passkey"]');
+        if (b && (await tap(b, 900, 'Now make the new one'))) go('12c');
+      }
+    },
+    holder() {
+      M.setup = { stage: 'holder' };
+      draw();
+      at('12b');
+    },
+    async 'holder-yes'(t) {
+      if (await tap(t)) {
+        M.setup = { stage: 'done', by: 'holder' };
+        draw();
+        at('12c');
+      }
+    },
+    'skip-setup': () => go('12d'),
+  };
+  const FORMS = {
+    async link(f) {
+      const edit = M.form.level === 'edit';
+      if (
+        !(await tap(
+          $('[type=submit]', f),
+          edit ? 900 : 450,
+          edit ? 'Waiting for your passkey' : 'Making the link'
+        ))
+      )
+        return;
+      const { level, ends, earlier } = M.form;
+      const n = ends.match(/\d+/)?.[0];
+      M.form = null;
+      M.made = {
+        ...FRESH,
+        level,
+        ends: n ? `Expires in ${n} days` : 'Never expires',
+        versions: earlier ? 'every version' : 'version 3 and later',
+      };
+      draw();
+      see('.panel-section > .link-card');
+      at('2c');
+    },
+    async add(f) {
+      const email = $('input', f).value.trim().toLowerCase();
+      if (!email) return;
+      if (!(await tap($('button', f), 500, 'Looking up'))) return;
+      M.adding.rows.push({ email, level: 'comment', key: email in FP });
+      draw();
+      $('.add-row input').focus();
+    },
+    comment(f) {
+      const text = $('textarea', f).value.trim();
+      if (!text) return;
+      if (!M.posted) M.comments++;
+      M.posted = text;
+      draw();
+      toast('Comment posted.');
+    },
+    signin() {
+      M.reader = 'code';
+      draw();
+      at('7c');
+    },
+    code() {
+      M.reader = null;
+      M.signed = PRIYA;
+      draw();
+      at('7d');
+    },
+    'edit-code': () => go('7g'),
+    dead: () => go('8c'),
+    stranger: () => go('8c'),
+    phrase: () => go('7b'),
+    async 'dead-code'(f) {
+      if (await tap($('button', f), 900, 'Setting up your passkey')) go('8d');
+    },
+    async publish(f) {
+      if (await tap($('[type=submit]', f))) {
+        M.pub.stage = 'done';
+        draw();
+        scrollTo(0, 0);
+        $('.stage')?.scrollTo(0, 0);
+        at(M.pub.access === 'me' ? '10e' : '10d');
+      }
+    },
+    lookup() {
+      M.setup.found = true;
+      draw();
+      at('12b');
+    },
+  };
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-do]');
+    if (!t) {
+      if (M.more && !e.target.closest('.band-more-wrap')) {
+        M.more = false;
+        draw();
+      }
+      return;
+    }
+    if (t.matches('input, select')) return;
+    e.preventDefault();
+    if (!t.disabled) DO[t.dataset.do]?.(t);
+  });
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.matches('input[data-do], select[data-do]')) DO[t.dataset.do]?.(t);
+  });
+  document.addEventListener('submit', (e) => {
+    e.preventDefault();
+    FORMS[e.target.dataset.form]?.(e.target);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || $('dialog[open]')) return;
+    if (M.more) DO.more();
+    else if (M.panel) DO['panel-close']();
+  });
+  addEventListener('message', (e) => {
+    if (e.data?.go) go(e.data.go);
+    if (e.data?.theme) root.dataset.theme = e.data.theme;
+  });
+  addEventListener('resize', () => {
+    if (M.panel) draw();
+  });
+  const groupOf = (key) => parseInt(key, 10) - 1;
+  tell({
+    index: GROUPS.map((title, i) => ({
+      title,
+      states: STATES.filter(([k]) => groupOf(k) === i).map(([key, t]) => ({
+        key,
+        title: t,
+      })),
+    })),
+  });
+  go(root.dataset.start || '1b');
+})();
+</script>
+</template>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  /* #2c opens a state. #2c/phone/dark also sets the width and theme. */
+  const parts = location.hash.slice(1).split('/');
+  const start = /^\d{1,2}[a-z]$/.test(parts[0]) ? parts[0] : '1b';
+  let theme = parts.includes('dark')
+    ? 'dark'
+    : parts.includes('light')
+      ? 'light'
+      : matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+  let width = parts.includes('phone') ? 'phone' : 'desktop';
+  let state = start;
+  const frame = $('iframe');
+  const send = (msg) => frame.contentWindow.postMessage(msg, '*');
+  const nav = $('nav');
+  const pick = $('#pick');
+  function paint() {
+    document.body.dataset.width = width;
+    for (const b of document.querySelectorAll('[data-width-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.widthTo === width));
+    for (const b of document.querySelectorAll('[data-theme-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.themeTo === theme));
+    for (const b of nav.querySelectorAll('button'))
+      b.setAttribute('aria-current', String(b.dataset.key === state));
+    if (pick.options.length) pick.value = state;
+    document.body.dataset.state = state;
+    try {
+      history.replaceState(
+        null,
+        '',
+        `#${state}${width === 'phone' ? '/phone' : ''}${theme === 'dark' ? '/dark' : ''}`
+      );
+    } catch {
+      /* sandboxed */
+    }
+  }
+  addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow) return;
+    if (e.data.index) {
+      for (const g of e.data.index) {
+        const h = document.createElement('h2');
+        h.textContent = g.title;
+        nav.append(h);
+        const og = document.createElement('optgroup');
+        og.label = g.title;
+        for (const s of g.states) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.dataset.key = s.key;
+          for (const t of [s.key, s.title]) {
+            const span = document.createElement('span');
+            span.textContent = t;
+            b.append(span);
+          }
+          b.onclick = () => send({ go: s.key });
+          nav.append(b);
+          og.append(new Option(`${s.key}  ${s.title}`, s.key));
+        }
+        pick.append(og);
+      }
+    }
+    if (e.data.state) state = e.data.state;
+    paint();
+    if (e.data.index)
+      nav
+        .querySelector('[aria-current="true"]')
+        ?.scrollIntoView({ block: 'nearest' });
+  });
+  pick.onchange = () => send({ go: pick.value });
+  for (const b of document.querySelectorAll('[data-width-to]'))
+    b.onclick = () => {
+      width = b.dataset.widthTo;
+      paint();
+    };
+  for (const b of document.querySelectorAll('[data-theme-to]'))
+    b.onclick = () => {
+      theme = b.dataset.themeTo;
+      send({ theme });
+      paint();
+    };
+  $('#list-toggle').onclick = (e) => {
+    const off = document.body.dataset.list !== 'off';
+    document.body.dataset.list = off ? 'off' : 'on';
+    e.currentTarget.textContent = off ? 'Show states' : 'Hide';
+  };
+  addEventListener('hashchange', () => {
+    const k = location.hash.slice(1).split('/')[0];
+    if (k && k !== state) send({ go: k });
+  });
+  paint();
+  frame.srcdoc = `<!doctype html><html lang="en" data-theme="${theme}" data-start="${start}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Relik</title></head><body>${$('#product').innerHTML}</body></html>`;
+})();
+</script>
+</body>
+</html>
