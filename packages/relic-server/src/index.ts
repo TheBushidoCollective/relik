@@ -121,15 +121,6 @@ async function resolveStore(): Promise<RelicStore> {
   return new MemoryStore();
 }
 
-/** `RELIC_PUBLISH_IDENTITY`: empty or `off`, or `required`. */
-export function parsePublishIdentity(
-  raw: string | undefined
-): RelicConfig['publishIdentity'] {
-  if (raw === undefined || raw === '' || raw === 'off') return 'off';
-  if (raw === 'required') return 'required';
-  throw new Error(`Invalid RELIC_PUBLISH_IDENTITY: ${raw}`);
-}
-
 /** `RELIC_PUBLIC_COPIES`: empty (off), a comma-separated address list, or `all`. */
 function parsePublicCopies(
   raw: string | undefined
@@ -256,9 +247,7 @@ if (import.meta.main) {
       process.env['RELIC_PRIVATE_BFCACHE_REAUTHORIZATION'] === 'true',
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
     publicCopies: parsePublicCopies(process.env['RELIC_PUBLIC_COPIES']),
-    publishIdentity: parsePublishIdentity(
-      process.env['RELIC_PUBLISH_IDENTITY']
-    ),
+    publishIdentity: 'required',
     mintLimitExemptEmails: (process.env['RELIC_MINT_LIMIT_EXEMPT_EMAILS'] ?? '')
       .split(',')
       .map(normalizeEmail)

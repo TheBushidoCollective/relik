@@ -95,17 +95,6 @@ variable "public_copies" {
   default     = ""
 }
 
-variable "publish_identity" {
-  description = "Whether publishing needs a verified owner: `off` or `required`."
-  type        = string
-  default     = "off"
-
-  validation {
-    condition     = contains(["off", "required"], var.publish_identity)
-    error_message = "publish_identity must be \"off\" or \"required\"."
-  }
-}
-
 variable "mail_from" {
   description = <<-EOT
     Envelope sender for outbound mail: the Resend-verified address on the

@@ -123,9 +123,6 @@ jobs:
           # comma-separated address list, or `all`. Serving and revoking
           # existing copies do not depend on it.
           TF_VAR_public_copies: ${{ vars.RELIC_PUBLIC_COPIES }}
-          # Whether publishing needs a verified owner: `required`, or `off`
-          # (the default when unset).
-          TF_VAR_publish_identity: ${{ vars.RELIC_PUBLISH_IDENTITY || 'off' }}
 
       - name: Terraform apply
         working-directory: deploy/terraform
