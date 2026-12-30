@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import type { FolderRelic } from '../src/folder-relic.ts';
-import { folderMarkdown, resolveFolderReference } from '../src/folder-links.ts';
+import {
+  FRAME_OPEN_LIMIT,
+  folderHistoryAddress,
+  folderMarkdown,
+  frameOpenBudget,
+  resolveFolderReference,
+} from '../src/folder-links.ts';
 import { renderMarkdown } from '../src/markdown.ts';
 
 const folder = {
@@ -15,6 +21,34 @@ const folder = {
     ],
   },
 } as unknown as FolderRelic;
+
+describe('page-driven opens', () => {
+  test('run out however far apart, until the reader acts', () => {
+    const budget = frameOpenBudget();
+    for (let at = 0; at < FRAME_OPEN_LIMIT; at++)
+      expect(budget.take(false)).toBe(true);
+    expect(budget.take(false)).toBe(false);
+    expect(budget.take(false)).toBe(false);
+    budget.reset();
+    expect(budget.take(false)).toBe(true);
+    for (let at = 0; at < FRAME_OPEN_LIMIT * 2; at++) budget.take(false);
+    expect(budget.take(true)).toBe(true);
+    expect(budget.take(false)).toBe(true);
+  });
+
+  test('a history entry carries the whole address, empty where there is none', () => {
+    const entries = [{ path: 'a.html' }];
+    const folder = {
+      index: 0,
+      manifest: { entries },
+    } as unknown as FolderRelic;
+    expect(folderHistoryAddress({ folder })).toEqual({
+      relicEntry: 'a.html',
+      relicSearch: '',
+      relicFragment: '',
+    });
+  });
+});
 
 describe('folder Markdown references', () => {
   test('resolves from the current directory or the relik root, never the host', () => {

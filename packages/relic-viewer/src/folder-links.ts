@@ -75,6 +75,47 @@ export function resolveFolderReference(
   return index === undefined ? undefined : { index, fragment, search };
 }
 
+/**
+ * The whole address of the file a view shows, for its history entry. Every
+ * write carries all three, so none is left over from an earlier file.
+ */
+export function folderHistoryAddress(view: {
+  readonly folder?: FolderRelic | undefined;
+}): {
+  relicEntry: string | undefined;
+  relicSearch: string;
+  relicFragment: string;
+} {
+  const folder = view.folder;
+  return {
+    relicEntry: folder?.manifest.entries[folder.index]?.path,
+    relicSearch: folder?.address?.search ?? '',
+    relicFragment: folder?.address?.fragment ?? '',
+  };
+}
+
+/** Files pages may open in a row with no sign of the reader. */
+export const FRAME_OPEN_LIMIT = 10;
+
+/**
+ * Stops pages that keep sending the reader elsewhere. Elapsed time does not
+ * refill it, so a delayed refresh loop ends as surely as an immediate one;
+ * only the reader does.
+ */
+export function frameOpenBudget() {
+  let spent = 0;
+  return {
+    reset(): void {
+      spent = 0;
+    },
+    /** Whether one more page-driven open may go ahead. */
+    take(readerActive: boolean): boolean {
+      spent = readerActive ? 0 : spent + 1;
+      return spent <= FRAME_OPEN_LIMIT;
+    },
+  };
+}
+
 export function scrollToFolderFragment(
   root: HTMLElement,
   fragment: string

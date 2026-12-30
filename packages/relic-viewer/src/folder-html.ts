@@ -1,7 +1,7 @@
 import { rasterType, resolveFolderReference } from './folder-links.ts';
 import type { FolderRelic } from './folder-relic.ts';
 import { isExecutableScript } from './frame-scripts.ts';
-import { rewriteLocation } from './location-rewrite.ts';
+import { rewriteLocation, sharedBindings } from './location-rewrite.ts';
 
 /**
  * An HTML page inside a folder relik is shown in a frame that cannot fetch
@@ -69,8 +69,31 @@ async function replaceAsync(
   return out + input.slice(last);
 }
 
+// A script or style element is one token in any case of its name; one that is
+// never closed runs to the end and is left as written.
 const TOKEN =
-  /<!--[\s\S]*?-->|<script\b[\s\S]*?<\/script\s*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^\s"'>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*\/?>/g;
+  /<!--[\s\S]*?-->|<(script|style)(?=[\s/>])[\s\S]*?(?:<\/\1(?=[\s/>])[^>]*>|$)|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^\s"'>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*\/?>/gi;
+const END_TAG = /<\/(?:script|style)(?=[\s/>])[^>]*>$/i;
+const SCRIPT_START = /^<script(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*>/i;
+const SCRIPT_SRC =
+  /^<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
+const MODULE_TYPE = /\btype\s*=\s*["']?module\b/i;
+
+/** A whole inline script that runs, split at its tags. */
+function inlineScript(
+  raw: string
+): { open: string; body: string; close: string } | undefined {
+  const open = SCRIPT_START.exec(raw)?.[0];
+  const close = END_TAG.exec(raw);
+  if (
+    open === undefined ||
+    close === null ||
+    SCRIPT_SRC.test(open) ||
+    !isExecutableScript(open)
+  )
+    return undefined;
+  return { open, body: raw.slice(open.length, close.index), close: close[0] };
+}
 const ATTRIBUTE =
   /(\s)(src|srcset|poster|href|style|data|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']+))\s*\)/gi;
@@ -236,28 +259,37 @@ export async function inlineFolderReferences(
     });
   }
 
+  // Classic scripts share one global scope, so a name one of them binds is
+  // ambiguous in all of them.
+  const shared = new Set<string>();
+  if (html.includes('location'))
+    for (const [raw] of html.matchAll(TOKEN)) {
+      const script = inlineScript(raw);
+      if (script && !MODULE_TYPE.test(script.open))
+        for (const name of sharedBindings(script.body)) shared.add(name);
+    }
+
   const out = await replaceAsync(html, TOKEN, async (match) => {
     const raw = match[0];
     if (raw.startsWith('<!--')) return raw;
-    if (/^<script\b/i.test(raw)) {
-      const src =
-        /^<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(
-          raw
-        );
+    if (/^<script(?=[\s/>])/i.test(raw)) {
+      const src = SCRIPT_SRC.exec(raw);
       const target = src?.[1] ?? src?.[2] ?? src?.[3];
       if (target !== undefined) {
         if (isRelative(target)) unresolved++;
         return raw;
       }
-      const open = /^<script\b(?:"[^"]*"|'[^']*'|[^'">])*>/i.exec(raw)?.[0];
-      if (open === undefined || !isExecutableScript(open)) return raw;
-      const end = raw.lastIndexOf('</');
-      return `${open}${rewriteLocation(raw.slice(open.length, end))}${raw.slice(end)}`;
+      const script = inlineScript(raw);
+      return script
+        ? `${script.open}${rewriteLocation(script.body, shared)}${script.close}`
+        : raw;
     }
-    if (/^<style\b/i.test(raw)) {
-      const open = /^<style\b[^>]*>/i.exec(raw)?.[0] ?? '<style>';
-      const body = raw.slice(open.length, raw.length - '</style>'.length);
-      return `${open}${await css(body, here)}</style>`;
+    if (/^<style(?=[\s/>])/i.test(raw)) {
+      const open = /^<style[^>]*>/i.exec(raw)?.[0];
+      const close = END_TAG.exec(raw);
+      if (open === undefined || close === null) return raw;
+      const body = raw.slice(open.length, close.index);
+      return `${open}${await css(body, here)}${close[0]}`;
     }
     return tag(raw);
   });

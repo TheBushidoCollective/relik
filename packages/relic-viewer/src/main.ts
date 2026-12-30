@@ -327,7 +327,9 @@ import { entryView } from './folder-relic.ts';
 import { compareFolderFiles } from './folder-compare.ts';
 import { inlineFolderReferences } from './folder-html.ts';
 import {
+  folderHistoryAddress,
   folderMarkdown,
+  frameOpenBudget,
   resolveFolderReference,
   scrollToFolderFragment,
 } from './folder-links.ts';
@@ -1902,7 +1904,8 @@ export function sandboxFrame(
     if (isFrameOpenLinkMessage(data)) {
       // The frame's request is offered to the reader, never acted on here.
       const destination = describeLinkRequest(data.href);
-      if (destination !== undefined) linkBar.request(destination);
+      if (destination !== undefined)
+        linkBar.request(destination, data.scripted === true);
       return;
     }
     if (isFrameScrollMessage(data)) {
@@ -11742,10 +11745,8 @@ export function renderReady(
       if (entryPreparation === controller) entryPreparation = undefined;
     });
   };
-  // Pages that redirect to each other ask again the moment they are shown,
-  // which no reader does. Ten such requests in a row are stopped.
-  let lastFrameOpen = 0;
-  let quickFrameOpens = 0;
+  // Kept across remounts, so pages that redirect each other run out of it.
+  const frameOpens = frameOpenBudget();
   /** The attached taskbar, updated in place as collaboration data arrives. */
   let bar: HTMLElement | undefined;
   let commentCount: number | undefined;
@@ -12068,9 +12069,7 @@ export function renderReady(
             history[replace ? 'replaceState' : 'pushState'](
               {
                 ...history.state,
-                relicEntry: next.folder?.manifest.entries[index]?.path,
-                relicSearch: search,
-                relicFragment: fragment,
+                ...folderHistoryAddress(next),
                 relicId,
                 version: next.version,
               },
@@ -12092,6 +12091,7 @@ export function renderReady(
             search: string;
           }>
         ).detail;
+        frameOpens.reset();
         openEntry(detail.index, detail.fragment, detail.search);
       });
       wrap.addEventListener('relic:frame-open-entry', (event) => {
@@ -12105,10 +12105,8 @@ export function renderReady(
           toast(`${visibleLabel(target)} is not in this relik.`);
           return;
         }
-        const now = Date.now();
-        quickFrameOpens = now - lastFrameOpen < 500 ? quickFrameOpens + 1 : 0;
-        lastFrameOpen = now;
-        if (quickFrameOpens >= 10) {
+        // A click inside the frame activates this page too; script cannot.
+        if (!frameOpens.take(navigator.userActivation?.isActive === true)) {
           toast('This page keeps opening other files, so it was stopped.');
           return;
         }
@@ -12118,8 +12116,7 @@ export function renderReady(
         viewToShow.folder,
         viewToShow.folder.header.name || relicId,
         (index) => {
-          quickFrameOpens = 0;
-          lastFrameOpen = 0;
+          frameOpens.reset();
           openEntry(index);
         },
         (blob, filename) => saveBlob(blob, safeDownloadName(filename)),
@@ -12208,6 +12205,7 @@ export function renderReady(
     // Every selection starts a new state. A result still in flight for an
     // earlier selection, or for a screen the reader has left, may not act.
     advance();
+    frameOpens.reset();
     const selection = lifecycle.token();
     // A pill left by an earlier selection belongs to that selection. Removing
     // it here means this selection never writes into or removes another's.
@@ -12297,7 +12295,7 @@ export function renderReady(
         history.replaceState(
           {
             ...history.state,
-            relicEntry: next.folder.manifest.entries[next.folder.index]?.path,
+            ...folderHistoryAddress(next),
             relicId,
             version: next.version,
           },
@@ -12333,8 +12331,7 @@ export function renderReady(
     history.replaceState(
       {
         ...history.state,
-        relicEntry:
-          activeView.folder.manifest.entries[activeView.folder.index]?.path,
+        ...folderHistoryAddress(activeView),
         relicId,
         version: activeView.version,
       },

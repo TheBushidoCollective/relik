@@ -5,10 +5,15 @@ declare module 'sucrase/dist/esm/parser/index.js' {
     end: number;
     identifierRole: number | null | undefined;
   }
+  export interface ParsedScope {
+    startTokenIndex: number;
+    endTokenIndex: number;
+    isFunctionScope: boolean;
+  }
   export function parse(
     input: string,
     isJSXEnabled: boolean,
     isTypeScriptEnabled: boolean,
     isFlowEnabled: boolean
-  ): { tokens: ParsedToken[] };
+  ): { tokens: ParsedToken[]; scopes: ParsedScope[] };
 }

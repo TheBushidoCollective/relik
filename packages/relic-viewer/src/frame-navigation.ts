@@ -82,6 +82,40 @@ export interface FrameNavigationHost {
 type Submitter = HTMLButtonElement | HTMLInputElement;
 
 /**
+ * Put the fragment in the address before any author code can read it, and
+ * scroll to what it names once that exists: parsed markup by `load`, a
+ * component's elements whenever it renders them.
+ */
+function revealFragment(
+  win: Window & typeof globalThis,
+  fragment: string
+): void {
+  const doc = win.document;
+  const url = new URL(win.location.href);
+  url.hash = fragment.replaceAll('%', '%25');
+  win.location.replace(url.hash);
+  const opened = win.location.hash;
+
+  /** Done once scrolled, or once the page has moved to another fragment. */
+  const reveal = (): boolean => {
+    if (win.location.hash !== opened) return true;
+    const target =
+      doc.getElementById(fragment) ?? doc.getElementsByName(fragment)[0];
+    target?.scrollIntoView();
+    return target !== undefined && target !== null;
+  };
+  const watch = (): void => {
+    if (reveal()) return;
+    const observer = new win.MutationObserver(() => {
+      if (reveal()) observer.disconnect();
+    });
+    observer.observe(doc, { childList: true, subtree: true });
+  };
+  if (doc.readyState === 'complete') watch();
+  else win.addEventListener('load', watch, { once: true });
+}
+
+/**
  * Install before author markup is written, and after `document.open`, which
  * drops window listeners.
  */
@@ -101,14 +135,15 @@ export function installFrameNavigation(
     return value.startsWith('//') || SCHEME.test(value) ? undefined : value;
   };
 
-  const open = (raw: string, replace: boolean): void => {
+  /** `load` always opens the file again, even at this page's own address. */
+  const open = (raw: string, replace: boolean, load = false): void => {
     const target = internal(raw);
     if (target === undefined) {
       host.openExternal(raw);
       return;
     }
     const hash = target.indexOf('#');
-    if (hash >= 0) {
+    if (hash >= 0 && !load) {
       // A fragment of this very page scrolls; it does not open the page again.
       const next = new URL(target, base);
       const here = new URL(base);
@@ -131,6 +166,12 @@ export function installFrameNavigation(
   // What rewritten scripts see in place of `location`, whose own members the
   // browser does not let a page replace.
   const current = (): URL => new URL(`${base}${win.location.hash}`);
+  /** A component setter keeps the rest of the address, and always loads. */
+  const change = (part: 'pathname' | 'search', value: unknown): void => {
+    const url = current();
+    url[part] = String(value);
+    open(url.href, false, true);
+  };
   const address = Object.freeze({
     get href() {
       return current().href;
@@ -142,13 +183,13 @@ export function installFrameNavigation(
       return current().pathname;
     },
     set pathname(value: string) {
-      open(`/${String(value).replace(/^\//, '')}`, false);
+      change('pathname', value);
     },
     get search() {
       return current().search;
     },
     set search(value: string) {
-      open(`?${String(value).replace(/^\?/, '')}`, false);
+      change('search', value);
     },
     get hash() {
       return win.location.hash;
@@ -178,7 +219,7 @@ export function installFrameNavigation(
       open(String(url), true);
     },
     reload() {
-      open(current().href, true);
+      open(current().href, true, true);
     },
     toString() {
       return current().href;
@@ -204,6 +245,9 @@ export function installFrameNavigation(
   const hrefOf = (node: Element): string | null =>
     node.getAttribute('href') ?? node.getAttribute('xlink:href');
 
+  /** What each link held back from the browser had before it was held. */
+  const held = new WeakMap<Element, (string | null)[]>();
+
   // First in the capture phase, so an author's stopPropagation cannot leave the
   // browser to follow the link into the policy that blocks it.
   win.addEventListener(
@@ -216,26 +260,36 @@ export function installFrameNavigation(
           (node.localName === 'a' || node.localName === 'area') &&
           hrefOf(node) !== null
       );
-      const href = link === undefined ? null : hrefOf(link);
+      if (link === undefined) return;
+      const href = hrefOf(link);
       if (href === null) return;
       const target = internal(href);
       if (target === undefined || target.startsWith('#')) return;
       claimedLinkClicks.add(event);
-      const prevent = event.preventDefault.bind(event);
-      prevent();
-      // The browser must not navigate, and the author's handlers must still be
-      // able to say they took the click themselves.
-      let taken = false;
-      Object.defineProperties(event, {
-        preventDefault: {
-          value: () => {
-            taken = true;
-          },
-        },
-        defaultPrevented: { get: () => taken },
-      });
+      // The browser must not navigate, yet the author's handlers must be able
+      // to cancel by any means and to change where the link goes. So the event
+      // is left alone and the navigation is spent on a new window, which this
+      // frame's sandbox refuses. A download link drops that first: a browser
+      // may follow one in place.
+      if (!held.has(link))
+        held.set(link, [
+          link.getAttribute('target'),
+          link.getAttribute('download'),
+        ]);
+      link.setAttribute('target', '_blank');
+      link.removeAttribute('download');
       win.setTimeout(() => {
-        if (!taken) open(href, false);
+        const before = held.get(link);
+        if (before) {
+          held.delete(link);
+          ['target', 'download'].forEach((name, at) => {
+            const value = before[at];
+            if (typeof value === 'string') link.setAttribute(name, value);
+            else link.removeAttribute(name);
+          });
+        }
+        const final = hrefOf(link);
+        if (!event.defaultPrevented && final !== null) open(final, false);
       }, 0);
     },
     true
@@ -347,11 +401,11 @@ export function installFrameNavigation(
     return nativeOpen.call(win, url, ...rest);
   };
 
+  if (page.fragment !== '') revealFragment(win, page.fragment);
+
   win.addEventListener(
     'load',
     () => {
-      if (page.fragment !== '')
-        win.location.replace(`#${encodeURIComponent(page.fragment)}`);
       // The viewer disarmed any meta refresh, which the browser would have
       // followed out of the frame.
       const refresh = doc.querySelector('meta[data-relik-refresh]');

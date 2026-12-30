@@ -3445,7 +3445,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       post: channel.post,
       openExternal: (raw) => {
         const href = normaliseFrameExternalLink(raw);
-        if (href !== undefined) channel.post({ type: 'relic:open-link', href });
+        // Script asked, not a reader on a link: always confirmed.
+        if (href !== undefined)
+          channel.post({ type: 'relic:open-link', href, scripted: true });
       },
       armed: () => interaction?.isArmed() === true,
     });

@@ -163,6 +163,34 @@ describe('folder HTML references', () => {
     );
   });
 
+  test('reads script and style elements whatever the case of their tags', async () => {
+    const folder = makeFolder({ 'index.html': '', 'a.png': png });
+    const page =
+      '<SCRIPT>f(1)</SCRIPT><Script>location.href="a"</scRipt ><STYLE>p{}</Style >';
+    const result = await inlineFolderReferences(page, folder);
+    expect(result.html).toBe(
+      '<SCRIPT>f(1)</SCRIPT><Script>__relikLocation.href="a"</scRipt ><STYLE>p{}</Style >'
+    );
+  });
+
+  test('leaves an element that is never closed as written', async () => {
+    const folder = makeFolder({ 'index.html': '', 'a.png': png });
+    for (const page of [
+      '<SCRIPT>location.href="a"',
+      '<script>f("<img src=\'a.png\'>")',
+      '<style>p { background: url(a.png) }',
+    ]) {
+      expect((await inlineFolderReferences(page, folder)).html).toBe(page);
+    }
+  });
+
+  test('a global bound by one classic script is left alone in the others', async () => {
+    const folder = makeFolder({ 'index.html': '' });
+    const page =
+      '<script>var self = { location: 1 };</script><script>f(self.location)</script>';
+    expect((await inlineFolderReferences(page, folder)).html).toBe(page);
+  });
+
   test('disarms a meta refresh for the frame to follow', async () => {
     const result = await inlineFolderReferences(
       '<meta http-equiv="refresh" content="2; url=docs/a.html">',

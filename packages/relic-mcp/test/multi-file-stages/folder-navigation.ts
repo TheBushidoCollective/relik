@@ -19,6 +19,7 @@ import {
   findHeadlessShell,
 } from '../../../relic-viewer/test/headless-shell.ts';
 import { connectPipe } from '../../src/cover/cdp.ts';
+import { LINK_COOLDOWN_MS } from '../../../relic-viewer/src/open-link-confirm.ts';
 
 const chrome = findHeadlessShell();
 if (!chrome) {
@@ -102,6 +103,7 @@ async function run(executable: string): Promise<void> {
   const child = spawn(
     executable,
     [
+      '--headless',
       '--remote-debugging-pipe',
       `--user-data-dir=${profile}`,
       '--no-first-run',
@@ -280,11 +282,13 @@ async function run(executable: string): Promise<void> {
     );
     await goes('<a href="./a.html">', 'dot', 'a.html');
     await goes('<a href="docs/b.html">', 'down', 'docs/b.html');
+    // The script reads its address while the markup is being parsed, so the
+    // fragment has to be there by then.
     await goes(
       '<a href="/docs/b.html?x=1#s2"> keeps query and scrolls',
       'root',
       'docs/b.html',
-      '?x=1|',
+      '?x=1|#s2',
       scrolled
     );
     await goes('<a href="docs/">', 'dir', 'docs/index.html');
@@ -334,7 +338,7 @@ async function run(executable: string): Promise<void> {
       'document.location.assign with query and hash',
       'assign',
       'docs/b.html',
-      '?y=2|',
+      '?y=2|#s2',
       scrolled
     );
     await check('location.href = "#bottom" scrolls', async () => {
@@ -472,7 +476,7 @@ async function run(executable: string): Promise<void> {
     });
     await check('markdown link with query and hash', async () => {
       await markdown('down');
-      return (await shows('docs/b.html', '?x=2|')) && (await scrolled());
+      return (await shows('docs/b.html', '?x=2|#s2')) && (await scrolled());
     });
     await check('markdown [anchor](#end)', async () => {
       await markdown('anchor');
@@ -492,6 +496,112 @@ async function run(executable: string): Promise<void> {
       }
     );
 
+    const textOf = (id: string) =>
+      frame(`document.getElementById('${id}')?.textContent`);
+    for (const id of ['byProto', 'byValue', 'byReturn'])
+      await check(`a handler cancelling ${id.slice(2)} stays put`, async () => {
+        await open('index.html');
+        await click(id);
+        return (await stays()) && (await textOf(id)) === 'handled';
+      });
+    await goes(
+      'href changed by a handler wins',
+      'moved',
+      'docs/b.html',
+      '?m=1|'
+    );
+    await check('href moved off the relik asks first', async () => {
+      await open('index.html');
+      await click('movedOut');
+      return (
+        (await until(
+          async () =>
+            (await page(
+              "document.body.innerText.includes('example.com/moved')"
+            )) === true
+        )) && (await stays())
+      );
+    });
+    await goes('download link to a sibling opens it', 'dl', 'a.html');
+    /** Arrive at docs/b.html?x=1#s2. */
+    const deep = async (): Promise<void> => {
+      await open('index.html');
+      await click('root');
+      assert.ok(await shows('docs/b.html', '?x=1|#s2'));
+    };
+    await check('location.pathname keeps query and hash', async () => {
+      await deep();
+      await click('path');
+      return shows('a.html', '?x=1|#s2');
+    });
+    await check('location.search keeps the hash', async () => {
+      await deep();
+      await click('search');
+      return shows('docs/b.html', '?n=2|#s2');
+    });
+    await check('location.reload of a fragment page loads again', async () => {
+      await deep();
+      await frame("document.body.dataset.same = 'yes'");
+      await click('again');
+      return (
+        (await until(
+          async () =>
+            (await frame(
+              "document.body.dataset.same === undefined && !!document.getElementById('again')"
+            )) === true
+        )) && (await shows('docs/b.html', '?x=1|#s2'))
+      );
+    });
+    await check('JSX reads its fragment and scrolls to it', async () => {
+      await open('page.jsx');
+      await click('jsxDeep');
+      return (await shows('tall.jsx', '#s2')) && (await scrolled());
+    });
+    await check('a version switch drops the last address', async () => {
+      await deep();
+      await page("(document.querySelector('.version-trigger').click(), true)");
+      await page(
+        '(document.querySelector(\'.version-option[data-version="2"]\').click(), true)'
+      );
+      return until(
+        async () =>
+          (await page(
+            'JSON.stringify([history.state.version, history.state.relicEntry, history.state.relicSearch, history.state.relicFragment])'
+          )) === '[2,"docs/b.html","",""]'
+      );
+    });
+    await check('remembered links still ask when script asks', async () => {
+      await open('index.html');
+      await page(
+        '(window.__opened = [], window.open = (url) => void window.__opened.push(url), true)'
+      );
+      const bar = (selector: string) =>
+        page(
+          `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e || !e.getBoundingClientRect().width || e.disabled) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`
+        ) as Promise<[number, number] | null>;
+      const press = async (selector: string): Promise<boolean> => {
+        if (!(await until(async () => (await bar(selector)) !== null)))
+          return false;
+        await mouse(...((await bar(selector)) as [number, number]));
+        return true;
+      };
+      await click('ext');
+      if (!(await press('.link-confirm-remember input'))) return false;
+      if (!(await press('.link-confirm .popover-action.is-primary')))
+        return false;
+      // Remembered: the next real link click opens at once.
+      await click('ext');
+      const opened = () => page('window.__opened.length');
+      if (!(await until(async () => (await opened()) === 2))) return false;
+      // Past the pause the bar keeps after the reader's own confirmation.
+      await Bun.sleep(LINK_COOLDOWN_MS);
+      await click('away');
+      return (
+        (await until(async () => (await bar('.link-confirm')) !== null)) &&
+        (await opened()) === 2
+      );
+    });
+
     await check(
       'two pages that refresh into each other are stopped',
       async () => {
@@ -505,6 +615,24 @@ async function run(executable: string): Promise<void> {
             )) === true,
           15_000
         );
+      }
+    );
+    await check(
+      'a page that reloads itself on a delay is stopped',
+      async () => {
+        await page(
+          '(document.querySelector(\'.folder-row[title="slow.html"]\').click(), true)'
+        );
+        // Each load adds a history entry; a stopped loop adds no more.
+        const length = () => page('history.length') as Promise<number>;
+        let last = await length();
+        let since = Date.now();
+        const settled = await until(async () => {
+          const now = await length();
+          if (now !== last) [last, since] = [now, Date.now()];
+          return Date.now() - since > 2_500;
+        }, 30_000);
+        return settled && (await heading()) === 'slow.html';
       }
     );
 

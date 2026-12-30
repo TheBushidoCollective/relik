@@ -48,6 +48,15 @@ const home = [
   '<script>document.getElementById("handled").addEventListener("submit", (e) => { e.preventDefault(); document.title = "submitted"; document.getElementById("handledGo").textContent = "ran"; });</script>',
   '<button id="inline" onclick="location.href=\'a.html\'">inline</button>',
   button('away', 'location.href = "https://example.com/away";'),
+  // Every way a handler can cancel, and one that moves the link elsewhere.
+  '<p><a id="byProto" href="a.html">proto</a> <a id="byValue" href="a.html">value</a> <a id="byReturn" href="a.html">return</a>',
+  '<a id="moved" href="a.html">moved</a> <a id="movedOut" href="a.html">moved out</a> <a id="dl" href="a.html" download>dl</a></p>',
+  '<script>const on = (id, run) => document.getElementById(id).addEventListener("click", run);',
+  'on("byProto", (e) => { Event.prototype.preventDefault.call(e); e.stopPropagation(); e.target.textContent = "handled"; });',
+  'on("byValue", (e) => { e.returnValue = false; e.target.textContent = "handled"; });',
+  'document.getElementById("byReturn").onclick = function () { this.textContent = "handled"; return false; };',
+  'on("moved", (e) => { e.target.href = "docs/b.html?m=1"; });',
+  'on("movedOut", (e) => { e.target.href = "https://example.com/moved"; });</script>',
   tall,
   '<h2 id="bottom">bottom</h2>',
 ].join('');
@@ -63,7 +72,7 @@ const files: Record<string, [string, string]> = {
   ],
   'docs/b.html': [
     'text/html',
-    `<h1>docs/b.html</h1>${state}<a id="up" href="../a.html">up</a> <a id="top" href="../">top</a>${tall}<h2 id="s2">s2</h2>${tall}`,
+    `<h1>docs/b.html</h1>${state}<a id="up" href="../a.html">up</a> <a id="top" href="../">top</a>${button('again', 'location.reload();')}${button('path', 'location.pathname = "/a.html";')}${button('search', 'location.search = "n=2";')}${tall}<h2 id="s2">s2</h2>${tall}`,
   ],
   'docs/index.html': ['text/html', '<h1>docs/index.html</h1>'],
   'index.html': ['text/html', home],
@@ -75,8 +84,26 @@ const files: Record<string, [string, string]> = {
     <a id="jsxLink" href="a.html">a</a>
     <button id="jsxScript" onClick={() => { window.location.href = "docs/b.html?j=1"; }}>go</button>
     <a id="jsxKept" href="a.html" onClick={(e) => { e.preventDefault(); e.currentTarget.textContent = "handled"; }}>kept</a>
+    <a id="jsxDeep" href="tall.jsx#s2">deep</a>
   </div>;
 }`,
+  ],
+  'tall.jsx': [
+    'text/jsx',
+    `const opened = window.location.hash;
+export default function Page() {
+  return <div>
+    <h1>tall.jsx</h1>
+    <p id="state">{opened}</p>
+    <div style={{ height: 3000 }}>tall</div>
+    <h2 id="s2">s2</h2>
+    <div style={{ height: 3000 }}>tall</div>
+  </div>;
+}`,
+  ],
+  'slow.html': [
+    'text/html',
+    '<meta http-equiv="refresh" content="1; url=slow.html"><h1>slow.html</h1>',
   ],
   'loop.html': [
     'text/html',
@@ -123,26 +150,31 @@ const deps: ViewerDeps = {
     },
     forget() {},
   },
-  fetch: (async (input: RequestInfo | URL) =>
-    String(input).endsWith('/object')
-      ? new Response(encrypted as unknown as BodyInit)
-      : new Response('{}', {
-          status: 404,
-          headers: { 'content-type': 'application/json' },
-        })) as typeof fetch,
+  fetch: (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/object'))
+      return new Response(encrypted as unknown as BodyInit);
+    // A second version with the same files, for switching to.
+    if (url.includes('/mint')) return Response.json(minted(2));
+    return new Response('{}', {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch,
 };
+const minted = (version: number) => ({
+  url: `${location.origin}/object`,
+  url_expires_at: '2999-01-01T00:00:00Z',
+  relic_expires_at: null,
+  object_length: encrypted.length,
+  object_crc32c: '',
+  mints_remaining: 1,
+  version,
+  current_version: 2,
+});
 const loaded = await load(id, deps, undefined, {
   fragment,
-  mint: {
-    url: `${location.origin}/object`,
-    url_expires_at: '2999-01-01T00:00:00Z',
-    relic_expires_at: null,
-    object_length: encrypted.length,
-    object_crc32c: '',
-    mints_remaining: 1,
-    version: 1,
-    current_version: 1,
-  },
+  mint: minted(1),
 });
 if (loaded.kind !== 'ready')
   throw new Error(`open failed: ${loaded.dead.code}`);
