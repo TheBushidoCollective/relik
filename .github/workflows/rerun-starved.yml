@@ -6,11 +6,13 @@ name: rerun starved jobs
 # A run with a job that failed on its own is left alone.
 #
 # One job follows the run through its attempts: a rerun asked with this token
-# does not reliably start another workflow_run when it finishes.
+# does not reliably start another workflow_run when it finishes. For the same
+# reason a release run, which the dispatcher starts with that token, is followed
+# from the dispatcher's run.
 
 on:
   workflow_run:
-    workflows: [publish-mcp, deploy, verify]
+    workflows: [dispatch-mcp-release, deploy, verify]
     types: [completed]
   # Merging a change to this file also follows the latest release run, which may
   # have finished before any workflow_run trigger could see it.
@@ -28,7 +30,9 @@ concurrency:
 
 jobs:
   rerun:
-    if: github.event_name == 'push' || github.event.workflow_run.conclusion == 'failure'
+    if: >-
+      github.event_name == 'push' ||
+      github.event.workflow_run.conclusion == (github.event.workflow_run.name == 'dispatch-mcp-release' && 'success' || 'failure')
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -37,10 +41,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          DISPATCHED_AT: ${{ github.event.workflow_run.name == 'dispatch-mcp-release' && github.event.workflow_run.run_started_at || '' }}
           POLL_SECONDS: 120
         run: |
           set -euo pipefail
-          if [ -z "$RUN_ID" ]; then
+          if [ -n "$DISPATCHED_AT" ]; then
+            RUN_ID=""
+            for _ in $(seq 30); do
+              RUN_ID="$(gh api "repos/$REPO/actions/workflows/publish-mcp.yml/runs?event=workflow_dispatch&created=%3E%3D$DISPATCHED_AT&per_page=1" --jq '.workflow_runs[0].id // empty')"
+              [ -n "$RUN_ID" ] && break
+              sleep 10
+            done
+            if [ -z "$RUN_ID" ]; then
+              echo "no publish-mcp run appeared after $DISPATCHED_AT"
+              exit 1
+            fi
+          elif [ -z "$RUN_ID" ]; then
             RUN_ID="$(gh api "repos/$REPO/actions/workflows/publish-mcp.yml/runs?per_page=1" --jq '.workflow_runs[0].id')"
           fi
           while true; do
