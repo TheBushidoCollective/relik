@@ -5,18 +5,24 @@ import {
   modelFormatFromMime,
   sniffContentClass,
   sniffModelFormat,
+  planStoredZip,
 } from '@relic/format';
+import { crc32 } from '@relic/format/zip-index';
+import { contentFromBlob } from '../src/content.ts';
 import {
   MODEL_3MF_LIMITS,
   parse3mf,
   type Model3mfLimits,
 } from '../src/model-3mf.ts';
 import type { ModelErrorCode, ParsedModel } from '../src/model-parse.ts';
-import { routeFor } from '../src/viewer.ts';
+import { routeContent, routeFor } from '../src/viewer.ts';
 import {
   bambuProject,
   box,
+  CONTENT_TYPES,
+  CORE,
   modelXml,
+  RELATIONSHIPS,
   tetrahedron,
   threeMf,
   zipParts,
@@ -73,10 +79,53 @@ describe('3MF recognition', () => {
     expect(guessMimetype('part.3MF', 'model')).toBe('model/3mf');
     expect(modelFormatFromMime('model/3mf; charset=binary')).toBe('3mf');
     for (const type of ['model/3mf', 'application/octet-stream'])
-      expect((await routeFor('part.3mf', type, one)).route).toBe('model');
+      expect(await routeFor('part.3mf', type, one)).toMatchObject({
+        route: 'model',
+        modelFormat: '3mf',
+      });
     expect(
       (await routeFor('part', 'application/octet-stream', one)).route
     ).toBe('model');
+  });
+
+  test('carries the routed format when the header also reads as STL', async () => {
+    const names = [
+      'padding',
+      '[Content_Types].xml',
+      '3D/3dmodel.model',
+    ] as const;
+    // Past the 16 MiB a prefix holds, sized to 84 bytes plus whole records.
+    const records = 340_000;
+    const total = 84 + records * 50;
+    const overhead = names.reduce(
+      (sum, name) => sum + 76 + 2 * name.length,
+      22
+    );
+    const padding = new Uint8Array(total - overhead);
+    // Byte 80 of the file is where binary STL keeps its triangle count.
+    new DataView(padding.buffer).setUint32(80 - 30 - 7, records, true);
+    const data = [padding, new Uint8Array(), new Uint8Array()];
+    const layout = planStoredZip(
+      names.map((name, index) => ({
+        name,
+        size: data[index]!.length,
+        crc32: crc32(data[index]!),
+      }))
+    );
+    const blob = new Blob([
+      ...names.flatMap((_, index) => [
+        layout.localHeaders[index]!,
+        data[index]!,
+      ]),
+      layout.centralDirectory,
+      layout.end,
+    ] as BlobPart[]);
+    expect(blob.size).toBe(total);
+    const content = await contentFromBlob(blob);
+    expect(sniffModelFormat(content.head, content.size)).toBe('stl');
+    expect(
+      await routeContent('part', 'application/octet-stream', content)
+    ).toMatchObject({ route: 'model', modelFormat: '3mf' });
   });
 
   test('leaves a zip named as one, and a lookalike, to download', async () => {
@@ -315,6 +364,204 @@ describe('hostile 3MF', () => {
     );
   });
 
+  test('indexes slicer volumes, so their count does not multiply work', async () => {
+    const triangles = 200_000;
+    const mesh = tetrahedron().replace(
+      /<triangles>[\s\S]*<\/triangles>/,
+      `<triangles>${'<triangle v1="0" v2="2" v3="1"/>'.repeat(triangles)}</triangles>`
+    );
+    const volumes = Array.from(
+      { length: 20_000 },
+      (_, index) =>
+        `<volume firstid="${triangles + index}" lastid="${triangles + index}"/>`
+    ).join('');
+    const model = await parse3mf(
+      threeMf(modelXml(object(1, mesh), item(1)), {
+        'Metadata/Slic3r_PE_model.config': `<config><object id="1">${volumes}</object></config>`,
+      })
+    );
+    expect(model.positions).toHaveLength(triangles * 9);
+  });
+
+  test('shares one mesh between slicer objects without volumes', async () => {
+    const model = await parse3mf(
+      threeMf(
+        modelXml(
+          object(1, tetrahedron()) +
+            object(2, '<components><component objectid="1"/></components>') +
+            object(3, '<components><component objectid="1"/></components>'),
+          item(2) + item(3)
+        ),
+        {
+          'Metadata/model_settings.config':
+            '<config><object id="2"/><object id="3"/></config>',
+        }
+      )
+    );
+    expect(model.draws).toEqual([{ start: 0, count: 12, copies: 2 }]);
+  });
+
+  test('keeps the whole mesh when slicer volumes overlap', async () => {
+    const volume = (first: number, last: number, type: string) =>
+      `<volume firstid="${first}" lastid="${last}">
+        <metadata key="volume_type" value="${type}"/></volume>`;
+    for (const volumes of [
+      // Hidden spans that sum past the mesh, though triangle 3 is drawn.
+      volume(0, 2, 'NegativeVolume') + volume(0, 2, 'NegativeVolume'),
+      // A drawn span first in the file, covering a hidden one.
+      volume(0, 3, 'ModelPart') + volume(1, 2, 'NegativeVolume'),
+    ]) {
+      const model = await parse3mf(
+        threeMf(modelXml(object(1, tetrahedron()), item(1)), {
+          'Metadata/Slic3r_PE_model.config': `<config><object id="1">${volumes}</object></config>`,
+        })
+      );
+      expect(model.positions).toHaveLength(4 * 9);
+      expect(model.warnings).toEqual([]);
+    }
+  });
+
+  test('ends a namespace binding with the element that made it', async () => {
+    const mesh = tetrahedron();
+    const shadowing = await parse3mf(
+      simple(
+        `<x:note xmlns:x="urn:x" xmlns="urn:other" xmlns:p="urn:other"/>` +
+          object(1, mesh) +
+          object(2, '<components><component objectid="1"/></components>'),
+        item(2)
+      )
+    );
+    expect(shadowing.positions).toHaveLength(36);
+    // A foreign element that borrows a core name is not geometry.
+    const foreign = await parse3mf(
+      simple(
+        object(
+          1,
+          mesh.replace(
+            '</vertices>',
+            '<vertex xmlns="urn:other" x="900" y="0" z="0"/></vertices>'
+          )
+        )
+      )
+    );
+    expect(foreign.bounds.max[0]).toBe(10);
+    // Core geometry written with a prefix is still core.
+    const prefixed = mesh.replace(/<(\/?)(vertex|triangle)\b/g, '<$1c:$2');
+    const model = await parse3mf(
+      simple(
+        object(1, prefixed),
+        item(1),
+        `unit="millimeter" xmlns:c="${CORE}"`
+      )
+    );
+    expect(model.positions).toHaveLength(36);
+  });
+
+  test('takes only the OPC root relationship, resolved in the package', async () => {
+    const relations = (xml: string) =>
+      threeMf(modelXml(object(1, tetrahedron()), item(1)), {
+        '_rels/.rels': xml,
+        '3D/other.model': modelXml(object(1, tetrahedron(30)), item(1)),
+      });
+    const record =
+      /<Relationship Target[^>]*\/>/.exec(RELATIONSHIPS)?.[0] ?? '';
+    const lookalike = record.replace('3dmodel.model', 'other.model');
+    for (const extra of [
+      `<x:Relationship xmlns:x="urn:x" ${lookalike.slice('<Relationship '.length)}`,
+      `<nest>${lookalike}</nest>`,
+    ]) {
+      const model = await parse3mf(
+        relations(
+          RELATIONSHIPS.replace('</Relationships>', `${extra}</Relationships>`)
+        )
+      );
+      expect(model.bounds.max[0]).toBe(10);
+    }
+    const dotted = await parse3mf(
+      relations(
+        RELATIONSHIPS.replace(
+          '/3D/3dmodel.model',
+          './Metadata/../3D/./other.model'
+        )
+      )
+    );
+    expect(dotted.bounds.max[0]).toBe(30);
+    for (const xml of [
+      RELATIONSHIPS.replace(record, record + lookalike),
+      RELATIONSHIPS.replace('Id="rel0"', 'TargetMode="External"'),
+      RELATIONSHIPS.replace('/3D/3dmodel.model', '../3D/3dmodel.model'),
+      RELATIONSHIPS.replace(/ xmlns="[^"]*"/, ''),
+    ])
+      await expectRefusal(relations(xml), 'invalid-data');
+  });
+
+  test('refuses part names that differ only in case', async () => {
+    await expectRefusal(
+      threeMf(modelXml(object(1, tetrahedron()), item(1)), {
+        '3D/3DModel.model': modelXml(object(1, tetrahedron(30)), item(1)),
+      }),
+      'invalid-data'
+    );
+  });
+
+  test('needs the package to declare each model part a 3D model', async () => {
+    const model = modelXml(object(1, tetrahedron()), item(1));
+    for (const types of [
+      '<Types/>',
+      CONTENT_TYPES.replace(/ <Default Extension="model"[^>]*\/>/, ''),
+      CONTENT_TYPES.replace('3dmanufacturing-3dmodel+xml', 'something+xml'),
+      CONTENT_TYPES.replace(
+        '</Types>',
+        '<Override PartName="/3D/3dmodel.model" ContentType="text/xml"/></Types>'
+      ),
+    ])
+      await expectRefusal(
+        threeMf(model, { '[Content_Types].xml': types }),
+        'invalid-data'
+      );
+  });
+
+  test('refuses text outside the root and characters XML lacks', async () => {
+    const model = modelXml(object(1, tetrahedron()), item(1));
+    for (const xml of [
+      `junk${model}`,
+      `${model}junk`,
+      `${model}<![CDATA[x]]>`,
+      model.replace('<metadata', '<metadata a="&#0;"'),
+      model.replace('<metadata', '<metadata a="&#xD800;"'),
+    ])
+      await expectRefusal(threeMf(xml), 'invalid-data');
+    await parse3mf(threeMf(`\uFEFF${model}\r\n<!-- after -->\n`));
+  });
+
+  test('measures the tag limit in bytes', async () => {
+    const wide = modelXml(
+      object(1, tetrahedron()),
+      item(1),
+      `unit="millimeter" a="${'\u20AC'.repeat(30_000)}"`
+    );
+    await expectRefusal(threeMf(wide), 'limit-exceeded');
+  });
+
+  test('keeps distant copies apart in the uploaded placements', async () => {
+    const far = 1_000_000_000;
+    const model = await parse3mf(
+      simple(
+        object(1, tetrahedron()),
+        item(1, `1 0 0 0 1 0 0 0 1 ${far} 0 0`) +
+          item(1, `1 0 0 0 1 0 0 0 1 ${far + 20} 0 0`)
+      )
+    );
+    const placements = model.placements!;
+    expect(placements[15 + 9]! - placements[9]!).toBe(20);
+    expect(model.bounds.min[0]).toBe(placements[9]!);
+    expect(model.bounds.max[0]).toBe(placements[15 + 9]! + 10);
+  });
+
+  test('calls a package past the archive limits too large', async () => {
+    await expectRefusal(one, 'limit-exceeded', { maxEntries: 2 });
+  });
+
   test('refuses broken references, numbers and packages', async () => {
     const mesh = tetrahedron();
     for (const bytes of [
@@ -327,7 +574,7 @@ describe('hostile 3MF', () => {
       simple(object(1, mesh, 'pid="9"')),
       simple(object(1, mesh), item(1), 'unit="parsec"'),
       threeMf(modelXml(object(1, mesh), item(1)).slice(0, -20)),
-      zipParts({ '[Content_Types].xml': '<Types/>' }),
+      zipParts({ '[Content_Types].xml': CONTENT_TYPES }),
       one.subarray(0, one.length - 30),
     ])
       await expectRefusal(bytes, 'invalid-data');

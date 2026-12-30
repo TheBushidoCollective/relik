@@ -30,6 +30,7 @@ export const MODEL_3MF_LIMITS = {
   maxSourceVertices: 3_000_000,
   /** Every byte inflated, across all parts and slicer settings. */
   maxXmlBytes: 192 * 1024 * 1024,
+  maxEntries: 10_000,
   maxTagBytes: 64 * 1024,
   maxConfigBytes: 4 * 1024 * 1024,
   maxParts: 1_000,
@@ -52,6 +53,13 @@ const PRODUCTION =
 const ROOT_RELATION =
   'http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel';
 const DEFAULT_ROOT = '3D/3dmodel.model';
+const RELATIONSHIPS =
+  'http://schemas.openxmlformats.org/package/2006/relationships';
+const CONTENT_TYPES =
+  'http://schemas.openxmlformats.org/package/2006/content-types';
+const MODEL_TYPE = 'application/vnd.ms-package.3dmanufacturing-3dmodel+xml';
+/** Placements further out than this are rebased so Float32 keeps them apart. */
+const REBASE_BEYOND = 4096;
 
 const UNITS: Readonly<Record<string, number>> = {
   micron: 0.001,
@@ -102,20 +110,42 @@ const NAMED: Readonly<Record<string, string>> = {
   apos: "'",
 };
 
+const XML_SPACE = /^[ \t\r\n]*$/;
+const utf8 = new TextEncoder();
+
+/** Whether `text` is more than `limit` bytes of UTF-8, encoding only if close. */
+function exceedsBytes(text: string, limit: number): boolean {
+  if (text.length * 3 <= limit) return false;
+  return text.length > limit || utf8.encode(text).length > limit;
+}
+
+/** The XML 1.0 `Char` production. */
+function isXmlChar(code: number): boolean {
+  return (
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    (code >= 0x20 && code <= 0xd7ff) ||
+    (code >= 0xe000 && code <= 0xfffd) ||
+    (code >= 0x10000 && code <= 0x10ffff)
+  );
+}
+
 function decodeEntities(value: string): string {
   if (!value.includes('&')) return value;
   return value.replace(ENTITY, (_match, named, decimal, hex) => {
     if (named) return NAMED[named as string]!;
     const code = decimal ? Number(decimal) : Number.parseInt(hex ?? '', 16);
     // A bare or custom entity would need a DTD, and DTDs are refused.
-    if (!Number.isInteger(code) || code > 0x10ffff) return fail('invalid-data');
+    if (!isXmlChar(code)) return fail('invalid-data');
     return String.fromCodePoint(code);
   });
 }
 
 /**
- * A streaming scanner for element tags. Text is discarded, a DTD is refused,
- * so there is no entity expansion, and only one unfinished tag is ever held.
+ * A streaming scanner for element tags. Text inside the root element is
+ * discarded, outside it only whitespace is allowed, a DTD is refused, so there
+ * is no entity expansion, and only one unfinished tag is ever held.
  */
 class XmlScanner {
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
@@ -170,6 +200,11 @@ class XmlScanner {
         continue;
       }
       const start = text.indexOf('<', position);
+      if (
+        this.stack.length === 0 &&
+        !XML_SPACE.test(text.slice(position, start < 0 ? text.length : start))
+      )
+        fail('invalid-data');
       if (start < 0) {
         position = text.length;
         break;
@@ -183,6 +218,7 @@ class XmlScanner {
           continue;
         }
         if (text.startsWith('<![CDATA[', start)) {
+          if (this.stack.length === 0) fail('invalid-data');
           this.skipUntil = ']]>';
           position = start + 9;
           continue;
@@ -197,17 +233,15 @@ class XmlScanner {
       }
       TAG.lastIndex = start;
       const match = TAG.exec(text);
-      if (!match) {
-        if (text.length - start > this.maxTagBytes) fail('limit-exceeded');
-        break;
-      }
+      // An unfinished tag is measured below, once, as what is held over.
+      if (!match) break;
       const tag = match[0];
-      if (tag.length > this.maxTagBytes) fail('limit-exceeded');
+      if (exceedsBytes(tag, this.maxTagBytes)) fail('limit-exceeded');
       this.element(tag);
       position = start + tag.length;
     }
     this.pending = text.slice(position);
-    if (this.pending.length > this.maxTagBytes) fail('limit-exceeded');
+    if (exceedsBytes(this.pending, this.maxTagBytes)) fail('limit-exceeded');
   }
 
   private element(tag: string): void {
@@ -256,16 +290,17 @@ class Package {
     private readonly zip: StreamingZipIndex,
     private readonly limits: Model3mfLimits
   ) {
-    for (const name of zip.entries.keys())
-      this.lowered.set(name.toLowerCase(), name);
+    for (const name of zip.entries.keys()) {
+      const folded = name.toLowerCase();
+      // Two spellings of one part name leave no right answer.
+      if (this.lowered.has(folded)) fail('invalid-data');
+      this.lowered.set(folded, name);
+    }
   }
 
   /** OPC part names are case-insensitive and written with a leading slash. */
   find(path: string): string | undefined {
-    const name = path.replace(/^\/+/, '');
-    return this.zip.entries.has(name)
-      ? name
-      : this.lowered.get(name.toLowerCase());
+    return this.lowered.get(path.replace(/^\/+/, '').toLowerCase());
   }
 
   private async stream(
@@ -423,6 +458,12 @@ class ModelPartReader implements XmlHandler {
   readonly part: Part = { objects: new Map(), groups: new Map(), build: [] };
   private readonly stack: Node[] = ['document'];
   private readonly namespaces = new Map<string, string>();
+  /** Bindings to put back when the element that made them closes. */
+  private readonly shadowed: {
+    readonly depth: number;
+    readonly prefix: string;
+    readonly previous: string | undefined;
+  }[] = [];
   private unit = 1;
   private current: ObjectResource | undefined;
   private mesh: Mesh | undefined;
@@ -437,27 +478,43 @@ class ModelPartReader implements XmlHandler {
 
   open(name: string, attributes: Attributes): void {
     const parent = this.stack[this.stack.length - 1]!;
-    // Vertices and triangles are nearly every element, so they skip namespaces.
-    if (parent === 'vertices' && name === 'vertex') {
-      this.vertex(attributes);
-      this.stack.push('other');
-      return;
-    }
-    if (parent === 'triangles' && name === 'triangle') {
-      this.triangle(attributes);
-      this.stack.push('other');
-      return;
+    // Vertices and triangles are nearly every element, so while the default
+    // namespace is plainly core they skip namespace resolution.
+    if (
+      (parent === 'vertices' && name === 'vertex') ||
+      (parent === 'triangles' && name === 'triangle')
+    ) {
+      const space = this.namespaces.get('');
+      if (
+        attributes['xmlns'] === undefined &&
+        (space === CORE || space === undefined)
+      ) {
+        if (parent === 'vertices') this.vertex(attributes);
+        else this.triangle(attributes);
+        this.stack.push('other');
+        return;
+      }
     }
     for (const key in attributes) {
-      if (key === 'xmlns') this.namespaces.set('', attributes[key]!);
-      else if (key.startsWith('xmlns:'))
-        this.namespaces.set(key.slice(6), attributes[key]!);
+      if (key !== 'xmlns' && !key.startsWith('xmlns:')) continue;
+      const prefix = key.slice(6);
+      this.shadowed.push({
+        depth: this.stack.length,
+        prefix,
+        previous: this.namespaces.get(prefix),
+      });
+      this.namespaces.set(prefix, attributes[key]!);
     }
     this.stack.push(this.child(parent, name, attributes));
   }
 
   close(): void {
     const node = this.stack.pop();
+    while (this.shadowed.at(-1)?.depth === this.stack.length) {
+      const { prefix, previous } = this.shadowed.pop()!;
+      if (previous === undefined) this.namespaces.delete(prefix);
+      else this.namespaces.set(prefix, previous);
+    }
     if (node === 'object') {
       const object = this.current!;
       if (!object.mesh === !object.components) fail('invalid-data');
@@ -521,6 +578,12 @@ class ModelPartReader implements XmlHandler {
         };
         this.current!.mesh = this.mesh;
         return 'mesh';
+      case 'vertices/vertex':
+        this.vertex(attributes);
+        return 'other';
+      case 'triangles/triangle':
+        this.triangle(attributes);
+        return 'other';
       case 'mesh/vertices':
         return 'vertices';
       case 'mesh/triangles':
@@ -674,6 +737,48 @@ interface Volume {
   hidden: boolean;
 }
 
+/** One object's volumes, indexed once however often the object is placed. */
+interface Volumes {
+  /** The drawn volumes, in triangle order. */
+  readonly drawn: readonly Volume[];
+  /** Triangle ranges left out, merged, each with the count hidden before it. */
+  readonly hidden: readonly {
+    readonly first: number;
+    readonly end: number;
+    readonly before: number;
+  }[];
+  readonly colored: boolean;
+}
+
+const NO_VOLUMES: Volumes = { drawn: [], hidden: [], colored: false };
+
+/** Overlapping volumes contradict each other, so all of them are dropped. */
+function indexVolumes(volumes: Volume[]): Volumes {
+  // Shapes are keyed by this object, so copies without volumes share one.
+  if (volumes.length === 0) return NO_VOLUMES;
+  volumes.sort((a, b) => a.first - b.first);
+  const drawn: Volume[] = [];
+  const hidden: { first: number; end: number; before: number }[] = [];
+  let colored = false;
+  let total = 0;
+  let previous = -1;
+  for (const volume of volumes) {
+    const { first, last } = volume;
+    if (first <= previous) return NO_VOLUMES;
+    previous = last;
+    if (!volume.hidden) {
+      drawn.push(volume);
+      colored ||= volume.extruder !== undefined;
+      continue;
+    }
+    const run = hidden.at(-1);
+    if (run?.end === first) run.end = last + 1;
+    else hidden.push({ first, end: last + 1, before: total });
+    total += last + 1 - first;
+  }
+  return { drawn, hidden, colored };
+}
+
 interface Assignment {
   extruder: number | undefined;
   /** Bambu and Orca: one per component, keyed by the component's object id. */
@@ -682,7 +787,7 @@ interface Assignment {
     { extruder: number | undefined; hidden: boolean }
   >;
   /** PrusaSlicer: triangle ranges inside one merged mesh. */
-  readonly volumes: Volume[];
+  volumes: Volumes;
 }
 
 interface Slicer {
@@ -707,6 +812,7 @@ class AssignmentReader implements XmlHandler {
   readonly objects = new Map<number, Assignment>();
   private readonly stack: string[] = [];
   private object: Assignment | undefined;
+  private volumes: Volume[] = [];
   private part:
     | { extruder: number | undefined; hidden: boolean }
     | Volume
@@ -722,7 +828,12 @@ class AssignmentReader implements XmlHandler {
       ? Number(attributes['id'])
       : undefined;
     if (name === 'object' && this.stack.length === 2 && id !== undefined) {
-      this.object = { extruder: undefined, parts: new Map(), volumes: [] };
+      this.object = {
+        extruder: undefined,
+        parts: new Map(),
+        volumes: NO_VOLUMES,
+      };
+      this.volumes = [];
       this.objects.set(id, this.object);
     } else if (name === 'part' && this.object && id !== undefined) {
       const subtype = attributes['subtype'];
@@ -737,7 +848,7 @@ class AssignmentReader implements XmlHandler {
       const last = Number(attributes['lastid']);
       if (Number.isSafeInteger(first) && first >= 0 && last >= first) {
         const volume = { first, last, extruder: undefined, hidden: false };
-        this.object.volumes.push(volume);
+        this.volumes.push(volume);
         this.part = volume;
       }
     } else if (name === 'metadata' && this.object) {
@@ -751,7 +862,10 @@ class AssignmentReader implements XmlHandler {
 
   close(): void {
     const name = this.stack.pop();
-    if (name === 'object') this.object = undefined;
+    if (name === 'object' && this.object) {
+      this.object.volumes = indexVolumes(this.volumes);
+      this.object = undefined;
+    }
     if (name === 'part' || name === 'volume') this.part = undefined;
   }
 }
@@ -827,14 +941,12 @@ interface Shape {
   /** Set only when faces carry their own colors, so it is baked in. */
   readonly filament: Color | undefined;
   readonly baked: boolean;
-  readonly volumes: readonly Volume[];
+  readonly volumes: Volumes;
   readonly copies: {
     readonly transform: Transform;
     readonly filament: Color | undefined;
   }[];
 }
-
-const NO_VOLUMES: readonly Volume[] = [];
 
 function flatten(
   parts: ReadonlyMap<string, Part>,
@@ -853,13 +965,10 @@ function flatten(
     mesh: Mesh,
     transform: Transform,
     filament: Color | undefined,
-    assigned: readonly Volume[]
+    volumes: Volumes
   ): void {
-    const volumes = assigned.length ? assigned : NO_VOLUMES;
     const baked =
-      object.pid >= 0 ||
-      mesh.properties !== undefined ||
-      volumes.some((volume) => volume.extruder !== undefined);
+      object.pid >= 0 || mesh.properties !== undefined || volumes.colored;
     const base = baked ? filament : undefined;
     let known = shapes.get(mesh);
     if (!known) {
@@ -946,13 +1055,21 @@ function flatten(
 /** Triangles of a shape that are drawn: hidden volumes are left out. */
 function visibleTriangles(shape: Shape, warnings: Set<ModelWarning>): number {
   const { triangleCount } = shape.mesh;
-  let visible = triangleCount;
-  for (const volume of shape.volumes)
-    if (volume.hidden && volume.first < triangleCount) {
-      visible -= Math.min(volume.last + 1, triangleCount) - volume.first;
-      warnings.add('helpers-hidden');
-    }
-  return Math.max(0, visible);
+  const { hidden } = shape.volumes;
+  // Find the last run that starts inside the mesh.
+  let low = 0;
+  let high = hidden.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (hidden[middle]!.first < triangleCount) low = middle + 1;
+    else high = middle;
+  }
+  const run = hidden[low - 1];
+  if (!run) return triangleCount;
+  warnings.add('helpers-hidden');
+  return (
+    triangleCount - run.before - (Math.min(run.end, triangleCount) - run.first)
+  );
 }
 
 /** Floats per placed copy: the 3x4 placement, then its linear color. */
@@ -1002,55 +1119,61 @@ function emit(
 
   for (const [index, shape] of shapes.entries()) {
     if (sizes[index] === 0) continue;
-    const { mesh, part, object, volumes } = shape;
+    const { mesh, part, object } = shape;
+    const { drawn: volumes, hidden } = shape.volumes;
     if (mesh.painted) warnings.add('paint-ignored');
     const start = output;
+    let next = 0;
 
-    for (let triangle = 0; triangle < mesh.triangleCount; triangle++) {
-      let volume: Volume | undefined;
-      // Volumes are few, and most meshes have none.
-      for (const candidate of volumes)
-        if (triangle >= candidate.first && triangle <= candidate.last) {
-          volume = candidate;
-          break;
+    // Walk only the gaps between hidden runs, so the work is what is drawn.
+    for (let gap = 0; gap <= hidden.length; gap++) {
+      const from = gap === 0 ? 0 : hidden[gap - 1]!.end;
+      if (from >= mesh.triangleCount) break;
+      const to = Math.min(
+        hidden[gap]?.first ?? mesh.triangleCount,
+        mesh.triangleCount
+      );
+      for (let triangle = from; triangle < to; triangle++) {
+        while (next < volumes.length && volumes[next]!.last < triangle) next++;
+
+        if (shape.baked) {
+          const volume = volumes[next];
+          const base =
+            volume && volume.first <= triangle && volume.extruder
+              ? filaments[volume.extruder - 1]
+              : shape.filament;
+          corners[0] = corners[1] = corners[2] = base;
+          const properties = mesh.properties;
+          const at = triangle * 4;
+          let pid = properties ? properties[at]! : -1;
+          let p1 = properties ? properties[at + 1]! : -1;
+          if (pid < 0) pid = object.pid;
+          if (p1 < 0) p1 = pid === object.pid ? object.pindex : 0;
+          if (pid >= 0) {
+            const group = part.groups.get(pid);
+            if (group === undefined) fail('invalid-data');
+            if (group === null) warnings.add('materials-ignored');
+            else
+              for (let corner = 0; corner < 3; corner++) {
+                const own =
+                  properties && corner > 0 ? properties[at + 1 + corner]! : -1;
+                corners[corner] =
+                  group[own < 0 ? p1 : own] ?? fail('invalid-data');
+              }
+          }
+          tinted ||= corners[0] !== undefined;
         }
-      if (volume?.hidden) continue;
 
-      if (shape.baked) {
-        const base = volume?.extruder
-          ? filaments[volume.extruder - 1]
-          : shape.filament;
-        corners[0] = corners[1] = corners[2] = base;
-        const properties = mesh.properties;
-        const at = triangle * 4;
-        let pid = properties ? properties[at]! : -1;
-        let p1 = properties ? properties[at + 1]! : -1;
-        if (pid < 0) pid = object.pid;
-        if (p1 < 0) p1 = pid === object.pid ? object.pindex : 0;
-        if (pid >= 0) {
-          const group = part.groups.get(pid);
-          if (group === undefined) fail('invalid-data');
-          if (group === null) warnings.add('materials-ignored');
-          else
-            for (let corner = 0; corner < 3; corner++) {
-              const own =
-                properties && corner > 0 ? properties[at + 1 + corner]! : -1;
-              corners[corner] =
-                group[own < 0 ? p1 : own] ?? fail('invalid-data');
-            }
+        for (let corner = 0; corner < 3; corner++, output += 3) {
+          const vertex = mesh.triangles[triangle * 3 + corner]! * 3;
+          positions[output] = mesh.vertices[vertex]!;
+          positions[output + 1] = mesh.vertices[vertex + 1]!;
+          positions[output + 2] = mesh.vertices[vertex + 2]!;
+          // An unbaked shape takes its color from each copy, so stays white.
+          if (shape.baked) colors!.set(corners[corner] ?? PLAIN, output);
         }
-        tinted ||= corners[0] !== undefined;
+        drawable ||= hasArea(positions, output - 9);
       }
-
-      for (let corner = 0; corner < 3; corner++, output += 3) {
-        const vertex = mesh.triangles[triangle * 3 + corner]! * 3;
-        positions[output] = mesh.vertices[vertex]!;
-        positions[output + 1] = mesh.vertices[vertex + 1]!;
-        positions[output + 2] = mesh.vertices[vertex + 2]!;
-        // An unbaked shape takes its color from each copy, so stays white.
-        if (shape.baked) colors!.set(corners[corner] ?? PLAIN, output);
-      }
-      drawable ||= hasArea(positions, output - 9);
     }
 
     draws.push({
@@ -1068,6 +1191,7 @@ function emit(
     }
   }
   if (!drawable) fail('invalid-data');
+  rebase(shapes, sizes, placements, bounds);
   return {
     positions,
     bounds,
@@ -1076,6 +1200,37 @@ function emit(
     tinted,
     ...(tinted && colors && { colors }),
   };
+}
+
+/**
+ * Bounds are summed in double precision but placements upload as Float32, which
+ * would merge copies set far from the origin. Such a scene is moved home, with
+ * translations subtracted before they are rounded.
+ */
+function rebase(
+  shapes: readonly Shape[],
+  sizes: readonly number[],
+  placements: Float32Array,
+  bounds: ModelBounds
+): void {
+  const origin = bounds.min.map((low, axis) => {
+    const middle = (low + bounds.max[axis]!) / 2;
+    return Math.abs(middle) > REBASE_BEYOND ? middle : 0;
+  });
+  if (origin.every((value) => value === 0)) return;
+  let placement = 0;
+  for (const [index, shape] of shapes.entries()) {
+    if (sizes[index] === 0) continue;
+    for (const { transform } of shape.copies) {
+      for (let axis = 0; axis < 3; axis++)
+        placements[placement + 9 + axis] = transform[9 + axis]! - origin[axis]!;
+      placement += PLACEMENT;
+    }
+  }
+  const moved = (point: ModelBounds['min']) =>
+    point.map((value, axis) => value - origin[axis]!) as ModelBounds['min'];
+  bounds.min = moved(bounds.min);
+  bounds.max = moved(bounds.max);
 }
 
 /** Grow the bounds by one placed copy of a range of positions. */
@@ -1133,21 +1288,105 @@ function hasArea(positions: Float32Array, i: number): boolean {
   );
 }
 
+/**
+ * Reads the records of one OPC metadata part: the direct children of a `root`
+ * element, both in `space`. Anything else in the file is not a record.
+ */
+async function records(
+  pack: Package,
+  name: string,
+  space: string,
+  root: string,
+  record: (local: string, attributes: Attributes) => void
+): Promise<void> {
+  let depth = 0;
+  let outer: Attributes = {};
+  await pack.xml(name, {
+    open(tag, attributes) {
+      const colon = tag.indexOf(':');
+      const binding = colon < 0 ? 'xmlns' : `xmlns:${tag.slice(0, colon)}`;
+      const local = tag.slice(colon + 1);
+      const own = attributes[binding];
+      if (depth === 0) {
+        if (local !== root || own !== space) fail('invalid-data');
+        outer = attributes;
+      } else if (depth === 1 && (own ?? outer[binding]) === space)
+        record(local, attributes);
+      depth++;
+    },
+    close() {
+      depth--;
+    },
+  });
+}
+
+/** A relationship target resolved against the package root. */
+function resolveTarget(target: string): string {
+  if (/^[a-z][a-z0-9+.-]*:|^\/\/|[?#\\]/i.test(target)) fail('invalid-data');
+  const path: string[] = [];
+  for (const segment of target.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment !== '..') path.push(segment);
+    else if (path.pop() === undefined) fail('invalid-data');
+  }
+  return path.join('/');
+}
+
 async function rootPart(pack: Package): Promise<string> {
-  let target = DEFAULT_ROOT;
+  let target: string | undefined;
   const relations = pack.find('_rels/.rels');
   if (relations)
-    await pack.xml(relations, {
-      open(name, attributes) {
+    await records(
+      pack,
+      relations,
+      RELATIONSHIPS,
+      'Relationships',
+      (local, attributes) => {
+        if (local !== 'Relationship' || attributes['Type'] !== ROOT_RELATION)
+          return;
         if (
-          name.endsWith('Relationship') &&
-          attributes['Type'] === ROOT_RELATION
+          target !== undefined ||
+          (attributes['TargetMode'] ?? 'Internal') !== 'Internal'
         )
-          target = attributes['Target'] ?? target;
-      },
-      close() {},
-    });
-  return pack.find(target) ?? fail('invalid-data');
+          fail('invalid-data');
+        target = resolveTarget(attributes['Target'] ?? fail('invalid-data'));
+      }
+    );
+  return pack.find(target ?? DEFAULT_ROOT) ?? fail('invalid-data');
+}
+
+/** Refuses a part the package's own type manifest does not call a 3D model. */
+async function modelTypes(
+  pack: Package,
+  limits: Model3mfLimits
+): Promise<(path: string) => void> {
+  const byExtension = new Map<string, string>();
+  const byPart = new Map<string, string>();
+  let seen = 0;
+  await records(
+    pack,
+    pack.find('[Content_Types].xml') ?? fail('invalid-data'),
+    CONTENT_TYPES,
+    'Types',
+    (local, attributes) => {
+      if (++seen > limits.maxResources) fail('limit-exceeded');
+      const type = attributes['ContentType'] ?? '';
+      if (local === 'Default')
+        byExtension.set((attributes['Extension'] ?? '').toLowerCase(), type);
+      else if (local === 'Override')
+        byPart.set(
+          (attributes['PartName'] ?? '').replace(/^\/+/, '').toLowerCase(),
+          type
+        );
+    }
+  );
+  return (path) => {
+    const name = path.toLowerCase();
+    const type =
+      byPart.get(name) ??
+      byExtension.get(name.slice(name.lastIndexOf('.') + 1));
+    if (type !== MODEL_TYPE) fail('invalid-data');
+  };
 }
 
 async function read(
@@ -1159,13 +1398,24 @@ async function read(
   // sliced G-code of any size do not count.
   const indexed = await indexZipStreaming(bytes, {
     maxArchiveBytes: limits.maxBytes,
-    maxEntries: 10_000,
+    maxEntries: limits.maxEntries,
     maxEntryBytes: Number.MAX_SAFE_INTEGER,
     maxTotalBytes: Number.MAX_SAFE_INTEGER,
   });
-  if (!indexed.ok) return fail('invalid-data');
+  if (!indexed.ok)
+    return fail(
+      [
+        'too-many-entries',
+        'directory-too-large',
+        'entry-too-large',
+        'total-too-large',
+      ].includes(indexed.reason)
+        ? 'limit-exceeded'
+        : 'invalid-data'
+    );
   const pack = new Package(indexed.index, limits);
   const root = await rootPart(pack);
+  const requireModel = await modelTypes(pack, limits);
 
   const totals: Totals = {
     vertices: 0,
@@ -1178,6 +1428,7 @@ async function read(
   // The set grows while it is walked, which reaches every referenced part once.
   for (const path of totals.wanted) {
     if (parts.size >= limits.maxParts) fail('limit-exceeded');
+    requireModel(path);
     const reader = new ModelPartReader(path, pack, totals, limits);
     await pack.xml(path, reader);
     parts.set(path, reader.part);

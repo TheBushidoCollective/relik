@@ -145,6 +145,8 @@ export interface ReadyView {
     | undefined;
   readonly route: RenderRoute;
   readonly documentKind?: 'docx' | 'epub' | undefined;
+  /** The format routing validated, which the `model` route mounts as is. */
+  readonly modelFormat?: ModelFormat | undefined;
   /**
    * Set when the declared type and the sniffed type disagreed. The recipient
    * is told, because silently downgrading is how a viewer trains people to
@@ -859,6 +861,7 @@ export async function load(
         document: route.document,
         route: route.route,
         documentKind: route.documentKind,
+        modelFormat: route.modelFormat,
         downgradeNotice: route.notice,
         componentModule: route.componentModule,
         shareUrl,
@@ -1407,6 +1410,7 @@ export interface RouteDecision {
    */
   readonly componentModule?: string | undefined;
   readonly documentKind?: 'docx' | 'epub';
+  readonly modelFormat?: ModelFormat;
 }
 
 /** Content-derived facts only, never server-supplied renderer metadata. */
@@ -1641,7 +1645,7 @@ export async function routeFor(
       !conflicting &&
       (!declaredModel || candidate === declaredModel)
     ) {
-      return { route: 'model', notice: undefined };
+      return { route: 'model', notice: undefined, modelFormat: candidate };
     }
     return {
       route: 'download',

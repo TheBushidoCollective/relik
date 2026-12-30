@@ -94,7 +94,7 @@ const WARNINGS: Record<ModelWarning, string> = {
 };
 
 const PACKAGE_LIMIT_DETAIL =
-  'Interactive 3MF viewing stops at 32 MiB of file, 192 MiB of unzipped XML, 2,000,000 distinct triangles, 16,000,000 placed triangles and 10,000 placed parts.';
+  'Interactive 3MF viewing stops at 32 MiB of file, 10,000 archive entries, 192 MiB of unzipped XML, 2,000,000 distinct triangles, 16,000,000 placed triangles and 10,000 placed parts.';
 
 const ARROWS = {
   left: 'M10 3 5 8l5 5',
