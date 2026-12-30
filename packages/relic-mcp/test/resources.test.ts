@@ -33,7 +33,6 @@ import { type PublishRecord, publishStatePath } from '../src/state.ts';
 
 const SERVICE = 'https://relic.example';
 const META = 'io.modelcontextprotocol/protocolVersion';
-const DAY = 86_400_000;
 const UPDATED = 'notifications/resources/updated';
 
 type Written = Record<string, unknown>;
@@ -112,8 +111,6 @@ function record(
   relicId: string,
   options: {
     path?: string;
-    at?: number;
-    expires?: string | null;
     filename?: string;
   }
 ): PublishRecord {
@@ -125,11 +122,6 @@ function record(
       publish_token: 't',
       version: 1,
       filename: options.filename,
-      published_at:
-        options.at === undefined
-          ? undefined
-          : new Date(options.at).toISOString(),
-      expires_at: options.expires,
       source:
         options.path === undefined
           ? undefined
@@ -214,72 +206,17 @@ describe('resource URIs', () => {
 });
 
 describe('what resources/list names', () => {
-  const NOW = Date.parse('2026-12-03T12:00:00Z');
-  const scope = { cwd: '/work/app', now: NOW };
   const a = generateRelicId();
   const b = generateRelicId();
   const c = generateRelicId();
-  const d = generateRelicId();
-  const e = generateRelicId();
-  const f = generateRelicId();
 
-  test('lists reliks published from the working directory in the last week, newest first', () => {
+  test('names what this process touched and nothing else published from here', () => {
     const listed = selectListed(
       [
-        record(a, {
-          path: '/work/app/old.md',
-          at: NOW - 2 * DAY,
-          filename: 'old.md',
-        }),
-        record(b, {
-          path: '/work/app/docs/new.md',
-          at: NOW - DAY,
-          filename: 'new.md',
-        }),
-        record(c, { path: '/work/app/stale.md', at: NOW - 8 * DAY }),
-        record(d, { path: '/work/other/elsewhere.md', at: NOW - DAY }),
-        record(e, { path: '/work/application/prefix.md', at: NOW - DAY }),
-        record(f, { at: NOW - DAY }),
+        record(a, { path: '/work/app/report.html', filename: 'report.html' }),
+        record(c, { path: process.cwd() + '/other.md', filename: 'other.md' }),
       ],
-      new Set(),
-      scope
-    );
-    expect(listed.map((r) => r.uri)).toEqual([
-      contentUri(b),
-      commentsUri(b),
-      contentUri(a),
-      commentsUri(a),
-    ]);
-    expect(listed[0]?.name).toBe('new.md');
-  });
-
-  test('leaves out an expired relik and one with no recorded date', () => {
-    const listed = selectListed(
-      [
-        record(a, {
-          path: '/work/app/x.md',
-          at: NOW - DAY,
-          expires: '2026-12-01T00:00:00Z',
-        }),
-        record(b, { path: '/work/app/y.md' }),
-      ],
-      new Set(),
-      scope
-    );
-    expect(listed).toEqual([]);
-  });
-
-  test('always lists what this process touched, even with no record or a source elsewhere', () => {
-    const listed = selectListed(
-      [
-        record(a, {
-          path: '/tmp/report.html',
-          at: NOW - 30 * DAY,
-          filename: 'report.html',
-        }),
-      ],
-      new Set([a, b]),
-      scope
+      new Set([a, b])
     );
     expect(listed.map((r) => r.uri)).toEqual([
       contentUri(a),
@@ -289,16 +226,6 @@ describe('what resources/list names', () => {
     ]);
     expect(listed[0]?.name).toBe('report.html');
     expect(listed[2]?.name).toBe(b);
-  });
-
-  test('caps the listing so a busy directory cannot subscribe a session to everything', () => {
-    const ids = Array.from({ length: 40 }, () => generateRelicId());
-    const records = ids.map((id, i) =>
-      record(id, { path: `/work/app/${i}.md`, at: NOW - i * 1000 })
-    );
-    const listed = selectListed(records, new Set(), scope);
-    expect(listed).toHaveLength(50);
-    expect(listed[0]?.uri).toBe(contentUri(ids[0] ?? ''));
   });
 });
 

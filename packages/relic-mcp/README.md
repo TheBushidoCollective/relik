@@ -313,9 +313,9 @@ Neither URI carries a key or an https scheme.
 | `relic://<id>` | The current content as text. Reading it spends one of the relik's finite opens. |
 | `relic://<id>/comments` | Every comment on every version, oldest first, as `relic_read_comments` prints it. Spends no open. |
 
-`resources/list` names the reliks this process published or republished, plus
-those published from its working directory in the last 7 days, at most 25. The
-resource templates read any relik published from this machine by id.
+`resources/list` names only the reliks this process published or republished, so
+a session is not subscribed to another session's threads. The resource templates
+read any relik published from this machine by id.
 
 Over stdio a client can subscribe, with `subscriptions/listen` or
 `resources/subscribe` on a handshake client, and be told when someone other

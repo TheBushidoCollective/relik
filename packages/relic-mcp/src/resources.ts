@@ -27,7 +27,6 @@
  */
 
 import { isValidRelicId } from '@relic/format';
-import { resolve, sep } from 'node:path';
 import {
   ERROR_CODES,
   errorResponse,
@@ -54,14 +53,6 @@ const INTERNAL_ERROR = -32603;
 export const DEFAULT_POLL_MS = 30_000;
 export const MIN_POLL_MS = 5_000;
 const MAX_BACKOFF_MS = 10 * 60_000;
-
-/**
- * How far back, and how many, reliks published from the working directory are
- * listed. A listing that named every relik this machine ever made would
- * subscribe every session to every thread and poll all of them.
- */
-export const LISTED_WITHIN_DAYS = 7;
-export const LISTED_MAX = 25;
 
 export interface ParsedResourceUri {
   readonly relicId: string;
@@ -140,69 +131,19 @@ function describeRelic(
   ];
 }
 
-export interface ListScope {
-  readonly cwd: string;
-  readonly now: number;
-  readonly withinDays?: number;
-  readonly max?: number;
-}
-
-function recordedAt(record: PublishRecord): number | undefined {
-  const raw = record.state.updated_at ?? record.state.published_at;
-  if (raw === undefined) return undefined;
-  const at = Date.parse(raw);
-  return Number.isNaN(at) ? undefined : at;
-}
-
-function underDirectory(path: string, directory: string): boolean {
-  const root = resolve(directory);
-  const target = resolve(path);
-  return (
-    target === root || target.startsWith(root.endsWith(sep) ? root : root + sep)
-  );
-}
-
 /**
- * The reliks this process lists: the ones published from here in the last week,
- * and every one it published or republished itself. Local state only, because a
- * listing that probed the service per relik would cost a request per relik on
- * every `resources/list`.
+ * The reliks this process lists: the ones it published or republished itself.
+ * A client subscribes to what is listed, so anything more would wake a session
+ * on comments for another session's work. The records only supply filenames.
  */
 export function selectListed(
   records: readonly PublishRecord[],
-  touched: ReadonlySet<string>,
-  scope: ListScope
+  touched: ReadonlySet<string>
 ): ResourceDescriptor[] {
-  const horizon =
-    scope.now - (scope.withinDays ?? LISTED_WITHIN_DAYS) * 86_400_000;
   const byId = new Map(records.map((record) => [record.relic_id, record]));
-
-  const recent: PublishRecord[] = [];
-  for (const record of records) {
-    if (touched.has(record.relic_id)) continue;
-    const source = record.state.source;
-    if (source === undefined || !underDirectory(source.path, scope.cwd))
-      continue;
-    const at = recordedAt(record);
-    if (at === undefined || at < horizon) continue;
-    const expires = record.state.expires_at;
-    if (typeof expires === 'string' && Date.parse(expires) <= scope.now)
-      continue;
-    recent.push(record);
-  }
-  recent.sort((a, b) => (recordedAt(b) ?? 0) - (recordedAt(a) ?? 0));
-
-  const room = Math.max(0, (scope.max ?? LISTED_MAX) - touched.size);
-  const descriptors: ResourceDescriptor[] = [];
-  for (const relicId of touched) {
-    descriptors.push(
-      ...describeRelic(relicId, byId.get(relicId)?.state.filename)
-    );
-  }
-  for (const record of recent.slice(0, room)) {
-    descriptors.push(...describeRelic(record.relic_id, record.state.filename));
-  }
-  return descriptors;
+  return [...touched].flatMap((relicId) =>
+    describeRelic(relicId, byId.get(relicId)?.state.filename)
+  );
 }
 
 const TEMPLATES = [
@@ -243,7 +184,6 @@ export interface ResourceHubOptions {
   readonly readers: ResourceReaders;
   readonly write: (message: object) => void;
   readonly records?: () => Promise<readonly PublishRecord[]>;
-  readonly cwd?: string;
   readonly now?: () => number;
   readonly pollMs?: number;
   /** Where a polling failure is reported once per relik. Stderr by default. */
@@ -264,7 +204,6 @@ export class ResourceHub {
   readonly #readers: ResourceReaders;
   readonly #write: (message: object) => void;
   readonly #records: () => Promise<readonly PublishRecord[]>;
-  readonly #cwd: string;
   readonly #now: () => number;
   readonly #pollMs: number;
   readonly #log: (line: string) => void;
@@ -282,17 +221,13 @@ export class ResourceHub {
     this.#write = options.write;
     this.#records =
       options.records ?? (async () => (await loadPublishInventory()).records);
-    this.#cwd = options.cwd ?? process.cwd();
     this.#now = options.now ?? Date.now;
     this.#pollMs = Math.max(MIN_POLL_MS, options.pollMs ?? DEFAULT_POLL_MS);
     this.#log = options.log ?? ((line) => console.error(line));
   }
 
   async list(): Promise<ResourceDescriptor[]> {
-    return selectListed(await this.#records(), this.#touched, {
-      cwd: this.#cwd,
-      now: this.#now(),
-    });
+    return selectListed(await this.#records(), this.#touched);
   }
 
   /**
@@ -600,9 +535,7 @@ export async function handleResourceRequest(
   message: JsonRpcRequest,
   id: string | number | null,
   readers: ResourceReaders,
-  hub: ResourceHub | undefined,
-  records: () => Promise<readonly PublishRecord[]> = async () =>
-    (await loadPublishInventory()).records
+  hub: ResourceHub | undefined
 ): Promise<JsonRpcResponse> {
   switch (message.method) {
     case 'resources/templates/list':
@@ -619,13 +552,8 @@ export async function handleResourceRequest(
 
     case 'resources/list': {
       try {
-        const resources =
-          hub !== undefined
-            ? await hub.list()
-            : selectListed(await records(), new Set(), {
-                cwd: process.cwd(),
-                now: Date.now(),
-              });
+        // Without a hub this process holds no connection, so it touched nothing.
+        const resources = hub !== undefined ? await hub.list() : [];
         return {
           jsonrpc: '2.0',
           id,
