@@ -1,10 +1,11 @@
 /**
  * Reader confirmations the reader has chosen not to see again.
  *
- * Exactly three kinds exist: a link request from a rendered frame ('link'), the
- * large-open confirmation ('large-open') and the delete-comment confirmation
- * ('delete-comment'). Private delete and private rekey are not kinds, because
- * they are irreversible or security-sensitive, so no preference can skip them.
+ * Exactly four kinds exist: a link request from a rendered frame ('link'), the
+ * large-open confirmation ('large-open'), the delete-comment confirmation
+ * ('delete-comment') and agreeing that a page may save what the reader changes
+ * ('save-state'). Private delete and private rekey are not kinds, because they
+ * are irreversible or security-sensitive, so no preference can skip them.
  *
  * A choice is recorded only with a ReaderConfirmation, which readerConfirmed()
  * makes from a trusted click event on the dialog's own Confirm control. A frame
@@ -21,7 +22,12 @@
  * detected, so choices made there persist for that session. The spec says so.
  */
 
-export const CONFIRM_KINDS = ['link', 'large-open', 'delete-comment'] as const;
+export const CONFIRM_KINDS = [
+  'link',
+  'large-open',
+  'delete-comment',
+  'save-state',
+] as const;
 export type ConfirmKind = (typeof CONFIRM_KINDS)[number];
 
 /** Whether a kind is keyed by relic and version. A delete-comment choice spans versions. */
@@ -29,6 +35,7 @@ const VERSIONED: Record<ConfirmKind, boolean> = {
   link: true,
   'large-open': true,
   'delete-comment': false,
+  'save-state': true,
 };
 
 export interface ConfirmPref {

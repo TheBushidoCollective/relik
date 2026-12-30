@@ -1076,6 +1076,11 @@ export function wrapTextQuote(
     }
     node = walker.nextNode();
   }
+  // A task item's hidden marker is its own text node, so a quote that covers
+  // it, such as `[ ] Do X`, spans two.
+  for (const item of root.querySelectorAll?.('li.task') ?? []) {
+    if (wrapTextQuoteWithContext(item, { exact: quote }, id)) return true;
+  }
   return false;
 }
 

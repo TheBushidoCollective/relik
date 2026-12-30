@@ -327,7 +327,7 @@ describe('relic_apply_suggestions', () => {
       throw new Error('tools/list returned no tool array');
     }
     const tools = list.tools;
-    expect(tools).toHaveLength(21);
+    expect(tools).toHaveLength(22);
     const tool = tools.find(
       (entry) => entry.name === APPLY_SUGGESTIONS_TOOL_NAME
     );

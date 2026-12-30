@@ -8285,3 +8285,484 @@ dialog.sheet.is-patina .link-card { border-left-color: var(--patina); }
   .public-mark { position: relative; }
   .public-mark::after { content: ''; position: absolute; inset: -0.8rem -0.4rem; }
 }
+
+/* ---------- shared state ----------
+   A saved item says who and when through attributes and generated content,
+   never text nodes, so comment quotes and suggestion offsets do not move. The
+   box is the only target: clicking the words still selects them. */
+.task-mark,
+.state-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+ul:has(> .task),
+ol:has(> .task) {
+  padding-left: 1.9rem;
+  list-style: none;
+}
+
+.task {
+  position: relative;
+  isolation: isolate;
+}
+
+.prose .task {
+  padding: 0.22rem 13rem 0.22rem 0;
+}
+
+.task > input {
+  appearance: none;
+  position: absolute;
+  left: -1.9rem;
+  top: 0.35rem;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0;
+  border: 1px solid var(--ink-soft);
+  border-radius: 0;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.prose .task > input {
+  top: 0.58rem;
+}
+
+.task > input::after {
+  content: '';
+  position: absolute;
+  inset: -0.5rem -0.7rem;
+}
+
+.task > input:hover:enabled {
+  border-color: var(--patina);
+  box-shadow: 0 0 0 1px var(--patina);
+}
+
+.task > input:focus-visible {
+  outline: 2px solid var(--patina);
+  outline-offset: 2px;
+}
+
+.task > input:checked {
+  border-color: var(--patina);
+  background: var(--patina);
+}
+
+.task > input:checked::before {
+  content: '';
+  position: absolute;
+  left: 0.33rem;
+  top: 0.08rem;
+  width: 0.3rem;
+  height: 0.62rem;
+  border: solid var(--surface);
+  border-width: 0 2px 2px 0;
+  transform: rotate(42deg);
+}
+
+.task > input:disabled {
+  border-color: var(--rule-strong);
+  background: var(--ground);
+  cursor: default;
+}
+
+.task > input:disabled:checked {
+  border-color: var(--ink-soft);
+  background: var(--ink-soft);
+}
+
+/* On its way: hatched, the same mark the viewer uses for a step in progress. */
+.task[data-save='saving'] > input,
+.task[data-save='waiting'] > input {
+  border-color: var(--patina);
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--patina) 45%, transparent) 0 1px,
+    var(--surface) 1px 4px
+  );
+}
+
+.task[data-save='saving'] > input:checked::before,
+.task[data-save='waiting'] > input:checked::before {
+  border-color: var(--patina-ink);
+}
+
+.task[data-save='failed'] > input,
+.task[data-save='full'] > input {
+  border-color: var(--oxide);
+  background: var(--surface);
+}
+
+.task[data-save='failed'] > input:checked::before {
+  border-color: var(--oxide);
+}
+
+.task[data-who]::after {
+  content: attr(data-who);
+  position: absolute;
+  right: 0;
+  top: 0.5rem;
+  width: 12.5rem;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font: 0.76rem/1.6 var(--mono);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task[data-save='full']::after {
+  color: var(--oxide);
+}
+
+/* Somebody else's change, just landed. */
+.task[data-changed]::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0 -0.6rem 0 -2.5rem;
+  border-left: 3px solid var(--patina);
+  background: var(--diff-added);
+}
+
+.task[data-changed]::after {
+  color: var(--patina-ink);
+  font-weight: 600;
+}
+
+.task-retry {
+  position: absolute;
+  right: 0;
+  top: 0.25rem;
+  min-height: 1.9rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--oxide);
+  font: 0.76rem/1.6 var(--mono);
+  cursor: pointer;
+}
+
+.task-retry::before {
+  content: 'Not saved. ';
+  white-space: pre;
+}
+
+.task-retry::after {
+  content: 'Try again';
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.task-retry:focus-visible {
+  outline: 2px solid var(--patina);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .task > input {
+    appearance: auto;
+  }
+  .task > input::before {
+    display: none;
+  }
+}
+
+/* The chip. Its word changes, its count is what is saved, and its glyph
+   carries both when the word is gone. */
+.state-chip .icon,
+.state-chip .icon * {
+  fill: none;
+  stroke: currentColor;
+}
+
+.state-chip[data-tone='busy'] .icon {
+  stroke-dasharray: 2 1.6;
+}
+
+.state-chip[data-tone='bad'] {
+  color: var(--oxide);
+}
+
+.state-chip[aria-expanded='true'] {
+  background: var(--ground);
+  color: var(--patina-ink);
+  box-shadow: inset 0 -2px 0 var(--patina);
+}
+
+/* One strip under the band: a condition that holds for the whole page. */
+.state-strip {
+  flex: none;
+  justify-content: space-between;
+  border-left: 3px solid var(--rule-strong);
+}
+
+.state-strip p {
+  flex: 1 1 18rem;
+  margin: 0;
+  color: var(--ink);
+}
+
+.state-strip[data-tone='bad'] {
+  border-left-color: var(--oxide);
+}
+
+.state-strip[data-tone='go'] {
+  border-left-color: var(--patina);
+}
+
+/* A question over the frame, in the link bar's place. The page cannot draw
+   here. */
+.state-ask .link-confirm-title {
+  overflow-wrap: anywhere;
+}
+
+.state-ask .popover-action {
+  min-height: 2.25rem;
+}
+
+.state-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.6rem 1.25rem;
+  margin: 0.5rem 0 0;
+}
+
+.state-sides dt {
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+
+.state-sides dd {
+  max-height: 7.5rem;
+  margin: 0.15rem 0 0;
+  padding-left: 0.55rem;
+  overflow-y: auto;
+  border-left: 1px solid var(--rule-strong);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+/* Sign-in, on the box that asked for it. */
+.popover.state-signin {
+  width: min(22rem, calc(100% - 1.5rem));
+  max-width: none;
+  padding: 0.9rem 1rem 1rem;
+}
+
+.state-signin form {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.state-signin p {
+  margin: 0;
+}
+
+.state-signin form > .action {
+  justify-self: start;
+}
+
+.state-signin .state-title {
+  padding-right: 2rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.state-signin .state-close {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+}
+
+/* What is saved. */
+.state-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--rule);
+}
+
+.state-rows li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.1rem 1rem;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.9rem;
+}
+
+.state-rows .state-name {
+  overflow-wrap: anywhere;
+}
+
+.state-rows .is-mono,
+.state-ask .is-mono {
+  font-family: var(--mono);
+}
+
+.state-rows .state-value {
+  font-weight: 600;
+  text-align: right;
+}
+
+.state-rows .is-text .state-value {
+  grid-column: 1 / -1;
+  max-height: 6.2rem;
+  overflow-y: auto;
+  padding-left: 0.6rem;
+  border-left: 1px solid var(--rule-strong);
+  font-weight: 400;
+  text-align: left;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.state-rows .state-by {
+  grid-column: 1 / -1;
+  color: var(--ink-soft);
+  font: 0.74rem/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.state-group {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.state-group h3 {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.state-panel .panel-body {
+  gap: 1.25rem;
+}
+
+.state-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+}
+
+.state-foot p {
+  flex: 1 1 12rem;
+  margin: 0;
+}
+
+.panel-section > .btn {
+  justify-self: start;
+}
+
+.state-clear .popover-tools {
+  flex-wrap: wrap;
+}
+
+@media (min-width: 64rem) {
+  :root[data-state-panel] .stage-wrap {
+    padding-right: 28rem;
+  }
+  :root[data-state-panel] .private-strip {
+    padding-right: calc(28rem + 1.25rem);
+  }
+}
+
+/* Narrow by its own column, so an open panel counts too. */
+.prose:has(.task) {
+  container-type: inline-size;
+}
+
+@container (max-width: 40rem) {
+  .prose .task {
+    padding: 0.5rem 0;
+  }
+  .prose .task > input {
+    top: 0.86rem;
+  }
+  .task > input::after {
+    inset: -0.82rem -0.75rem;
+  }
+  .task[data-who]::after {
+    position: static;
+    display: block;
+    width: auto;
+    text-align: left;
+  }
+  .task-retry {
+    position: static;
+    display: block;
+    min-height: 2.75rem;
+  }
+}
+
+@media (max-width: 34rem) {
+  .state-ask .link-confirm-actions {
+    flex-direction: row-reverse;
+    justify-content: flex-end;
+  }
+  .state-ask .popover-action,
+  .state-signin .action.action.action,
+  .state-strip .btn,
+  .state-panel .btn,
+  .panel-section > .btn {
+    min-height: 2.75rem;
+  }
+  .state-ask .popover-action {
+    flex: 1 1 auto;
+    padding: 0.2rem 0.8rem;
+  }
+  .state-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .state-sides dd {
+    max-height: 5rem;
+  }
+  .bar .state-chip .state-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@media (max-width: 24rem) {
+  .bar:has(.state-chip:not([hidden])) .actions > .action-share {
+    display: none;
+  }
+}
+
+/* On paper the source's marker is the box. */
+@media print {
+  .print-root ul:has(> .task) {
+    list-style: disc;
+  }
+  .print-root ol:has(> .task) {
+    list-style: decimal;
+  }
+  .print-root .task > input {
+    display: none;
+  }
+  .print-root .task-mark {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    clip-path: none;
+  }
+  .print-root .prose .task {
+    padding: 0;
+  }
+}

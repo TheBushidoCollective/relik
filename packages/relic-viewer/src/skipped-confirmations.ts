@@ -5,11 +5,17 @@ import {
 } from './confirm-prefs.ts';
 import { watchConfirmPrefs } from './confirmation-ui.ts';
 
-const ORDER: readonly ConfirmKind[] = ['link', 'large-open', 'delete-comment'];
+const ORDER: readonly ConfirmKind[] = [
+  'link',
+  'large-open',
+  'delete-comment',
+  'save-state',
+];
 const NAMES: Record<ConfirmKind, string> = {
   link: 'Links',
   'large-open': 'Large file open',
   'delete-comment': 'Deleting my comments',
+  'save-state': 'Saving my changes',
 };
 const DELETE_WARNING =
   'This removes only your comment. Replies will stay. Relik has no undo.';
@@ -141,7 +147,9 @@ export function installSkippedConfirmations(
             ? pref.version === version
               ? `This ${sizeLabel} file opens without asking first.`
               : 'This version opens without asking first.'
-            : 'Your comments delete as soon as you press Delete. The question you turned off said:';
+            : pref.kind === 'save-state'
+              ? 'What you change in this page is saved, and everyone who can open this relik sees it.'
+              : 'Your comments delete as soon as you press Delete. The question you turned off said:';
       text.appendChild(paragraph('skipped-description', description));
       if (pref.kind === 'delete-comment')
         text.appendChild(paragraph('skipped-warning', DELETE_WARNING));

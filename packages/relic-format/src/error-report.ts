@@ -274,6 +274,7 @@ export const MCP_ROUTES = Object.freeze([
   'relic_resolve_comment',
   'relic_describe_client',
   'relic_read_decisions',
+  'relic_read_state',
   'relic_settings',
   'relic_verify_certificate',
   'relic_cancel_signing',

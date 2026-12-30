@@ -1,4 +1,9 @@
-import { escapeHtml, MAX_QUOTE_DEPTH } from './markdown.ts';
+import {
+  escapeHtml,
+  MAX_QUOTE_DEPTH,
+  taskItem,
+  taskOpening,
+} from './markdown.ts';
 
 export interface SourceSegment {
   readonly text: string;
@@ -626,9 +631,21 @@ function renderBlock(block: MappedBlock, context: RenderContext): Mapped {
       ]);
     case 'list': {
       const tag = block.ordered ? 'ol' : 'ul';
-      const items = block.items.map((item) =>
-        concat([literal('<li>'), renderInline(item), literal('</li>')])
-      );
+      const items = block.items.map((item) => {
+        const task = taskItem(item.text);
+        const body = renderInline(item);
+        if (task === undefined) {
+          return concat([literal('<li>'), body, literal('</li>')]);
+        }
+        // The marker is plain text, so it renders as itself at the front.
+        return concat([
+          literal(taskOpening(task)),
+          slice(body, 0, task.marker.length),
+          literal('</span>'),
+          slice(body, task.marker.length),
+          literal('</li>'),
+        ]);
+      });
       return concat([literal(`<${tag}>`), ...items, literal(`</${tag}>`)]);
     }
     case 'table': {

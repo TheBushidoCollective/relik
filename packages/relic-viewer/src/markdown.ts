@@ -171,13 +171,16 @@ function unescapeHtml(value: string): string {
  * because the markup is closed: `inline` escapes first, so every `<` in its
  * output is a tag it emitted itself, from a fixed set.
  */
-export function inlineRuns(source: string): InlineRun[] {
+export function inlineRuns(
+  source: string,
+  resolver?: MarkdownResolver
+): InlineRun[] {
   const runs: InlineRun[] = [];
   const open = { bold: 0, italic: 0, strike: 0, code: 0, image: 0 };
   let href: string | undefined;
 
   const pattern = /<(\/?)(strong|em|del|code|a|span)((?:\s[^>]*)?)>|([^<]+)/g;
-  for (const token of inline(source).matchAll(pattern)) {
+  for (const token of inline(source, resolver).matchAll(pattern)) {
     const text = token[4];
     if (text !== undefined) {
       runs.push({
@@ -218,6 +221,48 @@ export function inlineRuns(source: string): InlineRun[] {
     }
   }
   return runs;
+}
+
+/** Every link and image reads as its own text, whatever a folder holds. */
+const AS_TEXT: MarkdownResolver = {
+  resolve: (_target, image) => ({ id: 0, image }),
+};
+
+/** The text a reader sees for one inline source string, without markup. */
+export function inlineText(source: string): string {
+  return inlineRuns(source, AS_TEXT)
+    .map((run) => run.text)
+    .join('');
+}
+
+export interface TaskItemSource {
+  /** `[ ] ` or `[x] ` as written, which stays in the page as hidden text. */
+  readonly marker: string;
+  readonly checked: boolean;
+  readonly rest: string;
+}
+
+/** A list item that opens with `[ ]` or `[x]` and then says something. */
+export function taskItem(item: string): TaskItemSource | undefined {
+  const match = /^\[([ xX])\][ \t]+(?=\S)/.exec(item);
+  if (match === null) return undefined;
+  return {
+    marker: match[0],
+    checked: match[1] !== ' ',
+    rest: item.slice(match[0].length),
+  };
+}
+
+/**
+ * The opening of a task item, up to its marker text. The box ships disabled:
+ * only the live current view turns it on.
+ */
+export function taskOpening(task: TaskItemSource): string {
+  return (
+    `<li class="task"><input type="checkbox" disabled${task.checked ? ' checked' : ''} ` +
+    `aria-label="${escapeHtml(inlineText(task.rest))}">` +
+    '<span class="task-mark" aria-hidden="true">'
+  );
 }
 
 /**
@@ -360,9 +405,7 @@ function renderBlock(block: Block, resolver?: MarkdownResolver): string {
       return `<blockquote>${block.blocks.map((child) => renderBlock(child, resolver)).join('\n')}</blockquote>`;
     case 'list': {
       const tag = block.ordered ? 'ol' : 'ul';
-      const body = block.items.map(
-        (item) => `<li>${inline(item, resolver)}</li>`
-      );
+      const body = block.items.map((item) => renderItem(item, resolver));
       return `<${tag}>${body.join('')}</${tag}>`;
     }
     case 'table':
@@ -392,6 +435,13 @@ export function renderMarkdown(
   return parseMarkdown(source)
     .map((block) => renderBlock(block, resolver))
     .join('\n');
+}
+
+function renderItem(item: string, resolver?: MarkdownResolver): string {
+  const task = taskItem(item);
+  return task === undefined
+    ? `<li>${inline(item, resolver)}</li>`
+    : `${taskOpening(task)}${task.marker}</span>${inline(task.rest, resolver)}</li>`;
 }
 
 function isTableSeparator(line: string | undefined): boolean {

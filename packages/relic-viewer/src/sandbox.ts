@@ -81,6 +81,7 @@ import {
 } from './frame-document-protocol.ts';
 import { announceUnclaimedFileDrags } from './frame-file-drag.ts';
 import { openParentChannel } from './frame-port.ts';
+import { type FrameState, installFrameState } from './frame-state.ts';
 import { isSetScrollMessage } from './frame-scroll.ts';
 import { scrubFrameHtml } from './frame-html-scrub.ts';
 import { reemitAuthorScripts } from './frame-scripts.ts';
@@ -2520,7 +2521,7 @@ export function setupFrameInteraction(
  */
 export function createSandboxHandler(
   write: (html: string, imageControlsEnabled: boolean) => void,
-  writeJsx: (code: string) => void,
+  writeJsx: (code: string, cover: boolean) => void,
   annotate: (
     marks: readonly Mark[],
     anchors?: readonly Anchor[]
@@ -2543,7 +2544,7 @@ export function createSandboxHandler(
       if (isRenderJsxMessage(data)) {
         rendered = true;
         cover = data.cover === true;
-        writeJsx(data.code);
+        writeJsx(data.code, cover);
         return true;
       }
       if (isRenderDocumentMessage(data)) {
@@ -3392,6 +3393,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   let signingLayer:
     | { handle(message: unknown): boolean; destroy(): void }
     | undefined;
+  let state: FrameState | undefined;
 
   function initInteraction(
     imageControlsEnabled: boolean,
@@ -3429,6 +3431,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       installSandboxContainment(window, document);
       // document.open removes window listeners; the MessagePort stays bound.
       announceUnclaimedFileDrags(window, channel.post);
+      // Image controls are off for a cover and nowhere else in this path.
+      state = installFrameState(
+        window,
+        channel.post,
+        imageControlsEnabled ? 'html' : 'cover'
+      );
       // Install the capture listener before authored inline scripts execute
       // during document.write. A script-triggered anchor click must never win
       // the race and replace the rendered relic before interaction is wired.
@@ -3442,9 +3450,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         once: true,
       });
     },
-    (code) => {
+    (code, cover) => {
       // React render and effects may run before the mount promise settles.
       initInteraction(false);
+      // Before the module is imported: it may read `relik` as it loads.
+      state = installFrameState(window, channel.post, cover ? 'cover' : 'jsx');
       void mountComponent(code).then(
         () => scheduleReport(channel.post),
         () => scheduleReport(channel.post)
@@ -3483,6 +3493,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   channel.onMessage((data) => {
     if (signingLayer?.handle(data)) return;
+    if (state?.handle(data)) return;
     handle(data);
   });
   // Register before the relic's own scripts.
