@@ -4,13 +4,16 @@ name: rerun starved jobs
 # 15 minutes. Nothing ran, yet the run reads as failed. This asks for those jobs
 # again with the workflow's own token, so a release run keeps its bot actor.
 # A run with a job that failed on its own is left alone.
+#
+# One job follows the run through its attempts: a rerun asked with this token
+# does not reliably start another workflow_run when it finishes.
 
 on:
   workflow_run:
     workflows: [publish-mcp, deploy, verify]
     types: [completed]
-  # Merging a change to this file also checks the latest release run, which
-  # finished before any workflow_run trigger could see it.
+  # Merging a change to this file also follows the latest release run, which may
+  # have finished before any workflow_run trigger could see it.
   push:
     branches: [main]
     paths: ['.github/workflows/rerun-starved.yml']
@@ -19,40 +22,52 @@ permissions:
   actions: write
   checks: read
 
+concurrency:
+  group: rerun-starved-${{ github.event.workflow_run.id || 'release' }}
+  cancel-in-progress: false
+
 jobs:
   rerun:
     if: github.event_name == 'push' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - name: Rerun jobs that never got a runner
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          POLL_SECONDS: 120
         run: |
           set -euo pipefail
           if [ -z "$RUN_ID" ]; then
             RUN_ID="$(gh api "repos/$REPO/actions/workflows/publish-mcp.yml/runs?per_page=1" --jq '.workflow_runs[0].id')"
           fi
-          run="$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.conclusion)"')"
-          read -r attempt conclusion <<<"$run"
-          if [ "$conclusion" != failure ] || [ "$attempt" -ge 10 ]; then
-            echo "run $RUN_ID attempt $attempt is $conclusion: nothing to rerun"
-            exit 0
-          fi
-          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100")"
-          own="$(jq '[.jobs[] | select((.conclusion != "success" and .conclusion != "skipped" and .conclusion != "cancelled") or (.conclusion == "cancelled" and ((.steps // []) | length) > 0))] | length' <<<"$jobs")"
-          ids="$(jq -r '.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0) | .id' <<<"$jobs")"
-          starved=0
-          for job in $ids; do
-            notes="$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')"
-            case "$notes" in *"was not acquired by Runner"*) starved=$((starved + 1)) ;; esac
-          done
-          echo "run $RUN_ID attempt $attempt: $starved job(s) never got a runner, $own job(s) failed on their own"
-          if [ "$starved" -gt 0 ] && [ "$own" -eq 0 ]; then
+          while true; do
+            run="$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status) \(.conclusion)"')"
+            read -r attempt status conclusion <<<"$run"
+            if [ "$status" != completed ]; then
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+            if [ "$conclusion" != failure ] || [ "$attempt" -ge 10 ]; then
+              echo "run $RUN_ID attempt $attempt is $conclusion: nothing to rerun"
+              exit 0
+            fi
+            jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100")"
+            own="$(jq '[.jobs[] | select((.conclusion != "success" and .conclusion != "skipped" and .conclusion != "cancelled") or (.conclusion == "cancelled" and ((.steps // []) | length) > 0))] | length' <<<"$jobs")"
+            ids="$(jq -r '.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0) | .id' <<<"$jobs")"
+            starved=0
+            for job in $ids; do
+              notes="$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')"
+              case "$notes" in *"was not acquired by Runner"*) starved=$((starved + 1)) ;; esac
+            done
+            echo "run $RUN_ID attempt $attempt: $starved job(s) never got a runner, $own job(s) failed on their own"
+            if [ "$starved" -eq 0 ] || [ "$own" -gt 0 ]; then
+              echo "nothing to rerun"
+              exit 0
+            fi
             gh run rerun "$RUN_ID" --repo "$REPO" --failed
             echo "asked for attempt $((attempt + 1))"
-          else
-            echo "nothing to rerun"
-          fi
+            sleep "$POLL_SECONDS"
+          done
