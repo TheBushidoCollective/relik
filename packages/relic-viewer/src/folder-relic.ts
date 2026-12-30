@@ -12,6 +12,13 @@ export interface FolderRelic {
   readonly manifest: FolderManifest;
   readonly whole: RelicContent;
   readonly index: number;
+  /** The query and fragment of the link that opened this file, if one did. */
+  readonly address?: FolderAddress | undefined;
+}
+
+export interface FolderAddress {
+  readonly search: string;
+  readonly fragment: string;
 }
 
 /** Reads only the bounded manifest; entry bodies remain in the shared Blob. */
@@ -31,7 +38,8 @@ export async function openFolderRelic(
 export async function entryView(
   view: ReadyView,
   index: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  address?: FolderAddress
 ): Promise<ReadyView> {
   signal?.throwIfAborted();
   const folder = view.folder;
@@ -57,7 +65,7 @@ export async function entryView(
     downgradeNotice: route.notice,
     componentModule: route.componentModule,
     missingEntry: undefined,
-    folder: { ...folder, index },
+    folder: { ...folder, index, address },
   };
 }
 

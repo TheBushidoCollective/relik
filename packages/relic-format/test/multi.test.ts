@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   checkEntrySet,
+  chooseDefaultEntry,
   decodeManifest,
   encodeManifest,
   entryPathRule,
@@ -45,6 +46,20 @@ describe('folder paths and manifests', () => {
       expect<string | undefined>(result.ok ? undefined : result.rule).toBe(
         rule
       );
+  });
+  test.each([
+    [['README.md', 'index.html'], undefined, 'index.html'],
+    [['README.md', 'Index.PDF', 'index.svg'], undefined, 'Index.PDF'],
+    [['index.svg', 'index.md', 'index.jsx'], undefined, 'index.jsx'],
+    [['a.md', 'readme.txt', 'docs/index.html'], undefined, 'readme.txt'],
+    [['a.bin', 'b.md'], undefined, 'b.md'],
+    [['index.html', 'z.md'], 'z.md', 'z.md'],
+  ])('opens %j (open_first %s) on %s', (paths, openFirst, expected) => {
+    const chosen = chooseDefaultEntry(
+      paths.map((path) => ({ path, renderable: !path.endsWith('.bin') })),
+      openFirst
+    );
+    expect(chosen.ok ? paths[chosen.index] : undefined).toBe(expected);
   });
   test('writer normalizes paths but reader refuses decomposed input', () => {
     expect(normaliseEntryPath('e\u0301/file')).toEqual({

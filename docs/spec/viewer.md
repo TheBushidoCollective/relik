@@ -337,8 +337,21 @@ An HTML page inside a folder relik runs in the same network-denied frame as any 
 - **What is written in.** Raster pictures named by `img`, `picture > source`, `video poster` and `srcset` become `data:` URLs. `<link rel="stylesheet">` becomes an inline `<style>`, and `url(...)` in that sheet, in `<style>` blocks and in `style` attributes follows the same rule, resolved from the sheet's own directory.
 - **How a path resolves.** The same rule as a Markdown link in a folder: from the page's directory or the folder root, never above the root, never a host, never a scheme. A target that is not an entry of this version stays as written.
 - **What is checked.** A picture is accepted only when its bytes are a PNG, JPEG, GIF, BMP or WebP by magic number, so a name or a declared type cannot promote anything. SVG is not inlined. At most 200 files, 8 MiB each and 24 MiB together are written in, and a stylesheet over 1 MiB is not. A stylesheet cannot close the `<style>` element it is put in.
-- **What is left alone.** Comments and scripts are never rewritten. Scripts, other pages, fonts, audio and video that a page names relatively stay as written and are counted. When any are counted the reader sees the notice "Files this page links to are not loaded here. Each file in this folder opens on its own." When every reference was written in, there is no notice.
+- **What is left alone.** Comments are never rewritten. Script files, fonts, audio and video that a page names relatively stay as written and are counted. When any are counted the reader sees the notice "Some files this page uses are not loaded here. Its links to files in this folder still open." When every reference was written in, there is no notice. Links and form actions are not counted: 3.11 answers them.
 - **Why in the viewer and not at publish.** The folder is encrypted as published and the publisher's bytes are the author's; rewriting them would change what the reader is told the author sent. The page the reader opens is rewritten in memory only.
+
+### 3.11 Links between a folder's files
+
+A folder link names its index page first. With no `open_first`, the publisher's default is the root `index.html`, `index.htm`, `index.jsx`, `index.md`, `index.markdown`, `index.pdf` or `index.svg`, in that order and in any case, then a README, then the first file the viewer can render. The default is recorded in the manifest at publish, so a relik published earlier keeps the one it has.
+
+The frame cannot fetch, and the viewer page's `frame-src` admits the shim alone, so a browser-followed link would leave the frame blank. An HTML or JSX page of a folder therefore asks the viewer for the file, over the frame's port, and the viewer opens it. The message is `{ type: 'relic:open-entry', target, replace }`; the viewer resolves `target` from the file on screen, never above the root, and says so when the folder has no such file.
+
+- **What is caught.** Link and area clicks, including links a script adds or clicks and `target="_blank"`; GET forms by button, by Enter, `submit()` and `requestSubmit()`; `window.open`; meta refresh; and, in scripts, `location = ...`, `location.href`, `assign`, `replace` and `reload`. A handler that calls `preventDefault` keeps the click. An external destination gets the confirmation every frame link gets.
+- **Scripts are rewritten for this, and only for this.** A page cannot replace or observe `location`, so in a folder page's inline and JSX scripts the references to it are pointed at a stand-in before they run. Strings, comments, property names and a script's own `location` variable are left as written. The stand-in reports the file's folder path, its query and the fragment.
+- **What the target keeps.** A query reaches the page's scripts, a fragment scrolls to its element, and each file opened is a history entry, so back and forward move between files. `#fragment` links within a page are the browser's own.
+- **A directory** opens its index page, then its README. The root with neither opens the publisher's default.
+- **What is not caught.** Inline event handler attributes and `javascript:` URLs, which the frame policy refuses to run at all; `location` reached by another name (`window['location']`, an alias of `window`); script a page builds and injects at run time; script files, which are not loaded; and POST forms, which have nowhere to go.
+- **Loops stop.** Ten requests in a row, each within half a second of the last, are refused with a message.
 
 ## 4. The sandbox boundary
 

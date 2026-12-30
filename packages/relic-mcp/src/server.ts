@@ -455,7 +455,7 @@ export const TOOL_DEFINITION = {
       open_first: {
         type: 'string',
         description:
-          'Optional relative path of the folder entry to open first.',
+          'Optional relative path of the folder entry to open first. Without it the root index page opens, else a README.',
       },
       title: {
         type: 'string',
@@ -618,7 +618,7 @@ export const REPUBLISH_TOOL_DEFINITION = {
       open_first: {
         type: 'string',
         description:
-          'Optional relative path of the folder entry to open first.',
+          'Optional relative path of the folder entry to open first. Without it the root index page opens, else a README.',
       },
       title: {
         type: 'string',

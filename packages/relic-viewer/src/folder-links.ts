@@ -1,3 +1,4 @@
+import { directoryEntry } from '@relic/format';
 import type { FolderRelic } from './folder-relic.ts';
 import type { MarkdownResolver } from './markdown.ts';
 
@@ -8,9 +9,16 @@ export const FOLDER_IMAGE_TOTAL_BYTES = 64 * 1024 * 1024;
 interface Reference {
   index: number;
   fragment: string;
+  /** The query the reference carried, with its `?`, or empty. */
+  search: string;
 }
 
-/** Paths and fragments are never placed in the URL or an HTML attribute. */
+/**
+ * Resolve a reference from the file on screen. A reference to a directory
+ * opens its index page or README, and the folder root falls back to the
+ * publisher's default. Paths and fragments are never placed in the URL or an
+ * HTML attribute.
+ */
 export function resolveFolderReference(
   folder: FolderRelic,
   target: string
@@ -18,6 +26,10 @@ export function resolveFolderReference(
   const split = target.search(/[?#]/);
   const rawPath = split < 0 ? target : target.slice(0, split);
   const hash = target.indexOf('#');
+  const search =
+    split < 0 || target[split] !== '?'
+      ? ''
+      : target.slice(split, hash < 0 ? undefined : hash);
   let path: string;
   let fragment: string;
   try {
@@ -50,10 +62,17 @@ export function resolveFolderReference(
       } else parts.push(part);
     }
   }
-  const index = folder.manifest.entries.findIndex(
-    (entry) => entry.path === parts.join('/')
+  const joined = parts.join('/');
+  const { entries, defaultIndex } = folder.manifest;
+  let index: number | undefined = entries.findIndex(
+    (entry) => entry.path === joined
   );
-  return index < 0 ? undefined : { index, fragment };
+  // `a/`, `.` and `..` name a directory, never a file.
+  if (index < 0 || (path !== '' && /(^|\/)\.{0,2}$/.test(path)))
+    index =
+      directoryEntry(entries, joined) ??
+      (joined === '' ? defaultIndex : undefined);
+  return index === undefined ? undefined : { index, fragment, search };
 }
 
 export function scrollToFolderFragment(
@@ -100,7 +119,7 @@ export function folderMarkdown(folder: FolderRelic): {
   resolver: MarkdownResolver;
   mount: (
     prose: HTMLElement,
-    open: (index: number, fragment: string) => void
+    open: (index: number, fragment: string, search: string) => void
   ) => void;
 } {
   const refs: Reference[] = [];
@@ -151,7 +170,7 @@ export function folderMarkdown(folder: FolderRelic): {
         const ref = refs[Number(element.dataset.relicReference)];
         if (!ref) return;
         event.preventDefault();
-        open(ref.index, ref.fragment);
+        open(ref.index, ref.fragment, ref.search);
       });
       for (const placeholder of prose.querySelectorAll<HTMLElement>(
         '.md-entry-image'

@@ -1,5 +1,7 @@
 import { rasterType, resolveFolderReference } from './folder-links.ts';
 import type { FolderRelic } from './folder-relic.ts';
+import { isExecutableScript } from './frame-scripts.ts';
+import { rewriteLocation } from './location-rewrite.ts';
 
 /**
  * An HTML page inside a folder relik is shown in a frame that cannot fetch
@@ -12,8 +14,11 @@ import type { FolderRelic } from './folder-relic.ts';
  *
  * Handled: raster images (`img`, `picture > source`, `video poster`, `srcset`),
  * `<link rel="stylesheet">`, `<style>` blocks and `style` attributes with
- * `url(...)`. Everything else relative (scripts, other pages, fonts, media) is
- * left as written and counted, so the viewer can say so.
+ * `url(...)`. Links and form actions are left as written for the frame to
+ * catch (`frame-navigation.ts`); inline scripts have their `location`
+ * references pointed at the frame's stand-in, and a meta refresh is disarmed
+ * for the frame to perform. Everything else relative (script files, fonts,
+ * media) is left as written and counted, so the viewer can say so.
  */
 
 export const FOLDER_HTML_MAX_COUNT = 200;
@@ -192,6 +197,16 @@ export async function inlineFolderReferences(
         return `<style${attr}>${text}</style>`;
       }
     }
+    if (name === 'meta' && /\bhttp-equiv\s*=\s*["']?refresh\b/i.test(raw)) {
+      const content = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(raw);
+      const refresh =
+        /^\s*([\d.]+)\s*[;,]\s*(?:url\s*=\s*)?['"]?([^'"]+)/i.exec(
+          content?.[1] ?? content?.[2] ?? ''
+        );
+      // One with no destination reloads the frame's own page.
+      if (!refresh) return '';
+      return `<meta data-relik-refresh="${refresh[2]?.replace(/"/g, '&quot;')}" data-relik-delay="${refresh[1]}">`;
+    }
     const pictureTag = ['img', 'source', 'input', 'image'].includes(name);
     return replaceAsync(raw, ATTRIBUTE, async (match) => {
       const lead = match[1] ?? ' ';
@@ -213,7 +228,10 @@ export async function inlineFolderReferences(
         const next = await pictureTarget(here, value);
         return `${lead}${attribute}=${quote}${next}${quote}`;
       }
-      if (attribute !== 'style' && isRelative(value)) unresolved++;
+      const followed =
+        (attribute === 'href' && (name === 'a' || name === 'area')) ||
+        (attribute === 'action' && name === 'form');
+      if (!followed && isRelative(value)) unresolved++;
       return match[0];
     });
   }
@@ -227,8 +245,14 @@ export async function inlineFolderReferences(
           raw
         );
       const target = src?.[1] ?? src?.[2] ?? src?.[3];
-      if (target !== undefined && isRelative(target)) unresolved++;
-      return raw;
+      if (target !== undefined) {
+        if (isRelative(target)) unresolved++;
+        return raw;
+      }
+      const open = /^<script\b(?:"[^"]*"|'[^']*'|[^'">])*>/i.exec(raw)?.[0];
+      if (open === undefined || !isExecutableScript(open)) return raw;
+      const end = raw.lastIndexOf('</');
+      return `${open}${rewriteLocation(raw.slice(open.length, end))}${raw.slice(end)}`;
     }
     if (/^<style\b/i.test(raw)) {
       const open = /^<style\b[^>]*>/i.exec(raw)?.[0] ?? '<style>';
