@@ -145,7 +145,16 @@ export type ProblemCode =
   | 'invalid_public_copy'
   | 'public_copy_limit'
   | 'public_copy_unsupported'
-  | 'public_key_unavailable';
+  | 'public_key_unavailable'
+  // Shared state (`docs/plans/shared-state` 3.4).
+  | 'invalid_state'
+  | 'state_closed'
+  | 'state_full'
+  | 'state_version_stale'
+  | 'state_rate_limited'
+  | 'state_busy'
+  | 'state_reset'
+  | 'state_account_changed';
 
 const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_error_report: 400,
@@ -256,6 +265,14 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   public_copy_limit: 409,
   public_copy_unsupported: 409,
   public_key_unavailable: 503,
+  invalid_state: 400,
+  state_closed: 409,
+  state_full: 409,
+  state_version_stale: 409,
+  state_rate_limited: 429,
+  state_busy: 503,
+  state_reset: 409,
+  state_account_changed: 409,
 };
 
 /** `title` SHOULD NOT change from occurrence to occurrence, per RFC 9457. */
@@ -372,6 +389,14 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   public_copy_limit: 'This relik already has too many public copies',
   public_copy_unsupported: 'A public copy does not support this',
   public_key_unavailable: 'The key for this public copy is unavailable',
+  invalid_state: 'Invalid saved value request',
+  state_closed: 'Saving is closed on this relik',
+  state_full: 'This relik cannot hold any more saved values',
+  state_version_stale: 'A newer version exists',
+  state_rate_limited: 'Too many saved value requests',
+  state_busy: 'Saved values are busy, try again',
+  state_reset: 'Saved values were cleared',
+  state_account_changed: 'You are signed in as someone else',
 };
 
 /**
@@ -416,6 +441,8 @@ export interface ProblemExtensions {
   readonly comment_id?: string;
   readonly cover_validation_failure?: CoverValidationFailure;
   readonly current_version?: number;
+  /** Saved values' clear count, on `state_reset`. */
+  readonly reset?: number;
   readonly grantee_identity_id?: string;
   readonly reason?: string;
   readonly email?: string;

@@ -16,6 +16,7 @@ import {
 } from '@relic/format';
 import type { AttestPurpose, StatementKind } from '@relic/format/private';
 import type { CoverKind, CoverType } from '@relic/format/cover';
+import type { StateRow } from '@relic/format/state';
 import { sha256Hex } from './gcs.ts';
 import { OWNER_MISMATCH_DETAIL, ProblemError } from './problems.ts';
 
@@ -189,6 +190,8 @@ export interface RelicRow {
   readonly sealedVersion?: number | undefined;
   /** Versions the owner deleted. The row keeps the number so it is never reused. */
   readonly deletedVersions?: readonly number[] | undefined;
+  /** Rises each time saved values are cleared; older saves are refused. */
+  readonly stateReset?: number | undefined;
 }
 
 export interface SettingsChangeRow {
@@ -858,8 +861,44 @@ export interface DedupEntry {
  * The store, as an interface so tests run against memory and production runs
  * against a real database without the routes knowing which.
  */
+/**
+ * Shared state: one document per relik and epoch, so a poll is one read and
+ * each cascade one delete. Epoch 0 is a link relik; a private relik has one
+ * epoch per version, because each version has its own key.
+ */
+export interface StateDoc {
+  readonly relicId: string;
+  readonly epoch: number;
+  /** Rises on every change and is never reused, even after a clear. */
+  readonly rev: number;
+  /** False while earlier epochs still hold values this one has not carried. */
+  readonly complete: boolean;
+  /** The row's `stateReset` this was written under; any other is cleared. */
+  readonly reset?: number;
+  readonly entries: Readonly<Record<string, StateRow>>;
+}
+
 export interface RelicStore {
   getRelic(id: string): Promise<RelicRow | undefined>;
+  readState(id: string, epoch: number): Promise<StateDoc | undefined>;
+  /** The epochs that hold a document, ascending. */
+  listStateEpochs(id: string): Promise<readonly number[]>;
+  /**
+   * Compare-and-swap one document. `change` may run more than once, each time
+   * with the relik's row as just read; returning undefined writes nothing and
+   * throwing aborts. Refuses a removed relik or a deleted version, leaving no
+   * document behind.
+   */
+  mergeState(
+    id: string,
+    epoch: number,
+    change: (
+      current: StateDoc | undefined,
+      row: RelicRow
+    ) => StateDoc | undefined
+  ): Promise<StateDoc | undefined>;
+  /** Deletes one epoch, or every epoch. Returns how many documents went. */
+  deleteState(id: string, epoch?: number): Promise<number>;
   putSigningRequest(
     id: string,
     requestId: string,
@@ -1417,6 +1456,49 @@ export class MemoryStore implements RelicStore {
 
   async extendPrivateLifetime(_id: string, _expiresAt: number): Promise<void> {
     // The in-memory store does not attach lifecycle metadata to objects.
+  }
+  private readonly states = new Map<string, StateDoc>();
+  async readState(id: string, epoch: number): Promise<StateDoc | undefined> {
+    const doc = this.states.get(`${id}/${epoch}`);
+    return doc === undefined ? undefined : structuredClone(doc);
+  }
+  async listStateEpochs(id: string): Promise<readonly number[]> {
+    return [...this.states.values()]
+      .filter((doc) => doc.relicId === id)
+      .map((doc) => doc.epoch)
+      .sort((a, b) => a - b);
+  }
+  async mergeState(
+    id: string,
+    epoch: number,
+    change: (
+      current: StateDoc | undefined,
+      row: RelicRow
+    ) => StateDoc | undefined
+  ): Promise<StateDoc | undefined> {
+    this.requireLiveSigningRelic(id);
+    const row = this.relics.get(id)!;
+    if (row.deletedVersions?.includes(epoch) === true) {
+      throw new ProblemError('version_deleted', { version: epoch });
+    }
+    const key = `${id}/${epoch}`;
+    const current = this.states.get(key);
+    const next = change(
+      current === undefined ? undefined : structuredClone(current),
+      structuredClone(row)
+    );
+    if (next !== undefined) this.states.set(key, structuredClone(next));
+    return next ?? (await this.readState(id, epoch));
+  }
+  async deleteState(id: string, epoch?: number): Promise<number> {
+    let count = 0;
+    for (const [key, doc] of this.states) {
+      if (doc.relicId !== id) continue;
+      if (epoch !== undefined && doc.epoch !== epoch) continue;
+      this.states.delete(key);
+      count++;
+    }
+    return count;
   }
   private readonly relics = new Map<string, RelicRow>();
   private readonly settingsChanges = new Map<string, SettingsChangeRow[]>();

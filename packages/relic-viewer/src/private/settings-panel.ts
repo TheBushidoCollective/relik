@@ -8,12 +8,119 @@ import {
   setChildren,
   waiting,
 } from './fingerprint-input.ts';
+import type { SavedSummary } from '../state/ui.ts';
 import { nowMs } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
 import {
   publicCopiesSection,
   publicCopyOwnerSections,
 } from './public-copy-panel.ts';
+
+/** How much readers have saved, and clearing it after one question. */
+function savedValuesSection(saved: {
+  summary(): Promise<SavedSummary>;
+  clear(): Promise<boolean>;
+}): HTMLElement {
+  const lead = h('p', { class: 'panel-lead' }, 'Counting saved values.');
+  const said = h('p', { class: 'panel-notice', role: 'status' });
+  said.hidden = true;
+  const open = h(
+    'button',
+    { type: 'button', class: 'btn is-danger', 'data-action': 'clear-values' },
+    'Clear saved values'
+  );
+  open.hidden = true;
+  let total = 0;
+  const paint = ({ values, people }: SavedSummary): void => {
+    total = values;
+    lead.textContent =
+      values === 0
+        ? 'Nothing is saved on this relik.'
+        : `${values} ${values === 1 ? 'value' : 'values'} saved by ${people} ${people === 1 ? 'person' : 'people'}.`;
+    open.hidden = values === 0;
+  };
+  void saved.summary().then(paint, () => {
+    lead.textContent = 'Saved values could not be counted.';
+  });
+  open.addEventListener('click', () => {
+    const close = (): void => {
+      dialog.close?.();
+      dialog.remove();
+    };
+    const dialog: HTMLDialogElement = h(
+      'dialog',
+      {
+        class: 'share-panel comment-delete-dialog state-clear',
+        'aria-labelledby': 'state-clear-title',
+        'aria-describedby': 'state-clear-what',
+        oncancel: () => dialog.remove(),
+      },
+      h(
+        'div',
+        { class: 'share-head' },
+        h(
+          'p',
+          { class: 'share-title', id: 'state-clear-title' },
+          'Clear saved values?'
+        )
+      ),
+      h(
+        'div',
+        { class: 'share-body' },
+        h(
+          'p',
+          { class: 'thread-note', id: 'state-clear-what' },
+          `This removes ${total === 1 ? 'the 1 saved value' : `all ${total} saved values`} for everyone. The file and its comments stay. Relik has no undo.`
+        ),
+        h(
+          'div',
+          { class: 'popover-tools' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'action comment-delete-cancel',
+              autofocus: true,
+              onclick: () => {
+                close();
+                open.focus();
+              },
+            },
+            'Cancel'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'action comment-delete-confirm',
+              onclick: () => {
+                close();
+                void saved.clear().then((cleared) => {
+                  said.hidden = false;
+                  said.textContent = cleared
+                    ? 'Saved values cleared.'
+                    : 'Saved values could not be cleared. Try again.';
+                  if (cleared) paint({ values: 0, people: 0 });
+                });
+              },
+            },
+            'Clear saved values'
+          )
+        )
+      )
+    );
+    document.body.append(dialog);
+    dialog.showModal?.();
+  });
+  return h(
+    'section',
+    { class: 'panel-section' },
+    h('h3', {}, 'Saved values'),
+    lead,
+    open,
+    said
+  );
+}
 
 export function openSettingsPanel(options: {
   relicId: string;
@@ -25,6 +132,11 @@ export function openSettingsPanel(options: {
   /** The open version: what a public copy would copy. */
   view: ReadyView;
   deps: ViewerDeps;
+  /** What readers have saved, and the owner's way to remove it. */
+  savedValues?: {
+    summary(): Promise<SavedSummary>;
+    clear(): Promise<boolean>;
+  };
   onSaved(settings: RelicSettingsJSON): void;
   /** The owner deleted the whole relik, or revoked this copy, from here. */
   onDeleted(): void;
@@ -170,6 +282,7 @@ export function openSettingsPanel(options: {
     h(
       'form',
       { class: 'panel-body' },
+      options.savedValues ? savedValuesSection(options.savedValues) : null,
       h(
         'p',
         { class: 'panel-lead' },
@@ -178,7 +291,7 @@ export function openSettingsPanel(options: {
       ...(
         [
           ['suggestions', 'Suggested edits'],
-          ['comments', 'Comments'],
+          ['comments', 'Comments and saved values'],
           ['decisions', 'Decisions'],
           ['signing', 'Signing'],
           ['notifications', 'Notification emails'],
@@ -204,7 +317,7 @@ export function openSettingsPanel(options: {
               ? h(
                   'p',
                   { class: 'panel-lead' },
-                  'Turning comments off also stops suggestions.'
+                  'Turning this off also stops suggestions.'
                 )
               : null
           )

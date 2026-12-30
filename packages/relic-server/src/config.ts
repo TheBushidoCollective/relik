@@ -162,6 +162,12 @@ export interface RelicConfig {
   readonly signingMailRateLimit: RateLimitConfig;
   /** Decision read queries per IP. */
   readonly decisionReadRateLimit: RateLimitConfig;
+  /** Shared state polls per IP. */
+  readonly stateListRateLimit: RateLimitConfig;
+  /** Shared state saves per signed-in address. */
+  readonly stateWriteRateLimit: RateLimitConfig;
+  /** Shared state saves, carries and clears per IP. */
+  readonly stateWriteIpRateLimit: RateLimitConfig;
   /** Passkey operations per IP. */
   readonly passkeyRateLimit: RateLimitConfig;
   /** Passkey sign-in options requests per IP. */
@@ -332,6 +338,9 @@ export const DEFAULT_CONFIG: RelicConfig = {
   signingReadRateLimit: { limit: 600, windowSeconds: 3600 },
   signingMailRateLimit: { limit: 10, windowSeconds: 3600 },
   decisionReadRateLimit: { limit: 600, windowSeconds: 3600 },
+  stateListRateLimit: { limit: 7200, windowSeconds: 3600 },
+  stateWriteRateLimit: { limit: 1200, windowSeconds: 3600 },
+  stateWriteIpRateLimit: { limit: 2400, windowSeconds: 3600 },
   passkeyRateLimit: { limit: 20, windowSeconds: 3600 },
   passkeySignInOptionsRateLimit: { limit: 240, windowSeconds: 3600 },
   passkeySignInOptionsAddressRateLimit: { limit: 60, windowSeconds: 3600 },
@@ -398,6 +407,9 @@ export function assertConfig(config: RelicConfig): void {
     ['signingRateLimit', config.signingRateLimit],
     ['signingReadRateLimit', config.signingReadRateLimit],
     ['signingMailRateLimit', config.signingMailRateLimit],
+    ['stateListRateLimit', config.stateListRateLimit],
+    ['stateWriteRateLimit', config.stateWriteRateLimit],
+    ['stateWriteIpRateLimit', config.stateWriteIpRateLimit],
   ] as const) {
     if (
       !Number.isSafeInteger(budget?.limit) ||

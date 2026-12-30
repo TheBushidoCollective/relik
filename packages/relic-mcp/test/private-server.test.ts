@@ -16,7 +16,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { encryptedSize } from '@relic/format';
+import { decodeKey, encryptedSize } from '@relic/format';
 import {
   canonicalJson,
   decodeBase64url,
@@ -26,6 +26,14 @@ import {
   signStatement,
   statementBytes,
 } from '@relic/format/private';
+import {
+  deriveStateKeys,
+  openState,
+  sealState,
+  type StateListResponse,
+  type StateRecord,
+} from '@relic/format/state';
+import { grant, wrap } from '@relic/server/test/private-fixtures.ts';
 import { createApp, type RelicApp } from '@relic/server/src/app.ts';
 import { DEFAULT_CONFIG } from '@relic/server/src/config.ts';
 import { MemoryStorage } from '@relic/server/src/storage.ts';
@@ -53,6 +61,8 @@ import {
   republishPrivate,
 } from '../src/private.ts';
 import { republish } from '../src/republish.ts';
+import { handleMessage, READ_STATE_TOOL_NAME } from '../src/server.ts';
+import type { ReadStateResult } from '../src/shared-state.ts';
 import { loadPrivatePublishState } from '../src/state.ts';
 import {
   DAY_MS,
@@ -394,6 +404,161 @@ describe('the private publish against the real service', () => {
       '1': { shape: 'file', extension: 'md' },
       '2': { shape: 'file', extension: 'markdown' },
     });
+  });
+});
+
+describe('saved values across private versions', () => {
+  const READER = 'reader@example.com';
+  const RECORD: StateRecord = {
+    v: 1,
+    kind: 'state',
+    key: 'vote',
+    value: 'approve',
+  };
+  const third = new TextEncoder().encode('# Board pack\n\nThe third take.\n');
+
+  async function session(email: string): Promise<string> {
+    const token = `session-${email}`;
+    await app.store.putSession({
+      tokenHash: await sha256Hex(token),
+      email,
+      createdAt: now,
+      expiresAt: now + DAY_MS,
+    });
+    return `relic_session=${token}`;
+  }
+
+  async function asViewer(
+    path: string,
+    cookie: string,
+    body: unknown
+  ): Promise<Response> {
+    const origin = new URL(DEFAULT_CONFIG.serviceOrigin).origin;
+    return app.fetch(
+      new Request(`${origin}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie, origin },
+        body: JSON.stringify(body),
+      })
+    );
+  }
+
+  /** Publish two versions and have the owner save a value on version 2, as the viewer does. */
+  async function savedOnVersionTwo(): Promise<string> {
+    const { owner } = await seedOwnerAndDevice();
+    const { relic_id } = await publishPrivate({ path: SOURCE_PATH }, depsFor());
+    await republishPrivate({ relic_id, path: SOURCE_PATH }, depsFor(EDITED));
+    const local = await loadPrivatePublishState(relic_id);
+    const keys = await deriveStateKeys(decodeKey(local!.version_keys['2']!));
+    const response = await asViewer(
+      `/api/relics/${relic_id}/state`,
+      await session(owner.email),
+      {
+        version: 2,
+        reset: 0,
+        account: owner.email,
+        writes: [
+          {
+            base_rev: 0,
+            op: 'owner-change-000001',
+            ...(await sealState(keys, { relicId: relic_id, epoch: 2 }, RECORD)),
+          },
+        ],
+      }
+    );
+    expect(response.status).toBe(200);
+    return relic_id;
+  }
+
+  async function readState(relicId: string): Promise<ReadStateResult> {
+    const response = await handleMessage(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: READ_STATE_TOOL_NAME,
+          arguments: { relic_id: relicId },
+        },
+      },
+      depsFor()
+    );
+    const result = response?.result as {
+      structuredContent: ReadStateResult;
+    };
+    return result.structuredContent;
+  }
+
+  test('a person granted only version 3 sees a value saved on version 2, with its author', async () => {
+    const relicId = await savedOnVersionTwo();
+    const republished = await republishPrivate(
+      { relic_id: relicId, path: SOURCE_PATH },
+      depsFor(third)
+    );
+    expect(republished.state_carried).toBe(true);
+
+    // Granted and wrapped for version 3, as a browser share leaves them.
+    const reader = await makePerson(READER);
+    await storeIdentity(reader);
+    const relic = await app.store.getRelic(relicId);
+    await app.store.putGrant({
+      ...grant(reader.identityId, relicId),
+      ownerIdentityId: relic!.ownerIdentityId!,
+      versions: [3],
+    });
+    await app.store.putWrap(wrap(await kemKeyIdHex(reader.kem), 3, relicId));
+
+    const listed = (await (
+      await asViewer(
+        `/api/relics/${relicId}/state/list`,
+        await session(READER),
+        {}
+      )
+    ).json()) as StateListResponse;
+    if ('unchanged' in listed) throw new Error('unchanged without a cursor');
+    expect(listed.older_hidden).toBe(false);
+    expect(listed.epochs.map((doc) => doc.epoch)).toEqual([3]);
+
+    const [slot, row] = Object.entries(listed.epochs[0]!.entries)[0]!;
+    expect(row.author).toBe('owner@example.com');
+    expect(row.version).toBe(2);
+    const local = await loadPrivatePublishState(relicId);
+    const opened = await openState(
+      await deriveStateKeys(decodeKey(local!.version_keys['3']!)),
+      { relicId, epoch: 3, slot },
+      row.ciphertext
+    );
+    expect(opened).toEqual(RECORD);
+  });
+
+  test('a failed carry still publishes, and the value still reads from its epoch', async () => {
+    const relicId = await savedOnVersionTwo();
+    const deps = depsFor(third);
+    const republished = await republishPrivate(
+      { relic_id: relicId, path: SOURCE_PATH },
+      {
+        ...deps,
+        fetch: (async (input: string | URL | Request, init?: RequestInit) =>
+          String(input).endsWith('/state/carry')
+            ? new Response('{}', { status: 500 })
+            : deps.fetch(input, init)) as typeof globalThis.fetch,
+      }
+    );
+
+    expect(republished.version).toBe(3);
+    expect(republished.state_carried).toBe(false);
+    expect((await app.store.getRelic(relicId))?.sealedVersion).toBe(3);
+    expect(await app.store.readState(relicId, 3)).toBeUndefined();
+    const read = await readState(relicId);
+    expect(read.unreadable).toBe(0);
+    expect(read.values).toMatchObject([
+      {
+        name: 'vote',
+        value: 'approve',
+        saved_by: 'owner@example.com',
+        version: 2,
+      },
+    ]);
   });
 });
 

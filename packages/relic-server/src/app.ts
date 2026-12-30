@@ -107,6 +107,7 @@ import {
   recordSignature,
   signingOptions,
 } from './signing.ts';
+import { stateRoutes } from './state.ts';
 import { RateLimiter, rateLimitKey } from './ratelimit.ts';
 import { MemoryStorage, type ObjectStorage } from './storage.ts';
 import {
@@ -325,6 +326,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
       maxEntries: config.addressLimiterMaxEntries,
       sweepInterval: config.limiterSweepInterval,
     });
+  const state = stateRoutes({
+    store,
+    config,
+    limiter,
+    addressLimiter,
+    privateEnv,
+    sessionOf,
+    privateReach,
+    checkShareProof,
+    requireOwnerOrigin,
+    readBoundedJson,
+  });
 
   async function handle(request: Request): Promise<Response> {
     try {
@@ -956,6 +969,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return guarded(() => listDecisions(second, request, ip, now));
       }
       return new Response('Method not allowed', { status: 405 });
+    }
+
+    // Shared state:
+    // - relics/{id}/state: POST save; POST .../list, .../carry, .../clear.
+    if (first === 'relics' && second !== undefined && third === 'state') {
+      const route =
+        fourth === undefined
+          ? state.write
+          : rest[4] === undefined &&
+              (fourth === 'list' || fourth === 'carry' || fourth === 'clear')
+            ? state[fourth]
+            : undefined;
+      if (route === undefined || request.method !== 'POST') {
+        return new Response('Method not allowed', { status: 405 });
+      }
+      return guarded(() => route(second, request, ip, now));
     }
 
     if (
@@ -4763,6 +4792,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const decisionsDeleted = await store.deleteDecisionsForRelic(relicId);
     await store.deleteSettingsChanges(relicId);
     const signingDeleted = await store.deleteSigningForRelic(relicId);
+    const stateDeleted = await store.deleteState(relicId);
     if (row?.access === 'private') {
       await store.deleteWraps(relicId, {});
       await store.deleteSeals(relicId);
@@ -4790,6 +4820,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         opt_outs_deleted: optOutsDeleted,
         decisions_deleted: decisionsDeleted,
         signing_deleted: signingDeleted,
+        state_deleted: stateDeleted,
       });
     }
 
@@ -4805,6 +4836,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       opt_outs_deleted: optOutsDeleted,
       decisions_deleted: decisionsDeleted,
       signing_deleted: signingDeleted,
+      state_deleted: stateDeleted,
     });
   }
 
@@ -9333,10 +9365,69 @@ frame creation to prevent UDP STUN egress. This containment is tested defense in
 depth rather than an architectural impossibility: future platform APIs could reopen
 channels, and nested frames or workers in HTML and JSX reliks are denied.
 
+**There is one way out, and it runs through Relik: saved values.** A page that
+renders as HTML or JSX can send what you enter or click to Relik, encrypted,
+where the publisher and everyone who can open the relik can read it. It does so
+only when you are signed in and have agreed. See the next section.
+
 **The isolation is about network and cross-origin reach, not safety.** The
 code still runs locally in your browser, can consume your CPU, and can
 render whatever its author wrote. The isolation does not mean the content
 is safe or has been reviewed.
+
+## Saved values
+
+A signed-in reader can save values on a relik for everyone who opens it: ticked
+task items in Markdown, named form fields in HTML, and values a page saves by
+name in HTML or JSX. A public relik saves nothing. When the relik's comments are
+closed, only its owner can save.
+
+**Your email address is visible to everyone who can open the relik.** Each saved
+value carries the address of the person who saved it, the time and the version,
+and Relik hands all three to anyone who can open the relik, signed in or not.
+
+**The publisher and every other reader can read what you save.** In Markdown,
+ticking a box is the act. An HTML or JSX page is its author's code, and that
+code chooses what gets saved, including anything you type in the page. So Relik
+asks in its own bar first, and saves nothing from that page until you choose Save
+my changes. Your browser remembers that answer for your account, that relik and
+that version. After that, the page's code can save something other than what you
+did, within about five seconds of a click or key press. So a value saved from such a page means it
+was saved while you were signed in, not that you chose it. Password, file and
+hidden fields, card fields and one-time codes are not captured automatically,
+but that does not stop code written to send them. **Do not type a secret into a
+page you do not trust.** Your name and address are never passed into the page.
+
+If someone else saved the same checkbox, menu or named value first, your change
+is sent once more over theirs. From an HTML or JSX page, that one resend can
+happen within five seconds without another click. A text field is never
+overwritten without asking: you choose yours or theirs.
+
+**What we can see.** Values, field names and item text are encrypted in the
+browser with a key derived from the relik's key, so we cannot read them. A public
+copy carries none of them. We do see the address of who saved, when, on which
+version, an opaque identifier for each value (it stays the same when that value
+is saved again), and the size of the encrypted value. While a page that uses
+saved values is open and you are active, your browser asks for changes about
+every 10 seconds. We could put an older saved value back in place of a newer one
+and the encryption would not show it. Nothing keeps a history: a new value
+replaces the old one.
+
+Approvals and signatures cover the file as published, never saved values.
+
+A private relik has a new key for every version. After a new version, the
+publisher's machine, or the owner's browser on opening it, encrypts the earlier
+values again under the new key, keeping who saved each and when. So a reader let
+into only the new version sees them, with those addresses. Whoever carries them
+could change a value on the way.
+
+The owner can clear every saved value from the relik's settings, and a change
+made before the clear is not saved after it. Deleting a relik deletes them,
+deleting a private relik's version deletes the values saved on it, including
+copies carried to later versions, and a relik with a lifetime erases them with
+it. If a new version's values would pass the most a version holds, the oldest
+are not carried: they stay with their own version and are no longer shown. Soft-deleted bytes persist for 7
+days.
 
 ## The key can leave without us doing anything wrong
 

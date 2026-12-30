@@ -1404,3 +1404,18 @@ This reverses the rule that publishing stays anonymous and that the publish toke
 - **Private relics** keep their existing publish checks; a private republish now also needs the device signature.
 
 Costs accepted: the operator now learns the verified address of who published each new relic; a machine needs a one-time approval before its first publish, and each CI host needs an approved device file (`RELIC_DEVICE_KEYS`); someone else holding a copied publish token can no longer update an owned relic; and clients older than relic-mcp 0.26.1 stop publishing once the flag is `required`. Open for counsel, not blocking: whether holding publisher addresses brings the DSA Article 17 statement-of-reasons duty into play (`docs/design/operations.md`, section 7, question 11).
+
+## 2026-12-29: Shared state reopens the exit from the frame
+
+Signed-in readers can save values that everyone who opens a relik sees: Markdown task ticks, named HTML fields, and values a page saves by name. The plan is `docs/plans/shared-state/plan.md`, and Jason accepted its four product defaults on 2026-12-29.
+
+This reverses an earlier position: a rendered HTML or JSX page could send nothing (`docs/frame.md`). It can now send what a consenting reader enters, through the viewer. The sandboxed marker therefore changes from "Runs author code, isolated" (the 2026-08-18 entry and its route table above) to **"Runs author code, saves if you agree"**. A public copy saves nothing and keeps "Runs author code, isolated".
+
+- **The service stores ciphertext under opaque slots.** It does see who saved, when, on which version, which slot, and sizes. It could roll a value back to an older one; this is accepted.
+- **Attribution is visible to everyone.** The saver's email address is returned to anyone who can open the relik, signed in or not.
+- **Consent for HTML and JSX** is asked in Relik's own bar and remembered per relik and version. Markdown needs none, because the click is the act.
+- **The gesture gate** accepts a change from a page only while the viewer reports user activation, plus one resend within five seconds of a conflict on a non-text value. It does not stop page code from saving something else inside that window.
+- **The comments switch also closes saving** for everyone but the owner. A separate switch would change the signed settings statement.
+- **Existing HTML reliks with forms start offering to save**, since nothing is sent without consent.
+- **A publisher's changed `[ ]` or `[x]`** beats a saved tick for that item only.
+- **Latest value and who saved it** is all that is kept. No history.
