@@ -107,6 +107,7 @@ import {
   recordSignature,
   signingOptions,
 } from './signing.ts';
+import { stateRoutes } from './state.ts';
 import { RateLimiter, rateLimitKey } from './ratelimit.ts';
 import { MemoryStorage, type ObjectStorage } from './storage.ts';
 import {
@@ -325,6 +326,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
       maxEntries: config.addressLimiterMaxEntries,
       sweepInterval: config.limiterSweepInterval,
     });
+  const state = stateRoutes({
+    store,
+    config,
+    limiter,
+    addressLimiter,
+    privateEnv,
+    sessionOf,
+    privateReach,
+    checkShareProof,
+    requireOwnerOrigin,
+    readBoundedJson,
+  });
 
   async function handle(request: Request): Promise<Response> {
     try {
@@ -956,6 +969,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return guarded(() => listDecisions(second, request, ip, now));
       }
       return new Response('Method not allowed', { status: 405 });
+    }
+
+    // Shared state:
+    // - relics/{id}/state: POST save; POST .../list, .../carry, .../clear.
+    if (first === 'relics' && second !== undefined && third === 'state') {
+      const route =
+        fourth === undefined
+          ? state.write
+          : rest[4] === undefined &&
+              (fourth === 'list' || fourth === 'carry' || fourth === 'clear')
+            ? state[fourth]
+            : undefined;
+      if (route === undefined || request.method !== 'POST') {
+        return new Response('Method not allowed', { status: 405 });
+      }
+      return guarded(() => route(second, request, ip, now));
     }
 
     if (
@@ -4763,6 +4792,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const decisionsDeleted = await store.deleteDecisionsForRelic(relicId);
     await store.deleteSettingsChanges(relicId);
     const signingDeleted = await store.deleteSigningForRelic(relicId);
+    const stateDeleted = await store.deleteState(relicId);
     if (row?.access === 'private') {
       await store.deleteWraps(relicId, {});
       await store.deleteSeals(relicId);
@@ -4790,6 +4820,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         opt_outs_deleted: optOutsDeleted,
         decisions_deleted: decisionsDeleted,
         signing_deleted: signingDeleted,
+        state_deleted: stateDeleted,
       });
     }
 
@@ -4805,6 +4836,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       opt_outs_deleted: optOutsDeleted,
       decisions_deleted: decisionsDeleted,
       signing_deleted: signingDeleted,
+      state_deleted: stateDeleted,
     });
   }
 
