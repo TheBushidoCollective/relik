@@ -138,6 +138,13 @@ async function open(options: Options) {
   });
   const session = attached['sessionId'] as string;
   await cdp.send('Page.enable', {}, session);
+  // Full Chrome's headless window is shorter than the headless shell's, which
+  // would leave the consent button under the frame off screen and unclickable.
+  await cdp.send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 800, height: 700, deviceScaleFactor: 1, mobile: false },
+    session
+  );
 
   const evaluate = async <T>(expression: string): Promise<T> => {
     const answer = await cdp.send(
