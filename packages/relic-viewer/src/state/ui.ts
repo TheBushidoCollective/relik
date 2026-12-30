@@ -1221,10 +1221,17 @@ class Page implements StatePage {
     let result = await this.#send(identity, value, false);
     if (result.status === 'conflict' && meta.text) {
       const theirs = result.theirs?.record.value;
-      if (theirs !== undefined && theirs !== this.#shared.mine.get(key)) {
+      if (theirs === value) {
+        // Typing what is already saved asks nothing and writes nothing.
+        result = { status: 'saved' };
+      } else if (
+        theirs !== undefined &&
+        theirs !== this.#shared.mine.get(key)
+      ) {
         return this.#raise(key, identity, value);
+      } else {
+        result = await this.#send(identity, value, true);
       }
-      result = await this.#send(identity, value, true);
     }
     if (result.status === 'saved') {
       this.#shared.mine.set(key, value);

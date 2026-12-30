@@ -259,6 +259,9 @@ jobs:
       - name: Email code sign-in path
         shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/email-code-sign-in-path.ts
+      - name: Shared state path
+        shell: stoop sh {0}
+        run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/shared-state-path.ts
       - name: Private shares path
         shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/private-shares-path.ts

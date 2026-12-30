@@ -450,8 +450,11 @@ export function createStateClient(options: StateClientOptions): StateClient {
       if (entry === undefined) {
         if (values.get(job.key)?.epoch === writeEpoch) values.delete(job.key);
       } else values.set(job.key, entry);
-      // Their value being ours already is as good as having saved it.
+      // Their value being ours already is as good as having saved it, for a
+      // change this client resends itself. A caller that resolves conflicts is
+      // told: two readers adding one to the same count both send the same value.
       const same =
+        job.retryConflict &&
         entry !== undefined &&
         JSON.stringify(entry.record) === JSON.stringify(job.record);
       if (result.status === 'saved' || same) {

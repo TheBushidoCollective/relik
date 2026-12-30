@@ -375,7 +375,7 @@ export function installFrameState(
       return found;
     };
 
-    const valueOf = ({
+    const fieldValue = ({
       kind,
       controls,
     }: Field): string | boolean | string[] | undefined => {
@@ -405,7 +405,7 @@ export function installFrameState(
     const show = (field: Field, json: string): boolean => {
       const value = JSON.parse(json) as unknown;
       const control = field.controls[0]!;
-      if (JSON.stringify(valueOf(field)) === json) return true;
+      if (JSON.stringify(fieldValue(field)) === json) return true;
       if (field.kind === 'checkbox') {
         if (typeof value !== 'boolean') return false;
         put(control, () => setInputChecked(control, value));
@@ -523,7 +523,7 @@ export function installFrameState(
       observed(observer.takeRecords());
       for (const [slot, field] of collect()) {
         if (!field.controls.includes(event.target as Control)) continue;
-        const value = valueOf(field);
+        const value = fieldValue(field);
         if (value === undefined) return;
         const json = JSON.stringify(value);
         if (current(slot) === json) return;
