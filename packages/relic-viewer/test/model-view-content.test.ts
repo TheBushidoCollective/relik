@@ -220,6 +220,36 @@ describe('model content bounds', () => {
     dispose();
   });
 
+  test('gives a 3MF more room and names its limits past them', () => {
+    let reads = 0;
+    const read = async () => {
+      reads++;
+      return new Uint8Array();
+    };
+    const root = container();
+    const dispose = mountModelView(
+      root as unknown as HTMLElement,
+      '3mf',
+      source(32 * 1024 * 1024 + 1, read)
+    );
+    expect(root.children[0]?.dataset['modelState']).toBe('limit-exceeded');
+    expect(
+      root.querySelectorAll('.model-status-detail')[0]?.textContent
+    ).toContain('32 MiB of file');
+    expect(reads).toBe(0);
+    dispose();
+
+    const inside = container();
+    const stop = mountModelView(
+      inside as unknown as HTMLElement,
+      '3mf',
+      source(MODEL_LIMITS.maxBytes + 1, read)
+    );
+    expect(inside.children[0]?.dataset['modelState']).toBe('loading');
+    expect(reads).toBe(1);
+    stop();
+  });
+
   test('reads a model at the limit and sends a transfer copy to the parser', async () => {
     const bytes = new Uint8Array(MODEL_LIMITS.maxBytes);
     bytes.set([3, 1, 4, 1, 5]);

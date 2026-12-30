@@ -1,6 +1,12 @@
 import { assertSafeZipPath, indexZip, type ZipSource } from './zip-index.ts';
 
-export type ZipContainerKind = 'otio' | 'docx' | 'xlsx' | 'epub' | 'archive';
+export type ZipContainerKind =
+  | 'otio'
+  | 'docx'
+  | 'xlsx'
+  | 'epub'
+  | '3mf'
+  | 'archive';
 
 const LIMITS = {
   maxArchiveBytes: Number.MAX_SAFE_INTEGER,
@@ -9,10 +15,13 @@ const LIMITS = {
   maxTotalBytes: 200 * 1024 * 1024,
 };
 const EPUB_TYPE = 'application/epub+zip';
+const MODEL_PART = /^3D\/[^/]+\.model$/i;
 
+/** `special` holds the names that are directories or links, not files. */
 function fromNames(
   names: ReadonlySet<string>,
-  epub: boolean
+  epub: boolean,
+  special: ReadonlySet<string>
 ): ZipContainerKind {
   if (names.has('content.otio') && names.has('version.txt')) return 'otio';
   if (epub && names.has('META-INF/container.xml')) return 'epub';
@@ -21,6 +30,13 @@ function fromNames(
     const excel = names.has('xl/workbook.xml');
     if (word && !excel) return 'docx';
     if (excel && !word) return 'xlsx';
+    if (
+      !word &&
+      !excel &&
+      !special.has('[Content_Types].xml') &&
+      [...names].some((name) => MODEL_PART.test(name) && !special.has(name))
+    )
+      return '3mf';
   }
   return 'archive';
 }
@@ -65,6 +81,7 @@ export function zipContainerKindSync(bytes: Uint8Array): ZipContainerKind {
       return 'archive';
     const decoder = new TextDecoder('utf-8', { fatal: true });
     const names = new Set<string>();
+    const special = new Set<string>();
     let cursor = offset;
     let epub = false;
     for (let i = 0; i < count; i++) {
@@ -101,6 +118,10 @@ export function zipContainerKindSync(bytes: Uint8Array): ZipContainerKind {
       );
       if (names.has(name)) return 'archive';
       names.add(name);
+      const attributes = view.getUint32(cursor + 38, true);
+      const type = (attributes >>> 16) & 0o170000;
+      if (type === 0 ? (attributes & 0x10) !== 0 : type !== 0o100000)
+        special.add(name);
       if (
         name === 'mimetype' &&
         method === 0 &&
@@ -120,7 +141,7 @@ export function zipContainerKindSync(bytes: Uint8Array): ZipContainerKind {
       cursor = next;
     }
     if (cursor !== end) return 'archive';
-    return fromNames(names, epub);
+    return fromNames(names, epub, special);
   } catch {
     return 'archive';
   }
@@ -133,11 +154,26 @@ export async function zipContainerKind(
 ): Promise<ZipContainerKind> {
   signal?.throwIfAborted();
   try {
-    const result = await indexZip(source, LIMITS, undefined, signal);
+    // A 3MF mesh part can be far larger than the Office limits, and only the
+    // names are read here, so the size limits apply to every other kind below.
+    const result = await indexZip(
+      source,
+      {
+        ...LIMITS,
+        maxEntryBytes: Number.MAX_SAFE_INTEGER,
+        maxTotalBytes: Number.MAX_SAFE_INTEGER,
+      },
+      undefined,
+      signal
+    );
     signal?.throwIfAborted();
     if (!result.ok) return 'archive';
     const entries = result.index.entries;
     const names = new Set(entries.keys());
+    const special = new Set<string>();
+    for (const [name, entry] of entries)
+      if (entry.kind !== 'file') special.add(name);
+    // The EPUB marker is read first, so it outranks a 3MF's names here too.
     const mimetype = entries.get('mimetype');
     let epub = false;
     if (
@@ -149,7 +185,14 @@ export async function zipContainerKind(
       signal?.throwIfAborted();
       epub = read.ok && new TextDecoder().decode(read.bytes) === EPUB_TYPE;
     }
-    return fromNames(names, epub);
+    const kind = fromNames(names, epub, special);
+    if (kind === '3mf') return kind;
+    let total = 0;
+    for (const entry of entries.values()) {
+      if (entry.size > LIMITS.maxEntryBytes) return 'archive';
+      total += entry.size;
+    }
+    return total > LIMITS.maxTotalBytes ? 'archive' : kind;
   } catch {
     signal?.throwIfAborted();
     return 'archive';

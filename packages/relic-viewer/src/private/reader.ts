@@ -1469,6 +1469,7 @@ class PrivateReader {
       document: route.document,
       route: route.route,
       documentKind: route.documentKind,
+      modelFormat: route.modelFormat,
       downgradeNotice: route.notice,
     };
   }

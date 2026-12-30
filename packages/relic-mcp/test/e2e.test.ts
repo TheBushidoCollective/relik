@@ -1,4 +1,5 @@
 import { fetchUpload } from './upload-fixture.ts';
+import { zipFixture } from './zip-fixture.ts';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   chmod,
@@ -293,7 +294,22 @@ describe('model publication', () => {
     'vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n' +
     'endloop\nendfacet\nendsolid PRIVATE_3D_MODEL\n';
   const obj = '# PRIVATE_3D_MODEL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n';
+  const threeMfModel = (size: number) =>
+    zipFixture([
+      { name: '[Content_Types].xml', text: '<Types/>' },
+      {
+        name: '3D/3dmodel.model',
+        text: `<model><!-- PRIVATE_3D_MODEL ${size} --></model>`,
+      },
+    ]);
   const cases = [
+    {
+      name: '3MF',
+      filename: 'mesh.3MF',
+      mimetype: 'model/3mf',
+      first: threeMfModel(1),
+      second: threeMfModel(2),
+    },
     {
       name: 'binary STL',
       filename: 'mesh.STL',

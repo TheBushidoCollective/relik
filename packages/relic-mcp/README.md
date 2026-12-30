@@ -49,7 +49,7 @@ For any client that takes a JSON config:
    timeline reliks (`otio`) skip unencrypted first-screen media rendering by
    default, using a generic card carrying the title and format label to protect
    private timeline cuts and media from leaking into unencrypted link previews.
-   STL and OBJ models also use a generic card instead of a geometry preview.
+   STL, OBJ and 3MF models also use a generic card instead of a geometry preview.
    Not the mimetype, not the contents.
 6. Records the relik's id, key, and publish token locally, in a 0600 file
    under your user config directory, so the relik can be republished from

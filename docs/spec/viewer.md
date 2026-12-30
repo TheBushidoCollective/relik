@@ -271,13 +271,17 @@ Movie samples outside their available range are withheld for video and silent fo
 - **Security:** The viewer never executes bundled code, plugins, or SchemaDef expressions. All media references resolve only to existing non-directory entries beneath bundled `media/`; remote network fetches are barred.
 - **Chunk loading:** The OTIO parser and playback engine are lazy-loaded on demand to preserve the initial viewer shell budget.
 
-### 3.7 STL and OBJ model inspection
+### 3.7 STL, OBJ and 3MF model inspection
 
 The `model` renderer class is public metadata and never selects the viewer route. The viewer uses the encrypted name and MIME together with a byte-derived candidate, then validates geometry in a bounded worker. Conflicting declarations fall back to download.
 
-The viewer displays binary and ASCII STL and geometry-only OBJ. It does not load materials, textures, external files, URLs, or author code. Model coordinates are expressed in file units. Whole-relic comments and version history remain available; screen-relative model annotations and side-by-side model comparison are not supported. Original bytes remain available for download.
+The viewer displays binary and ASCII STL, geometry-only OBJ, and 3MF. It does not load textures, external files, URLs, or author code, and it loads no OBJ materials. STL and OBJ coordinates are expressed in file units; 3MF coordinates are converted to millimetres and shown with the build plate flat. Whole-relic comments and version history remain available; screen-relative model annotations and side-by-side model comparison are not supported. Original bytes remain available for download.
 
 The interactive parser admits at most 16 MiB, 250,000 triangles, 500,000 source vertices, and 1,024 vertices per face. Invalid, unsupported, or over-limit files must produce an error with the original download available. A parser worker can be terminated, but is not an isolation boundary against arbitrary code execution on the viewing origin.
+
+A 3MF is recognized by its ZIP directory (`[Content_Types].xml` and a `3D/*.model` part), never by name alone, and a ZIP under another kind's name stays an archive. The reader follows the core specification (units, build items, components and their transforms) and the production extension's additional model parts; a file that requires any other extension except materials is refused. Color comes from `basematerials`, the materials `colorgroup`, and the filament assignment Bambu Studio, OrcaSlicer or PrusaSlicer stores in `Metadata/`. Modifier, negative and support-blocker volumes are not drawn. Painted triangles, textures, composites and multi-properties are not drawn, and the view says so.
+
+3MF has its own ceilings, because a slicer project is a compressed package of meshes placed many times: 32 MiB of package, 192 MiB of inflated XML counted as it inflates, 2,000,000 distinct triangles, 3,000,000 vertices, 16,000,000 placed triangles, 10,000 component instances, 32 component levels, 1,000 model parts, 1,000,000 named colors, 100,000 resources and references, and a 64 KiB tag. A DTD is refused. XML is scanned as it streams, so no part is held as one string, and copies of a mesh share one geometry.
 
 ### 3.8 Document frame plumbing
 

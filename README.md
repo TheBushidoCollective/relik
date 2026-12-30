@@ -68,11 +68,14 @@ CPU, and can render whatever it wants. The viewer says so on the page before the
 content renders, and so does `/policy`.
 
 The viewer renders Markdown, code, text, images including SVG, PDFs, and 3D
-geometry from STL and OBJ files. CSV and TSV open as sortable tables, JSON as
+models from STL, OBJ and 3MF files. CSV and TSV open as sortable tables, JSON as
 a collapsible tree, SRT and VTT as cue lists, and Jupyter notebooks with their
 outputs. It also plays audio, video, and OpenTimelineIO timelines (`.otiod`
 directories packaged as `.otioz`, or `.otioz` archives). HTML and JSX render
-in a sandboxed frame. OBJ materials and external resources are not loaded.
+in a sandboxed frame. OBJ materials and external resources are not loaded. A
+3MF shows its build in millimetres, with base material, color group and Bambu
+Studio, OrcaSlicer or PrusaSlicer filament colors. Painted triangles and
+textures are not drawn.
 General archives and other binaries remain download-only. Unencrypted
 first-screen previews are skipped for models and OpenTimelineIO timelines.
 
@@ -89,8 +92,10 @@ downloadable.
 OTIO archives and aggregate expanded data can reach 500 MiB, subject to
 separate 100 MiB limits on inflated ZIP data and timeline documents, and a
 16 MiB ZIP directory limit. STL and OBJ preview retains its 16 MiB,
-250,000-triangle, 500,000-source-vertex, and 1,024-vertices-per-face limits;
-larger models remain downloadable.
+250,000-triangle, 500,000-source-vertex, and 1,024-vertices-per-face limits.
+3MF preview admits a 32 MiB package, 192 MiB of unzipped XML, 2,000,000
+distinct triangles, 3,000,000 vertices and 16,000,000 placed triangles. Larger
+models remain downloadable.
 
 OTIO comment rows show the sealed revision, rational range and stable track ID
 with the feedback, distinguishing same-named tracks. Native reader screenshots,

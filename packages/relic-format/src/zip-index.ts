@@ -154,14 +154,37 @@ async function inflate(
   max: number,
   signal?: AbortSignal
 ): Promise<Uint8Array> {
+  const out = new Uint8Array(Math.min(expected, max));
+  let total = 0;
+  await inflateChunks(
+    data,
+    (chunk) => {
+      if (chunk.length > out.length - total)
+        fail('entry-too-large', 'Inflated entry exceeds its bound');
+      out.set(chunk, total);
+      total += chunk.length;
+    },
+    signal
+  );
+  if (total !== expected)
+    return fail(
+      'size-mismatch',
+      'Inflated entry length differs from the directory'
+    );
+  return out;
+}
+/** Inflate piece by piece; a throwing consumer stops the decompressor. */
+async function inflateChunks(
+  data: Uint8Array,
+  onChunk: (chunk: Uint8Array) => void,
+  signal?: AbortSignal
+): Promise<void> {
   if (typeof DecompressionStream === 'undefined')
     return fail('unsupported-method', 'No deflate inflater is available');
   if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
   const stream = new DecompressionStream('deflate-raw');
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
-  const out = new Uint8Array(Math.min(expected, max));
-  let total = 0;
   let stopped = false;
   let writeFailed = false;
   let writeError: unknown;
@@ -209,20 +232,11 @@ async function inflate(
       const result = await reader.read();
       if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
       if (result.done) break;
-      if (result.value.length > out.length - total)
-        return fail('entry-too-large', 'Inflated entry exceeds its bound');
-      out.set(result.value, total);
-      total += result.value.length;
+      onChunk(result.value);
     }
     await writing;
     if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
     if (writeFailed) throw writeError;
-    if (total !== expected)
-      return fail(
-        'size-mismatch',
-        'Inflated entry length differs from the directory'
-      );
-    return out;
   } catch (error) {
     stop(error);
     if (signal?.aborted) return fail('corrupt', 'ZIP operation aborted');
@@ -248,6 +262,31 @@ export interface OtioCompatibleZipIndex extends ZipIndex {
     readonly commentLength: number;
   };
   readOtio(name: string, inflater?: InflaterFn): Promise<Uint8Array>;
+  stream: StreamEntry;
+}
+
+/**
+ * Hand a file to `onChunk` as it inflates, without ever holding it whole. The
+ * size and CRC are checked at the end, so a consumer must not treat what it
+ * received as verified until this resolves ok. An error thrown by `onChunk`
+ * stops inflation and rejects, so the consumer can enforce its own limits.
+ */
+type StreamEntry = (
+  name: string,
+  onChunk: (chunk: Uint8Array) => void
+) => Promise<{ readonly ok: true } | ZipRefusal>;
+
+export interface StreamingZipIndex extends ZipIndex {
+  stream: StreamEntry;
+}
+
+export async function indexZipStreaming(
+  archive: Uint8Array,
+  limits: ZipLimits
+): Promise<
+  { readonly ok: true; readonly index: StreamingZipIndex } | ZipRefusal
+> {
+  return indexZipInternal(archive, limits, undefined, false);
 }
 
 export async function indexZip(
@@ -669,6 +708,48 @@ async function indexZipInternal(
         commentLength: tv.getUint16(eocd + 20, true),
       },
       readOtio: load,
+      async stream(name, onChunk) {
+        let refused: { readonly error: unknown } | undefined;
+        try {
+          const entry = entries.get(name);
+          if (!entry || entry.kind !== 'file')
+            return fail('not-a-file', `Not a regular ZIP file: ${name}`);
+          const data = await range(
+            entry.dataOffset,
+            entry.dataOffset + entry.compressedSize
+          );
+          const crc = new Crc32();
+          let total = 0;
+          const accept = (chunk: Uint8Array) => {
+            total += chunk.length;
+            if (total > entry.size)
+              fail('entry-too-large', 'Inflated entry exceeds its bound');
+            crc.update(chunk);
+            try {
+              onChunk(chunk);
+            } catch (error) {
+              refused = { error };
+              throw error;
+            }
+          };
+          if (entry.method === 0) {
+            for (let offset = 0; offset < data.length; offset += 65536)
+              accept(data.subarray(offset, offset + 65536));
+          } else await inflateChunks(data, accept, signal);
+          checkAborted();
+          if (total !== entry.size)
+            return fail(
+              'size-mismatch',
+              'Inflated entry length differs from the directory'
+            );
+          if (crc.value() !== entry.crc)
+            return fail('crc-mismatch', `CRC32 mismatch on ${entry.name}`);
+          return { ok: true };
+        } catch (error) {
+          if (refused) throw refused.error;
+          return failure(error);
+        }
+      },
       async read(name) {
         try {
           const entry = entries.get(name);

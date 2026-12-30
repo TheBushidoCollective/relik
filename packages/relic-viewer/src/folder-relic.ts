@@ -54,6 +54,7 @@ export async function entryView(
     document: route.document,
     route: route.route,
     documentKind: route.documentKind,
+    modelFormat: route.modelFormat,
     downgradeNotice: route.notice,
     componentModule: route.componentModule,
     missingEntry: undefined,

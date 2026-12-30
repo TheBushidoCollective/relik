@@ -189,6 +189,38 @@ describe('container recognition', () => {
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(reads).toBe(0);
   });
+  test('lets the EPUB marker outrank 3MF member names in both detectors', async () => {
+    const bytes = zip([
+      ['mimetype', 'application/epub+zip'],
+      ['META-INF/container.xml', ''],
+      ['[Content_Types].xml', ''],
+      ['3D/3dmodel.model', ''],
+    ]);
+    expect(zipContainerKindSync(bytes)).toBe('epub');
+    expect(await zipContainerKind(source(bytes))).toBe('epub');
+  });
+  test('does not take directory or link entries as 3MF markers', async () => {
+    const original = zip([
+      ['[Content_Types].xml', ''],
+      ['3D/3dmodel.model', ''],
+    ]);
+    expect(zipContainerKindSync(original)).toBe('3mf');
+    expect(await zipContainerKind(source(original))).toBe('3mf');
+    const view = new DataView(original.buffer);
+    const first = view.getUint32(original.length - 22 + 16, true);
+    const second = first + 46 + '[Content_Types].xml'.length;
+    for (const [record, attributes] of [
+      [first, 0o120777 * 0x10000],
+      [second, 0o120777 * 0x10000],
+      [second, 0o040755 * 0x10000],
+      [second, 0x10],
+    ] as const) {
+      const bytes = original.slice();
+      new DataView(bytes.buffer).setUint32(record + 38, attributes, true);
+      expect(zipContainerKindSync(bytes)).toBe('archive');
+      expect(await zipContainerKind(source(bytes))).toBe('archive');
+    }
+  });
   test('refuses encrypted, truncated and ZIP64 directories', async () => {
     const original = zip([
       ['[Content_Types].xml', ''],

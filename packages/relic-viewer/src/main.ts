@@ -29,9 +29,6 @@ import {
   POLICY_LINK_LABEL,
   REPORT_LINK_LABEL,
   shareMailtoUrl,
-  modelFormatFromFilename,
-  modelFormatFromMime,
-  sniffModelFormat,
   TRANSFER_LABEL,
 } from '@relic/format';
 import type {
@@ -2384,19 +2381,11 @@ export function buildCurrentStage(
       });
       observer.observe(document.body, { childList: true, subtree: true });
       void import(moduleUrl)
-        .then(async (module: { mountModelView: typeof mountModelView }) => {
+        .then((module: { mountModelView: typeof mountModelView }) => {
           if (root.dataset['disposed'] === 'true') return;
-          const prefix =
-            view.content.size <= 16 * 1024 * 1024
-              ? await view.content.read(0, view.content.size)
-              : view.content.head;
-          const format =
-            sniffModelFormat(prefix, view.content.size) ??
-            modelFormatFromFilename(view.filename) ??
-            modelFormatFromMime(view.declaredMimetype);
-          if (root.dataset['disposed'] === 'true') return;
-          if (!format) throw new Error('Unrecognized model');
-          dispose = module.mountModelView(root, format, view.content);
+          // Routing validated the format; sniffing again could overrule it.
+          if (!view.modelFormat) throw new Error('Unrecognized model');
+          dispose = module.mountModelView(root, view.modelFormat, view.content);
         })
         .catch(() => {
           if (root.dataset['disposed'] === 'true') return;

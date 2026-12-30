@@ -49,6 +49,7 @@ import {
   Sha256,
   sniffContentClass,
   sniffModelFormat,
+  type ModelFormat,
   streamAnyRelicContent,
   StrictParseError,
   UnsupportedEnvelopeVersionError,
@@ -144,6 +145,8 @@ export interface ReadyView {
     | undefined;
   readonly route: RenderRoute;
   readonly documentKind?: 'docx' | 'epub' | undefined;
+  /** The format routing validated, which the `model` route mounts as is. */
+  readonly modelFormat?: ModelFormat | undefined;
   /**
    * Set when the declared type and the sniffed type disagreed. The recipient
    * is told, because silently downgrading is how a viewer trains people to
@@ -858,6 +861,7 @@ export async function load(
         document: route.document,
         route: route.route,
         documentKind: route.documentKind,
+        modelFormat: route.modelFormat,
         downgradeNotice: route.notice,
         componentModule: route.componentModule,
         shareUrl,
@@ -1406,12 +1410,13 @@ export interface RouteDecision {
    */
   readonly componentModule?: string | undefined;
   readonly documentKind?: 'docx' | 'epub';
+  readonly modelFormat?: ModelFormat;
 }
 
 /** Content-derived facts only, never server-supplied renderer metadata. */
 export interface RouteSample {
   readonly sniffed: RendererClass;
-  readonly model: 'stl' | 'obj' | undefined;
+  readonly model: ModelFormat | undefined;
   readonly component: boolean;
   /** Set when the notebook's whole text parsed as nbformat 4. */
   readonly notebook?: boolean;
@@ -1467,7 +1472,9 @@ export async function routeContent(
         ? 'document'
         : kind === 'xlsx'
           ? 'spreadsheet'
-          : kind;
+          : kind === '3mf'
+            ? 'model'
+            : kind;
   }
 
   // A notebook is decided from its whole text, which is read once here the
@@ -1483,7 +1490,8 @@ export async function routeContent(
     notebook = whole !== undefined && isNbformat4Notebook(whole);
   }
 
-  let model: 'stl' | 'obj' | undefined;
+  // A ZIP is only ever sniffed as a model when its directory is a 3MF's.
+  let model: ModelFormat | undefined = sniffed === 'model' ? '3mf' : undefined;
   if (sniffed === 'code' || sniffed === 'binary') {
     const size = Math.min(content.size, MAX_CONTENT_READ_BYTES);
     const prefix =
@@ -1610,13 +1618,20 @@ export async function routeFor(
   const mime = declaredMimetype.toLowerCase().split(';')[0]?.trim() ?? '';
   const genericMime =
     mime === '' || mime === 'application/octet-stream' || mime === 'text/plain';
+  const declaredModel = filenameModel ?? mimeModel;
+  // A 3MF package under another kind's name stays the archive it says it is.
+  if (
+    sniffed === 'model' &&
+    !declaredModel &&
+    deriveRendererClass(new Uint8Array([0]), filename) !== 'binary'
+  )
+    sniffed = 'archive';
   const candidate =
-    sniffed === 'code' || sniffed === 'binary'
+    sniffed === 'code' || sniffed === 'binary' || sniffed === 'model'
       ? content instanceof Uint8Array
         ? sniffModelFormat(content)
         : content.model
       : undefined;
-  const declaredModel = filenameModel ?? mimeModel;
   if (declaredModel || candidate) {
     const namedClass = deriveRendererClass(new Uint8Array([0]), filename);
     const conflicting =
@@ -1630,7 +1645,7 @@ export async function routeFor(
       !conflicting &&
       (!declaredModel || candidate === declaredModel)
     ) {
-      return { route: 'model', notice: undefined };
+      return { route: 'model', notice: undefined, modelFormat: candidate };
     }
     return {
       route: 'download',
@@ -1794,7 +1809,7 @@ function classFromMimetype(mimetype: string, filename: string): RendererClass {
   if (type === 'text/html' || type === 'application/xhtml+xml') return 'html';
   if (type === 'image/svg+xml') return 'html'; // SVG carries script
   if (type === 'text/jsx' || type === 'text/tsx') return 'jsx';
-  if (type === 'model/stl' || type === 'model/obj') return 'model';
+  if (modelFormatFromMime(type) !== undefined) return 'model';
   if (type.startsWith('image/')) return 'image';
   if (type.startsWith('video/') || type.startsWith('audio/')) return 'media';
   if (type === 'application/pdf') return 'pdf';

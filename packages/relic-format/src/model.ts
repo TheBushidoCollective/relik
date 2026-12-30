@@ -1,6 +1,8 @@
 /* Recognition is only a provisional hint. The viewer validates every model
  * in a bounded decoder before displaying it. No names or URLs are resolved. */
-export type ModelFormat = 'stl' | 'obj';
+import { zipContainerKindSync } from './containers.ts';
+
+export type ModelFormat = 'stl' | 'obj' | '3mf';
 
 export function modelFormatFromFilename(
   filename: string
@@ -8,13 +10,14 @@ export function modelFormatFromFilename(
   const dot = filename.lastIndexOf('.');
   if (dot <= filename.lastIndexOf('/') || dot < 0) return undefined;
   const ext = filename.slice(dot + 1).toLowerCase();
-  return ext === 'stl' || ext === 'obj' ? ext : undefined;
+  return ext === 'stl' || ext === 'obj' || ext === '3mf' ? ext : undefined;
 }
 
 export function modelFormatFromMime(mimetype: string): ModelFormat | undefined {
   const mime = mimetype.toLowerCase().split(';')[0]?.trim();
   if (mime === 'model/stl') return 'stl';
   if (mime === 'model/obj') return 'obj';
+  if (mime === 'model/3mf') return '3mf';
   return undefined;
 }
 
@@ -22,6 +25,11 @@ export function sniffModelFormat(
   content: Uint8Array,
   totalLength = content.length
 ): ModelFormat | undefined {
+  // A 3MF is a ZIP package, recognized by its central directory, so only the
+  // whole file can be recognized; a truncated prefix is not.
+  if (content[0] === 0x50 && content[1] === 0x4b && content[2] === 0x03) {
+    if (zipContainerKindSync(content) === '3mf') return '3mf';
+  }
   if (content.length >= 84) {
     const count = new DataView(
       content.buffer,
