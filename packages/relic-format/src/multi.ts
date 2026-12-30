@@ -264,6 +264,38 @@ export function decodeManifest(
     throw new StrictParseError('manifest content length mismatch');
   return { defaultIndex, entries };
 }
+const INDEX_NAMES = [
+  'index.html',
+  'index.htm',
+  'index.jsx',
+  'index.md',
+  'index.markdown',
+  'index.pdf',
+  'index.svg',
+];
+const README_NAMES = ['readme.md', 'readme.markdown', 'readme.txt', 'readme'];
+
+/**
+ * The file a folder directory opens on: its index page, else its README.
+ * `directory` is a folder-relative path without a trailing slash, empty for
+ * the root. File names match in any case.
+ */
+export function directoryEntry(
+  entries: readonly { path: string }[],
+  directory: string
+): number | undefined {
+  const prefix = directory === '' ? '' : `${directory}/`;
+  for (const name of [...INDEX_NAMES, ...README_NAMES]) {
+    const index = entries.findIndex(
+      (entry) =>
+        entry.path.startsWith(prefix) &&
+        entry.path.slice(prefix.length).toLowerCase() === name
+    );
+    if (index >= 0) return index;
+  }
+  return undefined;
+}
+
 export function chooseDefaultEntry(
   entries: readonly { path: string; renderable: boolean }[],
   openFirst?: string
@@ -274,20 +306,8 @@ export function chooseDefaultEntry(
     const index = entries.findIndex((entry) => entry.path === normalized.path);
     return index < 0 ? { ok: false } : { ok: true, index };
   }
-  for (const name of [
-    'readme.md',
-    'readme.markdown',
-    'readme.txt',
-    'readme',
-    'index.md',
-    'index.html',
-    'index.htm',
-  ]) {
-    const index = entries.findIndex(
-      (entry) => entry.path.toLowerCase() === name
-    );
-    if (index >= 0) return { ok: true, index };
-  }
+  const named = directoryEntry(entries, '');
+  if (named !== undefined) return { ok: true, index: named };
   const index = entries.findIndex((entry) => entry.renderable);
   return entries.length
     ? { ok: true, index: Math.max(0, index) }

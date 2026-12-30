@@ -84,6 +84,12 @@ import { openParentChannel } from './frame-port.ts';
 import { type FrameState, installFrameState } from './frame-state.ts';
 import { isSetScrollMessage } from './frame-scroll.ts';
 import { scrubFrameHtml } from './frame-html-scrub.ts';
+import {
+  claimedLinkClicks,
+  type FramePageAddress,
+  installFrameNavigation,
+  isFramePageAddress,
+} from './frame-navigation.ts';
 import { reemitAuthorScripts } from './frame-scripts.ts';
 import {
   CONCEALMENT_CSS,
@@ -113,6 +119,8 @@ export interface RenderMessage {
   readonly type: 'relic:render';
   readonly html: string;
   readonly cover?: boolean;
+  /** Set for a page of a folder relik, whose sibling links the viewer opens. */
+  readonly page?: FramePageAddress;
 }
 
 export function isRenderMessage(data: unknown): data is RenderMessage {
@@ -122,7 +130,8 @@ export function isRenderMessage(data: unknown): data is RenderMessage {
     'type' in data &&
     'html' in data &&
     data.type === 'relic:render' &&
-    typeof data.html === 'string'
+    typeof data.html === 'string' &&
+    (!('page' in data) || isFramePageAddress(data.page))
   );
 }
 
@@ -130,6 +139,7 @@ export interface RenderJsxMessage {
   readonly type: 'relic:render-jsx';
   readonly code: string;
   readonly cover?: boolean;
+  readonly page?: FramePageAddress;
 }
 
 export function isRenderJsxMessage(data: unknown): data is RenderJsxMessage {
@@ -139,7 +149,8 @@ export function isRenderJsxMessage(data: unknown): data is RenderJsxMessage {
     'type' in data &&
     'code' in data &&
     data.type === 'relic:render-jsx' &&
-    typeof data.code === 'string'
+    typeof data.code === 'string' &&
+    (!('page' in data) || isFramePageAddress(data.page))
   );
 }
 
@@ -2034,6 +2045,10 @@ export function setupFrameInteraction(
   });
   scheduleConceal();
   const requestExternalLink = (event: MouseEvent, rawHref: string | null) => {
+    // A link to a file of the same folder was already taken.
+    if (claimedLinkClicks.has(event)) return;
+    // A fragment scrolls this page, which the browser does on its own.
+    if (!armed && rawHref?.startsWith('#')) return;
     event.preventDefault();
     if (armed || !event.isTrusted) return;
     const href = normaliseFrameExternalLink(rawHref);
@@ -2520,8 +2535,12 @@ export function setupFrameInteraction(
  * requests once the frame has rendered.
  */
 export function createSandboxHandler(
-  write: (html: string, imageControlsEnabled: boolean) => void,
-  writeJsx: (code: string, cover: boolean) => void,
+  write: (
+    html: string,
+    imageControlsEnabled: boolean,
+    page?: FramePageAddress
+  ) => void,
+  writeJsx: (code: string, cover: boolean, page?: FramePageAddress) => void,
   annotate: (
     marks: readonly Mark[],
     anchors?: readonly Anchor[]
@@ -2538,13 +2557,13 @@ export function createSandboxHandler(
       if (isRenderMessage(data)) {
         rendered = true;
         cover = data.cover === true;
-        write(data.html, !cover);
+        write(data.html, !cover, data.page);
         return true;
       }
       if (isRenderJsxMessage(data)) {
         rendered = true;
         cover = data.cover === true;
-        writeJsx(data.code, cover);
+        writeJsx(data.code, cover, data.page);
         return true;
       }
       if (isRenderDocumentMessage(data)) {
@@ -3422,8 +3441,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // sweep would be wiped by it.
     if (anchors !== undefined) applyAnchors(document.body, anchors);
   });
+  const installNavigation = (page: FramePageAddress | undefined): void => {
+    if (page === undefined) return;
+    installFrameNavigation(window, page, {
+      post: channel.post,
+      openExternal: (raw) => {
+        const href = normaliseFrameExternalLink(raw);
+        // Script asked, not a reader on a link: always confirmed.
+        if (href !== undefined)
+          channel.post({ type: 'relic:open-link', href, scripted: true });
+      },
+      armed: () => interaction?.isArmed() === true,
+    });
+  };
   const handle = createSandboxHandler(
-    (html, imageControlsEnabled) => {
+    (html, imageControlsEnabled, page) => {
       // Author scripts are re-emitted as blob scripts first, so the policy never
       // sees an inline one. The markup is parsed here and not in the live document.
       const markup = reemitAuthorScripts(sanitizeFrameHtml(html));
@@ -3441,6 +3473,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // during document.write. A script-triggered anchor click must never win
       // the race and replace the rendered relic before interaction is wired.
       initInteraction(imageControlsEnabled);
+      installNavigation(page);
       document.write(markup);
       document.close();
       scheduleReport(channel.post);
@@ -3450,9 +3483,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         once: true,
       });
     },
-    (code, cover) => {
+    (code, cover, page) => {
       // React render and effects may run before the mount promise settles.
       initInteraction(false);
+      installNavigation(page);
       // Before the module is imported: it may read `relik` as it loads.
       state = installFrameState(window, channel.post, cover ? 'cover' : 'jsx');
       void mountComponent(code).then(

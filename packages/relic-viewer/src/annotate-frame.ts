@@ -158,6 +158,8 @@ export function normaliseFrameExternalLink(href: unknown): string | undefined {
 export interface FrameOpenLinkMessage {
   readonly type: 'relic:open-link';
   readonly href: string;
+  /** A page asked from script; a remembered choice does not cover it. */
+  readonly scripted?: boolean;
 }
 
 export function isFrameOpenLinkMessage(

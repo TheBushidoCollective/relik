@@ -220,7 +220,7 @@ const loaded = (seen: CaseLog) =>
 
 describe('shared state across the frame', () => {
   test('forged writes on load and on a timer save nothing', async () => {
-    // Author code that takes the port and posts its own frames, besides
+    // Author code that tries to take the port and post its own frames, besides
     // driving the API and the fields the ordinary ways.
     const page = await open(
       html(`<input name="title"><input type="checkbox" name="agree">
@@ -244,7 +244,7 @@ addEventListener('load', () => {
   forge();
   const timer = setInterval(() => {
     forge();
-    if (++ticks === 6) { clearInterval(timer); parent.postMessage({probe: 'forged'}, '*'); }
+    if (++ticks === 6) { clearInterval(timer); parent.postMessage({probe: 'forged', captured: !!port}, '*'); }
   }, 100);
 });
 </script>`)
@@ -256,9 +256,17 @@ addEventListener('load', () => {
       );
       await Bun.sleep(100);
       const seen = await page.log();
-      // The forgeries did reach the page, so the gate is what stopped them.
-      // Once inline, once on load and six times on the timer.
-      expect(sets(seen).filter((set) => set.key === 'stolen').length).toBe(8);
+      // The port is bound before author code runs, so it cannot be captured and
+      // no hand-made frame reaches the page.
+      expect(
+        seen.probes.find((probe) => probe['probe'] === 'forged')?.['captured']
+      ).toBe(false);
+      expect(sets(seen).filter((set) => set.key === 'stolen')).toEqual([]);
+      // The public API's writes did reach the page, so the gate is what stopped
+      // them.
+      expect(
+        sets(seen).filter((set) => set.key === 'score').length
+      ).toBeGreaterThan(0);
       expect(seen.saves).toEqual([]);
       expect(seen.consents).toBe(0);
     } finally {

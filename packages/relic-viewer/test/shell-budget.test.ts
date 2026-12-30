@@ -40,10 +40,11 @@ const SHELL_CEILING_BYTES = 475 * 1024;
 
 /**
  * The frame page (`sandbox.html`) loads on every HTML and JSX open. It measured
- * 268,128 bytes when this guard was written. The Word renderer alone is about
- * 115 KB, so inlining it would cross this line.
+ * 268,128 bytes when this guard was written and 288,845 with shared state and
+ * folder navigation in the frame. The Word renderer alone is about 115 KB, so
+ * inlining it would still cross this line.
  */
-const SANDBOX_CEILING_BYTES = 280 * 1024;
+const SANDBOX_CEILING_BYTES = 300 * 1024;
 
 /** Strings only the windowed source renderer emits, never its shell bridge. */
 const TEXT_WINDOW_MARKERS = [

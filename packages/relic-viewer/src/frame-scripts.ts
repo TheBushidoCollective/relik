@@ -50,6 +50,19 @@ const CLASSIC_TYPES: Record<string, true> = {
   'text/x-javascript': true,
 };
 
+/** Whether a `<script ...>` start tag names a script the browser would run. */
+export function isExecutableScript(startTag: string): boolean {
+  const found = /\stype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(
+    startTag
+  );
+  const type =
+    (found?.[1] ?? found?.[2] ?? found?.[3] ?? '')
+      .trim()
+      .toLowerCase()
+      .split(';')[0] ?? '';
+  return type === '' || type === 'module' || CLASSIC_TYPES[type] === true;
+}
+
 export function objectUrlFor(code: string): string {
   return URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
 }

@@ -73,6 +73,7 @@ await import('./multi-file-stages/open-entries.ts');
 await import('./multi-file-stages/downloads.ts');
 await import('./multi-file-stages/markdown-links.ts');
 await import('./multi-file-stages/html-entry.ts');
+await import('./multi-file-stages/folder-navigation.ts');
 await import('./multi-file-stages/folder-publish.ts');
 await import('./multi-file-stages/zip-publish.ts');
 await import('./multi-file-stages/browser-zip.ts');

@@ -31,8 +31,12 @@ export interface LinkConfirmBar {
   readonly element: HTMLElement;
   /** The remembered-choice strip. Place it in the page flow above the frame, not over it. Hidden unless the choice stands. */
   readonly remembered: HTMLElement;
-  /** A link request from the frame: show it, open it when remembered and gesture-driven, or count it as dropped. */
-  request(destination: LinkDestination): void;
+  /**
+   * A link request from the frame: show it, open it when remembered and
+   * gesture-driven, or count it as dropped. A `scripted` one is always shown,
+   * since a gesture elsewhere on the page does not say the reader chose it.
+   */
+  request(destination: LinkDestination, scripted?: boolean): void;
 }
 
 /** What the bar needs to remember a choice for one relic and version. */
@@ -220,8 +224,8 @@ export function createLinkConfirmBar(
   return {
     element,
     remembered: strip,
-    request(next: LinkDestination): void {
-      if (rem !== undefined && isRemembered() && rem.activated()) {
+    request(next: LinkDestination, scripted = false): void {
+      if (!scripted && rem !== undefined && isRemembered() && rem.activated()) {
         // Remembered for this relic and version, and a reader gesture is active:
         // open without the bar, its read delay and its cooldown.
         open(next.href);

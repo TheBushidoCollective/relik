@@ -1173,7 +1173,6 @@ describe('frame interaction and click capture', () => {
 
     for (const [href, isTrusted] of [
       ['/relative', true],
-      ['#section', true],
       ['javascript:alert(1)', true],
       ['data:text/html,hello', true],
       ['blob:https://example.com/id', true],

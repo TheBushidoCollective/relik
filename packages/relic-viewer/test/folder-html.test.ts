@@ -130,7 +130,8 @@ describe('folder HTML references', () => {
       '<img src="v.svg"><img src="missing.png"><script src="app.js"></script><a href="other.html">o</a><img src="big.png">';
     const result = await inlineFolderReferences(page, folder);
     expect(result.html).toBe(page);
-    expect(result.unresolved).toBe(5);
+    // The link is not counted: the viewer opens it.
+    expect(result.unresolved).toBe(4);
   });
 
   test('does not touch comments, scripts, external or in-page references', async () => {
@@ -140,6 +141,64 @@ describe('folder HTML references', () => {
     const result = await inlineFolderReferences(page, folder);
     expect(result.html).toBe(page);
     expect(result.unresolved).toBe(0);
+  });
+
+  test('points a script at the frame stand-in for location, and nothing else', async () => {
+    const folder = makeFolder({ 'index.html': '' });
+    const script = (body: string): string => `<script>${body}</script>`;
+    const result = await inlineFolderReferences(
+      script(
+        'location.href="a"; window.location = "b"; document.location.replace("c"); const o = {location}; f(location.search); o.location = "location.href"; // location'
+      ) +
+        script('function f(location) { return location; }') +
+        '<script type="application/json">{"a": location}</script>',
+      folder
+    );
+    expect(result.html).toBe(
+      script(
+        '__relikLocation.href="a"; __relikLocation = "b"; __relikLocation.replace("c"); const o = {location:__relikLocation}; f(__relikLocation.search); o.location = "location.href"; // location'
+      ) +
+        script('function f(location) { return location; }') +
+        '<script type="application/json">{"a": location}</script>'
+    );
+  });
+
+  test('reads script and style elements whatever the case of their tags', async () => {
+    const folder = makeFolder({ 'index.html': '', 'a.png': png });
+    const page =
+      '<SCRIPT>f(1)</SCRIPT><Script>location.href="a"</scRipt ><STYLE>p{}</Style >';
+    const result = await inlineFolderReferences(page, folder);
+    expect(result.html).toBe(
+      '<SCRIPT>f(1)</SCRIPT><Script>__relikLocation.href="a"</scRipt ><STYLE>p{}</Style >'
+    );
+  });
+
+  test('leaves an element that is never closed as written', async () => {
+    const folder = makeFolder({ 'index.html': '', 'a.png': png });
+    for (const page of [
+      '<SCRIPT>location.href="a"',
+      '<script>f("<img src=\'a.png\'>")',
+      '<style>p { background: url(a.png) }',
+    ]) {
+      expect((await inlineFolderReferences(page, folder)).html).toBe(page);
+    }
+  });
+
+  test('a global bound by one classic script is left alone in the others', async () => {
+    const folder = makeFolder({ 'index.html': '' });
+    const page =
+      '<script>var self = { location: 1 };</script><script>f(self.location)</script>';
+    expect((await inlineFolderReferences(page, folder)).html).toBe(page);
+  });
+
+  test('disarms a meta refresh for the frame to follow', async () => {
+    const result = await inlineFolderReferences(
+      '<meta http-equiv="refresh" content="2; url=docs/a.html">',
+      makeFolder({ 'index.html': '' })
+    );
+    expect(result.html).toBe(
+      '<meta data-relik-refresh="docs/a.html" data-relik-delay="2">'
+    );
   });
 
   test('reads a picture once however often a page names it', async () => {

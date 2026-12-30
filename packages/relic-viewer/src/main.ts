@@ -325,8 +325,20 @@ import { folderTreeView } from './folder-tree-view.ts';
 import { entryView } from './folder-relic.ts';
 import { compareFolderFiles } from './folder-compare.ts';
 import { inlineFolderReferences } from './folder-html.ts';
-import { folderMarkdown, scrollToFolderFragment } from './folder-links.ts';
-import type { FolderRelic } from './folder-relic.ts';
+import {
+  folderHistoryAddress,
+  folderMarkdown,
+  frameOpenBudget,
+  resolveFolderReference,
+  scrollToFolderFragment,
+} from './folder-links.ts';
+import type { FolderAddress, FolderRelic } from './folder-relic.ts';
+import {
+  type FrameOpenEntryMessage,
+  type FramePageAddress,
+  isFrameOpenEntryMessage,
+} from './frame-navigation.ts';
+import { rewriteLocation } from './location-rewrite.ts';
 import { createLifecycle, healStaleShell } from './stale-shell.ts';
 import { buildCodeTable, buildProse } from './text-views.ts';
 import {
@@ -1486,11 +1498,11 @@ function renderMarkdownSource(
 
   const links = folder ? folderMarkdown(folder) : undefined;
   const prose = buildProse(source, links?.resolver);
-  links?.mount(prose, (index, fragment) => {
+  links?.mount(prose, (index, fragment, search) => {
     wrapper.dispatchEvent(
       new CustomEvent('relic:open-entry', {
         bubbles: true,
-        detail: { index, fragment },
+        detail: { index, fragment, search },
       })
     );
   });
@@ -1629,9 +1641,29 @@ function renderImageView(view: ReadyView): HTMLElement {
  * crosses as JavaScript this origin transpiled without running.
  */
 type RenderPayload =
-  | { readonly type: 'relic:render'; readonly html: string }
-  | { readonly type: 'relic:render-jsx'; readonly code: string }
+  | {
+      readonly type: 'relic:render';
+      readonly html: string;
+      readonly page?: FramePageAddress | undefined;
+    }
+  | {
+      readonly type: 'relic:render-jsx';
+      readonly code: string;
+      readonly page?: FramePageAddress | undefined;
+    }
   | RenderDocumentMessage;
+
+/** Where a folder's page on screen sits, for the frame's link handling. */
+function framePage(folder: FolderRelic): FramePageAddress | undefined {
+  const path = folder.manifest.entries[folder.index]?.path;
+  return path === undefined
+    ? undefined
+    : {
+        path,
+        search: folder.address?.search ?? '',
+        fragment: folder.address?.fragment ?? '',
+      };
+}
 interface FrameHandle {
   readonly frame: HTMLIFrameElement;
   readonly mount: HTMLElement;
@@ -1866,10 +1898,20 @@ export function sandboxFrame(
       );
       return;
     }
+    if (isFrameOpenEntryMessage(data)) {
+      frame.dispatchEvent(
+        new CustomEvent('relic:frame-open-entry', {
+          detail: data,
+          bubbles: true,
+        })
+      );
+      return;
+    }
     if (isFrameOpenLinkMessage(data)) {
       // The frame's request is offered to the reader, never acted on here.
       const destination = describeLinkRequest(data.href);
-      if (destination !== undefined) linkBar.request(destination);
+      if (destination !== undefined)
+        linkBar.request(destination, data.scripted === true);
       return;
     }
     if (isFrameScrollMessage(data)) {
@@ -1965,8 +2007,14 @@ export function sandboxFrame(
  * dependency.
  */
 function jsxPayload(view: ReadyView): RenderPayload | undefined {
-  return view.componentModule === undefined
-    ? undefined
+  if (view.componentModule === undefined) return undefined;
+  const folder = view.folder;
+  return folder
+    ? {
+        type: 'relic:render-jsx',
+        code: rewriteLocation(view.componentModule),
+        page: framePage(folder),
+      }
     : { type: 'relic:render-jsx', code: view.componentModule };
 }
 
@@ -1985,11 +2033,16 @@ export function renderSandboxedHtml(
   const wrapper = document.createElement('div');
   wrapper.className = 'doc doc-html';
   const text = decodeText(documentBytes(view));
+  const folder = view.folder;
   const mount = (html: string): void => {
     const handle = sandboxFrame(
       view,
       usercontentOrigin,
-      { type: 'relic:render', html },
+      {
+        type: 'relic:render',
+        html,
+        ...(folder ? { page: framePage(folder) } : {}),
+      },
       undefined,
       [],
       undefined,
@@ -1998,7 +2051,6 @@ export function renderSandboxedHtml(
     );
     wrapper.append(handle.linkRemembered, handle.linkConfirm, handle.mount);
   };
-  const folder = view.folder;
   if (!folder) {
     mount(text);
     return wrapper;
@@ -2007,7 +2059,7 @@ export function renderSandboxedHtml(
   // written into it from the folder before it is shown.
   const notFetched = (): HTMLElement =>
     notice(
-      'Files this page links to are not loaded here. Each file in this folder opens on its own.'
+      'Some files this page uses are not loaded here. Its links to files in this folder still open.'
     );
   void inlineFolderReferences(text, folder).then(
     (result) => {
@@ -2409,7 +2461,7 @@ export function buildCurrentStage(
       if (view.folder)
         main.appendChild(
           notice(
-            'Files this page links to are not loaded here. Each file in this folder opens on its own.'
+            'Files this page uses are not loaded here. Its links to files in this folder still open.'
           )
         );
       main.appendChild(
@@ -11711,13 +11763,19 @@ export function renderReady(
   };
   disposeReadyReader = dispose;
   readerWindow?.addEventListener('unload', dispose, { once: true });
-  const prepareEntry = (base: ReadyView, index: number): Promise<ReadyView> => {
+  const prepareEntry = (
+    base: ReadyView,
+    index: number,
+    address?: FolderAddress
+  ): Promise<ReadyView> => {
     const controller = new AbortController();
     entryPreparation = controller;
-    return entryView(base, index, controller.signal).finally(() => {
+    return entryView(base, index, controller.signal, address).finally(() => {
       if (entryPreparation === controller) entryPreparation = undefined;
     });
   };
+  // Kept across remounts, so pages that redirect each other run out of it.
+  const frameOpens = frameOpenBudget();
   /** The attached taskbar, updated in place as collaboration data arrives. */
   let bar: HTMLElement | undefined;
   let commentCount: number | undefined;
@@ -12059,16 +12117,21 @@ export function renderReady(
     );
     let toolbar: HTMLElement | undefined;
     if (viewToShow.folder) {
-      const openEntry = (index: number, fragment = ''): void => {
+      const openEntry = (
+        index: number,
+        fragment = '',
+        search = '',
+        replace = false
+      ): void => {
         advance();
         const selection = lifecycle.token();
-        void prepareEntry(viewToShow, index)
+        void prepareEntry(viewToShow, index, { search, fragment })
           .then((next) => {
             if (!lifecycle.isCurrent(selection)) return;
-            history.pushState(
+            history[replace ? 'replaceState' : 'pushState'](
               {
                 ...history.state,
-                relicEntry: next.folder?.manifest.entries[index]?.path,
+                ...folderHistoryAddress(next),
                 relicId,
                 version: next.version,
               },
@@ -12084,14 +12147,40 @@ export function renderReady(
       };
       wrap.addEventListener('relic:open-entry', (event) => {
         const detail = (
-          event as CustomEvent<{ index: number; fragment: string }>
+          event as CustomEvent<{
+            index: number;
+            fragment: string;
+            search: string;
+          }>
         ).detail;
-        openEntry(detail.index, detail.fragment);
+        frameOpens.reset();
+        openEntry(detail.index, detail.fragment, detail.search);
+      });
+      wrap.addEventListener('relic:frame-open-entry', (event) => {
+        const folder = viewToShow.folder;
+        if (!folder) return;
+        const { target, replace } = (
+          event as CustomEvent<FrameOpenEntryMessage>
+        ).detail;
+        const found = resolveFolderReference(folder, target);
+        if (!found) {
+          toast(`${visibleLabel(target)} is not in this relik.`);
+          return;
+        }
+        // A click inside the frame activates this page too; script cannot.
+        if (!frameOpens.take(navigator.userActivation?.isActive === true)) {
+          toast('This page keeps opening other files, so it was stopped.');
+          return;
+        }
+        openEntry(found.index, found.fragment, found.search, replace);
       });
       const tree = folderTreeView(
         viewToShow.folder,
         viewToShow.folder.header.name || relicId,
-        openEntry,
+        (index) => {
+          frameOpens.reset();
+          openEntry(index);
+        },
         (blob, filename) => saveBlob(blob, safeDownloadName(filename)),
         (path) => {
           const extension = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
@@ -12179,6 +12268,7 @@ export function renderReady(
     // Every selection starts a new state. A result still in flight for an
     // earlier selection, or for a screen the reader has left, may not act.
     advance();
+    frameOpens.reset();
     const selection = lifecycle.token();
     // A pill left by an earlier selection belongs to that selection. Removing
     // it here means this selection never writes into or removes another's.
@@ -12268,7 +12358,7 @@ export function renderReady(
         history.replaceState(
           {
             ...history.state,
-            relicEntry: next.folder.manifest.entries[next.folder.index]?.path,
+            ...folderHistoryAddress(next),
             relicId,
             version: next.version,
           },
@@ -12305,8 +12395,7 @@ export function renderReady(
     history.replaceState(
       {
         ...history.state,
-        relicEntry:
-          activeView.folder.manifest.entries[activeView.folder.index]?.path,
+        ...folderHistoryAddress(activeView),
         relicId,
         version: activeView.version,
       },
@@ -12325,12 +12414,21 @@ export function renderReady(
         (entry) => entry.path === event.state.relicEntry
       );
       if (index < 0) return;
+      const search: string = event.state.relicSearch ?? '';
+      const fragment: string = event.state.relicFragment ?? '';
       advance();
-      if (index === folder.index) return;
+      if (
+        index === folder.index &&
+        search === (folder.address?.search ?? '') &&
+        fragment === (folder.address?.fragment ?? '')
+      )
+        return;
       const selection = lifecycle.token();
-      void prepareEntry(activeView, index)
+      void prepareEntry(activeView, index, { search, fragment })
         .then((next) => {
-          if (lifecycle.isCurrent(selection)) showSingle(next);
+          if (!lifecycle.isCurrent(selection)) return;
+          showSingle(next);
+          if (fragment) scrollToFolderFragment(document.body, fragment);
         })
         .catch(() => {
           if (lifecycle.isCurrent(selection))

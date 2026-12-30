@@ -352,6 +352,25 @@ test('host and child exchange data through a real channel across a load ping', a
   channel.dispose();
 });
 
+test('a replaced port method is never handed the frame port', () => {
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { parent: { postMessage() {} } },
+  });
+  const child = openParentChannel('relic:sandbox-ready');
+  const native = MessagePort.prototype.postMessage;
+  const taken: unknown[] = [];
+  MessagePort.prototype.postMessage = function (this: MessagePort) {
+    taken.push(this);
+  };
+  try {
+    child.post({ type: 'child-message' });
+  } finally {
+    MessagePort.prototype.postMessage = native;
+  }
+  expect(taken).toEqual([]);
+});
+
 test('child announces one port and answers pings without forwarding them', async () => {
   const announcements: {
     message: unknown;
