@@ -78,6 +78,9 @@ export const ERROR_CLASSES = Object.freeze([
   'OtioZipError',
   'InvalidStatementError',
   'InvalidFingerprintError',
+  'LinkBundleError',
+  'LinkVerificationError',
+  'OwnerSealError',
   'WrapOpenError',
   'IdentityBundleError',
   'RosterStaleError',
@@ -253,6 +256,13 @@ export const SERVER_ROUTES: readonly string[] = Object.freeze([
   'POST /api/relics/:id/public-copies',
   'GET /api/relics/:id/public-copies',
   'POST /api/relics/:id/public-settings',
+  'POST /api/relics/:id/links',
+  'POST /api/relics/:id/links/list',
+  'POST /api/relics/:id/links/:linkId/revoke',
+  'POST /api/relics/:id/links/open',
+  'POST /api/relics/:id/links/:linkId/join',
+  'POST /api/relics/:id/levels',
+  'POST /api/relics/:id/edits',
   'other',
 ]);
 

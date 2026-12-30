@@ -259,7 +259,10 @@ export function createInvitationsSection(options: {
     void shareBatch(options.deps, {
       relicId: options.relicId,
       versions,
-      relicExpiresAt: Date.parse(access.expires_at),
+      relicExpiresAt:
+        access.expires_at === null
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(access.expires_at),
       grants: [...selected.values()],
       invites: [],
       origin: new URL(options.deps.locationHref).origin,

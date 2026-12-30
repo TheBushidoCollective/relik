@@ -15,9 +15,11 @@ import { normalizeEmail } from './email.ts';
 import { RelicFormatError } from './errors.ts';
 import { encodeCrockford } from './id.ts';
 import { hpkeOpen, hpkeSeal, type HpkeRecipient } from './hpke.ts';
+import type { AccessLevel, AccessSubjectKind } from './private-wire.ts';
 
 export type { HpkeRecipient } from './hpke.ts';
 export * from './private-wire.ts';
+export * from './link.ts';
 
 /** The Crockford alphabet of relic IDs and fingerprints: lowercase, no i, l, o or u. */
 const B32 = '0123456789abcdefghjkmnpqrstvwxyz';
@@ -70,7 +72,13 @@ export type StatementKind =
   | 'signing_request'
   | 'signing_cancel'
   | 'signature'
-  | 'open_receipt';
+  | 'open_receipt'
+  | 'link_grant'
+  | 'link_revocation'
+  | 'access_level'
+  | 'link_join'
+  | 'edit_publish'
+  | 'editor_block';
 
 export interface IdentityRegisterStatement {
   readonly at: number;
@@ -317,6 +325,75 @@ export interface OpenReceiptStatement {
   readonly version: number;
 }
 
+/**
+ * A share link and what it may do (sharing-links D2). `signer_id` is the owner
+ * identity, or the owner device that signed it. `edit` is valid only when the
+ * owner identity signed. `versions` covers the listed versions and every later
+ * one. `expires_at` is null for a link that does not expire.
+ */
+export interface LinkGrantStatement {
+  readonly at: number;
+  readonly expires_at: number | null;
+  readonly kem_public_key: string;
+  readonly level: AccessLevel;
+  readonly link_id: string;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly sig_public_key: string;
+  readonly signer_id: string;
+  readonly versions: readonly number[];
+}
+
+/** The owner's turning off of one link, signed by the owner identity or a live owner device. */
+export interface LinkRevocationStatement {
+  readonly at: number;
+  readonly link_id: string;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly signer_id: string;
+}
+
+/**
+ * The owner identity's level for one grantee, invitation or link, attested by a
+ * passkey. A subject with no stored level has `comment`.
+ */
+export interface AccessLevelStatement {
+  readonly at: number;
+  readonly level: AccessLevel;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+  readonly subject_id: string;
+  readonly subject_kind: AccessSubjectKind;
+}
+
+/** One identity joining a link, signed by both the link's signing key and that identity. */
+export interface LinkJoinStatement {
+  readonly at: number;
+  readonly identity_id: string;
+  readonly link_id: string;
+  readonly relic_id: string;
+}
+
+/**
+ * The owner's bar on one person editing, through any link, from `at` on.
+ * Signed by the owner identity or a live owner device.
+ */
+export interface EditorBlockStatement {
+  readonly at: number;
+  readonly identity_id: string;
+  readonly owner_identity_id: string;
+  readonly relic_id: string;
+}
+
+/** An editor identity's authorization of one new version on top of `base_version`. */
+export interface EditPublishStatement {
+  readonly at: number;
+  readonly base_version: number;
+  readonly body_sha256: string;
+  readonly editor_identity_id: string;
+  readonly relic_id: string;
+}
+
 /** The statement for each kind. Every field is listed; nullable fields are typed `| null`. */
 /** The owner's authorization to create one public copy of one version. */
 export interface PublicCopyStatement {
@@ -369,6 +446,12 @@ export interface StatementMap {
   readonly signing_cancel: SigningCancelStatement;
   readonly signature: SignatureStatement;
   readonly open_receipt: OpenReceiptStatement;
+  readonly link_grant: LinkGrantStatement;
+  readonly link_revocation: LinkRevocationStatement;
+  readonly access_level: AccessLevelStatement;
+  readonly link_join: LinkJoinStatement;
+  readonly edit_publish: EditPublishStatement;
+  readonly editor_block: EditorBlockStatement;
 }
 
 /** The reason a statement was refused. The service reports it as `statement_check`. */
@@ -382,7 +465,8 @@ export type StatementCheck =
   | 'order'
   | 'designation'
   | 'signers'
-  | 'require_opened';
+  | 'require_opened'
+  | 'edit_signer';
 
 /** A statement that does not parse exactly. The message names the field, never its value. */
 export class InvalidStatementError extends RelicFormatError {
@@ -467,6 +551,19 @@ export async function ownerPublishBodySha256(
 ): Promise<string> {
   const fields = Object.fromEntries(
     Object.entries(body).filter(([key]) => key !== attestationField)
+  );
+  return bytesToHex(await sha256(utf8(canonicalJson(fields))));
+}
+
+/**
+ * `edit_publish.body_sha256`: the hash of the `/edits` request body without
+ * `statement` and `identity_signature`, computed on both sides of the wire.
+ */
+export async function editPublishBodySha256(body: object): Promise<string> {
+  const fields = Object.fromEntries(
+    Object.entries(body).filter(
+      ([key]) => key !== 'statement' && key !== 'identity_signature'
+    )
   );
   return bytesToHex(await sha256(utf8(canonicalJson(fields))));
 }
@@ -633,13 +730,17 @@ export interface DesignationMark {
 
 /**
  * What a client has accepted for one owner. It holds owner-signed facts only:
- * the newest designation, and a mark per device and per grant. Nothing a
- * service asserted on its own is ever recorded here.
+ * the newest designation, a mark per device, per grant and per link, and the
+ * latest block per editor. Nothing a service asserted on its own is ever
+ * recorded here.
  */
 export interface RosterFloor {
   readonly designation?: DesignationMark | undefined;
   readonly devices?: Readonly<Record<string, RosterMark>> | undefined;
   readonly grants?: Readonly<Record<string, RosterMark>> | undefined;
+  readonly links?: Readonly<Record<string, RosterMark>> | undefined;
+  /** Identity ID to the `at` of its latest verified `editor_block`. */
+  readonly blocks?: Readonly<Record<string, number>> | undefined;
 }
 
 /**
@@ -651,6 +752,8 @@ export interface RosterObservation {
   readonly designation?: DesignationMark | null | undefined;
   readonly devices?: Readonly<Record<string, RosterMark>> | undefined;
   readonly grants?: Readonly<Record<string, RosterMark>> | undefined;
+  readonly links?: Readonly<Record<string, RosterMark>> | undefined;
+  readonly blocks?: Readonly<Record<string, number>> | undefined;
 }
 
 /** An answer that goes back on something the floor already accepted. */
@@ -696,7 +799,43 @@ export function advanceRosterFloor(
     designation,
     devices: advanceMarks(floor.devices, observed.devices, 'device'),
     grants: advanceMarks(floor.grants, observed.grants, 'grant'),
+    links: advanceMarks(floor.links, observed.links, 'link'),
+    blocks: advanceBlocks(floor.blocks, observed.blocks),
   };
+}
+
+/**
+ * A block only ever moves later, so a service cannot hide a newer block behind
+ * an older one and the restore that lifted it.
+ */
+function advanceBlocks(
+  prior: Readonly<Record<string, number>> | undefined,
+  observed: Readonly<Record<string, number>> | undefined
+): Record<string, number> {
+  const next: Record<string, number> = { ...prior };
+  for (const [identityId, at] of Object.entries(observed ?? {})) {
+    next[identityId] = Math.max(at, next[identityId] ?? at);
+  }
+  return next;
+}
+
+/**
+ * Whether an editor's seal at `sealedAt` stands. `blockedAt` is the floor's
+ * block for that editor. `restoredAt` holds the times of verified owner-signed
+ * levels and grants for that identity (`verifyEditorRestore`). A seal at or
+ * after the block is refused unless the owner added the person back after the
+ * block, at or before the seal.
+ */
+export function editorAdmits(
+  blockedAt: number | undefined,
+  sealedAt: number,
+  restoredAt: readonly number[] = []
+): boolean {
+  return (
+    blockedAt === undefined ||
+    sealedAt < blockedAt ||
+    restoredAt.some((at) => at > blockedAt && at <= sealedAt)
+  );
 }
 
 function advanceMarks(
@@ -1079,6 +1218,27 @@ export async function encryptIdentityBundle(
   if (derived !== keys.identityId) {
     throw new RelicFormatError('identity keys do not match their identity id');
   }
+  return sealKeyPairs(kek, keys, bundleAad(keys.identityId, rawCredentialId));
+}
+
+/** An ECDH and an ECDSA P-256 pair, with each public key's SEC1 point. */
+export interface BundledKeyPairs {
+  readonly kem: CryptoKeyPair;
+  readonly sig: CryptoKeyPair;
+  readonly kemPublicKey: Uint8Array;
+  readonly sigPublicKey: Uint8Array;
+}
+
+/**
+ * The bundle format identities and share links both use: base64url of
+ * `nonce || AES-256-GCM(canonicalJson({kem:{d,x,y}, sig:{d,x,y}, v:1}))`.
+ * The keys must be extractable.
+ */
+export async function sealKeyPairs(
+  key: CryptoKey,
+  keys: Pick<BundledKeyPairs, 'kem' | 'sig'>,
+  aad: Uint8Array
+): Promise<string> {
   const kemJwk = await crypto.subtle.exportKey('jwk', keys.kem.privateKey);
   const sigJwk = await crypto.subtle.exportKey('jwk', keys.sig.privateKey);
   const plaintext = utf8(
@@ -1094,12 +1254,10 @@ export async function encryptIdentityBundle(
       {
         name: 'AES-GCM',
         iv: bufferSource(nonce),
-        additionalData: bufferSource(
-          bundleAad(keys.identityId, rawCredentialId)
-        ),
+        additionalData: bufferSource(aad),
         tagLength: 128,
       },
-      kek,
+      key,
       bufferSource(plaintext)
     )
   );
@@ -1176,6 +1334,7 @@ const FINGERPRINT_TYPED: Rule = (value) => {
 };
 
 const AT: Rule = integer(0);
+const ACCESS_LEVEL: Rule = oneOf('view', 'comment', 'edit');
 /** A JSON boolean. */
 const BOOL: Rule = (value) => (typeof value === 'boolean' ? undefined : 'type');
 
@@ -1255,6 +1414,14 @@ const SORTED_HEX_IDS: Rule = (value) => {
   }
   return undefined;
 };
+
+/** A string that is one of `allowed`. A declaration, so `ACCESS_LEVEL` can use it. */
+function oneOf(...allowed: readonly string[]): Rule {
+  return (value) => {
+    if (typeof value !== 'string') return 'type';
+    return allowed.includes(value) ? undefined : 'format';
+  };
+}
 
 /** Exactly the literal `value`. */
 function literal(expected: string): Rule {
@@ -1512,6 +1679,52 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
       signer_index: integer(0),
       version: integer(1),
     },
+    link_grant: {
+      at: AT,
+      expires_at: nullable(AT),
+      kem_public_key: PUBLIC_KEY,
+      level: ACCESS_LEVEL,
+      link_id: HEX_ID,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      sig_public_key: PUBLIC_KEY,
+      signer_id: HEX_ID,
+      versions: versionList(true),
+    },
+    link_revocation: {
+      at: AT,
+      link_id: HEX_ID,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      signer_id: HEX_ID,
+    },
+    access_level: {
+      at: AT,
+      level: ACCESS_LEVEL,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+      subject_id: HEX_ID,
+      subject_kind: oneOf('identity', 'invite', 'link'),
+    },
+    link_join: {
+      at: AT,
+      identity_id: HEX_ID,
+      link_id: HEX_ID,
+      relic_id: RELIC_ID,
+    },
+    editor_block: {
+      at: AT,
+      identity_id: HEX_ID,
+      owner_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+    },
+    edit_publish: {
+      at: AT,
+      base_version: integer(1),
+      body_sha256: HEX_ID,
+      editor_identity_id: HEX_ID,
+      relic_id: RELIC_ID,
+    },
     open_receipt: {
       at: AT,
       ciphertext_sha256: HEX_ID,
@@ -1534,6 +1747,19 @@ const CROSS_CHECKS: Partial<
 > = {
   invite: (value) =>
     (value.expires_at as number) > (value.at as number) ? undefined : 'range',
+  link_grant: (value) => {
+    if (
+      value.expires_at !== null &&
+      (value.expires_at as number) <= (value.at as number)
+    ) {
+      return 'range';
+    }
+    // A machine's link secret passed through a transcript, so only the owner
+    // identity can make an edit link.
+    return value.level === 'edit' && value.signer_id !== value.owner_identity_id
+      ? 'edit_signer'
+      : undefined;
+  },
   recovery_designation: (value) => {
     const nulls = [
       value.fingerprint_typed,
@@ -1662,6 +1888,77 @@ function coordinatesOf(value: unknown): Coordinates {
   return { d, x, y };
 }
 
+/**
+ * Open a key bundle and rebuild non-extractable private keys. Every failure,
+ * including a wrong key or AAD, throws; callers map it to their own error.
+ */
+export async function openKeyPairs(
+  key: CryptoKey,
+  bundle: string,
+  aad: Uint8Array
+): Promise<BundledKeyPairs> {
+  const sealed = decodeBase64url(bundle);
+  if (sealed.length < 12 + 16) throw new IdentityBundleError();
+  const plaintext = new Uint8Array(
+    await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: bufferSource(sealed.subarray(0, 12)),
+        additionalData: bufferSource(aad),
+        tagLength: 128,
+      },
+      key,
+      bufferSource(sealed.subarray(12))
+    )
+  );
+  const payload: unknown = JSON.parse(
+    new TextDecoder('utf-8', { fatal: true }).decode(plaintext)
+  );
+  if (!isPlainObject(payload) || payload.v !== 1)
+    throw new IdentityBundleError();
+  const kemCoords = coordinatesOf(payload.kem);
+  const sigCoords = coordinatesOf(payload.sig);
+  const kemPublicKey = publicPoint(kemCoords);
+  const sigPublicKey = publicPoint(sigCoords);
+  return {
+    kem: await importKeyPair(P256, ['deriveBits'], [], kemCoords, kemPublicKey),
+    sig: await importKeyPair(
+      P256_SIGN,
+      ['sign'],
+      ['verify'],
+      sigCoords,
+      sigPublicKey
+    ),
+    kemPublicKey,
+    sigPublicKey,
+  };
+}
+
+async function importKeyPair(
+  algorithm: { readonly name: string; readonly namedCurve: string },
+  privateUsages: KeyUsage[],
+  publicUsages: KeyUsage[],
+  coords: Coordinates,
+  point: Uint8Array
+): Promise<CryptoKeyPair> {
+  return {
+    privateKey: await crypto.subtle.importKey(
+      'jwk',
+      { kty: 'EC', crv: 'P-256', d: coords.d, x: coords.x, y: coords.y },
+      algorithm,
+      false,
+      privateUsages
+    ),
+    publicKey: await crypto.subtle.importKey(
+      'raw',
+      bufferSource(point),
+      algorithm,
+      false,
+      publicUsages
+    ),
+  };
+}
+
 /** The SEC1 uncompressed point for a JWK's public coordinates. */
 function publicPoint(coords: Coordinates): Uint8Array {
   return concat(
@@ -1677,81 +1974,17 @@ async function openBundle(
   identityId: string,
   rawCredentialId: Uint8Array
 ): Promise<IdentityKeys> {
-  const sealed = decodeBase64url(bundle);
-  if (sealed.length < 12 + 16) throw new IdentityBundleError();
-  const plaintext = new Uint8Array(
-    await crypto.subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: bufferSource(sealed.subarray(0, 12)),
-        additionalData: bufferSource(bundleAad(identityId, rawCredentialId)),
-        tagLength: 128,
-      },
-      kek,
-      bufferSource(sealed.subarray(12))
-    )
+  const keys = await openKeyPairs(
+    kek,
+    bundle,
+    bundleAad(identityId, rawCredentialId)
   );
-  const payload: unknown = JSON.parse(
-    new TextDecoder('utf-8', { fatal: true }).decode(plaintext)
-  );
-  if (!isPlainObject(payload) || payload.v !== 1)
-    throw new IdentityBundleError();
-  const kemCoords = coordinatesOf(payload.kem);
-  const sigCoords = coordinatesOf(payload.sig);
-  const kemPublicKey = publicPoint(kemCoords);
-  const sigPublicKey = publicPoint(sigCoords);
-  if ((await identityIdOf(kemPublicKey, sigPublicKey)) !== identityId) {
+  if (
+    (await identityIdOf(keys.kemPublicKey, keys.sigPublicKey)) !== identityId
+  ) {
     throw new IdentityBundleError();
   }
-  return {
-    kem: {
-      privateKey: await crypto.subtle.importKey(
-        'jwk',
-        {
-          kty: 'EC',
-          crv: 'P-256',
-          d: kemCoords.d,
-          x: kemCoords.x,
-          y: kemCoords.y,
-        },
-        P256,
-        false,
-        ['deriveBits']
-      ),
-      publicKey: await crypto.subtle.importKey(
-        'raw',
-        bufferSource(kemPublicKey),
-        P256,
-        false,
-        []
-      ),
-    },
-    sig: {
-      privateKey: await crypto.subtle.importKey(
-        'jwk',
-        {
-          kty: 'EC',
-          crv: 'P-256',
-          d: sigCoords.d,
-          x: sigCoords.x,
-          y: sigCoords.y,
-        },
-        P256_SIGN,
-        false,
-        ['sign']
-      ),
-      publicKey: await crypto.subtle.importKey(
-        'raw',
-        bufferSource(sigPublicKey),
-        P256_SIGN,
-        false,
-        ['verify']
-      ),
-    },
-    kemPublicKey,
-    sigPublicKey,
-    identityId,
-  };
+  return { ...keys, identityId };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

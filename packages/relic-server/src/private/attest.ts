@@ -55,6 +55,8 @@ export const PURPOSE_KINDS: Readonly<
   owner_publish: ['owner_publish'],
   public_copy: ['public_copy'],
   public_copy_settings: ['public_copy_settings'],
+  link_edit: ['link_grant'],
+  access_level: ['access_level'],
 };
 
 /**
@@ -66,6 +68,7 @@ export const PURPOSE_REPEAT: Partial<
   Record<AttestPurpose, readonly StatementKind[]>
 > = {
   grant: ['grant', 'invite'],
+  access_level: ['access_level'],
 };
 
 /** A statement as it was verified: its kind, its parsed fields and its signature. */

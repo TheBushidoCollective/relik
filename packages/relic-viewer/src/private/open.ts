@@ -267,8 +267,15 @@ function parseSigner(value: unknown): KeyJSON['signer'] {
   throw new InvalidKeyResponseError('signer_kind');
 }
 
-/** The key response, parsed field by field. Any unexpected shape is refused. */
-function parseKey(value: unknown, relicId: string, version: number): KeyJSON {
+/**
+ * The key response, parsed field by field. Any unexpected shape is refused,
+ * including an answer that does not name the owner: a signed-in reader's does.
+ */
+function parseKey(
+  value: unknown,
+  relicId: string,
+  version: number
+): KeyJSON & { readonly owner: PartyJSON } {
   if (
     requireString(readField(value, 'relic_id')) !== relicId ||
     requireNumber(readField(value, 'version')) !== version

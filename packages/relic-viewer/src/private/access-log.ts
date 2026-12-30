@@ -66,6 +66,10 @@ export function versionsSentence(versions: readonly number[]): string {
 }
 
 const KIND_LABEL: Readonly<Record<AccessEventJSON['kind'], string>> = {
+  link_create: 'Link made',
+  link_revoke: 'Link turned off',
+  level: 'Access level changed',
+  edit: 'New version uploaded',
   request: 'Access requested',
   grant: 'Access granted',
   share: 'Shared directly',

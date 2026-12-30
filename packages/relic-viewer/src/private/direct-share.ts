@@ -197,7 +197,7 @@ export async function shareBatch(
   const now = nowMs(deps);
   if (
     batch.grants.length + batch.invites.length > SHARE_PREFILL_MAX ||
-    !Number.isFinite(batch.relicExpiresAt) ||
+    Number.isNaN(batch.relicExpiresAt) ||
     batch.relicExpiresAt <= now ||
     batch.invites.some(
       ({ days }) =>

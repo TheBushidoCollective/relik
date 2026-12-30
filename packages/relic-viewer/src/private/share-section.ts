@@ -757,7 +757,10 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
     update(data) {
       admitted = data.admitted;
       ownerId = data.ownerId;
-      expiresAt = Date.parse(data.access.expires_at);
+      expiresAt =
+        data.access.expires_at === null
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(data.access.expires_at);
       currentVersion = data.access.sealed_version ?? 0;
       grantable = [];
       const deleted = new Set(data.access.me.deleted_versions);

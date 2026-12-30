@@ -127,9 +127,23 @@ const STATEMENT_SHA256: { readonly [K in StatementKind]: string } = {
   signature: '24f9a82a12dcf3dbe9e3660a0d954aa945bc16407f4d199693ce8f3e4b5d0955',
   open_receipt:
     'dc60cc9d6bcfad6f1b76a9805c3de49b129a4a59ac60212f743e62e84b5ffa06',
+  // Computed with node:crypto over sorted-key compact JSON, the same run as the
+  // vectors in test/link.test.ts.
+  link_grant:
+    '209025f553d551f94fb93d1bdfca12a52d2aaf83e9e8e0de21da00c34e21f55e',
+  link_revocation:
+    'c1519611f1e2844470b85ae6ff51dd88fed77ee469894aba62d53fa25b3cc9fa',
+  access_level:
+    'e8bf24d9e80af7b77da025a293f5a907c26f751a0b4e9904e54ae04ba0b268ea',
+  link_join: 'dcd8cc68f01da429337a0168fe38bd1606adb0977b2c5f1e9dbf03f550522be9',
+  edit_publish:
+    '2a82d8911dcbab27886265f36cef525f2527c9d79e99e983aba11ac79bdeb119',
+  editor_block:
+    '92e4a86322884f4b0bb290818232f5f72a3f0946a7137847b507fef93e4c3d2c',
 };
 
 const H = KAT.identityId;
+const LINK = '0a9941cac00ca47d4256af6cec5fedea00b4a6284f6dcb4aaa84e60af08a84ee';
 const DEV = KAT.deviceId;
 const PK_KEM = Buffer.from(KEM_PUB).toString('base64url');
 const PK_SIG = Buffer.from(SIG_PUB).toString('base64url');
@@ -348,6 +362,52 @@ const SAMPLES: { readonly [K in StatementKind]: StatementMap[K] } = {
     relic_id: RELIC,
     version: 3,
   },
+  link_grant: {
+    at: 1767225600022,
+    expires_at: null,
+    kem_public_key: PK_KEM,
+    level: 'comment',
+    link_id: LINK,
+    owner_identity_id: H,
+    relic_id: RELIC,
+    sig_public_key: PK_SIG,
+    signer_id: H,
+    versions: [1, 2, 5],
+  },
+  link_revocation: {
+    at: 1767225600023,
+    link_id: LINK,
+    owner_identity_id: H,
+    relic_id: RELIC,
+    signer_id: H,
+  },
+  access_level: {
+    at: 1767225600024,
+    level: 'edit',
+    owner_identity_id: H,
+    relic_id: RELIC,
+    subject_id: LINK,
+    subject_kind: 'link',
+  },
+  link_join: {
+    at: 1767225600025,
+    identity_id: H,
+    link_id: LINK,
+    relic_id: RELIC,
+  },
+  edit_publish: {
+    at: 1767225600026,
+    base_version: 3,
+    body_sha256: KAT.kemKeyId,
+    editor_identity_id: H,
+    relic_id: RELIC,
+  },
+  editor_block: {
+    at: 1767225600027,
+    identity_id: H,
+    owner_identity_id: H,
+    relic_id: RELIC,
+  },
 };
 
 const sha256Hex = async (bytes: Uint8Array): Promise<string> =>
@@ -452,7 +512,7 @@ describe('statementBytes', () => {
   test('covers every statement kind in the contract', () => {
     const expected: string[] = Object.keys(STATEMENT_SHA256).sort();
     expect([...STATEMENT_KINDS].map(String).sort()).toEqual(expected);
-    expect(STATEMENT_KINDS.length).toBe(26);
+    expect(STATEMENT_KINDS.length).toBe(32);
   });
 });
 

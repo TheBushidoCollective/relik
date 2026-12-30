@@ -257,7 +257,7 @@ async function readBack(
       {},
       options.signal
     )
-  ) as unknown as KeyJSON;
+  ) as unknown as KeyJSON & { readonly owner: PartyJSON };
   if (
     answer.relic_id !== p.relicId ||
     answer.version !== 1 ||
