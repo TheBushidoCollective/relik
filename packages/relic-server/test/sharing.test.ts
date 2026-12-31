@@ -1818,6 +1818,62 @@ for (const backend of backends) {
       });
     }
 
+    test('a relik deleted while the seal is written keeps nothing of the version', async () => {
+      const published = await publishSealed(owner);
+      const editor = await register('editor@example.com');
+      await grantTo(owner, editor, published.versionKey);
+      await setLevel(owner, editor.identityId as string, 'edit');
+      const opened = await openVersion(editor, 1);
+      const sealing = await sealBody(editor, opened, randomBytes(16));
+      const putSeal = store.putSeal.bind(store);
+      store.putSeal = async (row) => {
+        store.putSeal = putSeal;
+        const deleted = await send(
+          'POST',
+          `/api/relics/${RELIC_ID}/delete`,
+          {
+            attestation: await attest(owner, 'delete', RELIC_ID, [
+              {
+                kind: 'delete',
+                statement: {
+                  at: now,
+                  owner_identity_id: owner.identityId,
+                  relic_id: RELIC_ID,
+                  versions: 'all',
+                },
+              },
+            ]),
+          },
+          owner
+        );
+        expect(deleted.status).toBe(200);
+        return putSeal(row);
+      };
+      const refused = await complete(editor, sealing.body);
+      expect(refused.status).toBeGreaterThanOrEqual(400);
+      expect(await store.getSeal(RELIC_ID, 2)).toBeUndefined();
+      expect((await store.getRelic(RELIC_ID))?.sealedVersion).not.toBe(2);
+    });
+
+    test('a failed unmark does not roll back a committed grant', async () => {
+      const published = await publishSealed(owner);
+      const editor = await register('editor@example.com');
+      const markAuthority = store.markAuthority.bind(store);
+      store.markAuthority = async (id, token, until) => {
+        if (until === undefined) throw new Error('storage unavailable');
+        return markAuthority(id, token, until);
+      };
+      await grantTo(owner, editor, published.versionKey);
+      store.markAuthority = markAuthority;
+      expect((await openVersion(editor, 1)).response.status).not.toBe(404);
+      expect(
+        (await store.getGrant(RELIC_ID, editor.identityId as string))?.revokedAt
+      ).toBeUndefined();
+      expect(
+        await store.getGrant(RELIC_ID, editor.identityId as string)
+      ).toBeDefined();
+    });
+
     test('an upload cancelled while its seal is written does not go live', async () => {
       const published = await publishSealed(owner);
       const editor = await register('editor@example.com');

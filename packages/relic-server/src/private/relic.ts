@@ -2103,7 +2103,7 @@ export async function completeSeal(
     await env.store.deleteSeals(row.id, statement.version);
   };
   try {
-    await env.store.updateRelic(row.id, (cur) => {
+    const committed = await env.store.updateRelic(row.id, (cur) => {
       // A newer version, or the upload cancelled since it was checked.
       if (cur.version !== statement.version || cur.openedBy !== row.openedBy) {
         throw new ProblemError('version_conflict');
@@ -2125,6 +2125,7 @@ export async function completeSeal(
           : { editorSealedVersion: statement.version }),
       };
     });
+    if (committed === undefined) throw new ProblemError('relic_removed');
   } catch (error) {
     await undo();
     throw error;
@@ -2232,6 +2233,8 @@ export async function deleteRelic(
     await logAccess(env, owner.identityId, row.id, 'delete', {
       actorIdentityId: owner.identityId,
     });
+    // Never unmarked: an editor's seal checked before this must not commit.
+    await beginAuthorityChange(env, row.id);
     await env.store.putTombstone({
       kind: 'owner',
       id: row.id,

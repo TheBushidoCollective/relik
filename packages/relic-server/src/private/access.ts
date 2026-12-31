@@ -453,7 +453,12 @@ export async function beginAuthorityChange(
 ): Promise<() => Promise<void>> {
   const token = crypto.randomUUID();
   await env.store.markAuthority(relicId, token, env.now + AUTHORITY_CHANGE_MS);
-  return () => env.store.markAuthority(relicId, token);
+  // The mark expires by itself. Failing here would fail, or roll back, a write
+  // that already committed.
+  return () =>
+    env.store.markAuthority(relicId, token).catch((error: unknown) => {
+      console.error('relic: authority unmark failed:', error);
+    });
 }
 
 /**
