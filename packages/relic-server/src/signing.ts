@@ -42,6 +42,7 @@ import {
   requireRead,
   standingOf,
 } from './private/access.ts';
+import { identityStanding } from './private/caller.ts';
 import { applyGrants } from './private/relic.ts';
 import {
   deviceJson,
@@ -835,15 +836,39 @@ export async function readSigningState(
           signer.email === email && signer.identity_id === identity?.identityId
       );
     });
+    // A signing request carries its signers' addresses, so a grant below
+    // `comment` reads only the requests naming the caller and those on versions
+    // a claimed comment invitation covers.
     if (
+      standing.role === 'grantee' &&
+      standing.grant?.level?.level === 'view'
+    ) {
+      const { sources } = await identityStanding(
+        env,
+        row,
+        ownerIdentity,
+        identity!
+      );
+      const commented = sources.filter((source) => source.level !== 'view');
+      requests = requests.filter((request) => {
+        if (listedRequests.includes(request)) return true;
+        const { version } = parseStatement(
+          'signing_request',
+          request.statement
+        );
+        return commented.some((source) => source.covers(version));
+      });
+      if (requests.length === 0)
+        throw new ProblemError('private_access_denied');
+    } else if (
       !owner &&
       standing.role !== 'grantee' &&
-      standing.role !== 'recovery' &&
-      listedRequests.length === 0
-    )
-      throw new ProblemError('private_access_denied');
-    if (!owner && standing.role !== 'grantee' && standing.role !== 'recovery')
+      standing.role !== 'recovery'
+    ) {
+      if (listedRequests.length === 0)
+        throw new ProblemError('private_access_denied');
       requests = listedRequests;
+    }
   }
   for (const request of requests) {
     if (request.status === 'complete')

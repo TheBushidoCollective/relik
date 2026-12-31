@@ -19,6 +19,7 @@ import {
   shareMailtoUrl,
 } from '@relic/format';
 import {
+  NOT_A_RELIC_ID,
   type PublishDeps,
   PublishError,
   postJson,
@@ -30,6 +31,8 @@ import { loadPublishState, type PublishState } from './state.ts';
 export interface ShareInput {
   readonly relic_id: string;
   readonly emails: readonly string[];
+  /** Private reliks only: what the owner form is prefilled to grant. */
+  readonly level?: 'view' | 'comment' | 'edit' | undefined;
 }
 
 export interface ShareResult {
@@ -51,9 +54,11 @@ export { composeShareEmail, shareMailtoUrl, type ShareEmail, type ShareSender };
 export function grantUrl(
   origin: string,
   relicId: string,
-  emails: readonly string[]
+  emails: readonly string[],
+  level?: ShareInput['level']
 ): string {
-  return `${origin}/${relicId}?access=share#to=${encodeURIComponent(emails.join(','))}`;
+  const query = level === undefined ? '' : `&level=${level}`;
+  return `${origin}/${relicId}?access=share${query}#to=${encodeURIComponent(emails.join(','))}`;
 }
 
 /** Refuse a list that is not 1 to 20 addresses, before any service call. */
@@ -84,7 +89,12 @@ function privateInvitation(input: ShareInput, deps: PublishDeps): ShareResult {
     shared_count: 0,
     share_limit: null,
     email,
-    grant_url: grantUrl(deps.relicOrigin, input.relic_id, input.emails),
+    grant_url: grantUrl(
+      deps.relicOrigin,
+      input.relic_id,
+      input.emails,
+      input.level
+    ),
     mailto_url: shareMailtoUrl(email),
   };
 }
@@ -96,13 +106,7 @@ export async function shareRelic(
   // 1. Refuse a non-id, including a share URL, with no_local_publish_state,
   //    using the message pattern at comments.ts:892-899.
   if (!isValidRelicId(input.relic_id)) {
-    throw new PublishError(
-      'no_local_publish_state',
-      `"${input.relic_id}" is not a relik id. These tools take the 26-character id ` +
-        'the original publish returned, never the share URL: the URL carries ' +
-        'the key in its fragment, and passing it would put the key in this ' +
-        'transcript for nothing.'
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
 
   // 2. Load local state. If the relic is missing, refuse with no_local_publish_state:

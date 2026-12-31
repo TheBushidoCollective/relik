@@ -6,6 +6,10 @@
  * reports. Every recipient key is checked against the owner's signatures
  * before a wrap is made, so the revoked identity never receives a wrap and no
  * version is encrypted under the old key.
+ *
+ * With sharing links, each live link is a recipient too, so an existing link
+ * opens the new version. Removing a person also signs an `editor_block`, and
+ * the links the owner checks are turned off in the same tap.
  */
 
 import {
@@ -20,6 +24,8 @@ import {
   identityIdOf,
   kemKeyIdOf,
   keyCommitment,
+  type LinkJSON,
+  LinkVerificationError,
   parseStatement,
   type PartyJSON,
   type PrivateAccessJSON,
@@ -32,6 +38,8 @@ import {
   type StatementMap,
   signStatement,
   statementBytes,
+  verifyLinkGrant,
+  verifyLinkRevocation,
   verifySignedStatement,
   verifyStatement,
   type WrapJSON,
@@ -45,7 +53,15 @@ import {
   sha256Hex,
 } from '@relic/format';
 import type { ViewerDeps } from '../viewer.ts';
+import { formatUtcDay } from './access-log.ts';
 import type { UnlockedIdentity } from './keys.ts';
+import {
+  CAN_LABEL,
+  type CheckedLink,
+  plural,
+  shortLinkId,
+  turnOffLink,
+} from './links-section.ts';
 import { rekeyFolder } from './rekey-folder.ts';
 import { signedDeviceRevocationAt } from './open.ts';
 import { privateKeysOf } from './ops.ts';
@@ -74,10 +90,24 @@ export interface RevokeContext {
   onSettled(): void;
 }
 
+/** The relik's sharing as the panel knows it, for a removal. */
+export interface RevokeSharing {
+  /** Links and levels are offered to this owner. */
+  readonly enabled: boolean;
+  /** The service records editor blocks, so the removal signs one. */
+  readonly blockEditing: boolean;
+  /** The relik's links that may still open it. */
+  readonly links: readonly CheckedLink[];
+}
+
 export interface RevokeDialog {
   readonly element: HTMLDialogElement;
-  /** Open the warning for a reader. The caller has checked the version is sealed. */
-  open(target: RevokeTarget, access: PrivateAccessJSON): void;
+  /** Open the warning for a reader. The caller has checked a version is sealed. */
+  open(
+    target: RevokeTarget,
+    access: PrivateAccessJSON,
+    sharing?: RevokeSharing
+  ): void;
 }
 
 /** A party's public keys, after checking they hash to the identity ID the service names. */
@@ -100,7 +130,7 @@ export async function verifiedPartyKeys(party: PartyJSON): Promise<{
 
 export interface Recipient {
   readonly kemPublicKey: Uint8Array;
-  readonly role: 'owner' | 'device' | 'reader' | 'recovery';
+  readonly role: 'owner' | 'device' | 'reader' | 'recovery' | 'link';
 }
 
 /** Parses a statement, or refuses it with the given reason. */
@@ -435,6 +465,8 @@ export async function verifiedRecipients(
     readonly grants: readonly GrantJSON[];
     readonly recovery: RecoveryJSON | null;
     readonly recovery_statement?: SignedStatementBody | null;
+    /** The relik's links, revoked ones included. Absent without sharing links. */
+    readonly links?: readonly LinkJSON[];
   },
   revokedIdentityId: string,
   now: number
@@ -478,10 +510,12 @@ export async function verifiedRecipients(
     parts.recovery,
     parts.recovery_statement ?? null
   );
+  const links = await rosterLinks(identity, relicId, parts.links ?? [], now);
   const floor = observeRosterFloor(identity.identityId, {
     designation: designation?.mark ?? null,
     devices: devices.marks,
     grants: grants.marks,
+    links: links.marks,
   });
 
   const recipients: Recipient[] = [
@@ -497,6 +531,11 @@ export async function verifiedRecipients(
       recipients.push({ kemPublicKey: grant.kemPublicKey, role: 'reader' });
     }
   }
+  for (const link of links.live) {
+    if (rosterAdmits(floor.links?.[link.linkId], link.at)) {
+      recipients.push({ kemPublicKey: link.kemPublicKey, role: 'link' });
+    }
+  }
   if (designation?.kemPublicKey !== undefined) {
     recipients.push({
       kemPublicKey: designation.kemPublicKey,
@@ -504,6 +543,69 @@ export async function verifiedRecipients(
     });
   }
   return recipients;
+}
+
+/**
+ * The links a republish wraps to: every link whose grant verifies against the
+ * owner (`verifyLinkGrant`), that is not expired and has no verified
+ * revocation. An entry the service marks off and this browser cannot verify is
+ * skipped; any other link that does not verify is refused, so a forged link
+ * never receives a key.
+ */
+async function rosterLinks(
+  owner: UnlockedIdentity,
+  relicId: string,
+  links: readonly LinkJSON[],
+  now: number
+): Promise<{
+  readonly marks: Readonly<Record<string, RosterMark>>;
+  readonly live: readonly {
+    readonly linkId: string;
+    readonly at: number;
+    readonly kemPublicKey: Uint8Array;
+  }[];
+}> {
+  const marks: Record<string, RosterMark> = {};
+  const live: { linkId: string; at: number; kemPublicKey: Uint8Array }[] = [];
+  for (const link of links) {
+    const linkId = link.link_id;
+    if (link.revocation !== null) {
+      const revocation = await verifyLinkRevocation({
+        revocation: link.revocation,
+        owner,
+        relicId,
+        linkId,
+      });
+      if (revocation !== undefined) {
+        marks[linkId] = { at: revocation.at, revoked: true };
+        continue;
+      }
+    }
+    try {
+      const { statement } = await verifyLinkGrant({
+        grant: link.link,
+        levelStatement: link.level_statement,
+        owner,
+        relicId,
+        linkId,
+        now,
+      });
+      marks[linkId] = { at: statement.at, revoked: false };
+      live.push({
+        linkId,
+        at: statement.at,
+        kemPublicKey: decodeBase64url(statement.kem_public_key),
+      });
+    } catch (error) {
+      if (!(error instanceof LinkVerificationError)) throw error;
+      if (error.check !== 'expired' && link.revoked_at === null) {
+        throw new VerificationRefusedError(
+          'a link did not verify for this relik. Nothing was sent.'
+        );
+      }
+    }
+  }
+  return { marks, live };
 }
 
 /** Lowercase hex of bytes. */
@@ -624,14 +726,22 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
     retryButton,
     closeButton
   );
+  const title = h(
+    'h2',
+    { id: 'revoke-title', tabindex: '-1' },
+    'Revoke access'
+  );
+  /** The links that still work after the removal, each with a box to turn it off. */
+  const still = h('fieldset', { class: 'still', id: 'revoke-links' });
   const dialog = h(
     'dialog',
     { class: 'sheet', id: 'revoke-dialog', 'aria-labelledby': 'revoke-title' },
     h(
       'div',
       { class: 'sheet-body' },
-      h('h2', { id: 'revoke-title', tabindex: '-1' }, 'Revoke access'),
+      title,
       warning,
+      still,
       fine,
       h(
         'p',
@@ -645,7 +755,13 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
   );
 
   let target: RevokeTarget | undefined;
+  /** The sealed version the removal republishes, and the version it makes. */
   let previous = 0;
+  let next = 0;
+  let sharing: RevokeSharing | undefined;
+  /** Links the owner checked to turn off with this removal. */
+  let alsoOff = new Set<string>();
+  let turnedOff = 0;
   let running = false;
   let state: RekeyState = {};
   /** What a failed run needs in order to continue. Undefined when there is nothing to retry. */
@@ -674,10 +790,10 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
   function fail(
     at: Phase,
     message: string,
-    next: (() => Promise<void>) | undefined
+    again: (() => Promise<void>) | undefined
   ): void {
     running = false;
-    retry = next;
+    retry = again;
     setChildren(outcome, message);
     paint('failed', at);
   }
@@ -761,7 +877,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
     if (
       !target ||
       answer.revoked_identity_id !== target.identityId ||
-      answer.republish.version !== previous + 1
+      answer.republish.version !== next
     ) {
       throw new Error('the revocation answer does not match this request');
     }
@@ -810,6 +926,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
       grants: GrantJSON[];
       recovery: RecoveryJSON | null;
       recovery_statement?: SignedStatementBody | null;
+      links?: LinkJSON[];
     }>(ctx.deps, 'POST', `/api/relics/${ctx.relicId}/recipients`);
     const recipients = await verifiedRecipients(
       identity,
@@ -864,12 +981,46 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
     running = false;
     retry = undefined;
     state = {};
+    const kept = (sharing?.links.length ?? 0) - turnedOff;
     setChildren(
       outcome,
-      `Done. ${who()} can no longer open this relik. Version ${previous + 1} is sealed and readable by the remaining readers.`
+      offersLinks()
+        ? `${who()} is removed. Version ${next} has a key they never got.${kept > 0 ? ` ${plural(kept, 'link')} still ${kept === 1 ? 'works' : 'work'}.` : ''}`
+        : `Done. ${who()} can no longer open this relik. Version ${next} is sealed and readable by the remaining readers.`
     );
     paint('done');
     ctx.onSettled();
+  }
+
+  /** Whether the dialog speaks of links: they are offered, or some exist. */
+  function offersLinks(): boolean {
+    return (
+      sharing !== undefined && (sharing.enabled || sharing.links.length > 0)
+    );
+  }
+
+  /**
+   * Turn off the links the owner checked, then upload. The person is already
+   * removed, so a failure retries the links, never the removal.
+   */
+  async function turnOffAndUpload(): Promise<void> {
+    const identity = state.identity;
+    if (!identity) throw new Error('republish state is missing');
+    try {
+      for (const linkId of [...alsoOff]) {
+        await turnOffLink(ctx.deps, identity, ctx.relicId, linkId);
+        alsoOff.delete(linkId);
+        turnedOff += 1;
+      }
+    } catch (error) {
+      fail(
+        'uploading',
+        `Relik has already stopped serving ${who()}, but a link couldn\u2019t be turned off. ${problemMessage(error)}`,
+        turnOffAndUpload
+      );
+      return;
+    }
+    await uploadAndFinish();
   }
 
   /** Seal the uploaded version. A refusal here keeps the upload and retries only the seal. */
@@ -879,7 +1030,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
     } catch (error) {
       fail(
         'sealing',
-        `${problemMessage(error)} Version ${previous + 1} isn\u2019t sealed yet, so readers still open version ${previous}.`,
+        `${problemMessage(error)} Version ${next} isn\u2019t sealed yet, so readers still open version ${previous}.`,
         sealAndFinish
       );
       return;
@@ -889,7 +1040,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
 
   /** The signed URL lapsed before use: ask the service for a fresh grant for the same open version. Never re-revokes. */
   async function reissueUpload(): Promise<void> {
-    const version = previous + 1;
+    const version = next;
     try {
       const grant = await privateApi<UploadGrantJSON>(
         ctx.deps,
@@ -925,7 +1076,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
       }
       fail(
         'uploading',
-        `Republishing stopped while uploading. Relik has already stopped serving ${who()} and deleted their keys. Version ${previous + 1} isn\u2019t sealed yet, so readers still open version ${previous}.`,
+        `Republishing stopped while uploading. Relik has already stopped serving ${who()} and deleted their keys. Version ${next} isn\u2019t sealed yet, so readers still open version ${previous}.`,
         uploadAndFinish
       );
       return;
@@ -967,7 +1118,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
       );
       return;
     }
-    await uploadAndFinish();
+    await turnOffAndUpload();
   }
 
   /** One passkey tap signs the revocation and the republish, then the rest runs. */
@@ -1004,6 +1155,19 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
               relic_id: ctx.relicId,
             },
           },
+          ...(sharing?.blockEditing
+            ? [
+                {
+                  kind: 'editor_block' as const,
+                  statement: {
+                    at,
+                    identity_id: reader.identityId,
+                    owner_identity_id: identityId,
+                    relic_id: ctx.relicId,
+                  },
+                },
+              ]
+            : []),
         ],
       });
     } catch (error) {
@@ -1027,35 +1191,108 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
   cancelButton.addEventListener('click', () => dialog.close());
   closeButton.addEventListener('click', () => dialog.close());
   retryButton.addEventListener('click', () => {
-    const next = retry;
-    if (!next) return;
+    const again = retry;
+    if (!again) return;
     retry = undefined;
     running = true;
-    void next();
+    void again();
   });
   dialog.addEventListener('cancel', (event) => {
     if (running) event.preventDefault();
   });
 
+  /** The links that still work after the removal, unchecked, with what each does. */
+  function paintStill(email: string): void {
+    const links = sharing?.links ?? [];
+    still.hidden = links.length === 0;
+    if (links.length === 0) {
+      setChildren(still);
+      return;
+    }
+    const one = links.length === 1;
+    setChildren(
+      still,
+      h(
+        'legend',
+        {},
+        `${one ? 'This link still works' : `These ${links.length} links still work`}, and they may have ${one ? 'it' : 'them'}. Check any you want to turn off too.`
+      ),
+      ...links.map((link) => {
+        const linkId = link.json.link_id;
+        const box = h('input', {
+          type: 'checkbox',
+          'data-also-off': linkId,
+        });
+        box.addEventListener('change', () => {
+          if (box.checked) alsoOff.add(linkId);
+          else alsoOff.delete(linkId);
+        });
+        const joined =
+          link.level === 'edit' &&
+          link.json.members.some((member) => member.email === email);
+        const opened =
+          link.json.last_opened_at === null
+            ? 'Not opened yet.'
+            : `Last opened ${formatUtcDay(link.json.last_opened_at)}.`;
+        return h(
+          'label',
+          {},
+          box,
+          h(
+            'span',
+            {},
+            'Link ',
+            h('span', { class: 'is-mono' }, shortLinkId(linkId)),
+            `, ${CAN_LABEL[link.level].toLowerCase()}`
+          ),
+          h(
+            'small',
+            {},
+            joined
+              ? 'They joined this one to edit. Removing them stops their uploads through it.'
+              : opened
+          )
+        );
+      })
+    );
+  }
+
   return {
     element: dialog,
-    open(next, access) {
+    open(reader, access, nextSharing) {
+      // Without sharing links, an unsealed version refuses the removal at the
+      // service, so say so before the tap. With them, an editor's open upload
+      // must not block the owner.
       if (
         access.sealed_version === null ||
-        access.sealed_version !== access.current_version
+        (!nextSharing?.blockEditing &&
+          access.sealed_version !== access.current_version)
       ) {
         throw new Error('the current version is not sealed');
       }
-      target = next;
-      previous = access.current_version;
+      target = reader;
+      previous = access.sealed_version;
+      next = access.current_version + 1;
+      sharing = nextSharing;
+      alsoOff = new Set();
+      turnedOff = 0;
       state = {};
       retry = undefined;
       running = false;
-      const n = previous + 1;
+      const n = next;
+      const offers = offersLinks();
+      setChildren(title, offers ? `Remove ${reader.email}?` : 'Revoke access');
+      setChildren(
+        confirmButton,
+        offers ? 'Remove with passkey' : 'Revoke and republish'
+      );
       setChildren(
         warning,
-        `Revoke ${next.email}? Relik stops serving them this relik now and deletes their keys for it. Anything they already opened may still be on their device. The current content is republished as version ${n} under a new key that only the remaining readers can open.`
+        offers
+          ? `Relik stops opening this relik for them now, and republishes it as version ${n} with a key they never get. They may have kept the file or its key from earlier versions.`
+          : `Revoke ${reader.email}? Relik stops serving them this relik now and deletes their keys for it. Anything they already opened may still be on their device. The current content is republished as version ${n} under a new key that only the remaining readers can open.`
       );
+      paintStill(reader.email);
       setChildren(
         fine,
         `One passkey tap. This browser decrypts version ${previous}, encrypts it again and uploads it; keep this tab open until it finishes.`

@@ -217,9 +217,7 @@ test('private lifetime refuses a value beyond its limit before attesting', () =>
     onSaved: () => {},
     onDeleted: () => {},
   }) as unknown as Element;
-  expect(panel.all('option').some((node) => node.value === 'never')).toBe(
-    false
-  );
+  expect(panel.all('option').some((node) => node.value === 'never')).toBe(true);
   panel.all('select')[0]!.value = 'days';
   const days = panel
     .all('input')

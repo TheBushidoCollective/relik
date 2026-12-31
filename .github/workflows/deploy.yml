@@ -123,6 +123,10 @@ jobs:
           # comma-separated address list, or `all`. Serving and revoking
           # existing copies do not depend on it.
           TF_VAR_public_copies: ${{ vars.RELIC_PUBLIC_COPIES }}
+          # Sharing links: empty is off (the default), an address list, or
+          # `all`. `refused` closes new link-relik publishes.
+          TF_VAR_sharing_links: ${{ vars.RELIC_SHARING_LINKS }}
+          TF_VAR_link_publish: ${{ vars.RELIC_LINK_PUBLISH }}
 
       - name: Terraform apply
         working-directory: deploy/terraform

@@ -25,6 +25,7 @@ import {
 import { normalizeEmail, parseRelicId } from '@relic/format';
 import type { RelicConfig, RateLimitConfig } from './config.ts';
 import { publishTokenOk } from './private/access.ts';
+import { type Caller, LEVEL_RANK } from './private/caller.ts';
 import { liveRelic, type PrivateEnv } from './private/context.ts';
 import { currentIdentity } from './private/identity.ts';
 import { type ProblemCode, ProblemError } from './problems.ts';
@@ -53,12 +54,12 @@ export interface StateRouteDeps {
     request: Request,
     now: number
   ) => Promise<SessionRow | undefined>;
-  readonly privateReach: (
+  readonly privateCaller: (
     row: RelicRow,
     request: Request,
     now: number,
     publishToken: unknown
-  ) => Promise<'all' | readonly number[]>;
+  ) => Promise<Caller>;
   readonly checkShareProof: (
     row: RelicRow,
     raw: unknown
@@ -153,25 +154,49 @@ export function stateRoutes(deps: StateRouteDeps): {
     return identity?.identityId === row.ownerIdentityId;
   }
 
-  /** Carry and clear: the publish token, or the owner signed in on this origin. */
+  /**
+   * Carry and clear: the publish token, or the owner signed in on this origin.
+   * A private carry onto `editVersion` also takes a person with edit access.
+   * Returns the versions the caller reads: all of them for publisher or owner.
+   */
   async function requirePublisherOrOwner(
     row: RelicRow,
     request: Request,
     publishToken: unknown,
-    now: number
-  ): Promise<void> {
+    now: number,
+    editVersion?: number
+  ): Promise<'all' | readonly number[]> {
     if (publishToken !== undefined) {
       if (!(await publishTokenOk(row, publishToken))) {
         throw new ProblemError('invalid_publish_token');
       }
-      return;
+      return 'all';
     }
     deps.requireOwnerOrigin(request);
     const session = await deps.sessionOf(request, now);
     if (session === undefined) throw new ProblemError('sign_in_required');
-    if (!(await isOwner(row, session.email, now))) {
-      throw new ProblemError('owner_required', { relic_id: row.id });
+    if (await isOwner(row, session.email, now)) return 'all';
+    if (editVersion !== undefined && row.access === 'private') {
+      const caller = await deps.privateCaller(row, request, now, undefined);
+      // Editing is a person's: a bare link never carries.
+      const person = caller.facts.filter((fact) => fact.via === 'identity');
+      if (person.length > 0) {
+        if (
+          person.some(
+            (fact) =>
+              LEVEL_RANK[fact.level] >= LEVEL_RANK.edit &&
+              (fact.versions === 'all' || fact.versions.includes(editVersion))
+          )
+        ) {
+          return caller.reach('view');
+        }
+        throw new ProblemError('level_required', {
+          relic_id: row.id,
+          needs: 'edit',
+        });
+      }
     }
+    throw new ProblemError('owner_required', { relic_id: row.id });
   }
 
   /** The version a save must name: the latest sealed one, if private. */
@@ -253,10 +278,27 @@ export function stateRoutes(deps: StateRouteDeps): {
     let docs: StateDoc[];
     let hidden = false;
     let reachesCurrent = true;
+    // Below `comment` a caller reads values but not who saved them, judged by
+    // the version a value is read from and the one it was saved on.
+    let authors = (_epoch: number, _saved: number): boolean => true;
+    let redacted = '';
     if (row.access === 'private') {
-      const reach = await deps.privateReach(row, request, now, token);
-      reachesCurrent = reach === 'all' || reach.includes(current);
+      const caller = await deps.privateCaller(row, request, now, token);
+      const reach = caller.reach('view');
       ({ docs, hidden } = await reachableDocs(row, reach));
+      const writable = caller.atLeast('comment') ? caller.reach('comment') : [];
+      reachesCurrent = writable === 'all' || writable.includes(current);
+      if (writable !== 'all') {
+        const viewed = reach === 'all' ? undefined : new Set(reach);
+        const commented = new Set(writable);
+        authors = (epoch, saved) =>
+          commented.has(epoch) &&
+          (commented.has(saved) || viewed?.has(saved) === false);
+        // A changed level must not read as unchanged.
+        if (reach === 'all' || reach.some((v) => !commented.has(v))) {
+          redacted = `anonymous:${[...commented].sort((a, b) => a - b).join('.')}`;
+        }
+      }
     } else {
       if (token === undefined) {
         await requireShare(row, input['share_proof']);
@@ -283,10 +325,11 @@ export function stateRoutes(deps: StateRouteDeps): {
       Number(canWrite),
       Number(hidden),
       ...docs.map((doc) => `${doc.epoch}.${doc.rev}`),
+      ...(redacted === '' ? [] : [redacted]),
     ].join(':');
-    const response: StateListResponse =
+    const response =
       since === cursor
-        ? { unchanged: true, cursor }
+        ? ({ unchanged: true, cursor } satisfies StateListResponse)
         : {
             relic_id: row.id,
             current_version: current,
@@ -298,7 +341,14 @@ export function stateRoutes(deps: StateRouteDeps): {
               epoch,
               rev,
               complete,
-              entries,
+              entries: Object.fromEntries(
+                Object.entries(entries).map(([slot, entry]) => [
+                  slot,
+                  authors(epoch, entry.version)
+                    ? entry
+                    : { ...entry, author: null },
+                ])
+              ),
             })),
           };
     return Response.json(response, {
@@ -349,16 +399,15 @@ export function stateRoutes(deps: StateRouteDeps): {
       if ((await deps.sessionOf(request, now))?.email !== author) {
         throw new ProblemError('sign_in_required');
       }
-      let reach: 'all' | readonly number[] = 'all';
+      let caller: Caller | undefined;
       if (row.access === 'private') {
-        reach = await deps.privateReach(row, request, now, undefined);
+        caller = await deps.privateCaller(row, request, now, undefined);
+        caller.reach('comment');
       } else {
         await requireShare(row, input['share_proof']);
       }
       assertFence(row, version, reset);
-      if (reach !== 'all' && !reach.includes(version)) {
-        throw new ProblemError('private_access_denied', { relic_id: row.id });
-      }
+      caller?.require('comment', version);
       if (
         row.settings?.comments === false &&
         !(await isOwner(row, author, now))
@@ -483,9 +532,16 @@ export function stateRoutes(deps: StateRouteDeps): {
     );
     const version = input['version'];
     const reset = input['reset'];
+    let reads = [] as 'all' | readonly number[];
     const authorize = async (): Promise<RelicRow> => {
       const row = await relic(rawId, now);
-      await requirePublisherOrOwner(row, request, input['publish_token'], now);
+      reads = await requirePublisherOrOwner(
+        row,
+        request,
+        input['publish_token'],
+        now,
+        isCount(version) ? version : undefined
+      );
       if (!isCount(version) || !isCount(reset)) {
         throw new ProblemError('invalid_state', { relic_id: row.id });
       }
@@ -523,6 +579,15 @@ export function stateRoutes(deps: StateRouteDeps): {
       })
       .sort((a, b) => b.source.updatedAt - a.source.updatedAt);
 
+    // A complete epoch hides every earlier one, so only a carrier who reads all
+    // the earlier values may complete it.
+    const sourceReach = reads;
+    const readsAll =
+      sourceReach === 'all' ||
+      (await reachableDocs(row, 'all')).docs.every(
+        (earlier) =>
+          earlier.epoch >= target || sourceReach.includes(earlier.epoch)
+      );
     const written = new Map<string, { rev: number; before?: StateRow }>();
     const origins = new Set<number>();
     const doc = await store.mergeState(row.id, target, (stored, fresh) => {
@@ -559,12 +624,15 @@ export function stateRoutes(deps: StateRouteDeps): {
         written.set(slot, { rev });
         origins.add(source.version);
       }
-      if (written.size === 0 && current?.complete === true) return undefined;
+      const complete = readsAll || current?.complete === true;
+      if (written.size === 0 && (current?.complete === true || !complete)) {
+        return undefined;
+      }
       return {
         relicId: row.id,
         epoch: target,
         rev,
-        complete: true,
+        complete,
         reset: reset as number,
         entries,
       };

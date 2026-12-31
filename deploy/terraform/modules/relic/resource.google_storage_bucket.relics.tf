@@ -48,6 +48,7 @@ resource "google_storage_bucket" "relics" {
         "${local.store_prefix}/wrap/",
         "${local.store_prefix}/seal/",
         "${local.store_prefix}/grant/",
+        "${local.store_prefix}/link/",
         "${local.store_prefix}/invite/",
         "${local.store_prefix}/invite-claim/",
         "${local.store_prefix}/grant-by-grantee/",

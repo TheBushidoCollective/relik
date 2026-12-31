@@ -1248,8 +1248,14 @@ export function buildBar(
     // A private link and a public copy's link hold no key to show, so the copy
     // is the URL itself.
     if (view.access !== undefined) {
-      const done = publicCopy ? 'Link copied.' : LINK_COPIED_NOTE;
-      void copyText(withEntry(view.shareUrl, entryPath)).then((copied) => {
+      // A link reader passes on the link they came by.
+      const done = publicCopy
+        ? 'Link copied.'
+        : view.sharingLink !== undefined
+          ? 'Link copied. Anyone you send it to can do what you can.'
+          : LINK_COPIED_NOTE;
+      const url = view.sharingLink?.url ?? view.shareUrl;
+      void copyText(withEntry(url, entryPath)).then((copied) => {
         toast(copied ? done : COPY_FAILED_NOTE);
       });
       return;
@@ -4765,9 +4771,14 @@ export function renderComparison(
       onCompare: closeComparison,
       comparisonOpen: true,
       selectedVersion: rightVersion,
-      onShare: (opener) => {
-        openSharePanel(current, relicId, deps, opener);
-      },
+      // A reader who came by a link copies the link; sharing is the owner's.
+      ...(current.sharingLink !== undefined || current.belowComment === true
+        ? {}
+        : {
+            onShare: (opener: HTMLElement) => {
+              openSharePanel(current, relicId, deps, opener);
+            },
+          }),
     }),
     diffRow
   );
@@ -11880,6 +11891,7 @@ export function renderReady(
       tally === undefined ||
       tally === null ||
       activeView.viewOnly === true ||
+      activeView.belowComment === true ||
       activeView.settings?.decisions === false
     ) {
       decide?.remove();
@@ -11988,18 +12000,24 @@ export function renderReady(
       onSelectVersion: (version: number) => {
         void showVersion(version);
       },
-      onCompare: () => {
-        if (comparisonOpen) {
-          showSingle(activeView);
-        } else {
-          const pair = seedComparisonPair(
-            activeView.version,
-            activeView.currentVersion
-          );
-          showComparison(pair.left, pair.right);
-        }
-      },
-      ...(activeView.viewOnly === true
+      ...(activeView.belowComment === true
+        ? {}
+        : {
+            onCompare: () => {
+              if (comparisonOpen) {
+                showSingle(activeView);
+              } else {
+                const pair = seedComparisonPair(
+                  activeView.version,
+                  activeView.currentVersion
+                );
+                showComparison(pair.left, pair.right);
+              }
+            },
+          }),
+      ...(activeView.viewOnly === true ||
+      activeView.belowComment === true ||
+      activeView.sharingLink !== undefined
         ? {}
         : {
             onShare: (opener: HTMLElement) => {
@@ -12007,7 +12025,8 @@ export function renderReady(
             },
           }),
       ...(activeView.settings?.decisions === false ||
-      activeView.viewOnly === true
+      activeView.viewOnly === true ||
+      activeView.belowComment === true
         ? {}
         : { onDecide: toggleDecisions }),
       ...(decisionTally === undefined ? {} : { decisionTally }),
@@ -12091,8 +12110,11 @@ export function renderReady(
     signingOpen = undefined;
     disposeComparison = undefined;
     decisionPanel?.close();
+    // Below comment level nothing of the thread or the decisions is asked for.
+    const collaborates =
+      viewToShow.viewOnly !== true && viewToShow.belowComment !== true;
     if (
-      viewToShow.viewOnly !== true &&
+      collaborates &&
       (viewToShow !== activeView || decisionTally === undefined)
     ) {
       refreshDecisionTally(viewToShow);
@@ -12109,7 +12131,7 @@ export function renderReady(
       | ((counts: ReadonlyMap<string, number>) => void)
       | undefined;
     if (
-      viewToShow.viewOnly !== true &&
+      collaborates &&
       (viewToShow.route !== 'download' || viewToShow.folder)
     ) {
       thread = buildThread(
@@ -12240,6 +12262,8 @@ export function renderReady(
           disposed ||
           activeView !== viewToShow ||
           viewToShow.viewOnly === true ||
+          // A link never makes a signer.
+          viewToShow.sharingLink !== undefined ||
           !stage.isConnected
         )
           return;

@@ -14,7 +14,11 @@ import {
   normalizeEmail,
   type RendererClass,
 } from '@relic/format';
-import type { AttestPurpose, StatementKind } from '@relic/format/private';
+import type {
+  AccessLevel,
+  AttestPurpose,
+  StatementKind,
+} from '@relic/format/private';
 import type { CoverKind, CoverType } from '@relic/format/cover';
 import type { StateRow } from '@relic/format/state';
 import { sha256Hex } from './gcs.ts';
@@ -192,6 +196,38 @@ export interface RelicRow {
   readonly deletedVersions?: readonly number[] | undefined;
   /** Rises each time saved values are cleared; older saves are refused. */
   readonly stateReset?: number | undefined;
+  /** Private relics only: the link preview the publisher asked for. Covers are accepted only while it is set. */
+  readonly linkPreview?: { readonly title: string } | undefined;
+  /** Private relics only: the title sealed to the owner, for their own listing. */
+  readonly ownerTitle?:
+    | { readonly enc: string; readonly ct: string }
+    | undefined;
+  /** The highest version an editor, not the owner, sealed. */
+  readonly editorSealedVersion?: number | undefined;
+  /**
+   * The links whose creation committed. A link row not named here is invisible:
+   * it belongs to a create that has not committed, or lost.
+   */
+  readonly linkIds?: readonly string[] | undefined;
+  /**
+   * A version opened by a publisher that cannot wrap to links. No link is made
+   * while its upload can still land.
+   */
+  readonly legacyUpload?:
+    | { readonly version: number; readonly until: number }
+    | undefined;
+  /** Identity ID to the owner's latest signed `editor_block` for that person. */
+  readonly editorBlocks?:
+    | Readonly<
+        Record<
+          string,
+          {
+            readonly statement: Record<string, unknown>;
+            readonly identitySignature: string;
+          }
+        >
+      >
+    | undefined;
 }
 
 export interface SettingsChangeRow {
@@ -474,8 +510,64 @@ export interface SealRow {
   readonly signerId: string;
   readonly sealedAt: number;
 }
+/** The owner's level for one grant, invitation or link. Absent means `comment`, or the link's own level. */
+export interface LevelRecord {
+  readonly level: AccessLevel;
+  readonly statement: Record<string, unknown>;
+  readonly identitySignature: string;
+  readonly attestation: StoredAttestation;
+}
+/** One identity that joined a link. */
+export interface LinkMember {
+  readonly identityId: string;
+  readonly email: string;
+  readonly statement: Record<string, unknown>;
+  readonly linkSignature: string;
+  readonly identitySignature: string;
+  readonly joinedAt: number;
+}
+/** A share link: its owner-signed grant and what the holder of its secret is checked against. */
+export interface LinkRow {
+  readonly relicId: string;
+  /** Lowercase hex, derived from the secret. */
+  readonly linkId: string;
+  readonly ownerIdentityId: string;
+  readonly kemPublicKey: string;
+  readonly sigPublicKey: string;
+  /** The `recipient_key_id` of this link's wraps. */
+  readonly kemKeyId: string;
+  readonly statement: Record<string, unknown>;
+  readonly signature: string;
+  readonly signerKind: 'identity' | 'device';
+  readonly signerId: string;
+  /** Hex SHA-256 of the link's `link_auth`. */
+  readonly verifier: string;
+  readonly encryptedBundle: string;
+  /** The link secret sealed to the owner's identity key. */
+  readonly escrow: { readonly enc: string; readonly ct: string };
+  /** The owner's name for the link, sealed to them. */
+  readonly label?: { readonly enc: string; readonly ct: string } | undefined;
+  readonly versions: readonly number[];
+  readonly expiresAt?: number | undefined;
+  readonly createdAt: number;
+  readonly attestation?: StoredAttestation | undefined;
+  readonly level?: LevelRecord | undefined;
+  readonly revokedAt?: number | undefined;
+  readonly revocation?:
+    | {
+        readonly statement: Record<string, unknown>;
+        readonly signature: string;
+        readonly signerKind: 'identity' | 'device';
+        readonly signerId: string;
+      }
+    | undefined;
+  readonly lastOpenedAt?: number | undefined;
+  readonly members: readonly LinkMember[];
+}
+
 export interface GrantRow {
   readonly relicId: string;
+  readonly level?: LevelRecord | undefined;
   readonly granteeIdentityId: string;
   readonly ownerIdentityId: string;
   readonly versions: readonly number[];
@@ -495,6 +587,7 @@ export interface GrantRow {
  */
 export interface InviteRow {
   readonly relicId: string;
+  readonly level?: LevelRecord | undefined;
   /** Lowercase hex of the invitation's KEM key id. */
   readonly inviteId: string;
   readonly ownerIdentityId: string;
@@ -562,6 +655,37 @@ export interface AddressOwnedRow {
   readonly ownerAddress: string;
   readonly at: number;
 }
+/**
+ * A republish by a client that cannot wrap to links. It opens a version only if
+ * no link or editor version has committed since the row it was checked
+ * against, and marks the version so no link is made while its upload can land.
+ */
+export interface RecipientFence {
+  readonly links: number;
+  readonly editorSealedVersion: number | undefined;
+  /** How long the opened version's upload can still land. */
+  readonly until: number;
+}
+
+/** The new version's row, fenced for a publisher that cannot wrap to links. */
+export function fencedForRecipients(
+  row: RelicRow,
+  next: RelicRow,
+  fence: RecipientFence | undefined
+): RelicRow {
+  if (fence === undefined) return next;
+  if (
+    (row.linkIds?.length ?? 0) !== fence.links ||
+    row.editorSealedVersion !== fence.editorSealedVersion
+  ) {
+    throw new ProblemError('version_conflict');
+  }
+  return {
+    ...next,
+    legacyUpload: { version: next.version, until: fence.until },
+  };
+}
+
 /** The owner a verified republish writes, inside the new version's own write. */
 export interface OwnerBinding {
   readonly ownerIdentityId: string;
@@ -583,7 +707,11 @@ export interface AccessEvent {
     | 'revoke'
     | 'wrap_fetch'
     | 'delete'
-    | 'settings';
+    | 'settings'
+    | 'link_create'
+    | 'link_revoke'
+    | 'level'
+    | 'edit';
   readonly version?: number | undefined;
   readonly actorIdentityId?: string | undefined;
   readonly actorDeviceId?: string | undefined;
@@ -976,7 +1104,9 @@ export interface RelicStore {
     ownerUpdate?: { readonly ownerEmail: string | undefined },
     noticePending?: boolean,
     shareVerifierUpdate?: { readonly shareVerifier: string },
-    decisionsUpdate?: { readonly decisionsOpen: boolean }
+    decisionsUpdate?: { readonly decisionsOpen: boolean },
+    ownerBinding?: OwnerBinding,
+    recipientFence?: RecipientFence
   ): Promise<RelicRow | undefined>;
   claimVersionNotice(
     id: string,
@@ -1259,6 +1389,17 @@ export interface RelicStore {
   ): Promise<boolean>;
   deleteGrantsForRelic(relicId: string): Promise<number>;
   listGrantsForGrantee(granteeIdentityId: string): Promise<readonly GrantRow[]>;
+  /** Create-only. */
+  putLink(row: LinkRow): Promise<boolean>;
+  getLink(relicId: string, linkId: string): Promise<LinkRow | undefined>;
+  listLinks(relicId: string): Promise<readonly LinkRow[]>;
+  updateLink(
+    relicId: string,
+    linkId: string,
+    change: (r: LinkRow) => LinkRow
+  ): Promise<LinkRow | undefined>;
+  deleteLink(relicId: string, linkId: string): Promise<void>;
+  deleteLinksForRelic(relicId: string): Promise<number>;
   /** Create-only. Invitation wraps are embedded in the row. */
   putInvite(row: InviteRow): Promise<boolean>;
   getInvite(relicId: string, inviteId: string): Promise<InviteRow | undefined>;
@@ -1538,6 +1679,7 @@ export class MemoryStore implements RelicStore {
   private readonly seals = new Map<string, SealRow>();
   private readonly grants = new Map<string, GrantRow>();
   private readonly invites = new Map<string, InviteRow>();
+  private readonly links = new Map<string, LinkRow>();
   private readonly inviteClaims = new Map<string, InviteClaimIndex>();
   private readonly accessRequests = new Map<string, AccessRequestRow>();
   private readonly ownedRelics = new Map<string, OwnedRelicRow>();
@@ -1555,7 +1697,8 @@ export class MemoryStore implements RelicStore {
     noticePending?: boolean,
     shareVerifierUpdate?: { readonly shareVerifier: string },
     decisionsUpdate?: { readonly decisionsOpen: boolean },
-    ownerBinding?: OwnerBinding
+    ownerBinding?: OwnerBinding,
+    recipientFence?: RecipientFence
   ): Promise<RelicRow | undefined> {
     const row = this.relics.get(id);
     if (row === undefined) return undefined;
@@ -1589,8 +1732,9 @@ export class MemoryStore implements RelicStore {
           : row.decisionsOpen,
       ...(noticePending === true ? { noticePending: true } : {}),
     };
-    this.relics.set(id, next);
-    return next;
+    const fenced = fencedForRecipients(row, next, recipientFence);
+    this.relics.set(id, fenced);
+    return fenced;
   }
 
   async claimVersionNotice(
@@ -2665,6 +2809,47 @@ export class MemoryStore implements RelicStore {
     for (const [k, r] of this.inviteClaims) {
       if (r.relicId !== relicId) continue;
       this.inviteClaims.delete(k);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  async putLink(row: LinkRow): Promise<boolean> {
+    const k = compositeKey(row.relicId, row.linkId);
+    if (this.links.has(k)) return false;
+    this.links.set(k, row);
+    return true;
+  }
+
+  async getLink(relicId: string, linkId: string): Promise<LinkRow | undefined> {
+    return this.links.get(compositeKey(relicId, linkId));
+  }
+
+  async listLinks(relicId: string): Promise<readonly LinkRow[]> {
+    return [...this.links.values()]
+      .filter((r) => r.relicId === relicId)
+      .sort(
+        (a, b) => a.createdAt - b.createdAt || (a.linkId < b.linkId ? -1 : 1)
+      );
+  }
+
+  async updateLink(
+    relicId: string,
+    linkId: string,
+    change: (r: LinkRow) => LinkRow
+  ): Promise<LinkRow | undefined> {
+    return updateEntry(this.links, compositeKey(relicId, linkId), change);
+  }
+
+  async deleteLink(relicId: string, linkId: string): Promise<void> {
+    this.links.delete(compositeKey(relicId, linkId));
+  }
+
+  async deleteLinksForRelic(relicId: string): Promise<number> {
+    let removed = 0;
+    for (const [k, r] of this.links) {
+      if (r.relicId !== relicId) continue;
+      this.links.delete(k);
       removed += 1;
     }
     return removed;

@@ -789,7 +789,7 @@ Decision and passkey routes read JSON request bodies via a streaming reader capp
 
 ## 10. Private reliks
 
-A direct private relik link carries no key. Each version has its own content key, wrapped to an authorized reader's identity. An invitation link instead carries a temporary invitation key in its fragment and also requires the invited address's session. The server stores wraps, seals, grants, requests, invitations, claims, owner indexes and an access log. It never stores a plaintext content key or the invitation private key.
+A private relik's own URL carries no key. A share link carries a link secret (10.10), never a content key. Each version has its own content key, wrapped to an authorized reader's identity. An invitation link instead carries a temporary invitation key in its fragment and also requires the invited address's session. The server stores wraps, seals, grants, requests, invitations, claims, owner indexes and an access log. It never stores a plaintext content key or the invitation private key.
 
 ### 10.1 Routes
 
@@ -853,7 +853,7 @@ Changed existing routes:
 
 ### 10.2 The regulated profile
 
-Every private relik is regulated. The server enforces these, and the shell and the card follow from them:
+Every private relik is regulated. The server enforces these, and the shell and the card follow from them. Sharing links (10.10, added 2026-12-30) lift two of them when a client asks: `lifetime: 'never'` publishes with no expiry, and `link_preview` allows a title and a cover.
 
 - A private grant or republish with a non-empty `title`, `owner_email` or `share_verifier` refuses with `400 private_policy_violation`, and `policy_check` names that field.
 - A private grant with no `ttl_days` takes `privateDefaultTtlDays` (30). A `ttl_days` above `privateMaxTtlDays` (365) refuses with `private_policy_violation` and `policy_check: 'ttl'`.
@@ -1006,6 +1006,20 @@ These are limits the build keeps by design or defers. Each is stated where it ap
 - **Leftover grant wraps.** A failed grant can leave `m/wrap/` objects. They authorize nothing without a covering current role and can be replaced by a later grant or removed by a key sweep, version deletion or relik deletion. GCS cannot atomically condition a wrap write on the relik row or tombstone. A write delayed across deletion can land after the delete sweep, and a process death or storage failure before its post-write check or cleanup can leave it in storage until relik deletion or lifecycle erasure. It cannot be served for the deleted version or removed relik.
 - **Stolen owner session and missing wraps.** An attacker with an owner session can backfill bad bytes for a missing covered wrap. The client's signed-seal key commitment makes those bytes fail closed.
 - **Concurrent version completion.** Two completions of the same unsealed version can delete each other's wraps. This pre-existing seal race is not fixed by grant and claim authorization.
+
+### 10.10 Sharing links
+
+Added 2026-12-30. The contract is `docs/plans/sharing-links/plan.md` D2 to D10; this records what is served. `RELIC_SHARING_LINKS` (empty, an address list, or `all`) gates making links and setting levels; opening and turning off always work. `RELIC_LINK_PUBLISH` (`allowed` or `refused`) gates only new link reliks, which then answer `409 link_publish_closed`; republishing existing ones always works.
+
+A caller's level is `view`, `comment` or `edit`, from a publish token, a signed-in identity or a link proof (`x-relic-link: <link_id>.<proof>`, never logged). `view` reads the file, its version list and saved values without authors. Reading or writing comments and decisions and saving a value need `comment`, and every write needs a signed-in session. A caller below the level gets `403 level_required`. No stored level means `comment`.
+
+- `POST /api/relics/{id}/links`: create. The owner session, or an approved device with `device_auth`. An edit link needs the owner identity and an attestation.
+- `POST /api/relics/{id}/links/list` and `POST /api/relics/{id}/links/{linkId}/revoke`: the same callers. Revoking refuses the link's next request with `410 link_revoked`; an expired link answers `410 link_expired`, and an unknown link or wrong proof `404 link_not_found`.
+- `POST /api/relics/{id}/links/open`: the link proof. The key, mint, access, comments, decisions and saved-value routes also accept it.
+- `POST /api/relics/{id}/levels`: the owner's attested level for a person, an invitation or a link.
+- `POST /api/relics/{id}/republish` on a private relik that has a live link refuses a client that does not send `recipients: 2` with `409 client_outdated`, before a version opens. A client that does sends `base_version`.
+
+Limits: 20 live links per relik, 60 link creations an hour per owner, and 600 link opens, keys and mints an hour per IP. Publishing a new version through an edit link or invite is not built.
 
 ## 11. Live relik settings
 

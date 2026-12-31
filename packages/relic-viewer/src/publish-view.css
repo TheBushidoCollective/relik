@@ -196,7 +196,7 @@
   max-width: 14rem;
 }
 
-.pub-input[aria-invalid='true'] {
+.pub-input[aria-invalid="true"] {
   border-color: var(--oxide);
 }
 
@@ -236,6 +236,22 @@
 
 .pub-choice input:disabled + span {
   color: var(--ink-soft);
+}
+
+/* Each access choice keeps its explanation under its own label. */
+.pub .pub-open-choices .pub-help {
+  margin: 0 0 0.75rem 1.55rem;
+}
+
+/* The link field breaks anywhere; words must not. */
+.pub .pub-phrase {
+  word-break: normal;
+}
+
+.pub-second-way:not(:empty) {
+  margin: 1.25rem 0;
+  padding-top: 1rem;
+  border-top: 1px solid var(--rule);
 }
 
 .pub-setup {
@@ -290,7 +306,19 @@
 
 /* The page's own actions keep their labels at every width, unlike the bar's,
    which collapse to icons. */
-.pub .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open) span) {
+.pub
+  .action
+  span:not(.action-count, .decision-tally, .decision-tally > span):not(
+    :is(
+        .share-panel,
+        .decision-panel,
+        .copy-panel,
+        .band-more-list,
+        .card-actions,
+        .large-open
+      )
+      span
+  ) {
   position: static;
   width: auto;
   height: auto;

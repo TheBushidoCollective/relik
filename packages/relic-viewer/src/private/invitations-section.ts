@@ -1,4 +1,5 @@
 import {
+  type AccessLevel,
   formatFingerprint,
   type InviteJSON,
   type PrivateAccessJSON,
@@ -11,6 +12,7 @@ import {
   type GrantTarget,
 } from './direct-share.ts';
 import { listInvites, revokeInvite } from './invite-wire.ts';
+import { levelPick, setAccessLevel, verifiedLevel } from './links-section.ts';
 import {
   fingerprintGroups,
   h,
@@ -60,17 +62,29 @@ function addressList(emails: readonly string[]): (Node | string)[] {
   ]);
 }
 
+/** Set when the owner is offered levels on invitations. */
+export interface InvitationLevels {
+  readonly edits: boolean;
+  /** The owner's signing key, which every stored level is checked against. */
+  readonly ownerSigPublicKey: Uint8Array;
+}
+
 export function createInvitationsSection(options: {
   readonly relicId: string;
   readonly deps: ViewerDeps;
   readonly onChanged: () => void;
   readonly inviteAgain: (email: string) => void;
-}): { element: HTMLElement; update(access: PrivateAccessJSON): Promise<void> } {
+}): {
+  element: HTMLElement;
+  /** Repaints the list; resolves to the number of invitations still open. */
+  update(access: PrivateAccessJSON, levels?: InvitationLevels): Promise<number>;
+} {
   const section = h('section', {
     class: 'panel-section',
     'data-invites-section': true,
   });
   let access: PrivateAccessJSON;
+  let levels: InvitationLevels | undefined;
   const selected = new Map<string, GrantTarget>();
   const openCount = h('span', {});
   const notice = h('div', {
@@ -117,18 +131,76 @@ export function createInvitationsSection(options: {
     error.hidden = false;
     error.textContent = problemMessage(err);
   }
-  async function update(next: PrivateAccessJSON): Promise<void> {
+  /** Grant the accepted invitations of `targets`, at their levels, in one tap. */
+  function confirmTargets(
+    targets: readonly GrantTarget[],
+    button: HTMLButtonElement
+  ): void {
+    const restore = waiting(button);
+    const confirmed = targets.map((target) => target.party.email);
+    const versions = Array.from(
+      { length: access.sealed_version ?? 0 },
+      (_, i) => i + 1
+    ).filter((version) => !access.me.deleted_versions.includes(version));
+    void shareBatch(options.deps, {
+      relicId: options.relicId,
+      versions,
+      relicExpiresAt:
+        access.expires_at === null
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(access.expires_at),
+      grants: targets,
+      invites: [],
+      origin: new URL(options.deps.locationHref).origin,
+    })
+      .then(() => {
+        showNotice(
+          'Shared directly with ',
+          ...addressList(confirmed),
+          '. Relik emails them now.'
+        );
+        options.onChanged();
+      })
+      .catch(showError)
+      .finally(() => {
+        restore();
+        confirm.disabled = selected.size === 0;
+      });
+  }
+  async function update(
+    next: PrivateAccessJSON,
+    nextLevels?: InvitationLevels
+  ): Promise<number> {
     access = next;
+    levels = nextLevels;
     const invites = await listInvites(options.deps, options.relicId);
     selected.clear();
     const nodes: HTMLElement[] = [];
     for (const invite of invites) {
       const look = STATE_LOOK[invite.status];
+      const level =
+        levels === undefined
+          ? undefined
+          : await verifiedLevel(
+              levels.ownerSigPublicKey,
+              {
+                relicId: options.relicId,
+                kind: 'invite',
+                id: invite.invite_id,
+              },
+              invite.level
+            );
       const main = h(
         'div',
         { class: 'row-main' },
         h('strong', {}, invite.invited_email),
-        h('span', { class: 'row-meta' }, stateCopy(invite))
+        h(
+          'span',
+          { class: 'row-meta' },
+          invite.status === 'claimed' && level === 'edit'
+            ? 'Accepted your invitation. They can comment now, and edit once you confirm it\u2019s them.'
+            : stateCopy(invite)
+        )
       );
       const end = h(
         'div',
@@ -159,20 +231,6 @@ export function createInvitationsSection(options: {
         try {
           await verifiedPartyKeys(invite.claimed_by);
           const target = await grantTargetFor(invite.claimed_by);
-          const check = h('input', {
-            type: 'checkbox',
-            class: 'row-check',
-            checked: true,
-            'data-confirm-pick': true,
-            'aria-label': `Confirm ${invite.invited_email}`,
-          });
-          selected.set(invite.invite_id, target);
-          check.addEventListener('change', () => {
-            if (check.checked) selected.set(invite.invite_id, target);
-            else selected.delete(invite.invite_id);
-            confirm.disabled = selected.size === 0;
-          });
-          lead = check;
           extra = h(
             'div',
             { class: 'row-extra' },
@@ -186,12 +244,100 @@ export function createInvitationsSection(options: {
               ...fingerprintGroups(formatFingerprint(target.fingerprint))
             )
           );
+          if (level === 'edit') {
+            // Editing is confirmed one person at a time, after the owner has
+            // seen who holds the key.
+            const editing = h(
+              'button',
+              {
+                type: 'button',
+                class: 'action primary',
+                'data-action': 'confirm-editor',
+              },
+              'Confirm editing with passkey'
+            );
+            editing.addEventListener('click', () =>
+              confirmTargets([{ ...target, level: 'edit' }], editing)
+            );
+            const keep = h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn',
+                'data-action': 'keep-comment',
+              },
+              'Keep at comment'
+            );
+            keep.addEventListener('click', () =>
+              confirmTargets([target], keep)
+            );
+            extra.append(editing, keep);
+          } else {
+            let picked: AccessLevel | undefined = level;
+            const choice = (): GrantTarget =>
+              picked === undefined ? target : { ...target, level: picked };
+            const check = h('input', {
+              type: 'checkbox',
+              class: 'row-check',
+              checked: true,
+              'data-confirm-pick': true,
+              'aria-label': `Confirm ${invite.invited_email}`,
+            });
+            selected.set(invite.invite_id, choice());
+            check.addEventListener('change', () => {
+              if (check.checked) selected.set(invite.invite_id, choice());
+              else selected.delete(invite.invite_id);
+              confirm.disabled = selected.size === 0;
+            });
+            lead = check;
+            if (levels !== undefined && level !== undefined) {
+              end.prepend(
+                levelPick({
+                  value: level,
+                  name: invite.invited_email,
+                  edits: levels.edits,
+                  onChange: (next) => {
+                    picked = next;
+                    if (check.checked) selected.set(invite.invite_id, choice());
+                  },
+                })
+              );
+            }
+          }
         } catch {
           lead = h('span', { class: 'row-dot' }, icon('warn'));
           main.append(
             h('span', { class: 'row-meta is-oxide' }, 'Reload and try again.')
           );
         }
+      }
+      if (
+        invite.status === 'open' &&
+        levels !== undefined &&
+        level !== undefined
+      ) {
+        end.prepend(
+          levelPick({
+            value: level,
+            name: invite.invited_email,
+            edits: levels.edits,
+            afterConfirm: true,
+            onChange: async (next) => {
+              try {
+                await setAccessLevel(
+                  options.deps,
+                  options.relicId,
+                  { kind: 'invite', id: invite.invite_id },
+                  next
+                );
+              } catch (err) {
+                showError(err);
+                throw err;
+              }
+              options.onChanged();
+            },
+          })
+        );
       }
       if (invite.status === 'open' || invite.status === 'claimed') {
         const open = invite.status === 'open';
@@ -246,37 +392,10 @@ export function createInvitationsSection(options: {
     setChildren(openCount, open === 0 ? '' : `${open} open`);
     foot.hidden = !invites.some((invite) => invite.status === 'claimed');
     confirm.disabled = selected.size === 0;
+    return open;
   }
   confirm.addEventListener('click', () => {
-    const restore = waiting(confirm);
-    const confirmed = [...selected.values()].map(
-      (target) => target.party.email
-    );
-    const versions = Array.from(
-      { length: access.sealed_version ?? 0 },
-      (_, i) => i + 1
-    ).filter((version) => !access.me.deleted_versions.includes(version));
-    void shareBatch(options.deps, {
-      relicId: options.relicId,
-      versions,
-      relicExpiresAt: Date.parse(access.expires_at),
-      grants: [...selected.values()],
-      invites: [],
-      origin: new URL(options.deps.locationHref).origin,
-    })
-      .then(() => {
-        showNotice(
-          'Shared directly with ',
-          ...addressList(confirmed),
-          '. Relik emails them now.'
-        );
-        options.onChanged();
-      })
-      .catch(showError)
-      .finally(() => {
-        restore();
-        confirm.disabled = selected.size === 0;
-      });
+    confirmTargets([...selected.values()], confirm);
   });
   section.append(
     h('h3', {}, 'Invitations', openCount),

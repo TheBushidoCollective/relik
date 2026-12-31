@@ -39,6 +39,11 @@ module "service" {
     # serving and revoking existing copies need it with the flag empty.
     RELIC_PUBLIC_COPIES       = var.public_copies
     RELIC_PUBLIC_COPY_KMS_KEY = google_kms_crypto_key.public_copy.id
+
+    # Sharing links: who may make links, set levels and edit, and whether new
+    # link reliks can still be published.
+    RELIC_SHARING_LINKS = var.sharing_links
+    RELIC_LINK_PUBLISH  = var.link_publish
   })
 
   # Gated on the from address rather than a second flag. Cloud Run fails a

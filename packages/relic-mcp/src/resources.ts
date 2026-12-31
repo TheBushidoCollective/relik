@@ -576,7 +576,7 @@ export async function handleResourceRequest(
         return errorResponse(
           id,
           RESOURCE_NOT_FOUND,
-          `${String(uri)} is not a relic:// resource. Use relic://<relik id> or relic://<relik id>/comments.`
+          `That is not a relic:// resource. Use relic://<relik id> or relic://<relik id>/comments.`
         );
       }
       try {

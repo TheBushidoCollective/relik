@@ -10,6 +10,8 @@
 
 import { normalizeEmail } from '@relic/format';
 import {
+  type AccessLevel,
+  type AccessSubjectKind,
   encodeBase64url,
   generateInviteKeyPair,
   type GrantLookupJSON,
@@ -23,7 +25,7 @@ import {
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import { privateApi } from './fingerprint-input.ts';
-import { nowMs } from './keys.ts';
+import { nowMs, type StatementDraft } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
 import { VerificationRefusedError } from './refusal.ts';
 import { verifiedPartyKeys } from './rekey.ts';
@@ -49,12 +51,16 @@ export type ShareRow =
 export interface GrantTarget {
   readonly party: PartyJSON;
   readonly fingerprint: string;
+  /** Signed with the grant when it is not `comment`, which no level means. */
+  readonly level?: AccessLevel;
 }
 
 /** An address with no key yet, invited for `days` days. */
 export interface InviteTarget {
   readonly email: string;
   readonly days: number;
+  /** An `edit` invitee starts at comment until the owner confirms them. */
+  readonly level?: AccessLevel;
 }
 
 /** A link to send. It holds the invitation's private key, so it lives only in the page. */
@@ -197,7 +203,7 @@ export async function shareBatch(
   const now = nowMs(deps);
   if (
     batch.grants.length + batch.invites.length > SHARE_PREFILL_MAX ||
-    !Number.isFinite(batch.relicExpiresAt) ||
+    Number.isNaN(batch.relicExpiresAt) ||
     batch.relicExpiresAt <= now ||
     batch.invites.some(
       ({ days }) =>
@@ -237,6 +243,27 @@ export async function shareBatch(
     })
   );
 
+  const levelFor = (
+    owner: string,
+    kind: AccessSubjectKind,
+    id: string,
+    level: AccessLevel | undefined
+  ): StatementDraft[] =>
+    level === undefined || level === 'comment'
+      ? []
+      : [
+          {
+            kind: 'access_level',
+            statement: {
+              at: now,
+              level,
+              owner_identity_id: owner,
+              relic_id: batch.relicId,
+              subject_id: id,
+              subject_kind: kind,
+            },
+          },
+        ];
   const tapped = await privateKeysOf(deps).attest(deps, {
     purpose: 'grant',
     relicId: batch.relicId,
@@ -253,6 +280,14 @@ export async function shareBatch(
           versions,
         },
       })),
+      ...batch.grants.flatMap((grant) =>
+        levelFor(
+          owner,
+          'identity',
+          grant.party.identity.identity_id,
+          grant.level
+        )
+      ),
       ...invitations.map((item) => ({
         kind: 'invite' as const,
         statement: {
@@ -265,6 +300,9 @@ export async function shareBatch(
           versions,
         },
       })),
+      ...invitations.flatMap((item) =>
+        levelFor(owner, 'invite', item.inviteId, item.invite.level)
+      ),
     ],
   });
 

@@ -2,16 +2,26 @@ import {
   encryptedSize,
   generateKey,
   generateRelicId,
+  isStorableTitle,
+  keyToMnemonic,
+  linkUrl,
   normalizeEmail,
   Sha256,
   type RendererClass,
 } from '@relic/format';
 import {
+  decodeBase64url,
+  deriveLinkSecrets,
   encodeBase64url,
+  encryptLinkBundle,
+  generateIdentityKeys,
+  generateLinkSecret,
   kemKeyIdOf,
   keyCommitment,
   ownerPublishBodySha256,
   parseStatement,
+  sealLinkEscrow,
+  sealOwnerTitle,
   signStatement,
   statementBytes,
   type DevicePublicJSON,
@@ -26,6 +36,11 @@ import {
   verifyStatement,
   wrapVersionKey,
 } from '@relic/format/private';
+import {
+  type CoverPreview,
+  type CoverUploadResult,
+  uploadPublishCover,
+} from '../publish-cover.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import {
   attest,
@@ -33,6 +48,7 @@ import {
   nowMs,
   postJson,
   PrivateRequestError,
+  readField,
   recipientOf,
   type ReviewedPrivateOwner,
   type UnlockedIdentity,
@@ -64,12 +80,43 @@ export type PrivatePublishPhase =
     }
   | { readonly kind: 'finishing' };
 
+/** The link made with a new relik. A null `url` means it may not exist. */
+export type PublishedLink =
+  | {
+      readonly level: 'view' | 'comment';
+      /** A credential: it carries the link secret. */
+      readonly url: string;
+      readonly words: readonly string[];
+    }
+  | { readonly level: 'view' | 'comment'; readonly url: null };
+
 export interface PrivatePublishResult {
+  /** The relik's address, which carries no key. */
   readonly url: string;
   readonly relicId: string;
-  readonly relicExpiresAt: string;
+  /** Null when the relik never expires, which only `sharing` can ask for. */
+  readonly relicExpiresAt: string | null;
   readonly rendererClass: RendererClass;
   readonly access: 'private';
+  readonly link?: PublishedLink;
+  /** Whether the preview picture that was asked for is up. */
+  readonly cover?: CoverUploadResult;
+}
+
+/**
+ * What the sharing review chose, sent only to a service that offers this owner
+ * sharing links. With it, no `ttlDays` means the relik never expires.
+ */
+export interface PrivatePublishSharing {
+  /** Make a link of this level once the relik is sealed. */
+  readonly link?: 'view' | 'comment';
+  /** What a link preview may show. Null keeps the address silent. */
+  readonly preview: {
+    readonly title: string;
+    readonly cover?: CoverPreview;
+  } | null;
+  /** Sealed to the owner for their dashboard. Empty sends none. */
+  readonly ownerTitle: string;
 }
 
 export interface PrivatePublisherOptions {
@@ -77,6 +124,7 @@ export interface PrivatePublisherOptions {
   readonly source: PrivatePublishSource;
   readonly owner: ReviewedPrivateOwner;
   readonly ttlDays?: number;
+  readonly sharing?: PrivatePublishSharing;
   readonly decisions?: boolean;
   readonly signal?: AbortSignal;
   readonly onPhase?: (phase: PrivatePublishPhase) => void;
@@ -103,7 +151,7 @@ interface Pending {
   readonly ciphertext: Blob | Uint8Array;
   readonly digest: string;
   readonly identity: UnlockedIdentity;
-  expiresAt?: string;
+  expiresAt?: string | null;
   stage: 'grant' | 'upload' | 'seal';
   completionAttempted: boolean;
 }
@@ -111,7 +159,7 @@ interface Pending {
 interface UploadGrant {
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  readonly expiresAt: string;
+  readonly expiresAt: string | null;
 }
 
 interface Roster {
@@ -161,9 +209,11 @@ function uploadGrant(
   size: number,
   serviceOrigin: string,
   now: number,
-  expectedExpiry?: string
+  never: boolean,
+  expectedExpiry?: string | null
 ): UploadGrant {
   const grant = record(value);
+  const expires = grant['relic_expires_at'];
   if (
     grant['relic_id'] !== relicId ||
     grant['access'] !== 'private' ||
@@ -173,11 +223,12 @@ function uploadGrant(
     typeof grant['upload_expires_at'] !== 'string' ||
     !Number.isFinite(Date.parse(grant['upload_expires_at'])) ||
     Date.parse(grant['upload_expires_at']) <= now ||
-    typeof grant['relic_expires_at'] !== 'string' ||
-    !Number.isFinite(Date.parse(grant['relic_expires_at'])) ||
-    Date.parse(grant['relic_expires_at']) <= now ||
-    (expectedExpiry !== undefined &&
-      grant['relic_expires_at'] !== expectedExpiry) ||
+    (never
+      ? expires !== null
+      : typeof expires !== 'string' ||
+        !Number.isFinite(Date.parse(expires)) ||
+        Date.parse(expires) <= now) ||
+    (expectedExpiry !== undefined && expires !== expectedExpiry) ||
     'publish_token' in grant
   ) {
     throw new PrivateRequestError('invalid_private_grant', 0);
@@ -204,20 +255,25 @@ function uploadGrant(
     throw new PrivateRequestError('invalid_private_grant', 0);
   }
   const headers = record(grant['upload_headers']);
-  const expectedTime = new Date(grant['relic_expires_at']).toISOString();
+  // A relik that never expires signs no erasure time.
+  const expectedTime = never
+    ? undefined
+    : new Date(expires as string).toISOString();
   if (
     headers['content-length'] !== String(size) ||
     headers['x-goog-custom-time'] !== expectedTime ||
     Object.keys(headers).some(
-      (key) => key !== 'content-length' && key !== 'x-goog-custom-time'
+      (key) =>
+        key !== 'content-length' && (never || key !== 'x-goog-custom-time')
     )
   ) {
     throw new PrivateRequestError('invalid_private_grant', 0);
   }
   return {
     url: url.href,
-    headers: { 'x-goog-custom-time': expectedTime },
-    expiresAt: grant['relic_expires_at'],
+    headers:
+      expectedTime === undefined ? {} : { 'x-goog-custom-time': expectedTime },
+    expiresAt: expires as string | null,
   };
 }
 
@@ -257,7 +313,7 @@ async function readBack(
       {},
       options.signal
     )
-  ) as unknown as KeyJSON;
+  ) as unknown as KeyJSON & { readonly owner: PartyJSON };
   if (
     answer.relic_id !== p.relicId ||
     answer.version !== 1 ||
@@ -423,6 +479,89 @@ async function sealPending(
   throw new PrivateRequestError('recipients_changed', 409);
 }
 
+/**
+ * Make a link for a sealed first version, signed with the identity the publish
+ * tap already opened. The secret goes into the returned URL and nowhere else.
+ */
+async function createLink(
+  p: Pending,
+  level: 'view' | 'comment',
+  options: PrivatePublisherOptions
+): Promise<PublishedLink> {
+  const { identity, relicId } = p;
+  const secret = generateLinkSecret();
+  try {
+    const { linkId, linkVerifier, linkKek } = await deriveLinkSecrets(
+      secret,
+      relicId
+    );
+    const keys = await generateIdentityKeys();
+    const wrap = await wrapVersionKey({
+      recipientPublicKey: keys.kemPublicKey,
+      relicId,
+      version: 1,
+      key: p.key,
+    });
+    const statement = parseStatement('link_grant', {
+      at: nowMs(options.deps),
+      expires_at: null,
+      kem_public_key: encodeBase64url(keys.kemPublicKey),
+      level,
+      link_id: linkId,
+      owner_identity_id: identity.identityId,
+      relic_id: relicId,
+      sig_public_key: encodeBase64url(keys.sigPublicKey),
+      signer_id: identity.identityId,
+      versions: [1],
+    });
+    const answer = await postJson(
+      options.deps,
+      `/api/relics/${relicId}/links`,
+      {
+        statement: { ...statement },
+        signature: await signStatement(
+          (bytes) => identity.sign(bytes),
+          statementBytes('link_grant', statement)
+        ),
+        signer_kind: 'identity',
+        link_verifier: linkVerifier,
+        encrypted_bundle: await encryptLinkBundle({
+          kek: linkKek,
+          keys,
+          relicId,
+          linkId,
+          ownerIdentityId: identity.identityId,
+        }),
+        escrow: await sealLinkEscrow({
+          secret,
+          relicId,
+          ownerKemPublicKey: identity.kemPublicKey,
+        }),
+        label: null,
+        wraps: [
+          {
+            recipient_key_id: wrap.recipientKeyId,
+            version: 1,
+            enc: wrap.enc,
+            ct: wrap.ct,
+          },
+        ],
+      },
+      options.signal
+    );
+    if (readField(readField(answer, 'link'), 'link_id') !== linkId) {
+      throw new PrivateRequestError('invalid_link_answer', 0);
+    }
+    return {
+      level,
+      url: linkUrl(options.deps.serviceOrigin, relicId, secret),
+      words: keyToMnemonic(secret),
+    };
+  } finally {
+    secret.fill(0);
+  }
+}
+
 export function createPrivatePublisher(
   options: PrivatePublisherOptions
 ): PrivatePublisher {
@@ -457,6 +596,7 @@ export function createPrivatePublisher(
       bytesLength(p.ciphertext),
       options.deps.serviceOrigin,
       nowMs(options.deps),
+      options.sharing !== undefined && options.ttlDays === undefined,
       p.expiresAt
     );
     p.expiresAt = grant.expiresAt;
@@ -495,17 +635,49 @@ export function createPrivatePublisher(
     requireActive();
     phase({ kind: 'finishing' });
     await sealPending(p, activeOptions);
+    return publishedResult(p);
+  }
+
+  /**
+   * The relik is sealed. Add the preview picture and the link, neither of which
+   * can undo the publish, then forget the version key.
+   */
+  async function publishedResult(p: Pending): Promise<PrivatePublishResult> {
     await loadReviewedIdentity(options.deps, options.owner, abort.signal);
     requireActive();
     if (p.expiresAt === undefined)
       throw new PrivateRequestError('invalid_private_grant', 0);
-    const url = new URL(`/${p.relicId}`, options.deps.serviceOrigin);
+    const cover = options.sharing?.preview?.cover;
+    const coverResult =
+      cover === undefined
+        ? undefined
+        : await uploadPublishCover(
+            options.deps.serviceOrigin,
+            p.relicId,
+            undefined,
+            cover,
+            (input, init) =>
+              options.deps.fetch(input, { ...init, signal: abort.signal })
+          );
+    requireActive();
+    const level = options.sharing?.link;
+    let link: PublishedLink | undefined;
+    if (level !== undefined) {
+      try {
+        link = await createLink(p, level, activeOptions);
+      } catch {
+        link = { level, url: null };
+      }
+      requireActive();
+    }
     result = {
-      url: url.href,
+      url: new URL(`/${p.relicId}`, options.deps.serviceOrigin).href,
       relicId: p.relicId,
       relicExpiresAt: p.expiresAt,
       rendererClass: options.source.rendererClass,
       access: 'private',
+      ...(link === undefined ? {} : { link }),
+      ...(coverResult === undefined ? {} : { cover: coverResult }),
     };
     p.key.fill(0);
     pending = undefined;
@@ -551,6 +723,26 @@ export function createPrivatePublisher(
       const relicId = generateRelicId();
       const key = generateKey();
       unretainedKey = key;
+      // The dashboard title is sealed to the owner's key before the tap, and
+      // checked against the key the tap opens before anything is sent.
+      const sharing = options.sharing;
+      let ownerKemKey: string | undefined;
+      let ownerTitle: { enc: string; ct: string } | null = null;
+      if (sharing !== undefined && isStorableTitle(sharing.ownerTitle)) {
+        const state = await loadReviewedIdentity(
+          options.deps,
+          options.owner,
+          abort.signal
+        );
+        ownerKemKey = state.identity?.kem_public_key;
+        if (ownerKemKey === undefined)
+          throw new PrivateRequestError('private_owner_mismatch', 0);
+        ownerTitle = await sealOwnerTitle({
+          title: sharing.ownerTitle,
+          relicId,
+          ownerKemPublicKey: decodeBase64url(ownerKemKey),
+        });
+      }
       phase({ kind: 'encrypting' });
       const ciphertext = await options.source.encrypt(key);
       if (abort.signal.aborted) {
@@ -572,6 +764,16 @@ export function createPrivatePublisher(
         access: 'private',
         ...(options.ttlDays === undefined ? {} : { ttl_days: options.ttlDays }),
         ...(options.decisions === true ? { decisions: true } : {}),
+        ...(sharing === undefined
+          ? {}
+          : {
+              ...(options.ttlDays === undefined ? { lifetime: 'never' } : {}),
+              link_preview:
+                sharing.preview === null
+                  ? null
+                  : { title: sharing.preview.title },
+              owner_title: ownerTitle,
+            }),
       };
       const hash = await ownerPublishBodySha256(body);
       const signed = await attest(
@@ -598,6 +800,13 @@ export function createPrivatePublisher(
       if (abort.signal.aborted) {
         key.fill(0);
         requireActive();
+      }
+      if (
+        ownerKemKey !== undefined &&
+        encodeBase64url(signed.identity.kemPublicKey) !== ownerKemKey
+      ) {
+        key.fill(0);
+        throw new PrivateRequestError('private_owner_mismatch', 0);
       }
       const p: Pending = {
         relicId,
@@ -649,20 +858,6 @@ export function createPrivatePublisher(
     if (p.stage === 'seal') {
       try {
         await readBack(p, activeOptions);
-        await loadReviewedIdentity(options.deps, options.owner, abort.signal);
-        requireActive();
-        if (p.expiresAt === undefined)
-          throw new PrivateRequestError('invalid_private_grant', 0);
-        result = {
-          url: new URL(`/${p.relicId}`, options.deps.serviceOrigin).href,
-          relicId: p.relicId,
-          relicExpiresAt: p.expiresAt,
-          rendererClass: options.source.rendererClass,
-          access: 'private',
-        };
-        p.key.fill(0);
-        pending = undefined;
-        return result;
       } catch (error) {
         if (
           !(error instanceof PrivateRequestError) ||
@@ -671,8 +866,9 @@ export function createPrivatePublisher(
           throw error;
         if (p.completionAttempted)
           throw new PrivateRequestError('private_publish_in_progress', 0);
+        return finish(p);
       }
-      return finish(p);
+      return publishedResult(p);
     }
     let reissued: unknown;
     try {

@@ -43,6 +43,7 @@ import {
   sha256Hex,
 } from './context.ts';
 import { verifyAttestation } from './attest.ts';
+import { type SharingJSON, sharingJson } from './access.ts';
 import {
   identitySigner,
   currentIdentity,
@@ -337,6 +338,17 @@ export async function revokeDevice(
     ...current,
     recipientsEpoch: current.recipientsEpoch + 1,
   }));
+  // A link this device is still making must not commit after this answers, or
+  // the owner's list of its links would miss it. Each private relik's epoch
+  // moves after the mark: a create that read the relik earlier loses its
+  // compare-and-swap, and one that reads it later finds the device revoked.
+  for (const owned of await env.store.listOwnedRelics(owner.identityId)) {
+    if (owned.access !== 'private') continue;
+    await env.store.updateRelic(owned.relicId, (row) => ({
+      ...row,
+      accessEpoch: (row.accessEpoch ?? 0) + 1,
+    }));
+  }
   // A failed sweep leaves the device revoked; the owner's retry sweeps again.
   const fresh = (await env.store.getIdentity(owner.identityId)) ?? owner;
   await sweepWrapsFor(env, fresh, [device.kemKeyId]);
@@ -492,6 +504,7 @@ export async function deviceContext(
   recovery: RecoveryJSON | null;
   recovery_statement: SignedStatementJSON | null;
   owner_epoch: number;
+  sharing: SharingJSON;
 }> {
   const device = await verifyDeviceRequest(env, {
     deviceId: input.deviceId,
@@ -514,5 +527,6 @@ export async function deviceContext(
         : await recoveryJson(env, owner.recovery),
     recovery_statement: recoveryStatementJson(owner),
     owner_epoch: owner.recipientsEpoch,
+    sharing: sharingJson(env.config, owner.email),
   };
 }

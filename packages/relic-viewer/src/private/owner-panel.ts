@@ -11,6 +11,7 @@
  */
 
 import {
+  type AccessLevel,
   type AccessRequestStatement,
   decodeBase64url,
   formatFingerprint,
@@ -30,15 +31,37 @@ import type { ViewerDeps } from '../viewer.ts';
 import { createDeleteDialog, type DeleteDialog } from './delete.ts';
 import { createShareSection } from './share-section.ts';
 import { createInvitationsSection } from './invitations-section.ts';
-import { describeVersions, formatUtcDay } from './access-log.ts';
+import {
+  describeVersions,
+  formatUtcDay,
+  versionsSentence,
+} from './access-log.ts';
 import {
   fingerprintGroups,
   h,
+  icon,
   privateApi,
   problemMessage,
   setChildren,
   waiting,
 } from './fingerprint-input.ts';
+import {
+  CAN_LABEL,
+  checkLinks,
+  type CheckedLink,
+  createLinksSection,
+  isOpen,
+  levelKey,
+  levelPick,
+  listLinks,
+  ownerKeysOf,
+  plural,
+  setAccessLevel,
+  type SharingFlags,
+  sharingOf,
+  verifiedLevel,
+} from './links-section.ts';
+import { nowMs } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
 import { VerificationRefusedError } from './refusal.ts';
 import {
@@ -88,6 +111,13 @@ interface PanelData {
     readonly revoked_at: string | null;
   }[];
   readonly recovery: PartyJSON | null;
+  /** Absent on a service without sharing links. */
+  readonly sharing: SharingFlags | undefined;
+  /** Each grantee's level, checked against the owner's signature. */
+  readonly levels: ReadonlyMap<string, AccessLevel>;
+  readonly ownerSigPublicKey: Uint8Array | undefined;
+  readonly links: readonly CheckedLink[];
+  readonly linksProblem: string | undefined;
 }
 
 /**
@@ -165,6 +195,8 @@ export function openAccessPanel(
   ctx: OwnerPanelContext
 ): void {
   let latest: PrivateAccessJSON = ctx.access;
+  /** Set when links and levels are offered for this relik. */
+  let offering: SharingFlags | undefined;
   const lead = h('p', { class: 'panel-lead', id: 'panel-lead' });
   const notice = h('p', {
     class: 'panel-notice',
@@ -176,11 +208,17 @@ export function openAccessPanel(
   const requestsHost = h('div', { id: 'requests', class: 'dash-grid' });
   const grantList = h('ul', { class: 'row-list', id: 'grants' });
   const alsoList = h('ul', { class: 'row-list' });
+  // `?access=share&level=` asks the new-person rows to start at that level.
+  const asked = new URL(ctx.deps.locationHref).searchParams.get('level');
   const share = createShareSection({
     relicId: ctx.relicId,
     deps: ctx.deps,
     ...(ctx.prefill === undefined ? {} : { prefill: ctx.prefill }),
+    ...(asked === 'view' || asked === 'comment' || asked === 'edit'
+      ? { prefillLevel: asked }
+      : {}),
     onChanged: (message) => {
+      showAdding(false);
       ctx.onChanged();
       void refresh(message, true);
     },
@@ -193,7 +231,18 @@ export function openAccessPanel(
       ctx.onChanged();
       void refresh('', true);
     },
-    inviteAgain: (email) => share.fill([email]),
+    inviteAgain: (email) => {
+      showAdding(true);
+      share.fill([email]);
+    },
+  });
+  const linksSection = createLinksSection({
+    relicId: ctx.relicId,
+    deps: ctx.deps,
+    onChanged: () => {
+      ctx.onChanged();
+      void refresh('', true);
+    },
   });
   const deleteOpen = h(
     'button',
@@ -225,6 +274,135 @@ export function openAccessPanel(
   });
   deleteOpen.addEventListener('click', () => remove.open(latest));
 
+  const titleText = h('span', {}, 'Access ');
+  const requestsSection = h(
+    'section',
+    { class: 'panel-section', 'aria-labelledby': 'requests-title' },
+    h('h3', { id: 'requests-title' }, 'Requests ', requestCount),
+    requestsHost
+  );
+  const readersSection = h(
+    'section',
+    { class: 'panel-section', 'aria-labelledby': 'readers-title' },
+    h('h3', { id: 'readers-title' }, 'Readers'),
+    grantList
+  );
+  const alsoSection = h(
+    'section',
+    { class: 'panel-section', 'aria-labelledby': 'also-title' },
+    h('h3', { id: 'also-title' }, 'Also able to read'),
+    alsoList
+  );
+  const deleteSection = h(
+    'section',
+    { class: 'panel-section', 'aria-labelledby': 'delete-title' },
+    h('h3', { id: 'delete-title' }, 'Delete'),
+    deleteLead,
+    h('div', {}, deleteOpen)
+  );
+  const foot = h(
+    'p',
+    { class: 'panel-foot' },
+    'Devices, recovery and the access log are on your ',
+    h('a', { href: '/dashboard', id: 'to-dashboard' }, 'dashboard'),
+    '.'
+  );
+
+  // With links offered, the panel reads as one answer to "who can open this":
+  // a status line, then People, Links and the public copy (mock state 1).
+  const statusCount = h('p', {
+    class: 'share-count',
+    'data-share-count': true,
+  });
+  const statusLead = h('p', { class: 'panel-lead' });
+  const keyHost = h('div', {});
+  const peopleCount = h('span', {});
+  const addOpen = h(
+    'button',
+    { type: 'button', class: 'btn', 'data-action': 'add-people' },
+    'Add people'
+  );
+  const addClose = h(
+    'button',
+    { type: 'button', class: 'btn', 'data-action': 'add-close' },
+    'Cancel'
+  );
+  const addBox = h('div', { class: 'add-box' }, share.element, addClose);
+  addOpen.addEventListener('click', () => {
+    showAdding(true);
+    addBox.querySelector<HTMLInputElement>('[data-share-input]')?.focus();
+  });
+  addClose.addEventListener('click', () => showAdding(false));
+  const copyLead = h('p', { class: 'panel-empty' });
+  const publicCopySection = h(
+    'section',
+    { class: 'panel-section', 'data-public-copy-section': true },
+    h('h3', {}, 'Public copy'),
+    copyLead
+  );
+  const peopleSection = h(
+    'section',
+    { class: 'panel-section people-block', 'data-people-section': true },
+    h('h3', {}, 'People ', peopleCount)
+  );
+
+  function showAdding(open: boolean): void {
+    if (!merged) return;
+    addBox.hidden = !open;
+    addOpen.hidden = open;
+  }
+
+  const body = h('div', { class: 'panel-body' });
+  let merged = false;
+  /** The panel's sections, in the arrangement the owner is offered. */
+  function arrange(offers: boolean, hasLinks: boolean): void {
+    merged = offers;
+    setChildren(titleText, offers ? 'Share ' : 'Access ');
+    if (!offers) {
+      addBox.replaceChildren(share.element, addClose);
+      share.element.hidden = false;
+      setChildren(
+        body,
+        lead,
+        notice,
+        share.element,
+        share.links,
+        invitations.element,
+        hasLinks ? linksSection.element : null,
+        requestsSection,
+        readersSection,
+        alsoSection,
+        deleteSection,
+        foot
+      );
+      return;
+    }
+    addBox.replaceChildren(share.element, addClose);
+    peopleSection.replaceChildren(
+      peopleSection.firstChild!,
+      requestsHost,
+      grantList,
+      invitations.element,
+      share.links,
+      addBox,
+      addOpen
+    );
+    showAdding(!addBox.hidden && addOpen.hidden);
+    setChildren(
+      body,
+      h('div', { class: 'share-status' }, statusCount, statusLead, keyHost),
+      notice,
+      peopleSection,
+      linksSection.element,
+      publicCopySection,
+      deleteSection,
+      foot
+    );
+  }
+  addBox.hidden = (ctx.prefill?.length ?? 0) === 0;
+  addOpen.hidden = !addBox.hidden;
+  arrange(false, false);
+
   const panel = h(
     'aside',
     {
@@ -239,7 +417,7 @@ export function openAccessPanel(
       h(
         'h2',
         { class: 'panel-title', id: 'panel-title', tabindex: '-1' },
-        'Access ',
+        titleText,
         h('span', { class: 'accession' }, ctx.relicId)
       ),
       h('button', {
@@ -253,49 +431,10 @@ export function openAccessPanel(
         },
       })
     ),
-    h(
-      'div',
-      { class: 'panel-body' },
-      lead,
-      notice,
-      share.element,
-      share.links,
-      invitations.element,
-      h(
-        'section',
-        { class: 'panel-section', 'aria-labelledby': 'requests-title' },
-        h('h3', { id: 'requests-title' }, 'Requests ', requestCount),
-        requestsHost
-      ),
-      h(
-        'section',
-        { class: 'panel-section', 'aria-labelledby': 'readers-title' },
-        h('h3', { id: 'readers-title' }, 'Readers'),
-        grantList
-      ),
-      h(
-        'section',
-        { class: 'panel-section', 'aria-labelledby': 'also-title' },
-        h('h3', { id: 'also-title' }, 'Also able to read'),
-        alsoList
-      ),
-      h(
-        'section',
-        { class: 'panel-section', 'aria-labelledby': 'delete-title' },
-        h('h3', { id: 'delete-title' }, 'Delete'),
-        deleteLead,
-        h('div', {}, deleteOpen)
-      ),
-      h(
-        'p',
-        { class: 'panel-foot' },
-        'Devices, recovery and the access log are on your ',
-        h('a', { href: '/dashboard', id: 'to-dashboard' }, 'dashboard'),
-        '.'
-      )
-    ),
+    body,
     revoke.element,
-    remove.element
+    remove.element,
+    linksSection.dialog
   );
   const focusedView = ctx.mode === 'focused';
   const skip = h(
@@ -334,6 +473,39 @@ export function openAccessPanel(
     }>(ctx.deps, 'POST', `/api/relics/${ctx.relicId}/recipients`);
     latest = access;
     const state = await privateKeysOf(ctx.deps).loadIdentityState(ctx.deps);
+    const sharing = sharingOf(access);
+    const owner =
+      sharing === undefined || state.identity === null
+        ? undefined
+        : ownerKeysOf(state.identity);
+    let links: readonly CheckedLink[] = [];
+    let linksProblem: string | undefined;
+    if (sharing !== undefined) {
+      try {
+        links = await checkLinks(
+          owner,
+          ctx.relicId,
+          await listLinks(ctx.deps, ctx.relicId),
+          nowMs(ctx.deps)
+        );
+      } catch (error) {
+        linksProblem = `The links could not be read. ${problemMessage(error)}`;
+      }
+    }
+    const levels = new Map<string, AccessLevel>();
+    if (owner !== undefined) {
+      for (const grant of recipients.grants) {
+        const id = grant.grantee.identity.identity_id;
+        levels.set(
+          id,
+          await verifiedLevel(
+            owner.sigPublicKey,
+            { relicId: ctx.relicId, kind: 'identity', id },
+            grant.level
+          )
+        );
+      }
+    }
     return {
       access,
       ownerId: state.identity?.identity_id,
@@ -348,6 +520,11 @@ export function openAccessPanel(
       ),
       devices: recipients.devices,
       recovery: recipients.recovery,
+      sharing,
+      levels,
+      ownerSigPublicKey: owner?.sigPublicKey,
+      links,
+      linksProblem,
     };
   }
 
@@ -449,6 +626,19 @@ export function openAccessPanel(
         picks,
         h('p', { class: 'pick-note' }, 'Later versions are always included.')
       ),
+      offering === undefined
+        ? null
+        : h(
+            'div',
+            { class: 'request-level' },
+            h('span', { class: 'step-text' }, 'They'),
+            levelPick({
+              value: 'comment',
+              name: requester.email,
+              edits: offering.edits,
+              onChange: () => {},
+            })
+          ),
       h('div', { class: 'card-actions', style: 'margin:0' }, grant, decline)
     );
 
@@ -525,6 +715,8 @@ export function openAccessPanel(
       ),
     ].sort((a, b) => a - b);
     const requester = request.requester;
+    const level =
+      article.querySelector<HTMLSelectElement>('select[data-level]')?.value;
     const restore = waiting(button);
     try {
       const requesterKeys = await verifiedPartyKeys(requester);
@@ -545,6 +737,22 @@ export function openAccessPanel(
               versions,
             },
           },
+          // No stored level means comment.
+          ...(level === 'view' || level === 'edit'
+            ? [
+                {
+                  kind: 'access_level' as const,
+                  statement: {
+                    at,
+                    level,
+                    owner_identity_id: identityId,
+                    relic_id: ctx.relicId,
+                    subject_id: requester.identity.identity_id,
+                    subject_kind: 'identity' as const,
+                  },
+                },
+              ]
+            : []),
         ],
       });
       const wraps: WrapJSON[] = [];
@@ -591,11 +799,109 @@ export function openAccessPanel(
     }
   }
 
-  function renderReaders(data: PanelData): void {
+  /** One person with a level menu and Remove (mock state 4). */
+  function personRow(
+    grant: GrantJSON,
+    level: AccessLevel,
+    edits: boolean
+  ): HTMLElement {
+    const id = grant.grantee.identity.identity_id;
+    const email = grant.grantee.email;
+    const versions = grant.statement.versions as number[];
+    const remove = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn is-small is-icon',
+        'data-action': 'revoke',
+        'aria-label': `Remove ${email}`,
+        title: 'Remove',
+      },
+      icon('cross')
+    );
+    remove.addEventListener('click', () => {
+      void openRevoke(grant);
+    });
+    return h(
+      'li',
+      { 'data-grantee': id, 'data-share-row': true },
+      h('span', { class: 'row-dot' }, icon('user')),
+      h('div', { class: 'row-main' }, h('strong', {}, email)),
+      h(
+        'div',
+        { class: 'row-line' },
+        h(
+          'span',
+          { class: 'row-meta' },
+          `Since ${formatUtcDay(grant.granted_at)}. ${versionsSentence(versions)} and later.`
+        ),
+        h(
+          'div',
+          { class: 'row-end' },
+          levelPick({
+            value: level,
+            name: email,
+            edits,
+            onChange: async (next) => {
+              try {
+                await setAccessLevel(
+                  ctx.deps,
+                  ctx.relicId,
+                  { kind: 'identity', id },
+                  next
+                );
+              } catch (error) {
+                showNotice(problemMessage(error), true);
+                throw error;
+              }
+              ctx.onChanged();
+              await refresh(
+                `${email} ${CAN_LABEL[next].toLowerCase().replace('can', 'can now')}.`,
+                true
+              );
+            },
+          }),
+          remove
+        )
+      )
+    );
+  }
+
+  function renderReaders(data: PanelData, invited: number): void {
     const readers = data.grants.filter((grant) =>
       data.admitted.has(grant.grantee.identity.identity_id)
     );
-    if (readers.length === 0) {
+    if (offering !== undefined) {
+      const edits = offering.edits;
+      grantList.hidden =
+        readers.length === 0 && (invited > 0 || data.requests.length > 0);
+      if (readers.length > 0) {
+        setChildren(
+          grantList,
+          ...readers.map((grant) =>
+            personRow(
+              grant,
+              data.levels.get(grant.grantee.identity.identity_id) ?? 'comment',
+              edits
+            )
+          )
+        );
+      } else {
+        setChildren(
+          grantList,
+          h(
+            'li',
+            {},
+            h(
+              'span',
+              { class: 'panel-empty' },
+              'Add someone by email and they open it with their own passkey.'
+            )
+          )
+        );
+      }
+    } else if (readers.length === 0) {
+      grantList.hidden = false;
       setChildren(
         grantList,
         h(
@@ -609,6 +915,7 @@ export function openAccessPanel(
         )
       );
     } else {
+      grantList.hidden = false;
       setChildren(
         grantList,
         ...readers.map((grant) => {
@@ -701,34 +1008,124 @@ export function openAccessPanel(
   async function openRevoke(grant: GrantJSON): Promise<void> {
     try {
       const data = await load();
+      const links = data.links.filter(isOpen);
+      // Turning links off and blocking edits need what only sharing serves.
       revoke.open(
         {
           identityId: grant.grantee.identity.identity_id,
           email: grant.grantee.email,
         },
-        data.access
+        data.access,
+        data.sharing === undefined
+          ? undefined
+          : {
+              enabled: data.sharing.links,
+              blockEditing: true,
+              links,
+            }
       );
     } catch (error) {
       showNotice(problemMessage(error), true);
     }
   }
 
+  /** The status line and lead for a relik with links offered (mock state 1). */
+  function paintStatus(data: PanelData, invited: number): void {
+    const people = data.admitted.size;
+    const links = data.links.filter(isOpen).length;
+    const parts = [
+      people === 0 ? '' : plural(people, 'person', 'people'),
+      links === 0 ? '' : plural(links, 'link'),
+    ].filter((part) => part !== '');
+    const only = parts.length === 0;
+    setChildren(statusCount, only ? 'Only you' : parts.join(', '));
+    setChildren(peopleCount, people === 0 ? '' : String(people));
+    const machines = data.devices.filter(
+      (device) => device.revoked_at === null
+    ).length;
+    const also = [
+      machines === 0
+        ? ''
+        : ` Your ${machines === 1 ? 'approved machine' : `${machines} approved machines`} can open it too, so agents can publish new versions.`,
+      data.recovery === null
+        ? ''
+        : ` ${data.recovery.email} holds your recovery key and can open every version.`,
+    ].join('');
+    setChildren(
+      statusLead,
+      `${
+        only
+          ? 'Nobody else can open this relik. Its address works for you and shows everyone else a way to ask you.'
+          : `Everyone else who opens its address can only ask you for access.${invited > 0 ? ` ${plural(invited, 'invitation')} still open.` : ''}`
+      }${also}`
+    );
+  }
+
   async function refresh(message: string, keepNotice = false): Promise<void> {
     // A courtesy line: the service removes copies either way.
     void listPublicCopies(ctx.deps, ctx.relicId)
-      .then((copies) => paintDeleteLead(copies.length))
+      .then((copies) => {
+        paintDeleteLead(copies.length);
+        setChildren(
+          copyLead,
+          copies.length === 0
+            ? 'None. A public copy is a separate relik that anyone can open. Later versions don\u2019t reach it. Make one from Settings.'
+            : `${plural(copies.length, 'public copy', 'public copies')}. Manage them in Settings.`
+        );
+      })
       .catch(() => {});
     try {
       const data = await load();
+      offering = data.sharing?.links === true ? data.sharing : undefined;
+      if (!focusedView) {
+        arrange(
+          offering !== undefined,
+          data.links.length > 0 || data.linksProblem !== undefined
+        );
+      }
+      const deleted = new Set(data.access.me.deleted_versions);
+      linksSection.update({
+        links: data.links,
+        sharing: offering !== undefined,
+        edits: offering?.edits === true,
+        grantable: grantableVersions(data.access).filter(
+          (version) => !deleted.has(version)
+        ),
+        relicExpiresAt:
+          data.access.expires_at === null
+            ? Number.POSITIVE_INFINITY
+            : Date.parse(data.access.expires_at),
+        ...(data.linksProblem === undefined
+          ? {}
+          : { problem: data.linksProblem }),
+      });
+      setChildren(
+        keyHost,
+        offering === undefined ? null : levelKey(offering.edits)
+      );
       share.update({
         access: data.access,
         admitted: data.admitted,
         ownerId: data.ownerId,
+        levels: offering,
       });
+      let invited = 0;
       if (ctx.mode !== 'focused') {
-        void invitations
-          .update(data.access)
-          .catch((error: unknown) => showNotice(problemMessage(error), true));
+        const listedInvites = invitations
+          .update(
+            data.access,
+            offering === undefined || data.ownerSigPublicKey === undefined
+              ? undefined
+              : {
+                  edits: offering.edits,
+                  ownerSigPublicKey: data.ownerSigPublicKey,
+                }
+          )
+          .catch((error: unknown) => {
+            showNotice(problemMessage(error), true);
+            return 0;
+          });
+        if (offering !== undefined) invited = await listedInvites;
       }
       const count = data.admitted.size;
       const readers =
@@ -752,7 +1149,7 @@ export function openAccessPanel(
               (request) => request.requester.identity.identity_id === focus
             )
           : data.requests;
-      if (listed.length === 0) {
+      if (listed.length === 0 && !merged) {
         requestsHost.append(
           h('p', { class: 'panel-empty' }, 'No one is waiting.')
         );
@@ -785,7 +1182,8 @@ export function openAccessPanel(
         skip.textContent =
           listed.length === 0 ? 'Open the relik' : 'Open the relik instead';
       }
-      renderReaders(data);
+      renderReaders(data, invited);
+      paintStatus(data, invited);
       if (message || !keepNotice) showNotice(message);
     } catch (error) {
       showNotice(problemMessage(error), true);

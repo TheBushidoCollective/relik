@@ -75,6 +75,29 @@ export function refusePrivateTtl(
 }
 
 /**
+ * A new private relik's expiry: `lifetime: 'never'` for none, else `ttl_days`
+ * or the default, which older clients keep getting.
+ */
+function privateExpiry(
+  env: PrivateEnv,
+  body: Record<string, unknown>
+): number | undefined {
+  const lifetime = body['lifetime'];
+  const ttl = body['ttl_days'];
+  if (lifetime !== undefined) {
+    if (lifetime !== 'never' || (ttl !== undefined && ttl !== null)) {
+      throw new ProblemError('private_policy_violation', {
+        policy_check: 'ttl',
+      });
+    }
+    return undefined;
+  }
+  refusePrivateTtl(body, env.config.privateMaxTtlDays);
+  const days = typeof ttl === 'number' ? ttl : env.config.privateDefaultTtlDays;
+  return env.now + days * DAY_MS;
+}
+
+/**
  * Checks a private grant's TTL and device authority, returning the owner and
  * the expiry. The device signs `private_publish`, which binds the challenge
  * nonce, the relic id and the lifetime, so a signed publish cannot be
@@ -87,7 +110,7 @@ export async function checkPrivatePublish(
     readonly relicId: string;
     readonly declaredSizeBytes: number;
   }
-): Promise<{ owner: IdentityRecord; expiresAt: number; ttlDays: number }> {
+): Promise<{ owner: IdentityRecord; expiresAt: number | undefined }> {
   if (input.declaredSizeBytes <= 0) {
     // A zero-byte private relic would need its header size to pin the upload,
     // which the row does not keep, so it is refused rather than signed as a guess.
@@ -95,20 +118,8 @@ export async function checkPrivatePublish(
       detail: 'A private relik needs content.',
     });
   }
+  const expiresAt = privateExpiry(env, input.body);
   const ttl = input.body['ttl_days'];
-  let ttlDays: number;
-  if (ttl === undefined || ttl === null) {
-    ttlDays = env.config.privateDefaultTtlDays;
-  } else if (
-    typeof ttl === 'number' &&
-    Number.isSafeInteger(ttl) &&
-    ttl >= 1 &&
-    ttl <= env.config.privateMaxTtlDays
-  ) {
-    ttlDays = ttl;
-  } else {
-    throw new ProblemError('private_policy_violation', { policy_check: 'ttl' });
-  }
 
   const auth = input.body['device_auth'] as Record<string, unknown> | undefined;
   if (
@@ -163,7 +174,7 @@ export async function checkPrivatePublish(
   if (owner === undefined || owner.retiredAt !== undefined) {
     throw new ProblemError('owner_required', { relic_id: input.relicId });
   }
-  return { owner, expiresAt: env.now + ttlDays * DAY_MS, ttlDays };
+  return { owner, expiresAt };
 }
 
 /**
@@ -179,7 +190,7 @@ export async function checkOwnerPublish(
     readonly email: string;
     readonly passkeys: PasskeyRecord | undefined;
   }
-): Promise<{ owner: IdentityRecord; expiresAt: number }> {
+): Promise<{ owner: IdentityRecord; expiresAt: number | undefined }> {
   for (const field of [
     'title',
     'cover',
@@ -203,10 +214,7 @@ export async function checkOwnerPublish(
       detail: 'A private relik needs content.',
     });
   }
-  refusePrivateTtl(input.body, env.config.privateMaxTtlDays);
-  const ttl = input.body['ttl_days'];
-  const ttlDays =
-    typeof ttl === 'number' ? ttl : env.config.privateDefaultTtlDays;
+  const expiresAt = privateExpiry(env, input.body);
   const email = normalizeEmail(input.email);
   const owner = await currentIdentity(env, email);
   if (owner === undefined || owner.retiredAt !== undefined) {
@@ -251,5 +259,5 @@ export async function checkOwnerPublish(
   ) {
     throw new ProblemError('identity_required');
   }
-  return { owner: current, expiresAt: env.now + ttlDays * DAY_MS };
+  return { owner: current, expiresAt };
 }

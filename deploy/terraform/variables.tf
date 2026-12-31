@@ -107,6 +107,26 @@ variable "public_copies" {
   default     = ""
 }
 
+variable "sharing_links" {
+  description = <<-EOT
+    Who may make share links, set levels and edit: empty is nobody, a
+    comma-separated list of signed-in addresses, or `all`. Opening and turning
+    off links work either way.
+  EOT
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "link_publish" {
+  description = <<-EOT
+    `refused` closes new link-relik publishes; republishing existing ones still
+    works. Empty or `allowed` keeps them open.
+  EOT
+  type        = string
+  default     = "allowed"
+}
+
 variable "mail_from" {
   description = <<-EOT
     Envelope sender for outbound mail: the Resend-verified address on the

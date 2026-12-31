@@ -43,6 +43,7 @@ import { encryptPreparedFolder, FolderContentError } from './folder-content.ts';
 import type { FolderReport } from './folder-source.ts';
 import { prepareZipPublish } from './zip-source.ts';
 import {
+  NOT_A_RELIC_ID,
   contentDigest,
   type PublishDeps,
   PublishError,
@@ -178,11 +179,7 @@ export async function republish(
   // authorize with, and a round trip would only produce a refusal this
   // machine already knows the reason for.
   if (!isValidRelicId(input.relic_id)) {
-    throw new PublishError(
-      'no_local_publish_state',
-      `"${input.relic_id}" is not a relik id. Republish takes the ` +
-        '26-character id the original publish returned.'
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
 
   let state: PublishState;

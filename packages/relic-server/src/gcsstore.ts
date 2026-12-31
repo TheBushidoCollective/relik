@@ -31,6 +31,7 @@ import {
   type AuthLinkRow,
   assertPublicRepublishUnlocked,
   bindRowOwner,
+  fencedForRecipients,
   applyCommentPatch,
   type CommentedRelic,
   type CommentPatch,
@@ -42,6 +43,7 @@ import {
   type GrantRow,
   type InviteClaimIndex,
   type InviteRow,
+  type LinkRow,
   type IdentityRecord,
   type KemHolder,
   looksLikeEmail,
@@ -50,6 +52,7 @@ import {
   type OptOutRow,
   type OwnedRelicRow,
   type OwnerBinding,
+  type RecipientFence,
   type PublicCopyIndexRow,
   type PasskeyRecord,
   type RelicCover,
@@ -156,6 +159,12 @@ function customTimeOf(
     row.grantedAt !== undefined
   ) {
     return new Date(row.grantedAt).toISOString();
+  }
+  if (row.access === 'private' && row.expiresAt === undefined) {
+    // A private relik that once expired keeps its far-future erasure stamp.
+    return row.privateErasureAt === undefined
+      ? undefined
+      : new Date(row.privateErasureAt).toISOString();
   }
   if (row.access === undefined || row.expiresAt === undefined) return undefined;
   return new Date(
@@ -867,6 +876,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         'wrap',
         'seal',
         'grant',
+        'link',
         'invite-claim',
         'access-request',
         'settings',
@@ -1108,7 +1118,8 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       noticePending?: boolean,
       shareVerifierUpdate?: { readonly shareVerifier: string },
       decisionsUpdate?: { readonly decisionsOpen: boolean },
-      ownerBinding?: OwnerBinding
+      ownerBinding?: OwnerBinding,
+      recipientFence?: RecipientFence
     ): Promise<RelicRow | undefined> {
       return mutateRelic(id, (row) => {
         assertPublicRepublishUnlocked(row);
@@ -1116,7 +1127,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
           row,
           ownerBinding
         );
-        return {
+        const next: RelicRow = {
           ...restRow,
           version: row.version + 1,
           rendererClass,
@@ -1138,6 +1149,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
               : row.decisionsOpen,
           ...(noticePending === true ? { noticePending: true } : {}),
         };
+        return fencedForRecipients(row, next, recipientFence);
       });
     },
 
@@ -2711,6 +2723,53 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
 
     async deleteInvite(relicId: string, inviteId: string): Promise<void> {
       await remove(key('invite', relicId, `${inviteId}.json`));
+    },
+
+    async putLink(row: LinkRow): Promise<boolean> {
+      return put(
+        key('link', row.relicId, `${row.linkId}.json`),
+        row,
+        '0',
+        await privateCustomTime(row.relicId)
+      );
+    },
+
+    async getLink(
+      relicId: string,
+      linkId: string
+    ): Promise<LinkRow | undefined> {
+      return (await get<LinkRow>(key('link', relicId, `${linkId}.json`)))
+        ?.value;
+    },
+
+    async listLinks(relicId: string): Promise<readonly LinkRow[]> {
+      const rows = await list<LinkRow>(`${key('link', relicId)}/`);
+      return [...rows].sort(
+        (a, b) => a.createdAt - b.createdAt || (a.linkId < b.linkId ? -1 : 1)
+      );
+    },
+
+    async updateLink(
+      relicId: string,
+      linkId: string,
+      change: (r: LinkRow) => LinkRow
+    ): Promise<LinkRow | undefined> {
+      return mutateDoc<LinkRow>(
+        key('link', relicId, `${linkId}.json`),
+        change,
+        await privateCustomTime(relicId),
+        'link'
+      );
+    },
+
+    async deleteLink(relicId: string, linkId: string): Promise<void> {
+      await remove(key('link', relicId, `${linkId}.json`));
+    },
+
+    async deleteLinksForRelic(relicId: string): Promise<number> {
+      const names = await listObjectNames(`${key('link', relicId)}/`);
+      for (const name of names) await remove(name);
+      return names.length;
     },
 
     async deleteInvitesForRelic(relicId: string): Promise<number> {

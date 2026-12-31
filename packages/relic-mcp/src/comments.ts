@@ -56,6 +56,7 @@ import {
 } from '@relic/format/suggestions';
 import { mintRelic } from './inventory.ts';
 import {
+  NOT_A_RELIC_ID,
   getJson,
   type PublishDeps,
   PublishError,
@@ -1168,13 +1169,7 @@ async function resolveCurrentVersion(
  */
 export async function localState(relicId: string): Promise<PublishState> {
   if (!isValidRelicId(relicId)) {
-    throw new PublishError(
-      'no_local_publish_state',
-      `"${relicId}" is not a relik id. These tools take the 26-character id ` +
-        'the original publish returned, never the share URL: the URL carries ' +
-        'the key in its fragment, and passing it would put the key in this ' +
-        'transcript for nothing.'
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
 
   try {

@@ -309,3 +309,68 @@ export function relicUrl(
   const base = origin.endsWith('/') ? origin.slice(0, -1) : origin;
   return `${base}/${relicId}#${encodeFragment(key, entry)}`;
 }
+
+/**
+ * The marker of a share link (`docs/plans/sharing-links` D1):
+ * `#s1<22 chars>[/<entry>]`. It carries a link secret, never a content key, so
+ * `parseFragment` refuses it.
+ */
+export const LINK_MARKER = 's1';
+
+/** Whether a fragment, with or without its `#`, is a share link. */
+export function isLinkFragment(fragment: string): boolean {
+  return splitEntry(fragment).head.startsWith(LINK_MARKER);
+}
+
+/** Build a share link's fragment, without the leading `#`. */
+export function encodeLinkFragment(secret: Uint8Array, entry?: string): string {
+  if (secret.length !== KEY_BYTES) {
+    throw new MalformedFragmentError(`secret must be ${KEY_BYTES} bytes`);
+  }
+  return (
+    LINK_MARKER +
+    encodeKey(secret) +
+    (entry === undefined ? '' : encodeEntryPath(entry))
+  );
+}
+
+export interface ParsedLinkFragment {
+  readonly secret: Uint8Array;
+  /** The folder entry the link points at, when it names one. */
+  readonly entry?: string;
+}
+
+/**
+ * Parse a share link's fragment. Refuses as `parseFragment` does: any other
+ * marker is an `UnknownVersionError`, a bad `s1` body a
+ * `MalformedFragmentError`.
+ */
+export function parseLinkFragment(fragment: string): ParsedLinkFragment {
+  const { head, tail } = splitEntry(fragment);
+  if (head.length < LINK_MARKER.length) {
+    throw new MalformedFragmentError('fragment is shorter than its marker');
+  }
+  const marker = head.slice(0, LINK_MARKER.length);
+  if (marker !== LINK_MARKER) throw new UnknownVersionError(marker);
+  if (head.length !== LINK_MARKER.length + KEY_CHARS) {
+    throw new MalformedFragmentError(
+      `fragment must be ${LINK_MARKER.length + KEY_CHARS} characters, ` +
+        `got ${head.length}`
+    );
+  }
+  return {
+    secret: decodeKey(head.slice(LINK_MARKER.length)),
+    ...(tail === undefined ? {} : { entry: decodeEntryPath(tail) }),
+  };
+}
+
+/** The full share-link URL, optionally pointing at one folder entry. */
+export function linkUrl(
+  origin: string,
+  relicId: string,
+  secret: Uint8Array,
+  entry?: string
+): string {
+  const base = origin.endsWith('/') ? origin.slice(0, -1) : origin;
+  return `${base}/${relicId}#${encodeLinkFragment(secret, entry)}`;
+}

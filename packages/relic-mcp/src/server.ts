@@ -22,6 +22,7 @@
 
 import type { DecisionList, SuggestionOutcome } from '@relic/format';
 import type { CoverKind, CoverReport } from '@relic/format/cover';
+import { isValidRelicId } from '@relic/format';
 import { MNEMONIC_WORDS } from '@relic/format/mnemonic';
 import {
   APPLY_SUGGESTIONS_TOOL_DEFINITION,
@@ -70,6 +71,8 @@ import {
   publish,
   republishToolCall,
   ServerRefusal,
+  NOT_A_RELIC_ID,
+  NOT_A_TOOL_ID,
 } from './publish.ts';
 import { type RepublishAddressEntry, republish } from './republish.ts';
 import {
@@ -84,12 +87,18 @@ import {
   showPrivateRelic,
   type PrivateRelicRow,
   type PrivateShowResult,
-  publishPrivate,
+  ownerSharing,
   republishPrivate,
 } from './private.ts';
+import {
+  createLink,
+  LINK_MAX_EXPIRES_DAYS,
+  publishPrivateWithLink,
+  revokeLink,
+} from './links.ts';
 import { confirmDevice, enrollDevice } from './device.ts';
 import { type PublisherOwner, renewalNotice } from './publisher.ts';
-import { loadPrivatePublishState } from './state.ts';
+import { isPlainObject, loadPrivatePublishState } from './state.ts';
 import { readDecisions } from './decisions.ts';
 import { readSharedState, savedStateTranscript } from './shared-state.ts';
 import { shareRelic } from './share.ts';
@@ -166,6 +175,10 @@ export const REPUBLISH_TOOL_NAME = 'relic_republish';
  * The share tool: send a relic this machine published to named people.
  */
 export const SHARE_TOOL_NAME = 'relic_share';
+
+/** Share links on private reliks (`docs/plans/sharing-links` D9). */
+export const CREATE_LINK_TOOL_NAME = 'relic_create_link';
+export const REVOKE_LINK_TOOL_NAME = 'relic_revoke_link';
 
 /**
  * Source lookup is a separate read-only tool.
@@ -412,12 +425,48 @@ const SHARED_STATE_GUIDANCE =
   'Never ask a reader for a password or other secret: the publisher and every reader can see saved values. ' +
   'Read them with relic_read_state before republishing.';
 
+/** A share link as a tool result names it. */
+const LINK_SCHEMA = {
+  type: ['object', 'null'],
+  properties: {
+    url: {
+      type: 'string',
+      description: 'The link. It is a credential: anyone holding it can read.',
+    },
+    link_id: { type: 'string' },
+    level: { enum: ['view', 'comment'] },
+    expires_at: { type: ['string', 'null'] },
+  },
+  required: ['url', 'link_id', 'level', 'expires_at'],
+  additionalProperties: false,
+} as const;
+
+/** The live links a new version of a private relik opens. */
+const CARRIED_LINKS_SCHEMA = {
+  type: 'array',
+  description: 'Private reliks only. Links that open this version unchanged.',
+  items: {
+    type: 'object',
+    properties: {
+      link_id: { type: 'string' },
+      level: { enum: ['view', 'comment', 'edit'] },
+      expires_at: { type: ['string', 'null'] },
+    },
+    required: ['link_id', 'level', 'expires_at'],
+    additionalProperties: false,
+  },
+} as const;
+
 export const TOOL_DEFINITION = {
   name: TOOL_NAME,
   title: 'Publish a relik',
   description:
     'Encrypt a file on this machine and publish it as a new relik, returning ' +
-    'a shareable URL. Publishing an update this way costs a second URL that ' +
+    'its URL. When the service offers sharing for this owner, the relik is ' +
+    "private: the URL carries no key and opens only for the owner's passkey. " +
+    'Pass link: "view" or "comment" only when the user asks to share it; ' +
+    'that link is a credential. Otherwise the URL itself carries the key. ' +
+    'Publishing an update this way costs a second URL that ' +
     'nobody holding the first one will ever see; use relic_republish instead ' +
     'so the existing URL keeps working. ' +
     VERSION_HISTORY_DISCLOSURE +
@@ -476,7 +525,8 @@ export const TOOL_DEFINITION = {
           'Optional. A plaintext title for the relik, shown in link previews ' +
           'and in the browser tab. Defaults to the filename. NOT encrypted: ' +
           'the service stores it and anyone who fetches the link sees it, ' +
-          'with or without the key. Pass "" to publish without a title.',
+          'with or without the key. Pass "" to publish without a title. ' +
+          'A private relik takes a title only with link_preview: true.',
       },
       ttl_days: {
         type: 'integer',
@@ -497,9 +547,26 @@ export const TOOL_DEFINITION = {
       },
       private: {
         type: 'boolean',
+        description:
+          "Optional. Omit it and the relik is private when the service offers it for this owner. A private relik's URL carries no key and opens only for the owner's passkey and the people or links the owner adds; it is kept until deleted unless ttl_days is set. false publishes a link relik with the key in its URL, which the service refuses once that is closed. Private needs this machine's confirmed device (relic_enroll_device, then relic_confirm_device).",
+      },
+      link: {
+        enum: ['view', 'comment'],
+        description:
+          'Optional, private reliks only. Also make a share link at this level, only when the user asks to share. view reads the file; comment also lets signed-in readers comment. Edit links are made by the owner in the browser.',
+      },
+      link_expires_days: {
+        type: 'integer',
+        minimum: 1,
+        maximum: LINK_MAX_EXPIRES_DAYS,
+        description:
+          'Optional. The link stops working after this many days. Omit it and the link lasts until it is turned off.',
+      },
+      link_preview: {
+        type: 'boolean',
         default: false,
         description:
-          "Optional. Publish a private relik: no key in the link, readers granted one by one with their own passkey, always expiring, no title or cover. Needs this machine's confirmed device (relic_enroll_device, then relic_confirm_device).",
+          'Optional, private reliks only. Show the title and a cover picture in link previews. Both are stored and served UNENCRYPTED. Off unless the user asks.',
       },
       cover: {
         type: 'boolean',
@@ -559,7 +626,32 @@ export const TOOL_DEFINITION = {
         additionalProperties: false,
       },
       owner: OWNER_SCHEMA,
+      report_url: { type: 'string' },
+      disclosure_url: { type: 'string' },
+      program: { type: 'object' },
+      access: {
+        const: 'private',
+        description: 'Present for a private relik, whose URL carries no key.',
+      },
+      recipients: {
+        type: 'array',
+        description: 'Private reliks only. Who can open this version.',
+        items: { type: 'object' },
+      },
+      link: LINK_SCHEMA,
+      link_error: {
+        type: 'object',
+        description: 'Why the requested link was not made.',
+        properties: {
+          code: { type: 'string' },
+          message: { type: 'string' },
+        },
+        required: ['code', 'message'],
+        additionalProperties: false,
+      },
     },
+    // A private relik has no key_phrase, and a title and cover only with a
+    // link preview.
     required: [
       'url',
       'relic_id',
@@ -568,12 +660,9 @@ export const TOOL_DEFINITION = {
       'relic_expires_at',
       'renderer_class',
       'filename',
-      'title',
       'resolved_path',
       'report_url',
       'disclosure_url',
-      'key_phrase',
-      'cover',
     ],
     additionalProperties: false,
   },
@@ -696,6 +785,12 @@ export const REPUBLISH_TOOL_DEFINITION = {
         description:
           'Optional. Open (true) or close (false) decisions on this relik: the viewer offers Approve and Reject, each confirmed with a passkey, only while it is open. Omit it to keep what the relik already has. Reliks published before this option existed are closed until republished with decisions: true.',
       },
+      replace_newer: {
+        type: 'boolean',
+        default: false,
+        description:
+          'Private reliks only. After a version_moved refusal, publish over the newer version someone else made. Only when the user says to, and after their change is in your file.',
+      },
     },
     required: ['relic_id', 'path'],
     additionalProperties: false,
@@ -777,6 +872,7 @@ export const REPUBLISH_TOOL_DEFINITION = {
         description:
           'Private reliks only. False when values readers saved on earlier versions were not carried onto this one.',
       },
+      links: CARRIED_LINKS_SCHEMA,
       owner: OWNER_SCHEMA,
     },
     required: [
@@ -802,7 +898,7 @@ export const SHARE_TOOL_DEFINITION = {
   name: SHARE_TOOL_NAME,
   title: 'Share a relik with people',
   description:
-    "For a link relik, register addresses for comment and change notices and compose a share email with the full key-bearing link for the owner to send. The service stores the addresses linked to the relik. For a private relik, relic_share grants and invites nothing, because both need the owner's passkey: it returns grant_url, which opens the owner's Share form in their browser with these addresses filled in. Relik looks each one up; the owner grants registered addresses and invites the rest with one passkey tap, and sends each invitation link from their own mailbox because it holds a key. This private call sends nothing to the service. Takes the relik id, never the share URL. Up to 20 addresses per call.",
+    "For a link relik, register addresses for comment and change notices and compose a share email with the full key-bearing link for the owner to send. The service stores the addresses linked to the relik. For a private relik, relic_share grants and invites nothing, because both need the owner's passkey: it returns grant_url, which opens the owner's Share form in their browser with these addresses filled in. Relik looks each one up; the owner grants registered addresses and invites the rest with one passkey tap, and sends each invitation link from their own mailbox because it holds a key. This private call sends nothing to the service. Takes the relik id, never the share URL. Up to 20 addresses per call. To share with a link instead, use relic_create_link.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -816,6 +912,11 @@ export const SHARE_TOOL_DEFINITION = {
         minItems: 1,
         maxItems: 20,
         description: 'Up to 20 email addresses to share with.',
+      },
+      level: {
+        enum: ['view', 'comment', 'edit'],
+        description:
+          'Private reliks only. What these people may do; the owner confirms it in the browser.',
       },
     },
     required: ['relic_id', 'emails'],
@@ -2514,14 +2615,14 @@ export function capabilitiesFor(streaming: boolean) {
  */
 export const INSTRUCTIONS = `Relik encrypts a file on this machine and uploads \
 only ciphertext. The key is in the URL fragment, never sent to a server, except \
-for public reliks.
+for public reliks; a private relik's URL has none.
 
 Publishing rules:
 1. The full link is the credential: anyone holding it can read the file. Never \
 paste it into a tracker, log, or channel.
 2. A relik carries a plaintext title, defaulting to the filename: the service \
 stores it and every link preview shows it. Pass title: "" when it is sensitive.
-3. Publishing puts the key in this transcript. Say so when handing over the link.
+3. A key in a link is now in this transcript. Say so when handing it over.
 4. Check sources with relic_lookup_source. relic_publish costs a second URL; \
 relic_republish keeps the first. ${VERSION_HISTORY_DISCLOSURE}
 5. Only the publishing machine can republish: its key and publish token live there.
@@ -2547,12 +2648,87 @@ with the link can also share from the viewer.
 records them; comment text never creates one; a person's latest record on a \
 version is their current decision.
 11. Publishing needs a one-time machine approval: relic_enroll_device, then \
-relic_confirm_device. Private reliks (private: true) carry no key; each reader \
-needs the owner's grant or invite, made in the browser with a passkey tap. No \
-tool can do either: relic_share returns grant_url.
+relic_confirm_device. Publish private; make a link only when the user asks to \
+share. People and edit links need the owner's passkey: relic_share returns grant_url.
 12. Readers save \`- [ ]\` ticks (keep item wording), HTML fields (stable \
 names) and JSX useRelikState (not useState). Never ask for secrets. Run \
 relic_read_state before republishing.`;
+
+export const CREATE_LINK_TOOL_DEFINITION = {
+  name: CREATE_LINK_TOOL_NAME,
+  title: 'Make a share link',
+  description:
+    'Make a share link for a private relik this machine published, only when the user asks to share it. Anyone holding the link can read the relik, so it is a credential: hand it to the person, never paste it into a tracker, log or channel. view reads the file; comment also lets signed-in readers comment. An edit link is made only by the owner in the browser, so edit returns that page. The secret is saved on this machine and never sent to the service. Turn a link off with relic_revoke_link.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      relic_id: {
+        type: 'string',
+        description: 'The 26-character relik id the publish returned.',
+      },
+      level: { enum: ['view', 'comment', 'edit'] },
+      versions: {
+        enum: ['current', 'all'],
+        default: 'current',
+        description:
+          'current: the latest version and every later one. all: earlier versions too.',
+      },
+      expires_days: {
+        type: 'integer',
+        minimum: 1,
+        maximum: LINK_MAX_EXPIRES_DAYS,
+        description:
+          'Optional. Days until the link stops working. Omit it and it lasts until turned off.',
+      },
+      name: {
+        type: 'string',
+        description:
+          'Optional. A name for the link, sealed so only the owner reads it.',
+      },
+    },
+    required: ['relic_id', 'level'],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      relic_id: { type: 'string' },
+      link: LINK_SCHEMA,
+      versions: { type: 'array', items: { type: 'integer' } },
+      edit_url: { type: 'string' },
+    },
+    required: ['relic_id', 'link'],
+    additionalProperties: false,
+  },
+} as const;
+
+export const REVOKE_LINK_TOOL_DEFINITION = {
+  name: REVOKE_LINK_TOOL_NAME,
+  title: 'Turn off a share link',
+  description:
+    "Turn off one share link of the owner's private relik. Its next request is refused; other links and people are unaffected. Whoever already opened it may have kept what they saw. relic_show lists link ids.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      relic_id: { type: 'string' },
+      link_id: {
+        type: 'string',
+        description: 'The id relic_show reports, never the link URL.',
+      },
+    },
+    required: ['relic_id', 'link_id'],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      relic_id: { type: 'string' },
+      link_id: { type: 'string' },
+    },
+    required: ['relic_id', 'link_id'],
+    additionalProperties: false,
+  },
+} as const;
 
 /**
  * Handle one JSON-RPC message.
@@ -2626,6 +2802,8 @@ export async function handleMessage(
             LOOKUP_TOOL_DEFINITION,
             REPUBLISH_TOOL_DEFINITION,
             SHARE_TOOL_DEFINITION,
+            CREATE_LINK_TOOL_DEFINITION,
+            REVOKE_LINK_TOOL_DEFINITION,
             READ_COMMENTS_TOOL_DEFINITION,
             COMMENT_TOOL_DEFINITION,
             EDIT_COMMENT_TOOL_DEFINITION,
@@ -2653,6 +2831,7 @@ export async function handleMessage(
 
     case 'tools/call': {
       try {
+        refusePastedId(message.params?.['arguments']);
         return await callTool(id, message.params ?? {}, deps);
       } catch (error) {
         if (
@@ -2706,7 +2885,12 @@ export function resourceReaders(deps: PublishDeps): ResourceReaders {
     },
     async contentText(relicId) {
       if (await isPrivateRelic(relicId)) {
-        return privateShowText(await showPrivateRelic(deps, relicId));
+        const shown = await showPrivateRelic(deps, relicId);
+        // A resource is content, so it carries no link URL: each is a credential.
+        return privateShowText({
+          ...shown,
+          links: shown.links.map(({ url: _url, ...link }) => link),
+        });
       }
       return resourceContentText(
         await showRelic({ relic_id: relicId, include_content: true }, deps)
@@ -2753,6 +2937,46 @@ function isolationNote(rendererClass: string): string {
   );
 }
 
+/** Every id a relik tool hands out is a short token of this alphabet. */
+const TOOL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Refuse, before any tool reads or sends it, an id argument that is not an id.
+ * A person pastes a share URL where an id belongs, and the refusal must not
+ * repeat it, send it to the service, or put it in a request path.
+ */
+function refusePastedId(args: unknown): void {
+  if (!isPlainObject(args)) return;
+  const relicId = args['relic_id'];
+  if (
+    typeof relicId === 'string' &&
+    relicId !== '' &&
+    !isValidRelicId(relicId)
+  ) {
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
+  }
+  const { accept, addresses } = args;
+  const ids = [
+    args['comment_id'],
+    args['link_id'],
+    args['request_id'],
+    ...(Array.isArray(accept) ? accept : []),
+    ...(Array.isArray(addresses)
+      ? addresses.map((entry) =>
+          isPlainObject(entry) ? entry['comment_id'] : undefined
+        )
+      : []),
+  ];
+  if (
+    ids.some(
+      (value) =>
+        typeof value === 'string' && value !== '' && !TOOL_ID_RE.test(value)
+    )
+  ) {
+    throw new PublishError('local_id_invalid', NOT_A_TOOL_ID);
+  }
+}
+
 async function callTool(
   id: string | number | null,
   params: Record<string, unknown>,
@@ -2777,8 +3001,9 @@ async function callTool(
           ciphertext_destination: 'object storage, via a signed URL',
           local_publish_state:
             'relik id, source identity, key, and publish token per relik, ' +
-            'written 0600 under the user config directory; key and token ' +
-            'are never printed or sent',
+            'and the secret of each share link this machine made, ' +
+            'written 0600 under the user config directory; keys and tokens ' +
+            'are never sent, and a link secret is printed only inside its URL',
           comment_encryption:
             'AES-128-GCM under a key derived from the relik key with a ' +
             'distinct HKDF label, so comment bodies reach the service as ' +
@@ -2804,7 +3029,7 @@ async function callTool(
             'the stop link; the email names the title and version and never carries the key; ' +
             'at most one email per person per relik per 10 minutes, and one stop link stops every email about that relik',
           sharing:
-            "For a link relik, relic_share sends addresses to the service and composes the key-bearing share email locally for the owner to send. On a private relik, relic_share composes grant_url for the owner's browser; grants and invitations always need the owner's passkey. The private call sends nothing to the service.",
+            "For a link relik, relic_share sends addresses to the service and composes the key-bearing share email locally for the owner to send. On a private relik, relic_share composes grant_url for the owner's browser; grants and invitations always need the owner's passkey. The private call sends nothing to the service. relic_create_link makes a view or comment link signed by this machine's device; its secret stays on this machine and never reaches the service.",
           error_reports: mcpErrorReportsEnabled() ? 'on' : 'off',
           service_origin: deps.serviceOrigin,
         },
@@ -2831,6 +3056,14 @@ async function callTool(
 
   if (params['name'] === SHARE_TOOL_NAME) {
     return callShare(id, params, deps);
+  }
+
+  if (params['name'] === CREATE_LINK_TOOL_NAME) {
+    return callCreateLink(id, params, deps);
+  }
+
+  if (params['name'] === REVOKE_LINK_TOOL_NAME) {
+    return callRevokeLink(id, params, deps);
   }
 
   if (params['name'] === READ_COMMENTS_TOOL_NAME) {
@@ -3175,8 +3408,49 @@ async function callTool(
       '`private` must be a boolean or omitted'
     );
   }
+  const rawLink = args['link'];
+  if (rawLink !== undefined && rawLink !== 'view' && rawLink !== 'comment') {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`link` must be "view", "comment" or omitted'
+    );
+  }
+  const linkDays = args['link_expires_days'];
+  if (
+    linkDays !== undefined &&
+    (typeof linkDays !== 'number' || rawLink === undefined)
+  ) {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`link_expires_days` is a number of days, given with `link`'
+    );
+  }
+  const linkPreview = args['link_preview'];
+  if (linkPreview !== undefined && typeof linkPreview !== 'boolean') {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`link_preview` must be a boolean or omitted'
+    );
+  }
 
-  if (rawPrivate === true) {
+  // Private is the default once the service offers sharing for this owner,
+  // or has closed link publishing.
+  let isPrivate = rawPrivate === true;
+  if (rawPrivate === undefined) {
+    try {
+      const sharing = await ownerSharing(deps);
+      isPrivate =
+        sharing !== undefined &&
+        (sharing.links || sharing.linkPublish === 'refused');
+    } catch (error) {
+      return { jsonrpc: '2.0', id, result: toolError(error) };
+    }
+  }
+
+  if (isPrivate) {
     return callPublishPrivate(
       id,
       {
@@ -3192,9 +3466,28 @@ async function callTool(
           typeof args['open_first'] === 'string'
             ? args['open_first']
             : undefined,
+        link: rawLink,
+        link_expires_days: linkDays,
+        link_preview: linkPreview === true,
       },
       deps
     );
+  }
+  if (rawLink !== undefined || linkPreview === true) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: toolError(
+        new PublishError(
+          'sharing_unavailable',
+          'link and link_preview apply to private reliks, and this publish is not private: ' +
+            (rawPrivate === false
+              ? 'private: false was passed.'
+              : 'sharing is not on for this owner.') +
+            ' Nothing was uploaded.'
+        )
+      ),
+    };
   }
 
   try {
@@ -3271,11 +3564,13 @@ async function callTool(
 
 async function callPublishPrivate(
   id: string | number | null,
-  input: PrivatePublishInput,
+  input: PrivatePublishInput & {
+    readonly link_expires_days?: number | undefined;
+  },
   deps: PublishDeps
 ): Promise<JsonRpcResponse> {
   try {
-    const result = await publishPrivate(input, deps);
+    const result = await publishPrivateWithLink(input, deps);
     return privatePublishResponse(id, result, await renewalNotice(deps));
   } catch (error) {
     return { jsonrpc: '2.0', id, result: toolError(error) };
@@ -3294,6 +3589,21 @@ function privatePublishResponse(
         `${r.label === undefined ? '' : ` (${r.label})`}: ${r.fingerprint}`
     )
     .join('\n');
+  const life =
+    result.relic_expires_at === null
+      ? 'It does not expire; it is kept until it is deleted.'
+      : `It expires ${result.relic_expires_at}.`;
+  const preview =
+    result.cover === undefined
+      ? 'Link previews show no title or cover.'
+      : `Link previews show the title ${jsonLine(result.title ?? '')}, unencrypted. ${formatCoverText(result.cover)}`;
+  const link =
+    result.link !== null
+      ? `Share link (${result.link.level}${result.link.expires_at === null ? '' : `, until ${result.link.expires_at}`}):\n${result.link.url}\n` +
+        'Anyone holding it can read the relik. It is a credential, now in this transcript: give it to the person the user named and nowhere else.\n\n'
+      : result.link_error !== undefined
+        ? `The share link was not made (${result.link_error.code}: ${result.link_error.message}). The relik is published; call relic_create_link to try again.\n\n`
+        : '';
   return {
     jsonrpc: '2.0',
     id,
@@ -3304,8 +3614,10 @@ function privatePublishResponse(
           text:
             `Published ${result.filename} privately as version ${result.version} of relik ${result.relic_id}.\n\n` +
             `${result.url}\n\n` +
-            'The link carries no key. Each reader opens it with their own passkey after the owner grants access. ' +
-            `It has no title or cover and expires ${result.relic_expires_at ?? 'at the service default'}.\n\n` +
+            "That URL carries no key. The owner opens it with their passkey; anyone else needs the owner's grant or a share link. " +
+            `${life} ${preview}\n\n` +
+            link +
+            programParagraph(result.program) +
             `Owner: ${result.owner.email}, fingerprint ${result.owner.fingerprint}\n` +
             `Readers who can open it now:\n${readers}\n\n` +
             renewal +
@@ -3395,10 +3707,21 @@ async function callRepublishPrivate(
       '`decisions` must be a boolean or omitted'
     );
   }
+  if (
+    args['replace_newer'] !== undefined &&
+    typeof args['replace_newer'] !== 'boolean'
+  ) {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`replace_newer` must be a boolean or omitted'
+    );
+  }
   try {
     const result = await republishPrivate(
       {
         relic_id: relicId,
+        replace_newer: args['replace_newer'] === true,
         path,
         filename:
           typeof args['filename'] === 'string' ? args['filename'] : undefined,
@@ -3431,6 +3754,10 @@ async function callRepublishPrivate(
               `Republished relik ${result.relic_id} privately as version ${result.version}. ` +
               'The link is unchanged and carries no key. Readers with a grant open ' +
               `version ${result.version} with their own passkey.` +
+              (result.links.length === 0
+                ? ''
+                : ` ${result.links.length} share link(s) open it too; their URLs are unchanged.`) +
+              programParagraph(result.program) +
               (result.state_carried
                 ? ''
                 : '\n\nValues readers saved on earlier versions were not carried to ' +
@@ -3714,7 +4041,7 @@ async function callList(
       },
       deps
     );
-    const privateRelics = await listPrivateRelics();
+    const privateRelics = await listPrivateRelics(deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -3808,10 +4135,25 @@ function privateListText(rows: readonly PrivateRelicRow[]): string {
   const lines = rows.map(
     (row) =>
       `  ${row.filename ?? '[name not recorded]'} (${row.relic_id}, v${row.version}, ` +
-      `${row.expires_at === null ? 'no expiry recorded' : `expires ${row.expires_at}`}, private)`
+      `${row.expires_at === null ? 'no expiry recorded' : `expires ${row.expires_at}`}, private)` +
+      row.links
+        .map((link) => {
+          const named = `${link.link_id.slice(0, 8)}${link.name === undefined ? '' : ` ${jsonLine(link.name)}`}`;
+          if (link.url !== undefined) {
+            return `
+    ${link.level} link ${named}: ${link.url}`;
+          }
+          return link.status === 'unverified'
+            ? `
+    link ${named}: unverified, the service could not be asked. It was made as ${link.level}; relic_show reports it when the service answers.`
+            : `
+    link ${named}: ${link.status.replace('_', ' ')}, not in use`;
+        })
+        .join('')
   );
   return (
-    '\n\nPrivate reliks (no key in the link; each reader needs a grant):\n' +
+    '\n\nPrivate reliks (no key in the URL; each reader needs a grant or a share link). ' +
+    'Share links listed are the ones this machine made. A URL is shown only when the service reports the link live, and is a credential:\n' +
     lines.join('\n')
   );
 }
@@ -3824,12 +4166,25 @@ function privateShowText(shown: PrivateShowResult): string {
         `  ${r.kind}${r.email === undefined ? '' : ` ${r.email}`}: ${r.fingerprint}`
     )
     .join('\n');
+  const links = shown.links
+    .map(
+      (link) =>
+        `  ${link.level} link ${link.link_id}${link.name === undefined ? '' : ` ${jsonLine(link.name)}`}: ${link.status}` +
+        `${link.expires_at === null ? '' : `, expires ${link.expires_at}`}` +
+        `${link.created_by === null ? '' : `, made by ${jsonLine(link.created_by)}`}` +
+        `${link.joined.length === 0 ? '' : `, joined: ${link.joined.map(jsonLine).join(', ')}`}` +
+        `${link.url === undefined ? '' : `\n    ${link.url}`}`
+    )
+    .join('\n');
   return (
     `Relik ${shown.relic_id} is private, version ${shown.version}, ` +
     `${shown.filename ?? 'name not recorded'}.\n` +
-    `Expires ${shown.expires_at ?? 'at the service default'}.\n` +
+    `Expires ${shown.expires_at ?? 'no expiry recorded'}.\n` +
     `Owner: ${shown.owner.email}, fingerprint ${shown.owner.fingerprint}\n` +
-    `Readers who can open the current version:\n${readers}`
+    `Readers who can open the current version:\n${readers}` +
+    (links === ''
+      ? ''
+      : `\nShare links (a URL is shown only for links this machine made, and is a credential):\n${links}`)
   );
 }
 
@@ -4188,22 +4543,42 @@ async function callShare(
     }
   }
 
+  const level = args['level'];
+  if (
+    level !== undefined &&
+    level !== 'view' &&
+    level !== 'comment' &&
+    level !== 'edit'
+  ) {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`level` must be "view", "comment", "edit" or omitted'
+    );
+  }
+
   try {
     const result = await shareRelic(
       {
         relic_id: relicId,
         emails: rawEmails as readonly string[],
+        level,
       },
       deps
     );
 
+    const intro =
+      result.grant_url === undefined
+        ? `Registered ${result.registered.length} address(es) on relik ${result.relic_id} ` +
+          `for comment and change notices (${result.added} new; ${result.shared_count} of ${result.share_limit} on its list). ` +
+          'Relik has emailed nobody.\n\n' +
+          "Draft the email below in the sharer's own mailbox, from their own address, " +
+          'and let them send it. Do not send it through Relik or any other service, and ' +
+          'do not paste the link anywhere else: it carries the key, which is now in this transcript.'
+        : `Nobody has access yet. The owner grants it with a passkey tap at:\n${result.grant_url}\n\n` +
+          'Relik has emailed nobody. The draft below carries the keyless URL, which alone opens nothing.';
     const text =
-      `Registered ${result.registered.length} address(es) on relik ${result.relic_id} ` +
-      `for comment and change notices (${result.added} new; ${result.shared_count} of ${result.share_limit} on its list). ` +
-      'Relik has emailed nobody.\n\n' +
-      "Draft the email below in the sharer's own mailbox, from their own address, " +
-      'and let them send it. Do not send it through Relik or any other service, and ' +
-      'do not paste the link anywhere else: it carries the key, which is now in this transcript.\n\n' +
+      `${intro}\n\n` +
       `To: ${result.email.to.join(', ')}\n` +
       `Subject: ${result.email.subject}\n\n` +
       `${result.email.text}\n\n` +
@@ -4222,6 +4597,94 @@ async function callShare(
     return { jsonrpc: '2.0', id, result: toolError(error) };
   }
 }
+async function callCreateLink(
+  id: string | number | null,
+  params: Record<string, unknown>,
+  deps: PublishDeps
+): Promise<JsonRpcResponse> {
+  const args = (params['arguments'] ?? {}) as Record<string, unknown>;
+  const { relic_id: relicId, level, versions, expires_days, name } = args;
+  if (
+    typeof relicId !== 'string' ||
+    (level !== 'view' && level !== 'comment' && level !== 'edit') ||
+    (versions !== undefined && versions !== 'current' && versions !== 'all') ||
+    (expires_days !== undefined && typeof expires_days !== 'number') ||
+    (name !== undefined && typeof name !== 'string')
+  ) {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      'give `relic_id`, a `level` of view, comment or edit, and optionally `versions` (current or all), `expires_days` and `name`'
+    );
+  }
+  try {
+    const result = await createLink(
+      { relic_id: relicId, level, versions, expires_days, name },
+      deps
+    );
+    const text =
+      result.link === null
+        ? `An edit link is made only by the owner in the browser, with a passkey tap. Ask them to open:\n${result.edit_url}`
+        : `Made a ${result.link.level} link for relik ${result.relic_id}, ` +
+          `${result.link.expires_at === null ? 'lasting until it is turned off' : `until ${result.link.expires_at}`}, ` +
+          `opening version(s) ${result.versions?.join(', ')} and every later one.\n\n` +
+          `${result.link.url}\n\n` +
+          'Anyone holding it can read the relik. It is a credential, now in this transcript: give it to the person the user named and nowhere else. ' +
+          `Turn it off with relic_revoke_link, link_id ${result.link.link_id}.`;
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        content: [{ type: 'text', text }],
+        structuredContent: result,
+        isError: false,
+      },
+    };
+  } catch (error) {
+    return { jsonrpc: '2.0', id, result: toolError(error) };
+  }
+}
+
+async function callRevokeLink(
+  id: string | number | null,
+  params: Record<string, unknown>,
+  deps: PublishDeps
+): Promise<JsonRpcResponse> {
+  const args = (params['arguments'] ?? {}) as Record<string, unknown>;
+  const { relic_id: relicId, link_id: linkId } = args;
+  if (typeof relicId !== 'string' || typeof linkId !== 'string') {
+    return errorResponse(
+      id,
+      ERROR_CODES.invalidParams,
+      '`relic_id` and `link_id` are required and must be strings'
+    );
+  }
+  try {
+    const result = await revokeLink(
+      { relic_id: relicId, link_id: linkId },
+      deps
+    );
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text:
+              `Turned off link ${result.link_id.slice(0, 8)} of relik ${result.relic_id}. Its next request is refused. ` +
+              'Whoever already opened it may have kept what they saw. Other links and people are unaffected.',
+          },
+        ],
+        structuredContent: result,
+        isError: false,
+      },
+    };
+  } catch (error) {
+    return { jsonrpc: '2.0', id, result: toolError(error) };
+  }
+}
+
 async function callReadComments(
   id: string | number | null,
   params: Record<string, unknown>,

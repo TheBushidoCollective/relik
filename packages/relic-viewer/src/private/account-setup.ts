@@ -5,6 +5,7 @@
  */
 
 import type { RequestOptionsJSON } from '@relic/format';
+import type { IdentityStateJSON } from '@relic/format/private';
 import {
   authenticationResponseToJSON,
   parseRequestOptions,
@@ -13,17 +14,22 @@ import {
 import { normalizeSignInCode, submitSignInCode } from '../sign-in-code.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import {
+  bindPasskey,
   makeReplacementPasskey,
   retryIdentityAfterReplacement,
   setUpIdentity,
 } from './identity.ts';
 import {
   credentialsOf,
+  loadIdentityState,
+  PrfUnavailableError,
   PrivateRequestError,
   postJson,
   type ReviewedPrivateOwner,
   readField,
+  unlock,
 } from './keys.ts';
+import { recoverySection } from './recovery.ts';
 
 export interface SignInOptions {
   readonly deps: ViewerDeps;
@@ -81,6 +87,120 @@ function mount(host: HTMLElement, ...nodes: Node[]): void {
   wrapper.className = 'account-setup';
   wrapper.append(...nodes);
   host.replaceChildren(wrapper);
+}
+
+export interface SecondWayOptions {
+  readonly deps: ViewerDeps;
+  /** Aborted when the page relinquishes the controls. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * When one passkey is the only way into the owner's private reliks, offer a
+ * second passkey or a recovery holder. It can be skipped, and it draws nothing
+ * when there is already a second way or the answer cannot be read.
+ */
+export async function mountSecondWayPrompt(
+  host: HTMLElement,
+  options: SecondWayOptions
+): Promise<void> {
+  const { deps, signal } = options;
+  let state: IdentityStateJSON;
+  try {
+    state = await loadIdentityState(deps, signal);
+  } catch {
+    return;
+  }
+  const identity = state.identity;
+  if (
+    signal.aborted ||
+    identity === null ||
+    identity.credentials.length > 1 ||
+    identity.recovery
+  )
+    return;
+
+  const heading = (value: string): HTMLElement => {
+    const node = document.createElement('p');
+    node.className = 'account-note';
+    const strong = document.createElement('strong');
+    strong.textContent = value;
+    node.append(strong);
+    return node;
+  };
+  const done = (title: string, detail: string): void => {
+    const status = paragraph(detail);
+    status.setAttribute('role', 'status');
+    mount(host, heading(title), status);
+  };
+
+  const offer = (): void => {
+    const start = button('Set up a second way in');
+    start.addEventListener('click', choose);
+    mount(
+      host,
+      heading('One passkey opens this relik'),
+      paragraph(
+        'If you lose it, nobody can open what you published, and Relik can\u2019t reset it.'
+      ),
+      start
+    );
+  };
+
+  const choose = (): void => {
+    const add = button('Add a passkey');
+    const holder = button('Choose a recovery holder');
+    const skip = button('Skip for now');
+    const status = paragraph('');
+    status.setAttribute('role', 'status');
+    add.addEventListener('click', () => {
+      add.disabled = holder.disabled = true;
+      status.textContent = 'Waiting for your passkey.';
+      void (async () => {
+        try {
+          await bindPasskey(deps, await unlock(deps, state, signal), signal);
+          if (!signal.aborted)
+            done(
+              'Two passkeys open your reliks',
+              'Either one opens and shares every private relik you own. Keep them in different places.'
+            );
+        } catch (error) {
+          if (signal.aborted) return;
+          status.textContent =
+            error instanceof PrfUnavailableError
+              ? 'That passkey cannot protect a private key, so it was not added to your key.'
+              : 'No second passkey was added. Try again, or choose a recovery holder.';
+          add.disabled = holder.disabled = false;
+        }
+      })();
+    });
+    holder.addEventListener('click', () => {
+      mount(
+        host,
+        recoverySection({
+          deps,
+          state,
+          onChanged: (message) => done('Recovery holder set', message),
+        }),
+        skip
+      );
+    });
+    skip.addEventListener('click', () => host.replaceChildren());
+    mount(
+      host,
+      heading('Set up a second way in'),
+      paragraph(
+        'Add another passkey from a different provider or a security key, or name someone you trust. A recovery holder can read every private relik you own, now and later.'
+      ),
+      add,
+      holder,
+      skip,
+      paragraph('You can do this later from your dashboard.'),
+      status
+    );
+  };
+
+  offer();
 }
 
 /** Passkey sign-in first, then an emailed code, without leaving the page. */

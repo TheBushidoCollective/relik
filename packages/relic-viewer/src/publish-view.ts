@@ -13,16 +13,24 @@ import { MAX_FILENAME_BYTES, normalizeTitle } from '@relic/format';
 import { prepareBrowserDirectory } from './browser-folder-source.ts';
 import { readSession, type SessionState } from './comments.ts';
 import { droppedFrom } from './drop-anywhere.ts';
-import { mountSignIn } from './private/account-setup.ts';
+import { mountSecondWayPrompt, mountSignIn } from './private/account-setup.ts';
 import {
+  loadIdentityState,
+  PrfUnavailableError,
   PrivateRequestError,
   type ReviewedPrivateOwner,
 } from './private/keys.ts';
 import {
   createPrivatePublisher,
   type PrivatePublisher,
+  type PublishedLink,
 } from './private/publish.ts';
-import { mountPrivatePublishSetup } from './private/publish-setup.ts';
+import {
+  mountPrivatePublishSetup,
+  PRF_REFUSAL,
+  type PrivateOnly,
+  privateOnly,
+} from './private/publish-setup.ts';
 import {
   generateCoverPreview,
   type CoverPreviewResult,
@@ -238,6 +246,18 @@ type ApprovedCover = Extract<
   { status: 'ready' }
 >['preview'];
 
+/** The choices of a review that offers sharing links. */
+export interface SharingChoices {
+  readonly access: 'me' | 'view' | 'comment';
+  /** Sealed to the owner for their dashboard. */
+  readonly ownerTitle: string;
+  /** What a link preview may show; null keeps the address silent. */
+  readonly preview: {
+    readonly title: string;
+    readonly cover?: ApprovedCover;
+  } | null;
+}
+
 export type PublishReviewSubmission = Omit<
   PublishReviewDraft,
   'title' | 'cover' | 'private'
@@ -255,6 +275,8 @@ export type PublishReviewSubmission = Omit<
     | {
         readonly private: true;
         readonly owner: ReviewedPrivateOwner;
+        /** Present when the service offers this owner sharing links. */
+        readonly sharing?: SharingChoices;
         readonly title?: never;
         readonly cover?: never;
       }
@@ -266,6 +288,7 @@ export type PublishPrivateSetup =
       readonly defaultTtlDays: number;
       readonly maxTtlDays: number;
       readonly owner: ReviewedPrivateOwner;
+      readonly sharing?: PrivateOnly;
     }
   | {
       readonly kind: 'blocked';
@@ -273,7 +296,10 @@ export type PublishPrivateSetup =
       readonly retryable?: boolean;
     };
 
-export type PublishReviewResult = PublishResult;
+export type PublishReviewResult = PublishResult & {
+  /** The link made with a new private relik, when one was asked for. */
+  readonly link?: PublishedLink;
+};
 
 export interface PublishReviewAdapter {
   /** Prepare locally, without asking the service for a publish grant. */
@@ -296,8 +322,13 @@ export interface PublishReviewAdapter {
   /** Mount the sign-in and passkey flow; abort when the review relinquishes its slot. */
   readonly setupPrivate?: (
     slot: HTMLElement,
-    signal: AbortSignal
+    signal: AbortSignal,
+    sharing?: boolean
   ) => Promise<PublishPrivateSetup>;
+  /** Present when every new relik of the signed-in address is private. */
+  readonly sharing?: () => Promise<PrivateOnly | undefined>;
+  /** Offer a second passkey or recovery holder after a private publish. */
+  readonly secondWay?: (slot: HTMLElement, signal: AbortSignal) => void;
   /** Forget any retained incomplete private publication. */
   readonly dispose?: () => void;
   readonly submit: (
@@ -337,12 +368,25 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
         returnTo: '/publish',
         onSignedIn,
       }),
-    setupPrivate: (slot, signal) =>
-      mountPrivatePublishSetup(slot, privateDeps, signal),
+    setupPrivate: (slot, signal, sharing) =>
+      mountPrivatePublishSetup(slot, privateDeps, signal, sharing),
+    async sharing() {
+      try {
+        return privateOnly(await loadIdentityState(privateDeps));
+      } catch (error) {
+        // A service with private shares off has no identity route.
+        if (error instanceof PrivateRequestError && error.status === 404)
+          return undefined;
+        throw error;
+      }
+    },
+    secondWay: (slot, signal) =>
+      void mountSecondWayPrompt(slot, { deps: privateDeps, signal }),
     dispose,
     async submit(submission, onPhase) {
       if (submission.private) {
         reportPhase = onPhase;
+        const { sharing } = submission;
         const fingerprint = JSON.stringify([
           submission.filename,
           submission.expand,
@@ -351,6 +395,12 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
           submission.decisions,
           submission.owner.identityId,
           submission.owner.email,
+          sharing && [
+            sharing.access,
+            sharing.ownerTitle,
+            sharing.preview?.title,
+            sharing.preview?.cover !== undefined,
+          ],
         ]);
         if (
           pending === undefined ||
@@ -379,6 +429,17 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
             ...(submission.ttlDays === undefined
               ? {}
               : { ttlDays: submission.ttlDays }),
+            ...(sharing === undefined
+              ? {}
+              : {
+                  sharing: {
+                    ownerTitle: sharing.ownerTitle,
+                    preview: sharing.preview,
+                    ...(sharing.access === 'me'
+                      ? {}
+                      : { link: sharing.access }),
+                  },
+                }),
             onPhase: (phase) => reportPhase(phase),
             upload: (url, body, headers, onProgress, signal) =>
               xhrUpload(url, body, onProgress, headers, signal),
@@ -731,6 +792,48 @@ function createPublisher(
     const accessHelp = el('p', 'pub-help');
     accessHelp.id = `${id}-access-help`;
     accessHelp.setAttribute('role', 'status');
+    // Sharing mode: every relik is private, and an owner offered links chooses
+    // which one to make with it.
+    const openChoices = el('div', 'pub-open-choices');
+    openChoices.hidden = true;
+    const linkChoices = el('div', 'pub-open-links');
+    const openChoice = (
+      host: HTMLElement,
+      value: SharingChoices['access'],
+      text: string,
+      help: string
+    ): HTMLInputElement => {
+      const input = el('input', `pub-open-${value}`);
+      input.type = 'radio';
+      input.name = 'publish-open';
+      input.value = value;
+      const note = el('p', 'pub-help', help);
+      note.id = `${id}-open-${value}-help`;
+      input.setAttribute('aria-describedby', note.id);
+      host.append(reviewChoice(input, text), note);
+      return input;
+    };
+    const onlyMe = openChoice(
+      openChoices,
+      'me',
+      'Only me',
+      'You can add people or links at any time.'
+    );
+    onlyMe.checked = true;
+    const linkView = openChoice(
+      linkChoices,
+      'view',
+      'Anyone with the link can view',
+      'They read and download the file. No account needed.'
+    );
+    const linkComment = openChoice(
+      linkChoices,
+      'comment',
+      'Anyone with the link can comment',
+      'They also read comments, and add their own after confirming an email address.'
+    );
+    openChoices.append(linkChoices);
+    const onlyMeHelp = openChoices.querySelector('.pub-help')!;
     const setupStatus = el('p', 'pub-review-status');
     setupStatus.setAttribute('role', 'status');
     const setupSlot = el('div', 'pub-setup-slot');
@@ -764,14 +867,31 @@ function createPublisher(
     );
     const accessGroup = el('fieldset', 'pub-group');
     accessGroup.setAttribute('aria-describedby', accessHelp.id);
+    const accessLegend = el('legend', '', 'Access');
     accessGroup.append(
-      el('legend', '', 'Access'),
+      accessLegend,
       choices,
+      openChoices,
       accessHelp,
       setup,
       ttlField.row,
       decisionOption
     );
+
+    const life = el('select', 'pub-input pub-life');
+    for (const [value, text] of [
+      ['never', 'Never expires'],
+      ['days', 'Expires after'],
+    ] as const) {
+      const option = el('option', '', text);
+      option.value = value;
+      life.append(option);
+    }
+    life.value = 'never';
+    const lifeField = reviewField(`${id}-life`, 'Keep it', life);
+    const lifeGroup = el('fieldset', 'pub-group');
+    lifeGroup.hidden = true;
+    lifeGroup.append(el('legend', '', 'How long it lasts'), lifeField.row);
 
     const title = el('input', 'pub-input pub-title');
     title.value = normalizeTitle(sourceName);
@@ -794,14 +914,19 @@ function createPublisher(
     const preview = el('div', 'pub-preview');
     preview.hidden = true;
     const coverOption = el('div', 'pub-option');
-    coverOption.append(
-      reviewChoice(cover, 'Include a public preview image'),
-      coverStatus,
-      preview
+    const coverChoice = reviewChoice(cover, 'Include a public preview image');
+    coverOption.append(coverChoice, coverStatus, preview);
+    const showPreview = el('input', 'pub-show-preview');
+    showPreview.type = 'checkbox';
+    const previewChoice = reviewChoice(
+      showPreview,
+      'Show a title and picture in chat apps'
     );
+    previewChoice.hidden = true;
     const publicGroup = el('fieldset', 'pub-group');
     publicGroup.append(
       el('legend', '', 'Link preview'),
+      previewChoice,
       titleField.row,
       coverOption
     );
@@ -851,6 +976,11 @@ function createPublisher(
         ? action('Choose a different file', ICONS.back, () => idle())
         : action('Cancel', ICONS.back, onClose)
     );
+    const newLink = el(
+      'p',
+      'pub-help pub-new-link',
+      'Publishing makes a new link and leaves existing reliks unchanged. This page encrypts your file with code served by Relik.'
+    );
     card.append(
       heading,
       el(
@@ -861,12 +991,9 @@ function createPublisher(
       sourceGroup,
       accessGroup,
       publicGroup,
+      lifeGroup,
       accountGroup,
-      el(
-        'p',
-        'pub-help pub-new-link',
-        'Publishing makes a new link and leaves existing reliks unchanged. This page encrypts your file with code served by Relik.'
-      ),
+      newLink,
       notice,
       row
     );
@@ -881,9 +1008,12 @@ function createPublisher(
     let privateSettings:
       | Extract<PublishPrivateSetup, { kind: 'ready' }>
       | undefined;
+    /** Whether every new relik of the signed-in owner is private. */
+    let sharing = false;
     let coverRevision = 0;
     let coverScope: AbortController | undefined;
     let coverUrl: string | undefined;
+    let coverPending = false;
     let approved:
       | {
           cover: ApprovedCover;
@@ -903,12 +1033,18 @@ function createPublisher(
       approved.openFirst === entry()
         ? approved
         : undefined;
+    const wantsPicture = (): boolean =>
+      sharing ? showPreview.checked : !privateMode.checked && cover.checked;
     const blocked = (): boolean =>
       (folderSelected() && folder === undefined) ||
-      (privateMode.checked
-        ? privateSettings === undefined
-        : owner === undefined ||
-          (cover.checked && currentCover() === undefined));
+      (sharing
+        ? privateSettings === undefined ||
+          (showPreview.checked &&
+            (coverPending || normalizeTitle(title.value) === ''))
+        : privateMode.checked
+          ? privateSettings === undefined
+          : owner === undefined ||
+            (cover.checked && currentCover() === undefined));
     const syncSubmit = (): void => {
       go.disabled = blocked();
     };
@@ -917,6 +1053,8 @@ function createPublisher(
       accountScope?.abort();
       accountScope = undefined;
       owner = undefined;
+      // In sharing mode the private identity belongs to the account shown.
+      if (sharing) disposeSetup();
       accountSlot.replaceChildren();
       accountStatus.textContent = '';
       accountRetry.hidden = accountSwitch.hidden = accountKeep.hidden = true;
@@ -932,20 +1070,33 @@ function createPublisher(
       });
     };
     const checkAccount = async (): Promise<void> => {
-      if (privateMode.checked) return;
+      if (!sharing && privateMode.checked) return;
       resetAccount();
       const scope = new AbortController();
       accountScope = scope;
       accountStatus.textContent = 'Checking your sign-in.';
-      const session = await adapter.session();
+      let session = await adapter.session();
       if (!live || scope.signal.aborted) return;
+      // Asked before anything can be submitted: a private-only owner must never
+      // be handed the old public choice.
+      let offered: PrivateOnly | undefined;
+      if (session.kind === 'verified' && adapter.sharing !== undefined) {
+        try {
+          offered = await adapter.sharing();
+        } catch {
+          session = { kind: 'unknown' };
+        }
+        if (!live || scope.signal.aborted) return;
+      }
       accountStatus.textContent = '';
       if (session.kind === 'anonymous') {
         showSignIn(SIGN_IN_TO_PUBLISH);
       } else if (session.kind === 'verified') {
-        owner = session.email;
+        setSharing(offered);
         accountStatus.textContent = `Publishing as ${session.email}`;
         accountSwitch.hidden = false;
+        if (sharing) void preparePrivate();
+        else owner = session.email;
         syncSubmit();
       } else {
         accountStatus.textContent =
@@ -1006,6 +1157,7 @@ function createPublisher(
       coverRevision += 1;
       coverScope?.abort();
       coverScope = undefined;
+      coverPending = false;
       approved = undefined;
       preview.hidden = true;
       preview.replaceChildren();
@@ -1024,16 +1176,15 @@ function createPublisher(
         throw new Error('The folder needs to be reviewed first.');
       return folder.withSelection(name, chosen);
     };
+    const previewNote = (): string =>
+      showPreview.checked
+        ? 'Relik, chat apps and anyone who sees the address can read this title and picture, even without the link.'
+        : 'Off, so the address shows a plain Relik card that says nothing about the file.';
     const refreshCover = async (): Promise<void> => {
       disposeCover();
       syncSubmit();
-      coverStatus.textContent = noCoverLabel;
-      if (
-        privateMode.checked ||
-        !cover.checked ||
-        prepare === undefined ||
-        makeCover === undefined
-      )
+      coverStatus.textContent = sharing ? previewNote() : noCoverLabel;
+      if (!wantsPicture() || prepare === undefined || makeCover === undefined)
         return;
       if (folderSelected() && folder === undefined) {
         coverStatus.textContent =
@@ -1046,7 +1197,15 @@ function createPublisher(
       const name = effectiveName();
       const chosen = entry();
       const active = (): boolean => live && revision === coverRevision;
-      const useGeneric = 'Uncheck to use the generic Relik image.';
+      const useGeneric = sharing
+        ? 'The preview shows the title only.'
+        : 'Uncheck to use the generic Relik image.';
+      const settled = (): void => {
+        coverPending = false;
+        syncSubmit();
+      };
+      coverPending = true;
+      syncSubmit();
       coverStatus.textContent = 'Preparing the preview on this device.';
       try {
         const source = folderSelected()
@@ -1064,6 +1223,7 @@ function createPublisher(
             result.status === 'unsupported'
               ? `A public preview is unavailable: ${result.reason} ${useGeneric}`
               : `Could not prepare the preview: ${result.reason} ${useGeneric}`;
+          settled();
           return;
         }
         const image = el('img', '');
@@ -1076,9 +1236,10 @@ function createPublisher(
             if (!active()) return;
             approved = { cover: result.preview, source, openFirst: chosen };
             preview.hidden = false;
-            coverStatus.textContent =
-              'Anyone with the link can see this image without the key. Publishing uploads the image as shown.';
-            syncSubmit();
+            coverStatus.textContent = sharing
+              ? `${previewNote()} Publishing uploads the image as shown.`
+              : 'Anyone with the link can see this image without the key. Publishing uploads the image as shown.';
+            settled();
           },
           { once: true }
         );
@@ -1089,6 +1250,7 @@ function createPublisher(
             disposeCover();
             coverStatus.textContent = `Could not show the preview. ${useGeneric}`;
             syncSubmit();
+            // disposeCover already cleared the pending flag.
           },
           { once: true }
         );
@@ -1096,8 +1258,10 @@ function createPublisher(
         preview.replaceChildren(image);
         image.src = coverUrl;
       } catch {
-        if (active())
+        if (active()) {
           coverStatus.textContent = `Could not prepare the preview. ${useGeneric}`;
+          settled();
+        }
       }
     };
 
@@ -1218,13 +1382,29 @@ function createPublisher(
           loadingFolder = false;
           if (live) {
             syncFolder();
-            if (folderSelected() && cover.checked) void refreshCover();
+            if (folderSelected() && wantsPicture()) void refreshCover();
           }
         }
       }
     };
 
     const updateExpiry = (): void => {
+      if (sharing) {
+        const never = life.value === 'never';
+        ttlField.row.hidden = never;
+        ttl.placeholder = '';
+        if (!never && ttl.value.trim() === '' && privateSettings !== undefined)
+          ttl.value = String(privateSettings.defaultTtlDays);
+        lifeField.help.textContent = never
+          ? 'It stays until you delete it.'
+          : 'Then it is deleted for everyone, you included.';
+        ttlField.help.textContent =
+          privateSettings === undefined
+            ? ''
+            : `Enter 1 to ${privateSettings.maxTtlDays} days.`;
+        return;
+      }
+      ttlField.row.hidden = false;
       ttl.placeholder = privateMode.checked
         ? 'Service default'
         : 'Until removed';
@@ -1241,7 +1421,11 @@ function createPublisher(
       setupSlot.replaceChildren();
     };
     const preparePrivate = async (): Promise<void> => {
-      if (!privateMode.checked || adapter.setupPrivate === undefined) return;
+      if (
+        (!sharing && !privateMode.checked) ||
+        adapter.setupPrivate === undefined
+      )
+        return;
       disposeSetup();
       retrySetup.hidden = true;
       setupStatus.textContent = 'Checking private publishing.';
@@ -1253,7 +1437,7 @@ function createPublisher(
       syncSubmit();
       let result: PublishPrivateSetup;
       try {
-        result = await adapter.setupPrivate(slot, scope.signal);
+        result = await adapter.setupPrivate(slot, scope.signal, sharing);
       } catch {
         result = {
           kind: 'blocked',
@@ -1278,6 +1462,12 @@ function createPublisher(
       ) {
         privateSettings = result;
         setupStatus.textContent = `Private owner: ${result.owner.email}. Review your options, then publish.`;
+        if (result.sharing !== undefined && !sharing) {
+          // Signed in from the private choice: the capability arrives here.
+          setSharing(result.sharing);
+          accountStatus.textContent = `Publishing as ${result.owner.email}`;
+          accountSwitch.hidden = false;
+        }
       } else {
         setupStatus.textContent =
           'The service did not provide a usable private identity or expiration policy.';
@@ -1286,11 +1476,54 @@ function createPublisher(
       updateExpiry();
       syncSubmit();
     };
+    /** Show the groups the current mode uses. Starts no request. */
+    const renderMode = (): void => {
+      const hidePreview = !sharing && privateMode.checked;
+      publicGroup.hidden = hidePreview;
+      publicGroup.disabled = hidePreview;
+      titleField.row.hidden = sharing && !showPreview.checked;
+      setup.hidden = !sharing && !privateMode.checked;
+      accountGroup.hidden = hidePreview;
+      updateExpiry();
+    };
+    const titleHelp = titleField.help.textContent;
+    const setSharing = (offered: PrivateOnly | undefined): void => {
+      const on = offered !== undefined;
+      // Applied on every answer: another account may differ only in links.
+      const links = offered?.links === true;
+      linkChoices.hidden = !links;
+      if (!links) onlyMe.checked = true;
+      onlyMeHelp.textContent = links
+        ? 'You can add people or links at any time.'
+        : 'You can add people at any time.';
+      if (sharing === on) return;
+      sharing = on;
+      accessLegend.textContent = on ? 'Who can open it' : 'Access';
+      choices.hidden = on;
+      accessHelp.hidden = on;
+      openChoices.hidden = !on;
+      lifeGroup.hidden = !on;
+      previewChoice.hidden = !on;
+      coverChoice.hidden = on;
+      if (on) lifeGroup.append(ttlField.row);
+      else {
+        accessGroup.insertBefore(ttlField.row, decisionOption);
+        publicMode.checked = true;
+      }
+      ttlField.label.textContent = on ? 'Days' : 'Expires after (days)';
+      titleField.label.textContent = on ? 'Title' : 'Public title';
+      titleField.help.textContent = on ? '' : titleHelp;
+      const label = on ? 'Publish with passkey' : 'Encrypt and publish';
+      go.setAttribute('aria-label', label);
+      go.querySelector('span')!.textContent = label;
+      newLink.textContent = on
+        ? 'Publishing makes a new relik and leaves existing ones unchanged. This page encrypts your file with code served by Relik.'
+        : 'Publishing makes a new link and leaves existing reliks unchanged. This page encrypts your file with code served by Relik.';
+      renderMode();
+      void refreshCover();
+    };
     const syncMode = (): void => {
       const isPrivate = privateMode.checked;
-      publicGroup.hidden = isPrivate;
-      publicGroup.disabled = isPrivate;
-      setup.hidden = !isPrivate;
       accessHelp.textContent = isPrivate
         ? 'The link contains no key. Readers need a passkey and your permission to open it. Private reliks have no public title or preview image.'
         : 'The link contains the key. Anyone who has it can read the file.';
@@ -1298,9 +1531,8 @@ function createPublisher(
         accessHelp.textContent += ' Private publishing is unavailable here.';
       if (isPrivate) cover.checked = false;
       if (!isPrivate) disposeSetup();
-      updateExpiry();
+      renderMode();
       void refreshCover();
-      accountGroup.hidden = isPrivate;
       if (isPrivate) {
         // Private setup carries its own sign-in.
         resetAccount();
@@ -1312,18 +1544,25 @@ function createPublisher(
 
     filename.addEventListener('input', () => {
       editedName = true;
-      if (cover.checked) {
+      if (wantsPicture()) {
         disposeCover();
+        coverPending = true;
         coverStatus.textContent =
           'Leave the encrypted name field to refresh the preview.';
         syncSubmit();
       }
     });
     filename.addEventListener('change', () => {
-      if (cover.checked) void refreshCover();
+      if (wantsPicture()) void refreshCover();
     });
+    title.addEventListener('input', syncSubmit);
     title.addEventListener('change', () => {
       title.value = normalizeTitle(title.value);
+    });
+    life.addEventListener('change', updateExpiry);
+    showPreview.addEventListener('change', () => {
+      renderMode();
+      void refreshCover();
     });
     expand.addEventListener('change', () => {
       if (!expand.checked) {
@@ -1366,34 +1605,39 @@ function createPublisher(
         return;
       }
       const max = privateSettings?.maxTtlDays ?? MAX_PUBLIC_TTL_DAYS;
-      const days = ttl.value.trim();
+      const never = sharing && life.value === 'never';
+      const days = never ? '' : ttl.value.trim();
       const ttlDays = days === '' ? undefined : Number(days);
       if (
-        ttlDays !== undefined &&
-        (!/^[0-9]+$/.test(days) ||
-          !Number.isSafeInteger(ttlDays) ||
-          ttlDays < 1 ||
-          ttlDays > max)
+        (sharing && !never && days === '') ||
+        (ttlDays !== undefined &&
+          (!/^[0-9]+$/.test(days) ||
+            !Number.isSafeInteger(ttlDays) ||
+            ttlDays < 1 ||
+            ttlDays > max))
       ) {
         showProblem(
-          `Enter a whole number of days from 1 to ${max}, or leave it blank.`,
+          sharing
+            ? `Enter a whole number of days from 1 to ${max}.`
+            : `Enter a whole number of days from 1 to ${max}, or leave it blank.`,
           ttl
         );
         return;
       }
       const chosen = entry();
+      const isPrivate = sharing || privateMode.checked;
       const draft: PublishReviewDraft = {
         filename: name,
-        title: privateMode.checked ? '' : normalizeTitle(title.value),
+        title: isPrivate ? '' : normalizeTitle(title.value),
         ...(ttlDays === undefined ? {} : { ttlDays }),
         decisions: decisions.checked,
         expand: folderSelected(),
         ...(chosen === undefined ? {} : { openFirst: chosen }),
-        cover: !privateMode.checked && cover.checked,
-        private: privateMode.checked,
+        cover: !isPrivate && cover.checked,
+        private: isPrivate,
       };
       try {
-        const raster = draft.cover ? currentCover() : undefined;
+        const raster = wantsPicture() ? currentCover() : undefined;
         if (draft.cover && raster === undefined) return;
         const source =
           raster?.source ??
@@ -1412,8 +1656,35 @@ function createPublisher(
           ...(source === undefined ? {} : { source }),
         };
         if (draft.private && privateSettings === undefined) return;
+        const previewTitle = normalizeTitle(title.value);
         const submission: PublishReviewSubmission = draft.private
-          ? { ...base, private: true, owner: privateSettings!.owner }
+          ? {
+              ...base,
+              private: true,
+              owner: privateSettings!.owner,
+              ...(sharing
+                ? {
+                    sharing: {
+                      access: linkView.checked
+                        ? 'view'
+                        : linkComment.checked
+                          ? 'comment'
+                          : 'me',
+                      ownerTitle: showPreview.checked
+                        ? previewTitle
+                        : normalizeTitle(draft.filename),
+                      preview: showPreview.checked
+                        ? {
+                            title: previewTitle,
+                            ...(raster === undefined
+                              ? {}
+                              : { cover: raster.cover }),
+                          }
+                        : null,
+                    },
+                  }
+                : {}),
+            }
           : {
               ...base,
               private: false,
@@ -1458,26 +1729,198 @@ function createPublisher(
     void checkFolder();
   };
 
+  /** A button that copies `value`, says so, and never reads it aloud. */
+  const copyButton = (
+    label: string,
+    value: string,
+    announced: string,
+    select: () => void
+  ): HTMLButtonElement => {
+    const copy = action(label, ICONS.copy, () => {
+      // The live region is for screen readers. A sighted visitor needs the
+      // button itself to say it worked, so the label changes for a moment.
+      const span = copy.querySelector('span');
+      const said = (text: string, buttonText: string): void => {
+        status.textContent = text;
+        if (span === null) return;
+        span.textContent = buttonText;
+        window.setTimeout(() => {
+          span.textContent = label;
+        }, 2000);
+      };
+      void navigator.clipboard.writeText(value).then(
+        () => said(announced, 'Copied'),
+        () => {
+          select();
+          said(
+            'Could not copy. The link is selected; copy it by hand.',
+            'Select and copy'
+          );
+        }
+      );
+    });
+    return copy;
+  };
+
+  const linkField = (value: string, label: string): HTMLTextAreaElement => {
+    const field = el('textarea', 'pub-link');
+    field.rows = 3;
+    field.readOnly = true;
+    field.value = value;
+    field.setAttribute('aria-label', label);
+    field.addEventListener('focus', () => field.select());
+    return field;
+  };
+
+  const folderMeta = (
+    submission: PublishReviewSubmission
+  ): HTMLElement | undefined =>
+    submission.source?.shape === 'folder'
+      ? el(
+          'p',
+          'pub-meta',
+          `Folder published: ${submission.source.entries.length} files. ${submission.source.omissions.length} omitted.`
+        )
+      : undefined;
+
+  const another = (): HTMLButtonElement =>
+    onClose === undefined
+      ? action('Publish another', ICONS.upload, () => idle())
+      : action('Close', ICONS.back, onClose);
+
+  const expiryMeta = (when: string): HTMLElement => {
+    const expiry = el('p', 'pub-meta', 'Expires: ');
+    const time = el('time', '', when);
+    time.dateTime = when;
+    const date = new Date(when);
+    if (!Number.isNaN(date.valueOf())) {
+      time.textContent = `${new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: 'UTC',
+      }).format(date)} UTC`;
+    }
+    expiry.append(time);
+    return expiry;
+  };
+
+  const sharedDone = (
+    result: PublishReviewResult,
+    submission: PublishReviewSubmission,
+    choices: SharingChoices
+  ): void => {
+    status.textContent = 'Published.';
+    const card = el('div', 'pub-card');
+    card.appendChild(el('h1', 'pub-card-title', 'Published'));
+    const folder = folderMeta(submission);
+    if (folder !== undefined) card.appendChild(folder);
+    const made = result.link?.url == null ? undefined : result.link;
+    card.appendChild(
+      el(
+        'p',
+        'pub-help',
+        made !== undefined
+          ? `Anyone with this link can ${made.level}. You can turn it off or make others under Share.`
+          : result.link !== undefined
+            ? 'Only you can open it for now. The link may not have been made: open the relik and choose Share to check.'
+            : 'Only you can open it. To let someone in, open it and choose Share.'
+      )
+    );
+    const address = made?.url ?? result.url;
+    const field = linkField(
+      address,
+      made === undefined ? 'Relik address' : 'Link to this relik'
+    );
+    const row = el('div', 'pub-link-row');
+    const copy = copyButton(
+      made === undefined ? 'Copy address' : 'Copy link',
+      address,
+      made === undefined ? 'Address copied.' : 'Link copied.',
+      () => field.select()
+    );
+    copy.classList.add('primary');
+    const open = link('Open', address, ICONS.open);
+    open.setAttribute('target', '_blank');
+    row.append(field, copy, open);
+    card.appendChild(row);
+    if (made !== undefined) {
+      const words = made.words.join(' ');
+      const phrase = linkField(words, 'The link as 12 words');
+      phrase.classList.add('pub-phrase');
+      const phraseRow = el('div', 'pub-link-row');
+      phraseRow.append(
+        phrase,
+        copyButton('Copy phrase', words, 'Phrase copied.', () =>
+          phrase.select()
+        ),
+        copyButton('Copy address only', result.url, 'Address copied.', () =>
+          field.select()
+        )
+      );
+      card.append(
+        el(
+          'p',
+          'pub-help',
+          'Anyone who gets this link can use it, so send it only to people you mean to.'
+        ),
+        el('p', 'pub-label', 'Or say it in 12 words'),
+        phraseRow,
+        el(
+          'p',
+          'pub-help',
+          'Send the address by itself and read the words out. They type them in on the page that opens.'
+        )
+      );
+    }
+    const previewState = choices.preview
+      ? 'Link preview on.'
+      : 'No link preview.';
+    if (result.relicExpiresAt === null)
+      card.appendChild(el('p', 'pub-meta', `Never expires. ${previewState}`));
+    else
+      card.append(
+        expiryMeta(result.relicExpiresAt),
+        el('p', 'pub-meta', previewState)
+      );
+    if (
+      choices.preview?.cover !== undefined &&
+      result.cover?.status !== 'uploaded'
+    )
+      card.appendChild(
+        el(
+          'p',
+          'pub-help',
+          'The preview picture could not be confirmed. The relik is published.'
+        )
+      );
+    card.appendChild(el('div', 'accession', result.relicId));
+    const secondWay = el('div', 'pub-second-way');
+    card.append(secondWay, another());
+    show(card);
+    const scope = new AbortController();
+    releaseReview = () => scope.abort();
+    adapter.secondWay?.(secondWay, scope.signal);
+    field.focus();
+  };
+
   const done = (
     result: PublishReviewResult,
     submission: PublishReviewSubmission
   ): void => {
     dispose();
     busy = false;
+    if (submission.private && submission.sharing !== undefined) {
+      sharedDone(result, submission, submission.sharing);
+      return;
+    }
     status.textContent = submission.private
       ? 'Published. Open the link before you share it.'
       : 'Published. Your link is ready.';
 
     const card = el('div', 'pub-card');
     card.appendChild(el('h1', 'pub-card-title', 'Published'));
-    if (submission.source?.shape === 'folder')
-      card.appendChild(
-        el(
-          'p',
-          'pub-meta',
-          `Folder published: ${submission.source.entries.length} files. ${submission.source.omissions.length} omitted.`
-        )
-      );
+    const folder = folderMeta(submission);
+    if (folder !== undefined) card.appendChild(folder);
     card.appendChild(
       el(
         'p',
@@ -1488,48 +1931,22 @@ function createPublisher(
       )
     );
 
-    const field = el('textarea', 'pub-link');
-    field.rows = 3;
-    field.readOnly = true;
-    field.value = result.url;
-    field.setAttribute(
-      'aria-label',
+    const field = linkField(
+      result.url,
       submission.private
         ? 'Private relik link'
         : 'Link, including the decryption key'
     );
-    field.addEventListener('focus', () => field.select());
 
     const row = el('div', 'pub-link-row');
-    const copy = action('Copy link', ICONS.copy, () => {
-      // The live region is for screen readers. A sighted visitor needs the
-      // button itself to say it worked, so the label changes for a moment.
-      const label = copy.querySelector('span');
-      const said = (text: string, buttonText: string): void => {
-        status.textContent = text;
-        if (label === null) return;
-        label.textContent = buttonText;
-        window.setTimeout(() => {
-          label.textContent = 'Copy link';
-        }, 2000);
-      };
-      void navigator.clipboard.writeText(result.url).then(
-        () =>
-          said(
-            submission.private
-              ? 'Private link copied.'
-              : 'Link copied. It contains the decryption key.',
-            'Copied'
-          ),
-        () => {
-          field.select();
-          said(
-            'Could not copy. The link is selected; copy it by hand.',
-            'Select and copy'
-          );
-        }
-      );
-    });
+    const copy = copyButton(
+      'Copy link',
+      result.url,
+      submission.private
+        ? 'Private link copied.'
+        : 'Link copied. It contains the decryption key.',
+      () => field.select()
+    );
     copy.classList.add('primary');
     const open = link('Open', result.url, ICONS.open);
     open.setAttribute('target', '_blank');
@@ -1561,19 +1978,7 @@ function createPublisher(
       }
     }
     if (result.relicExpiresAt !== null) {
-      const expiry = el('p', 'pub-meta', 'Expires: ');
-      const when = el('time', '', result.relicExpiresAt);
-      when.dateTime = result.relicExpiresAt;
-      const date = new Date(result.relicExpiresAt);
-      if (!Number.isNaN(date.valueOf())) {
-        when.textContent = `${new Intl.DateTimeFormat(undefined, {
-          dateStyle: 'medium',
-          timeStyle: 'short',
-          timeZone: 'UTC',
-        }).format(date)} UTC`;
-      }
-      expiry.append(when);
-      card.appendChild(expiry);
+      card.appendChild(expiryMeta(result.relicExpiresAt));
     } else {
       card.appendChild(el('p', 'pub-meta', 'Expiry: until removed.'));
     }
@@ -1592,11 +1997,7 @@ function createPublisher(
       card.appendChild(manage);
     }
     card.appendChild(el('div', 'accession', result.relicId));
-    card.appendChild(
-      onClose === undefined
-        ? action('Publish another', ICONS.upload, () => idle())
-        : action('Close', ICONS.back, onClose)
-    );
+    card.appendChild(another());
     show(card);
     field.focus();
   };
@@ -1652,7 +2053,9 @@ function createPublisher(
             'A private link came back with a fragment. The link was not shown.'
           );
         }
-        if (result.relicExpiresAt === null) {
+        const neverExpires =
+          submission.sharing !== undefined && submission.ttlDays === undefined;
+        if (result.relicExpiresAt === null && !neverExpires) {
           throw new PublishFailure(
             'service_response_unusable',
             'Private publishing returned no expiration. The link was not shown.'
@@ -1673,6 +2076,12 @@ function createPublisher(
         showProblem(
           'Your private owner changed. Review private access again before publishing.'
         );
+      } else if (
+        submission.private &&
+        submission.sharing !== undefined &&
+        error instanceof PrfUnavailableError
+      ) {
+        showProblem(PRF_REFUSAL);
       } else if (
         error instanceof PublishFailure &&
         error.code === 'publish_identity_required'

@@ -1,8 +1,8 @@
 /**
  * The JSON shapes private shares put on the wire (`docs/plans/private-shares`
- * section 4.6). Every field is snake_case, every byte string is base64url, and
- * every hex value is lowercase. These are types only: the runtime checks live in
- * `private.ts` and in the service.
+ * section 4.6, `docs/plans/sharing-links` D6). Every field is snake_case, every
+ * byte string is base64url, and every hex value is lowercase. These are types
+ * only: the runtime checks live in `private.ts`, `link.ts` and in the service.
  *
  * Reachable only through `@relic/format/private`, never through the index.
  */
@@ -17,6 +17,7 @@ export type AttestPurpose =
   | 'identity_settings'
   | 'access_request'
   | 'grant'
+  /** A removal. It may also carry one `editor_block`. */
   | 'revoke'
   | 'delete'
   | 'device_approve'
@@ -28,7 +29,11 @@ export type AttestPurpose =
   | 'public_copy_settings'
   | 'signing_request'
   | 'signing_cancel'
-  | 'sign';
+  | 'sign'
+  /** One `link_grant` for an edit link. */
+  | 'link_edit'
+  /** 1 to 20 `access_level` statements. */
+  | 'access_level';
 
 export interface SignedStatementJSON {
   readonly kind: StatementKind;
@@ -62,6 +67,17 @@ export interface PartyJSON {
   readonly email: string;
   readonly identity: IdentityPublicJSON;
 }
+
+/** A party as a link caller reads it in key and access answers: no address. */
+export interface RedactedPartyJSON {
+  readonly email: null;
+  readonly identity: Omit<IdentityPublicJSON, 'email'> & {
+    readonly email: null;
+  };
+}
+
+/** The owner as a key or access answer names them. `email` is null for a link caller. */
+export type OwnerPartyJSON = PartyJSON | RedactedPartyJSON;
 
 export interface IdentityStateJSON {
   readonly identity:
@@ -139,12 +155,14 @@ export interface BackfillWrapJSON extends WrapJSON {
 export interface SealJSON {
   readonly statement: Record<string, unknown>;
   readonly signature: string;
-  readonly signer_kind: 'device' | 'identity';
+  readonly signer_kind: 'device' | 'identity' | 'editor';
 }
 
 export interface GrantJSON {
   readonly statement: Record<string, unknown>;
   readonly identity_signature: string;
+  /** The owner's level for this grantee. Null or absent means `comment`. */
+  readonly level?: LevelJSON | null;
   readonly granted_at: string;
   readonly revoked_at: string | null;
   /** The owner's signed revocation of this grant, or null. Revoked grants stay in the roster with it. */
@@ -179,6 +197,8 @@ export interface InviteJSON {
   readonly claimed_at: string | null;
   readonly statement: Record<string, unknown>;
   readonly identity_signature: string;
+  /** The owner's level for this invitation. Null or absent means `comment`. */
+  readonly level?: LevelJSON | null;
 }
 
 export interface InviteOpenJSON {
@@ -212,14 +232,36 @@ export interface KeyJSON {
   readonly version: number;
   readonly wrap: WrapJSON;
   readonly seal: SealJSON;
-  readonly signer:
-    | { readonly kind: 'identity' }
-    | { readonly kind: 'device'; readonly device: DevicePublicJSON };
-  readonly owner: PartyJSON;
+  readonly signer: KeySignerJSON;
+  readonly owner: OwnerPartyJSON;
 }
+
+/** The owner identity, or an owner device with its certificate. */
+export type OwnerSignerJSON =
+  | { readonly kind: 'identity' }
+  | { readonly kind: 'device'; readonly device: DevicePublicJSON };
+
+/** An editor identity's public keys. No address. */
+export interface EditorKeysJSON {
+  readonly identity_id: string;
+  readonly kem_public_key: string;
+  readonly sig_public_key: string;
+}
+
+/** Who sealed a version: the owner side, or an editor with the chain that let them. */
+export type KeySignerJSON =
+  | OwnerSignerJSON
+  | {
+      readonly kind: 'editor';
+      readonly editor: EditorKeysJSON;
+      readonly authority: SealAuthorityJSON;
+      /** The owner's `editor_block` statements for this editor. */
+      readonly blocks: readonly SignedOwnerStatementJSON[];
+    };
 
 export type AccessRole =
   | 'owner'
+  | 'link'
   | 'grantee'
   | 'invited'
   | 'recovery'
@@ -233,12 +275,15 @@ export interface PrivateAccessJSON {
   readonly relic_id: string;
   readonly current_version: number;
   readonly sealed_version: number | null;
-  readonly expires_at: string;
+  /** The relik's expiry, or null when it never expires. */
+  readonly expires_at: string | null;
   /** Null for none, requested, declined. */
-  readonly owner: PartyJSON | null;
+  readonly owner: OwnerPartyJSON | null;
   readonly recovery: PartyJSON | null;
   readonly me: {
     readonly role: AccessRole;
+    /** Null when the caller has none. Absent on answers from a service that predates sharing. */
+    readonly level?: AccessLevel | 'owner' | null;
     readonly identity: IdentityPublicJSON | null;
     readonly readable_versions: readonly number[];
     readonly deleted_versions: readonly number[];
@@ -297,7 +342,11 @@ export interface AccessEventJSON {
     | 'revoke'
     | 'wrap_fetch'
     | 'delete'
-    | 'settings';
+    | 'settings'
+    | 'link_create'
+    | 'link_revoke'
+    | 'level'
+    | 'edit';
   readonly relic_id: string;
   readonly version: number | null;
   readonly actor: {
@@ -308,3 +357,182 @@ export interface AccessEventJSON {
   readonly subject_identity_id: string | null;
   readonly subject_email: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Sharing links (`docs/plans/sharing-links` D2 to D9).
+// ---------------------------------------------------------------------------
+
+/** What a link, grant or invitation may do. `edit` includes `comment`, which includes `view`. */
+export type AccessLevel = 'view' | 'comment' | 'edit';
+
+/** What an `access_level` statement names. */
+export type AccessSubjectKind = 'identity' | 'invite' | 'link';
+
+/** A link statement as the browser and relic-mcp send it. */
+export interface SignedByJSON {
+  readonly statement: Record<string, unknown>;
+  readonly signature: string;
+  readonly signer_kind: 'identity' | 'device';
+}
+
+/** A served owner-side statement, with the certificate a device signer needs. */
+export interface SignedOwnerStatementJSON {
+  readonly statement: Record<string, unknown>;
+  readonly signature: string;
+  readonly signer: OwnerSignerJSON;
+}
+
+/** The owner identity's level for one subject, with its statement. */
+export interface LevelJSON {
+  readonly level: AccessLevel;
+  readonly statement: Record<string, unknown>;
+  readonly identity_signature: string;
+}
+
+/**
+ * An HPKE seal to the owner identity's KEM key, which only the owner opens: a
+ * link's secret (`escrow`), a link's name (`label`), a private relik's title
+ * (`owner_title`).
+ */
+export interface OwnerSealJSON {
+  readonly enc: string;
+  readonly ct: string;
+}
+
+/**
+ * Carried by publish and republish bodies, and by each private relik in the
+ * owner's listing. Null when the relik has no title.
+ */
+export interface OwnerTitleFieldJSON {
+  readonly owner_title: OwnerSealJSON | null;
+}
+
+/** The body of a join: the `link_join` statement and both signatures over it. */
+export interface LinkJoinJSON {
+  readonly statement: Record<string, unknown>;
+  readonly link_signature: string;
+  readonly identity_signature: string;
+}
+
+export interface LinkMemberJSON extends LinkJoinJSON {
+  readonly identity_id: string;
+  readonly email: string;
+  readonly joined_at: string;
+}
+
+/**
+ * One link as the owner session or an approved machine reads it: from the links
+ * list, and from `/recipients`, where revoked links carry their revocations.
+ */
+export interface LinkJSON {
+  readonly link_id: string;
+  readonly link: SignedOwnerStatementJSON;
+  readonly level: AccessLevel;
+  readonly level_statement?: SignedStatementBody | null;
+  readonly created_at: string;
+  readonly created_by: {
+    readonly kind: 'identity' | 'device';
+    readonly label: string | null;
+  };
+  readonly last_opened_at: string | null;
+  readonly revoked_at: string | null;
+  readonly revocation: SignedOwnerStatementJSON | null;
+  readonly members: readonly LinkMemberJSON[];
+  /** The owner's name for the link. */
+  readonly label: OwnerSealJSON | null;
+  /** Served to the owner session only. */
+  readonly escrow?: OwnerSealJSON;
+}
+
+/** `POST /api/relics/{id}/links` */
+export interface CreateLinkRequestJSON extends SignedByJSON {
+  readonly link_verifier: string;
+  readonly encrypted_bundle: string;
+  readonly escrow: OwnerSealJSON;
+  readonly label: OwnerSealJSON | null;
+  readonly wraps: readonly WrapJSON[];
+  /** Required for an `edit` link. */
+  readonly attestation?: AttestationBundleJSON;
+  readonly device_auth?: DeviceAuthJSON;
+}
+
+/** The answer to creating or turning off a link. */
+export interface LinkAnswerJSON {
+  readonly link: LinkJSON;
+}
+
+/** `POST /api/relics/{id}/links/list` */
+export interface ListLinksRequestJSON {
+  readonly device_auth?: DeviceAuthJSON;
+}
+
+export interface ListLinksJSON {
+  readonly links: readonly LinkJSON[];
+}
+
+/** `POST /api/relics/{id}/links/{linkId}/revoke` */
+export interface RevokeLinkRequestJSON extends SignedByJSON {
+  readonly device_auth?: DeviceAuthJSON;
+}
+
+/** `POST /api/relics/{id}/links/open`, answered to a link proof. It carries no address. */
+export interface LinkOpenJSON {
+  readonly relic_id: string;
+  readonly link: SignedOwnerStatementJSON;
+  readonly level: AccessLevel;
+  readonly level_statement?: SignedStatementBody | null;
+  readonly encrypted_bundle: string;
+  readonly expires_at: string | null;
+  readonly readable_versions: readonly number[];
+  readonly sealed_version: number | null;
+  readonly owner: {
+    readonly identity_id: string;
+    readonly kem_public_key: string;
+    readonly sig_public_key: string;
+  };
+  readonly settings: RelicSettingsJSON;
+}
+
+/** `POST /api/relics/{id}/levels` */
+export interface SetLevelsRequestJSON {
+  readonly attestation: AttestationBundleJSON;
+}
+
+export interface LevelsJSON {
+  readonly levels: readonly LevelJSON[];
+}
+
+/** `POST /api/relics/{id}/edits`, answered with an upload grant. */
+export interface EditRequestJSON {
+  readonly base_version: number;
+  readonly renderer_class: string;
+  readonly declared_size_bytes: number;
+  readonly declared_ciphertext_bytes: number;
+  readonly statement: Record<string, unknown>;
+  readonly identity_signature: string;
+}
+
+/**
+ * The owner-signed facts an editor sealed under. A person holds an
+ * `access_level` of `edit`. A link holds its `link_grant`, the `access_level`
+ * that raised it if one did, and the editor's `link_join`. No address appears.
+ */
+export type SealAuthorityJSON = (
+  | {
+      readonly kind: 'identity';
+      readonly level_statement: SignedStatementBody;
+    }
+  | {
+      readonly kind: 'link';
+      readonly link: SignedByJSON;
+      readonly level_statement?: SignedStatementBody | null;
+      readonly join: LinkJoinJSON;
+    }
+) & {
+  /**
+   * The owner's `access_level` or `grant` for this editor dated after their
+   * latest `editor_block`, which lifts it. A `grant` names an address, so only
+   * an `access_level` may be served to a link caller.
+   */
+  readonly restored_by?: SignedStatementJSON | null;
+};

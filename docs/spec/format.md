@@ -16,6 +16,8 @@ The shape is locked for link reliks: `https://<relic-domain>/{id}#{secret}`. The
 
 **The private-relic URL.** A private relik's link is `https://<relic-domain>/{id}`, with no fragment. There is no key in the URL to leak, and nothing to strip from the address bar (2.5). The ID still sits in the path, so delete-by-ID and the consequence above still hold. The ID alone fetches nothing for a private relik: its mint is gated on an access check (1.2, 3.7). Each reader's copy of each version's key arrives in a wrap (3.17). The private-shares build plan (`docs/plans/private-shares/README.md`, cited here as "the plan") replaces the draft's version marker with these rules (plan correction 1 and section 4.7).
 
+**The share-link URL (added 2026-12-30).** A share link of a private relik is `https://<relic-domain>/{id}#s1<22 chars>`, with the optional `/<path>` trailer of 2.6. The 22 characters are a 16-octet link secret, encoded as a key is (2.3), and it also has the 12-word form. It is not a content key: `link_id`, the proof sent in `x-relic-link` and the key that opens the link's wraps are each derived from it by HKDF-SHA256 over the labels `relic/link-id/v1`, `relic/link-auth/v1` and `relic/link-kek/v1`, bound to the relik ID. The bytes of every statement are in `docs/plans/sharing-links/plan.md` D1 and D2. `s1` is refused on a relik that is not private, and `r1` on a private one. This reverses the sentence above for share links only.
+
 ## 1. The relik ID
 
 ### 1.1 Alphabet
@@ -122,7 +124,7 @@ Cheapest insurance in the product: a sanitizer bypass, a stray same-origin scrip
 
 What it doesn't do: the URL with its fragment existed before the replace, so this retracts nothing that already read it. Browser history sync, an extension with host permissions reading `window.location.href` at load, and the application the link was clicked from all still saw it. This shrinks the window without closing it.
 
-For a private relik there is nothing to strip, because its link carries no key. The one thing it can carry is an entry path (2.6), which holds nothing secret and stays in the address bar. This section describes link reliks only.
+For a private relik's own URL there is nothing to strip, because it carries no key. A share link (section 0) is stripped as a link relik's key is, and its secret is kept by the viewer for that relik so a reload still opens it. The one thing it can carry is an entry path (2.6), which holds nothing secret and stays in the address bar. This section describes link reliks only.
 
 ### 2.6 A link to one file of a folder relik
 
@@ -415,7 +417,7 @@ To bind an approval or rejection decision to exact content without requiring pla
 
 ### 3.17 Private key delivery
 
-A private relik's key never sits in its URL. Each version has its own 16-octet content key, and each reader receives that key inside a wrap made to the reader's public key. The service stores the wraps and the seals, and never a plaintext key. Everything in this section applies to private reliks only. Public reliks keep the fragment (2.1).
+A private relik's content key never sits in its URL, a share link included: a link is a key pair whose private half is encrypted under the link secret, and versions are wrapped to it like any recipient. Each version has its own 16-octet content key, and each reader receives that key inside a wrap made to the reader's public key. The service stores the wraps and the seals, and never a plaintext key. Everything in this section applies to private reliks only. Public reliks keep the fragment (2.1).
 
 **The wrap.** A wrap is one HPKE message in base mode, single-shot at sequence zero ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)). The suite is KEM `0x0010` DHKEM(P-256, HKDF-SHA256), KDF `0x0001` HKDF-SHA256, and AEAD `0x0001` AES-128-GCM, with these inputs:
 

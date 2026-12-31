@@ -30,15 +30,19 @@ import {
   type KeyJSON,
   type PartyJSON,
   type PrivateAccessJSON,
+  type RedactedPartyJSON,
   type StatementMap,
 } from '@relic/format/private';
 import { encryptedSize, isRendererClass, normalizeEmail } from '@relic/format';
 import { ProblemError } from '../problems.ts';
 import type {
   AccessRequestRow,
+  DeviceRecord,
   InviteRow,
   GrantRow,
   IdentityRecord,
+  LevelRecord,
+  LinkRow,
   RelicRow,
   SealRow,
   StoredAttestation,
@@ -57,6 +61,7 @@ import {
   partyJson,
   type PrivateEnv,
   type SignedStatementJSON,
+  identityPublicJson,
   liveRelic,
   privateRow,
   signedStatementJson,
@@ -71,6 +76,7 @@ import {
 } from './identity.ts';
 import {
   isDeleted,
+  committedLinks,
   grantCovers,
   invitationRevokedByEpoch,
   logAccess,
@@ -81,11 +87,27 @@ import {
   recipientKeys,
   removeWrapsUpTo,
   requireRead,
+  requireSharing,
   standingOf,
   type ServedWrap,
 } from './access.ts';
 import { ownerParty } from './context.ts';
 import { verifyOwnerBind } from './devices.ts';
+import {
+  identityStanding,
+  LEVEL_RANK,
+  linkLevel,
+  linkVersions,
+  provenLink,
+} from './caller.ts';
+import {
+  levelJson,
+  levelRecord,
+  linkJson,
+  type OwnerRequest,
+  ownerOrDevice,
+  stampOpened,
+} from './links.ts';
 import { copyRef, destroyCopy, sweepCopies } from './public-copy.ts';
 import { DAY_MS, type BudgetCharge } from './context.ts';
 import { purgeStateVersions } from '../state.ts';
@@ -133,6 +155,7 @@ function grantJson(grant: GrantRow, grantee: IdentityRecord): GrantWireJSON {
         item.statement['grantee_identity_id'] === grant.granteeIdentityId
     );
   return {
+    ...(grant.level === undefined ? {} : { level: levelJson(grant.level) }),
     statement: signed?.statement ?? {},
     identity_signature: signed?.identitySignature ?? '',
     granted_at: iso(grant.grantedAt),
@@ -171,16 +194,37 @@ async function uploadFor(
 
 // ---------------------------------------------------------------- access view
 
-/** `GET /api/relics/{id}/access` for a private relic, as one signed-in address sees it. */
+/**
+ * `GET /api/relics/{id}/access` for a private relic, as one signed-in address
+ * or link holder sees it. A link answer wins only when it grants more than the
+ * address's own standing, and it names no address.
+ */
 export async function privateAccessView(
   env: PrivateEnv,
   relicId: string,
-  email: string | undefined
+  email: string | undefined,
+  request: Request
 ): Promise<PrivateAccessJSON> {
   const row = privateRow(await liveRelic(env, relicId));
   const owner = await ownerRecord(env, row);
   const me =
     email === undefined ? undefined : await currentIdentity(env, email);
+  const held =
+    me === undefined ? undefined : await identityStanding(env, row, owner, me);
+  let link: LinkRow | undefined;
+  try {
+    link = await provenLink(env, row, request);
+  } catch (error) {
+    if ((held?.level ?? null) === null) throw error;
+  }
+  if (
+    link !== undefined &&
+    ((held?.level ?? null) === null ||
+      LEVEL_RANK[linkLevel(link)] > LEVEL_RANK[held!.level!])
+  ) {
+    return linkAccessView(env, row, owner, me, link);
+  }
+  if (email === undefined) throw new ProblemError('sign_in_required');
   const standing = await standingOf(env, row, owner, me);
   const seesOwner =
     standing.role === 'owner' ||
@@ -201,7 +245,7 @@ export async function privateAccessView(
     relic_id: row.id,
     current_version: row.version,
     sealed_version: row.sealedVersion ?? null,
-    expires_at: iso(row.expiresAt ?? 0),
+    expires_at: row.expiresAt === undefined ? null : iso(row.expiresAt),
     owner: seesOwner ? partyJson(owner) : null,
     recovery,
     settings:
@@ -223,8 +267,44 @@ export async function privateAccessView(
         : null,
     me: {
       role: standing.role,
+      level: held?.level ?? null,
       identity: me === undefined ? null : identityPublic(me),
       readable_versions: readable,
+      deleted_versions: [...(row.deletedVersions ?? [])],
+    },
+  };
+}
+
+/** The owner as a link holder sees them: keys to verify against, and no address. */
+function redactedOwner(owner: IdentityRecord): RedactedPartyJSON {
+  return {
+    email: null,
+    identity: { ...identityPublicJson(owner), email: null },
+  };
+}
+
+async function linkAccessView(
+  env: PrivateEnv,
+  row: RelicRow,
+  owner: IdentityRecord,
+  me: IdentityRecord | undefined,
+  link: LinkRow
+): Promise<PrivateAccessJSON> {
+  return {
+    access: 'private',
+    relic_id: row.id,
+    current_version: row.version,
+    sealed_version: row.sealedVersion ?? null,
+    expires_at: row.expiresAt === undefined ? null : iso(row.expiresAt),
+    owner: redactedOwner(owner),
+    recovery: null,
+    settings: settingsView(row),
+    signing: null,
+    me: {
+      role: 'link',
+      level: linkLevel(link),
+      identity: me === undefined ? null : identityPublic(me),
+      readable_versions: await linkVersions(env, row, link),
       deleted_versions: [...(row.deletedVersions ?? [])],
     },
   };
@@ -447,6 +527,10 @@ export async function applyGrants(
   const inviteItems = verified.statements.filter(
     (item) => item.kind === 'invite'
   );
+  const levelItems = verified.statements.filter(
+    (item) => item.kind === 'access_level'
+  );
+  if (levelItems.length > 0) requireSharing(env, owner);
 
   // Checks that do not depend on who is registered (plan 3.3 B.4).
   const granteeIds = new Set<string>();
@@ -455,6 +539,7 @@ export async function applyGrants(
     if (s['owner_identity_id'] !== owner.identityId) {
       refuseStatement('owner_identity_id');
     }
+    if (kind === 'access_level') continue;
     const address = normalizeEmail(
       String(kind === 'grant' ? s['grantee_email'] : s['invited_email'])
     );
@@ -533,6 +618,24 @@ export async function applyGrants(
     if (open + plannedInvites.length > env.config.privateInvitesMaxOpen) {
       throw new ProblemError('invite_limit_reached');
     }
+  }
+
+  // Each level names one grant or invitation of this batch, at most once.
+  const levels = new Map<string, LevelRecord>();
+  for (const item of levelItems) {
+    const kind = item.statement['subject_kind'];
+    const id = String(item.statement['subject_id']);
+    const subject = `${String(kind)}:${id}`;
+    if (
+      levels.has(subject) ||
+      !(
+        (kind === 'identity' && granteeIds.has(id)) ||
+        (kind === 'invite' && inviteIds.has(id))
+      )
+    ) {
+      refuseStatement('subject');
+    }
+    levels.set(subject, levelRecord(item, verified.attestation));
   }
 
   // Who has a pending request decides how each grant is logged. A grant with
@@ -753,6 +856,9 @@ export async function applyGrants(
         versions: [...p.versions],
         grantedAt: env.now,
         attestation: verified.attestation,
+        ...(levels.has(`identity:${granteeId}`)
+          ? { level: levels.get(`identity:${granteeId}`) }
+          : {}),
         ...(signing && signedGrant !== undefined
           ? {
               grantStatement: {
@@ -809,6 +915,9 @@ export async function applyGrants(
         createdAccessEpoch: row.accessEpoch ?? 0,
         status: 'open',
         claimWraps: [],
+        ...(levels.has(`invite:${invite.inviteId}`)
+          ? { level: levels.get(`invite:${invite.inviteId}`) }
+          : {}),
         wraps: wraps
           .filter((w) => w.recipientKeyId === invite.inviteId)
           .map((w) => ({ version: w.version, enc: w.enc, ct: w.ct })),
@@ -971,6 +1080,7 @@ export function inviteJson(
   identitySignature: string
 ): InviteJSON {
   return {
+    ...(row.level === undefined ? {} : { level: levelJson(row.level) }),
     invite_id: row.inviteId,
     invited_email: row.invitedEmail,
     versions: [...row.versions],
@@ -1162,16 +1272,22 @@ export async function revokeAccess(
   });
   const rev = statementOf(verified, 0);
   const rep = statementOf(verified, 1);
+  const block = verified.statements[2];
   if (
     rev['owner_identity_id'] !== owner.identityId ||
     rep['owner_identity_id'] !== owner.identityId ||
-    rep['previous_version'] !== row.version
+    (block !== undefined &&
+      (block.statement['owner_identity_id'] !== owner.identityId ||
+        block.statement['identity_id'] !== rev['grantee_identity_id']))
   ) {
     refuseStatement('owner_identity_id');
   }
+  // The rekey replaces the latest sealed version. A version opened after it
+  // and never sealed is abandoned: it cannot hold up a removal.
+  const sealedAtStart = row.sealedVersion;
   if (
-    row.sealedVersion !== row.version ||
-    row.version !== rep['previous_version']
+    sealedAtStart === undefined ||
+    rep['previous_version'] !== sealedAtStart
   ) {
     throw new ProblemError('version_conflict');
   }
@@ -1202,7 +1318,7 @@ export async function revokeAccess(
   if (
     snapshot === undefined ||
     snapshot.version !== row.version ||
-    snapshot.sealedVersion !== row.version
+    snapshot.sealedVersion !== sealedAtStart
   ) {
     throw new ProblemError('version_conflict');
   }
@@ -1236,7 +1352,7 @@ export async function revokeAccess(
     committed = await env.store.updateRelic(row.id, (cur) => {
       if (
         cur.version !== row.version ||
-        cur.sealedVersion !== row.version ||
+        cur.sealedVersion !== sealedAtStart ||
         (cur.accessEpoch ?? 0) !== epochAtStart
       ) {
         throw new ProblemError('version_conflict');
@@ -1249,6 +1365,17 @@ export async function revokeAccess(
           ...cur.accessFence,
           [grantee.email]: { epoch: commitEpoch, nonce },
         },
+        ...(block === undefined
+          ? {}
+          : {
+              editorBlocks: {
+                ...cur.editorBlocks,
+                [granteeId]: {
+                  statement: block.statement,
+                  identitySignature: block.identitySignature,
+                },
+              },
+            }),
         rendererClass: input.rendererClass as RelicRow['rendererClass'],
         declaredSizeBytes: declared,
         publishedAt: undefined,
@@ -1329,7 +1456,7 @@ export async function revokeAccess(
   const updated = await env.store.getRelic(row.id);
   await logAccess(env, owner.identityId, row.id, 'revoke', {
     actorIdentityId: owner.identityId,
-    version: row.version,
+    version: sealedAtStart,
     subjectIdentityId: grantee.identityId,
   });
   const upload = await uploadFor(
@@ -1385,14 +1512,22 @@ export async function reissueUpload(
 export async function recipientsState(
   env: PrivateEnv,
   relicId: string,
-  auth: { readonly publishToken?: unknown; readonly email?: string | undefined }
+  auth: {
+    readonly publishToken?: unknown;
+    readonly email?: string | undefined;
+    /** An approved machine's request, when it carries `device_auth`. */
+    readonly device?: OwnerRequest | undefined;
+  }
 ): Promise<Record<string, unknown>> {
   const row = privateRow(await liveRelic(env, relicId));
   const owner = await ownerRecord(env, row);
-  const tokenOk =
-    auth.publishToken !== undefined &&
-    (await publishTokenOk(row, auth.publishToken));
-  if (!tokenOk) {
+  let ownerSession = false;
+  if (auth.device !== undefined) {
+    await ownerOrDevice(env, auth.device);
+  } else if (
+    auth.publishToken === undefined ||
+    !(await publishTokenOk(row, auth.publishToken))
+  ) {
     const me =
       auth.email === undefined
         ? undefined
@@ -1403,6 +1538,7 @@ export async function recipientsState(
       }
       throw new ProblemError('owner_required', { relic_id: row.id });
     }
+    ownerSession = true;
   }
   const devices = await env.store.listDevicesForOwner(owner.identityId);
   // Revoked grants stay in the roster, each with its owner-signed revocation, so
@@ -1427,7 +1563,35 @@ export async function recipientsState(
     recovery,
     recovery_statement: recoveryStatementJson(owner),
     recipient_key_ids: await recipientKeys(env, row, owner),
+    // Turned-off links stay, each with its owner-signed revocation.
+    links: await Promise.all(
+      (await committedLinks(env, row)).map((link) =>
+        linkJson(env, link, { escrow: ownerSession })
+      )
+    ),
+    blocks: Object.values(row.editorBlocks ?? {}).map((block) => ({
+      statement: block.statement,
+      signature: block.identitySignature,
+      signer: { kind: 'identity' },
+    })),
+    sealed_versions: await sealedVersions(env, row),
+    deleted_versions: [...(row.deletedVersions ?? [])],
   };
+}
+
+/** Every version with a seal that was not deleted: what a new link or grant may name. */
+async function sealedVersions(
+  env: PrivateEnv,
+  row: RelicRow
+): Promise<number[]> {
+  const candidates = Array.from(
+    { length: row.sealedVersion ?? 0 },
+    (_, i) => i + 1
+  ).filter((version) => !isDeleted(row, version));
+  const seals = await Promise.all(
+    candidates.map((version) => env.store.getSeal(row.id, version))
+  );
+  return candidates.filter((_, i) => seals[i] !== undefined);
 }
 
 /**
@@ -1487,8 +1651,10 @@ export async function bindOwner(
 
 /**
  * Delivers one version's wrap, its seal and its signer to an authorized
- * caller: an identity that holds a live wrap for the version, or the publish
- * token with the recipient key the publisher names. Every delivery is logged.
+ * caller: an identity that holds a live wrap for the version, a share link, an
+ * approved owner machine naming its own key, or the publish token with the
+ * recipient key the publisher names. A signed-in link holder is served as
+ * their identity when it can read the version.
  */
 export async function deliverKey(
   env: PrivateEnv,
@@ -1501,7 +1667,21 @@ export async function deliverKey(
         readonly token: unknown;
         readonly recipientKeyId: unknown;
       }
+    | {
+        readonly kind: 'device';
+        readonly auth: OwnerRequest;
+        readonly recipientKeyId: unknown;
+      }
+    | {
+        readonly kind: 'link';
+        readonly email: string | undefined;
+        readonly request: Request;
+        readonly ip: string;
+      }
 ): Promise<KeyJSON> {
+  if (caller.kind === 'link') {
+    env.limit('link-open', caller.ip, env.config.linkOpenRateLimit);
+  }
   const row = privateRow(await liveRelic(env, relicId));
   const owner = await ownerRecord(env, row);
   if (!Number.isSafeInteger(version) || version < 1 || version > row.version) {
@@ -1510,38 +1690,51 @@ export async function deliverKey(
 
   let me: IdentityRecord | undefined;
   let wrap: ServedWrap | undefined;
+  let link: LinkRow | undefined;
+  let device: DeviceRecord | undefined;
   if (caller.kind === 'session') {
     me = await currentIdentity(env, caller.email);
     if (me === undefined)
       throw new ProblemError('private_access_denied', { relic_id: row.id });
     wrap = await requireRead(env, row, owner, me, version);
+  } else if (caller.kind === 'link') {
+    // A caller who sends a link proof opens with the link's key, signed in or
+    // not: another wrap of theirs would not open with it.
+    link = await provenLink(env, row, caller.request);
+    if (link === undefined) {
+      throw new ProblemError('link_not_found', { relic_id: row.id });
+    }
+    wrap = await recipientWrap(env, row, version, link.kemKeyId, (v) =>
+      grantCovers(link!, v)
+    );
   } else {
-    if (!(await publishTokenOk(row, caller.token))) {
-      throw new ProblemError('invalid_publish_token');
+    if (caller.kind === 'publish') {
+      if (!(await publishTokenOk(row, caller.token))) {
+        throw new ProblemError('invalid_publish_token');
+      }
+    } else {
+      ({ device } = await ownerOrDevice(env, caller.auth));
+      if (device === undefined) {
+        throw new ProblemError('invalid_device', { device_check: 'auth' });
+      }
+      if (caller.recipientKeyId !== device.kemKeyId) {
+        throw new ProblemError('private_access_denied', { relic_id: row.id });
+      }
     }
     if (typeof caller.recipientKeyId !== 'string') {
       throw new ProblemError('private_access_denied', { relic_id: row.id });
     }
     // A current recipient may only fetch versions its role covers.
-    if (
-      (await recipientCoverage(env, row, owner)).get(caller.recipientKeyId)?.(
-        version
-      ) !== true
-    ) {
-      throw new ProblemError('private_access_denied', { relic_id: row.id });
-    }
-    if (isDeleted(row, version))
-      throw new ProblemError('version_deleted', { version });
-    const seal = await env.store.getSeal(row.id, version);
-    if (version > (row.sealedVersion ?? 0) || seal === undefined) {
-      throw new ProblemError('relic_not_yet_published', {
-        relic_id: row.id,
-        retry_after_seconds: 5,
-      });
-    }
-    wrap = await env.store.getWrap(row.id, version, caller.recipientKeyId);
-    if (wrap === undefined)
-      throw new ProblemError('private_access_denied', { relic_id: row.id });
+    const covers = (await recipientCoverage(env, row, owner)).get(
+      caller.recipientKeyId
+    );
+    wrap = await recipientWrap(
+      env,
+      row,
+      version,
+      caller.recipientKeyId,
+      (v) => covers?.(v) === true
+    );
   }
 
   const seal = (await env.store.getSeal(row.id, version)) as SealRow;
@@ -1549,12 +1742,25 @@ export async function deliverKey(
     seal.signerKind === 'identity'
       ? ({ kind: 'identity' } as const)
       : await deviceSigner(env, seal.signerId);
-  await logAccess(env, owner.identityId, row.id, 'wrap_fetch', {
-    version,
-    ...(me === undefined
-      ? {}
-      : { actorIdentityId: me.identityId, subjectIdentityId: me.identityId }),
-  });
+  if (link !== undefined && caller.kind === 'link') {
+    // Signed-out opens write no event: the log costs a read per event.
+    if (caller.email === undefined) {
+      await stampOpened(env, link);
+    } else {
+      await logAccess(env, owner.identityId, row.id, 'wrap_fetch', {
+        version,
+        actorEmail: normalizeEmail(caller.email),
+      });
+    }
+  } else {
+    await logAccess(env, owner.identityId, row.id, 'wrap_fetch', {
+      version,
+      ...(device === undefined ? {} : { actorDeviceId: device.deviceId }),
+      ...(me === undefined
+        ? {}
+        : { actorIdentityId: me.identityId, subjectIdentityId: me.identityId }),
+    });
+  }
   if (me !== undefined) {
     await env.store.putReceipt(row.id, {
       version,
@@ -1578,8 +1784,34 @@ export async function deliverKey(
       signer_kind: seal.signerKind,
     },
     signer,
-    owner: partyJson(owner),
+    owner: link === undefined ? partyJson(owner) : redactedOwner(owner),
   };
+}
+
+/** One recipient key's wrap of a sealed version its role covers, or the refusal. */
+async function recipientWrap(
+  env: PrivateEnv,
+  row: RelicRow,
+  version: number,
+  recipientKeyId: string,
+  covers: (version: number) => boolean
+): Promise<ServedWrap> {
+  if (!covers(version)) {
+    throw new ProblemError('private_access_denied', { relic_id: row.id });
+  }
+  if (isDeleted(row, version))
+    throw new ProblemError('version_deleted', { version });
+  const seal = await env.store.getSeal(row.id, version);
+  if (version > (row.sealedVersion ?? 0) || seal === undefined) {
+    throw new ProblemError('relic_not_yet_published', {
+      relic_id: row.id,
+      retry_after_seconds: 5,
+    });
+  }
+  const wrap = await env.store.getWrap(row.id, version, recipientKeyId);
+  if (wrap === undefined)
+    throw new ProblemError('private_access_denied', { relic_id: row.id });
+  return wrap;
 }
 
 async function deviceSigner(env: PrivateEnv, deviceId: string) {
@@ -1851,6 +2083,7 @@ export async function deleteRelic(
       deletedAt: env.now,
     });
     await sweepCopies(env, row.id, { kind: 'owner' });
+    await env.store.deleteLinksForRelic(row.id);
     for (let v = 1; v <= row.version; v++) {
       await env.storage.delete(env.objectKey(row.id, v));
     }

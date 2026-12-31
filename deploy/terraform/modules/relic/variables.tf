@@ -95,6 +95,25 @@ variable "public_copies" {
   default     = ""
 }
 
+variable "sharing_links" {
+  description = "Who may make share links, set levels and edit: empty, a comma-separated address list, or `all`."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "link_publish" {
+  description = "Whether new link reliks can be published: `refused` closes them; empty or `allowed` does not."
+  type        = string
+  default     = "allowed"
+
+  # An unset workflow variable arrives empty, which the server reads as allowed.
+  validation {
+    condition     = contains(["", "allowed", "refused"], var.link_publish)
+    error_message = "link_publish must be empty, allowed or refused."
+  }
+}
+
 variable "mail_from" {
   description = <<-EOT
     Envelope sender for outbound mail: the Resend-verified address on the

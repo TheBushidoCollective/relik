@@ -55,6 +55,8 @@ export const PURPOSE_KINDS: Readonly<
   owner_publish: ['owner_publish'],
   public_copy: ['public_copy'],
   public_copy_settings: ['public_copy_settings'],
+  link_edit: ['link_grant'],
+  access_level: ['access_level'],
 };
 
 /**
@@ -66,6 +68,17 @@ export const PURPOSE_REPEAT: Partial<
   Record<AttestPurpose, readonly StatementKind[]>
 > = {
   grant: ['grant', 'invite'],
+  access_level: ['access_level'],
+};
+
+/** A kind a repeating bundle may add, at most once per statement above. */
+const PURPOSE_COMPANION: Partial<Record<AttestPurpose, StatementKind>> = {
+  grant: 'access_level',
+};
+
+/** A kind a fixed bundle may carry once, after its own. */
+const PURPOSE_OPTIONAL: Partial<Record<AttestPurpose, StatementKind>> = {
+  revoke: 'editor_block',
 };
 
 /** A statement as it was verified: its kind, its parsed fields and its signature. */
@@ -289,7 +302,12 @@ export async function verifyAttestation(
 
   const repeat = PURPOSE_REPEAT[input.purpose];
   if (repeat === undefined) {
-    const expected = PURPOSE_KINDS[input.purpose];
+    const fixed = PURPOSE_KINDS[input.purpose];
+    const optional = PURPOSE_OPTIONAL[input.purpose];
+    const expected =
+      optional !== undefined && bundle.statements.length > fixed.length
+        ? [...fixed, optional]
+        : fixed;
     if (
       bundle.statements.length !== expected.length ||
       bundle.statements.some((s, i) => s.kind !== expected[i])
@@ -297,14 +315,22 @@ export async function verifyAttestation(
       refuseStatement('kinds');
     }
   } else {
+    const companion = PURPOSE_COMPANION[input.purpose];
+    const companions = bundle.statements.filter(
+      (s) => s.kind === companion
+    ).length;
+    const counted = bundle.statements.length - companions;
     if (
-      bundle.statements.length < 1 ||
-      bundle.statements.length > env.config.privateShareMaxPerCall
+      counted < 1 ||
+      counted > env.config.privateShareMaxPerCall ||
+      companions > counted
     ) {
       refuseStatement('count');
     }
     if (
-      bundle.statements.some((s) => !repeat.includes(s.kind as StatementKind))
+      bundle.statements.some(
+        (s) => s.kind !== companion && !repeat.includes(s.kind as StatementKind)
+      )
     ) {
       refuseStatement('kinds');
     }

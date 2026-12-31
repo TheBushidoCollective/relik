@@ -8,6 +8,7 @@
 
 import { composeInviteEmail, shareMailtoUrl } from '@relic/format';
 import {
+  type AccessLevel,
   formatFingerprint,
   type PrivateAccessJSON,
 } from '@relic/format/private';
@@ -32,6 +33,7 @@ import {
   type ShareRow,
   shareBatch,
 } from './direct-share.ts';
+import { levelPick } from './links-section.ts';
 import { VerificationRefusedError } from './refusal.ts';
 
 /** A row in the section: a typed address, its state, and what the owner chose for it. */
@@ -39,6 +41,7 @@ interface ShareDraft {
   readonly row: ShareRow;
   on: boolean;
   days: number;
+  level: AccessLevel;
 }
 
 /** A link that has been shown and is no longer held: only its address and dates remain. */
@@ -53,6 +56,8 @@ export interface ShareSectionData {
   readonly access: PrivateAccessJSON;
   readonly admitted: ReadonlySet<string>;
   readonly ownerId: string | undefined;
+  /** Set when the owner is offered levels; `edits` when edit is one of them. */
+  readonly levels?: { readonly edits: boolean } | undefined;
 }
 
 export interface ShareSectionOptions {
@@ -62,6 +67,8 @@ export interface ShareSectionOptions {
   readonly onChanged: (message: string) => void;
   /** Addresses from `?access=share#to=`: filled in for the owner to add, never looked up on their own. */
   readonly prefill?: readonly string[];
+  /** The level a prefilled link asked for (`&level=`). */
+  readonly prefillLevel?: AccessLevel;
 }
 
 export interface ShareSection {
@@ -118,6 +125,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
   let expiresAt = 0;
   let admitted: ReadonlySet<string> = new Set();
   let ownerId: string | undefined;
+  let levels: { readonly edits: boolean } | undefined;
   let lifetimeText = String(INVITE_DAYS_DEFAULT);
   let busy = false;
   let links: InviteLink[] = [];
@@ -190,10 +198,11 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
     hidden: true,
   });
 
+  const heading = h('h3', {}, 'Share');
   const element = h(
     'section',
     { class: 'panel-section', 'data-share-section': true },
-    h('h3', {}, 'Share'),
+    heading,
     noticeHost,
     h(
       'p',
@@ -226,17 +235,47 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
   function selectedGrants(): GrantTarget[] {
     return rows.flatMap((draft) =>
       draft.on && isRegistered(draft.row)
-        ? [{ party: draft.row.party, fingerprint: draft.row.fingerprint }]
+        ? [
+            {
+              party: draft.row.party,
+              fingerprint: draft.row.fingerprint,
+              ...(levels === undefined ? {} : { level: draft.level }),
+            },
+          ]
         : []
     );
   }
 
-  function selectedInvites(): { email: string; days: number }[] {
+  function selectedInvites(): {
+    email: string;
+    days: number;
+    level?: AccessLevel;
+  }[] {
     return rows.flatMap((draft) =>
       draft.on && draft.row.kind === 'unregistered'
-        ? [{ email: draft.row.email, days: draft.days }]
+        ? [
+            {
+              email: draft.row.email,
+              days: draft.days,
+              ...(levels === undefined ? {} : { level: draft.level }),
+            },
+          ]
         : []
     );
+  }
+
+  /** The level menu on a row, when levels are offered. */
+  function rowLevel(draft: ShareDraft, afterConfirm: boolean): Node | null {
+    if (levels === undefined) return null;
+    return levelPick({
+      value: draft.level,
+      name: draft.row.email,
+      edits: levels.edits,
+      afterConfirm,
+      onChange: (level) => {
+        draft.level = level;
+      },
+    });
   }
 
   function paintSummary(): void {
@@ -366,6 +405,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
         h(
           'div',
           { class: 'row-end' },
+          rowLevel(draft, false),
           h(
             'span',
             { class: 'row-kind is-patina' },
@@ -437,6 +477,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       h(
         'div',
         { class: 'row-extra' },
+        rowLevel(draft, true),
         h('label', { class: 'days' }, 'Open for ', days)
       )
     );
@@ -661,6 +702,10 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
                 ? !row.invites.length
                 : false,
           days: Number(lifetimeText) || INVITE_DAYS_DEFAULT,
+          level:
+            options.prefillLevel === 'edit' && levels?.edits !== true
+              ? 'comment'
+              : (options.prefillLevel ?? 'comment'),
         });
       }
       addInput.value = '';
@@ -757,7 +802,12 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
     update(data) {
       admitted = data.admitted;
       ownerId = data.ownerId;
-      expiresAt = Date.parse(data.access.expires_at);
+      levels = data.levels;
+      setChildren(heading, levels === undefined ? 'Share' : 'Add people');
+      expiresAt =
+        data.access.expires_at === null
+          ? Number.POSITIVE_INFINITY
+          : Date.parse(data.access.expires_at);
       currentVersion = data.access.sealed_version ?? 0;
       grantable = [];
       const deleted = new Set(data.access.me.deleted_versions);
