@@ -9,6 +9,7 @@ import {
 import {
   layoutCiphertextSha256,
   sealSigningLayout,
+  signatureEvidence,
   type SigningCertificate,
   type SigningLayout,
   verifySigningRequest,
@@ -64,7 +65,7 @@ function requestFromCertificate(built: Built): SigningRequestJSON {
           statement: record.statement,
           identity_signature: record.identity_signature,
           mark_ciphertext: record.mark_ciphertext,
-          webauthn: record.webauthn,
+          ...signatureEvidence(record),
           recorded_at: record.recorded_at,
           opened_receipt: record.receipts?.opened ?? null,
         },

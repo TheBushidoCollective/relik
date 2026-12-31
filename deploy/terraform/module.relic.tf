@@ -20,6 +20,7 @@ module "relic" {
   public_copies              = var.public_copies
   sharing_links              = var.sharing_links
   link_publish               = var.link_publish
+  authorized_browsers        = var.authorized_browsers
 
   depends_on = [google_project_service.relic]
 }

@@ -17,7 +17,9 @@ import {
 import type {
   AccessLevel,
   AttestPurpose,
+  BrowserAssertionJSON,
   SealAuthorityJSON,
+  SignedStatementBody,
   StatementKind,
 } from '@relic/format/private';
 import type { CoverKind, CoverType } from '@relic/format/cover';
@@ -359,7 +361,10 @@ export interface DecisionRow {
   readonly author: string;
   readonly createdAt: number;
   readonly versionDigest: string;
-  readonly credentialId: string;
+  /** The passkey that confirmed it; absent when an authorized browser did. */
+  readonly credentialId?: string | undefined;
+  /** The authorized browser that confirmed it. */
+  readonly browserId?: string | undefined;
 }
 
 export interface PasskeyCredential {
@@ -386,7 +391,15 @@ export interface WebauthnChallengeRow {
    * The normalized address; absent only on a usernameless `sign_in` challenge.
    */
   readonly email?: string;
-  readonly purpose: 'register' | 'enroll' | 'decide' | 'sign_in' | 'attest';
+  readonly purpose:
+    | 'register'
+    | 'enroll'
+    | 'decide'
+    | 'sign_in'
+    | 'browser_sign_in'
+    | 'attest';
+  /** The authorized browser whose session this challenge was issued to. */
+  readonly browserId?: string;
   readonly expiresAt: number;
   readonly userHandle?: string;
   readonly assertedBy?: string;
@@ -416,20 +429,80 @@ export interface OptOutRow {
 }
 
 /** The attestation a stored record was verified from. It re-verifies offline from the store alone. */
-export interface StoredAttestation {
+interface AttestationBase {
   readonly statements: readonly {
     readonly kind: StatementKind;
     readonly statement: Record<string, unknown>;
     readonly identitySignature: string;
   }[];
   readonly nonce: string;
+  readonly rpId: string;
+  readonly origin: string;
+  readonly verifiedAt: number;
+}
+/** Made with a passkey assertion. */
+export interface PasskeyAttestation extends AttestationBase {
   readonly credential: AuthenticationResponseJSON;
   readonly credentialId: string;
   readonly credentialPublicKeyJwk: JsonWebKey;
   readonly credentialAlg: -7 | -257;
-  readonly rpId: string;
-  readonly origin: string;
-  readonly verifiedAt: number;
+  readonly browser?: never;
+}
+/** Made with an authorized browser's signature. */
+export interface BrowserAttestation extends AttestationBase {
+  readonly browser: {
+    readonly assertion: BrowserAssertionJSON;
+    /** Base64url SEC1, the key the assertion verifies under. */
+    readonly sigPublicKey: string;
+    readonly label: string;
+    /** The owner identity's `browser_cert` for that key. */
+    readonly cert: SignedStatementBody;
+  };
+  readonly credential?: never;
+  readonly credentialId?: never;
+  readonly credentialPublicKeyJwk?: never;
+  readonly credentialAlg?: never;
+}
+export type StoredAttestation = PasskeyAttestation | BrowserAttestation;
+
+export interface BrowserEnrollmentRow {
+  readonly enrollmentId: string;
+  readonly browserId: string;
+  readonly kemPublicKey: string;
+  readonly sigPublicKey: string;
+  readonly label: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly status: 'pending' | 'approved';
+}
+/** What allowed a browser to be authorized. */
+export type BrowserAuthorizer =
+  | { readonly kind: 'passkey'; readonly credentialId: string }
+  | { readonly kind: 'browser'; readonly browserId: string }
+  | { readonly kind: 'device'; readonly deviceId: string };
+export interface BrowserRecord {
+  readonly browserId: string;
+  readonly ownerIdentityId: string;
+  readonly kemPublicKey: string;
+  readonly sigPublicKey: string;
+  readonly label: string;
+  readonly authorizedAt: number;
+  readonly authorizedBy: BrowserAuthorizer;
+  readonly cert: SignedStatementBody;
+  /** Absent for a browser a machine approved. */
+  readonly attestation?: StoredAttestation | undefined;
+  /** The owner identity sealed to this browser's key. Deleted on removal. */
+  readonly sealedBundle?: string | undefined;
+  readonly lastSignInAt?: number | undefined;
+  readonly revokedAt?: number | undefined;
+  readonly revocation?: StoredAttestation | undefined;
+  /** The browser whose removal took this one with it. */
+  readonly revokedWith?: string | undefined;
+  /**
+   * For a browser a machine approved: the browser that had given that machine
+   * its authority. Removing it removes this one.
+   */
+  readonly authorityGrantedBy?: string | undefined;
 }
 export interface IdentityCredentialBinding {
   readonly credentialId: string;
@@ -495,6 +568,14 @@ export interface DeviceRecord {
   readonly cert: StoredAttestation;
   readonly revokedAt?: number | undefined;
   readonly revocation?: StoredAttestation | undefined;
+  /** Set while the owner lets this machine authorize browsers. */
+  readonly browserAuthority?:
+    | {
+        readonly sealedBundle: string;
+        readonly attestation: StoredAttestation;
+        readonly grantedAt: number;
+      }
+    | undefined;
 }
 /** Who holds a KEM public key: at most one identity or device ever does. */
 export interface KemHolder {
@@ -990,7 +1071,9 @@ export interface SessionRow {
   readonly createdAt: number;
   readonly expiresAt: number;
   /** What started the session. Absent on rows from before passkey sign-in, all of which a link started. */
-  readonly via?: 'link' | 'passkey' | 'code';
+  readonly via?: 'link' | 'passkey' | 'code' | 'browser';
+  /** Set with `via: 'browser'`: the session ends when that browser does. */
+  readonly browserId?: string | undefined;
 }
 
 /** A pending magic link, before anybody has followed it. */
@@ -1108,6 +1191,16 @@ export interface RelicStore {
     id: string,
     requestId: string,
     row: SignatureRow
+  ): Promise<boolean>;
+  /**
+   * Overwrites the row for `row.signerIndex` only while what is stored is
+   * still `replacing`. False when it is not.
+   */
+  replaceSignature(
+    id: string,
+    requestId: string,
+    row: SignatureRow,
+    replacing: SignatureRow
   ): Promise<boolean>;
   listSignatures(
     id: string,
@@ -1398,6 +1491,26 @@ export interface RelicStore {
     ownerIdentityId: string
   ): Promise<readonly DeviceRecord[]>;
   /** Create-only. */
+  putBrowserEnrollment(row: BrowserEnrollmentRow): Promise<boolean>;
+  getBrowserEnrollment(
+    enrollmentId: string
+  ): Promise<BrowserEnrollmentRow | undefined>;
+  updateBrowserEnrollment(
+    enrollmentId: string,
+    change: (r: BrowserEnrollmentRow) => BrowserEnrollmentRow
+  ): Promise<BrowserEnrollmentRow | undefined>;
+  /** Create-only, and writes the owner index. `false` when the id is taken. */
+  putBrowser(record: BrowserRecord): Promise<boolean>;
+  getBrowser(browserId: string): Promise<BrowserRecord | undefined>;
+  updateBrowser(
+    browserId: string,
+    change: (r: BrowserRecord) => BrowserRecord
+  ): Promise<BrowserRecord | undefined>;
+  /** Every browser the identity ever authorized, removed ones included. */
+  listBrowsersForOwner(
+    ownerIdentityId: string
+  ): Promise<readonly BrowserRecord[]>;
+  /** Create-only. */
   putWrap(row: WrapRow): Promise<boolean>;
   getWrap(
     relicId: string,
@@ -1583,6 +1696,19 @@ export class MemoryStore implements RelicStore {
     this.signatures.set(key, structuredClone(row));
     return true;
   }
+  async replaceSignature(
+    id: string,
+    requestId: string,
+    row: SignatureRow,
+    replacing: SignatureRow
+  ): Promise<boolean> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, requestId, row.signerIndex);
+    const stored = this.signatures.get(key);
+    if (JSON.stringify(stored) !== JSON.stringify(replacing)) return false;
+    this.signatures.set(key, structuredClone(row));
+    return true;
+  }
   async listSignatures(
     id: string,
     requestId: string
@@ -1743,6 +1869,8 @@ export class MemoryStore implements RelicStore {
   private readonly deviceNonces = new Map<string, number>();
   private readonly deviceEnrollments = new Map<string, DeviceEnrollmentRow>();
   private readonly devices = new Map<string, DeviceRecord>();
+  private readonly browserEnrollments = new Map<string, BrowserEnrollmentRow>();
+  private readonly browsers = new Map<string, BrowserRecord>();
   private readonly wraps = new Map<string, WrapRow>();
   private readonly seals = new Map<string, SealRow>();
   private readonly grants = new Map<string, GrantRow>();
@@ -2637,6 +2765,54 @@ export class MemoryStore implements RelicStore {
       .sort(
         (a, b) =>
           a.certifiedAt - b.certifiedAt || (a.deviceId < b.deviceId ? -1 : 1)
+      );
+  }
+
+  async putBrowserEnrollment(row: BrowserEnrollmentRow): Promise<boolean> {
+    if (this.browserEnrollments.has(row.enrollmentId)) return false;
+    this.browserEnrollments.set(row.enrollmentId, row);
+    return true;
+  }
+
+  async getBrowserEnrollment(
+    enrollmentId: string
+  ): Promise<BrowserEnrollmentRow | undefined> {
+    return this.browserEnrollments.get(enrollmentId);
+  }
+
+  async updateBrowserEnrollment(
+    enrollmentId: string,
+    change: (r: BrowserEnrollmentRow) => BrowserEnrollmentRow
+  ): Promise<BrowserEnrollmentRow | undefined> {
+    return updateEntry(this.browserEnrollments, enrollmentId, change);
+  }
+
+  async putBrowser(record: BrowserRecord): Promise<boolean> {
+    if (this.browsers.has(record.browserId)) return false;
+    this.browsers.set(record.browserId, record);
+    return true;
+  }
+
+  async getBrowser(browserId: string): Promise<BrowserRecord | undefined> {
+    return this.browsers.get(browserId);
+  }
+
+  async updateBrowser(
+    browserId: string,
+    change: (r: BrowserRecord) => BrowserRecord
+  ): Promise<BrowserRecord | undefined> {
+    return updateEntry(this.browsers, browserId, change);
+  }
+
+  async listBrowsersForOwner(
+    ownerIdentityId: string
+  ): Promise<readonly BrowserRecord[]> {
+    return [...this.browsers.values()]
+      .filter((b) => b.ownerIdentityId === ownerIdentityId)
+      .sort(
+        (a, b) =>
+          a.authorizedAt - b.authorizedAt ||
+          (a.browserId < b.browserId ? -1 : 1)
       );
   }
 

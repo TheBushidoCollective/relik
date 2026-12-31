@@ -71,6 +71,8 @@ import { observeRosterFloor } from './roster-floor.ts';
 import {
   h,
   icon,
+  passkeyFree,
+  passkeyLabel,
   privateApi,
   problemMessage,
   setChildren,
@@ -1176,7 +1178,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
       rekey.hidden = false;
       setChildren(
         outcome,
-        `No passkey tap was accepted. Nothing was sent. ${problemMessage(error)}`
+        `${passkeyFree(ctx.deps) ? 'Not confirmed' : 'No passkey tap was accepted'}. Nothing was sent. ${problemMessage(error)}`
       );
       paint('failed', 'decrypting');
       retry = undefined;
@@ -1285,7 +1287,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
       setChildren(title, offers ? `Remove ${reader.email}?` : 'Revoke access');
       setChildren(
         confirmButton,
-        offers ? 'Remove with passkey' : 'Revoke and republish'
+        offers ? passkeyLabel(ctx.deps, 'Remove') : 'Revoke and republish'
       );
       setChildren(
         warning,
@@ -1296,7 +1298,7 @@ export function createRevokeDialog(ctx: RevokeContext): RevokeDialog {
       paintStill(reader.email);
       setChildren(
         fine,
-        `One passkey tap. This browser decrypts version ${previous}, encrypts it again and uploads it; keep this tab open until it finishes.`
+        `${passkeyFree(ctx.deps) ? '' : 'One passkey tap. '}This browser decrypts version ${previous}, encrypts it again and uploads it; keep this tab open until it finishes.`
       );
       const labels: Record<Phase, string> = {
         decrypting: `Decrypting version ${previous} in this browser`,

@@ -102,6 +102,13 @@ variable "sharing_links" {
   default     = ""
 }
 
+variable "authorized_browsers" {
+  description = "Who may authorize a browser and use one: empty, a comma-separated address list, or `all`."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 variable "link_publish" {
   description = "Whether new link reliks can be published: `refused` closes them; empty or `allowed` does not."
   type        = string

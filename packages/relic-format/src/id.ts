@@ -52,6 +52,10 @@ export const RESERVED_SEGMENTS: readonly string[] = [
   // The browser publisher's page. A word this short cannot collide with a
   // 26-character id, and it is reserved so the router can never read it as one.
   'publish',
+  // Folds to `auth0r1ze-br0wser` under lookup normalization, so both spellings
+  // are reserved, as `dashboard` is.
+  'authorize-browser',
+  'auth0r1ze-br0wser',
 ];
 
 const RESERVED_NORMALIZED = new Set(

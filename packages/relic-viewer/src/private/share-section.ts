@@ -18,6 +18,8 @@ import {
   fingerprintGroups,
   h,
   icon,
+  passkeyFree,
+  passkeyLabel,
   problemMessage,
   setChildren,
   waiting,
@@ -148,7 +150,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       'data-action': 'share-passkey',
       disabled: true,
     },
-    'Share with passkey'
+    passkeyLabel(deps, 'Share')
   );
   const linksHost = h('section', {
     class: 'panel-section',
@@ -182,7 +184,9 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       h(
         'p',
         { class: 'passkey-note' },
-        'Your passkey signs each grant and invitation.'
+        passkeyFree(deps)
+          ? 'This browser signs each grant and invitation.'
+          : 'Your passkey signs each grant and invitation.'
       )
     )
   );
@@ -247,7 +251,8 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
         );
       }
       if (invites > 0) parts.push(`invites ${invites}`);
-      setChildren(summary, `One passkey tap ${parts.join(' and ')}.`);
+      const lead = passkeyFree(deps) ? 'This' : 'One passkey tap';
+      setChildren(summary, `${lead} ${parts.join(' and ')}.`);
     }
     shareButton.disabled =
       busy || grants + invites === 0 || versions.size === 0;

@@ -45,6 +45,7 @@ import {
   fingerprintGroups,
   h,
   icon,
+  passkeyLabel,
   placeUnderBand,
   privateApi,
   problemMessage,
@@ -571,7 +572,7 @@ export function openAccessPanel(
         'data-action': 'grant',
         disabled: true,
       },
-      'Grant with passkey'
+      passkeyLabel(ctx.deps, 'Grant')
     );
     const fingerprint = h('div', {
       class: 'fingerprint',

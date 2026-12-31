@@ -17,6 +17,7 @@ import {
   fingerprintGroups,
   h,
   icon,
+  passkeyLabel,
   problemMessage,
   setChildren,
   waiting,
@@ -116,7 +117,7 @@ export function createInvitationsSection(options: {
       'data-action': 'invite-confirm',
       disabled: true,
     },
-    'Confirm with passkey'
+    passkeyLabel(options.deps, 'Confirm')
   );
   const foot = h(
     'div',
@@ -264,7 +265,7 @@ export function createInvitationsSection(options: {
                 class: 'action primary',
                 'data-action': 'confirm-editor',
               },
-              'Confirm editing with passkey'
+              passkeyLabel(options.deps, 'Confirm editing')
             );
             editing.addEventListener('click', () =>
               confirmTargets([{ ...target, level: 'edit' }], editing)

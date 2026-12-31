@@ -127,6 +127,10 @@ jobs:
           # `all`. `refused` closes new link-relik publishes.
           TF_VAR_sharing_links: ${{ vars.RELIC_SHARING_LINKS }}
           TF_VAR_link_publish: ${{ vars.RELIC_LINK_PUBLISH }}
+          # Who may authorize a browser and act through it: an address list or
+          # `all`. Unset or empty is the default below; set the variable to
+          # `off`, which matches no address, to turn it off.
+          TF_VAR_authorized_browsers: ${{ vars.RELIC_AUTHORIZED_BROWSERS || 'jason@waldrip.net' }}
 
       - name: Terraform apply
         working-directory: deploy/terraform

@@ -1,9 +1,14 @@
-import type { CreationOptionsJSON, RequestOptionsJSON } from '@relic/format';
+import {
+  type CreationOptionsJSON,
+  normalizeEmail,
+  type RequestOptionsJSON,
+} from '@relic/format';
 import {
   attestationChallenge,
   decodeBase64url,
   encodeBase64url,
   parseStatement,
+  SIGN_CONSENT_BROWSER_ID,
   SIGN_CONSENT_ID,
   signStatement,
   statementBytes,
@@ -11,6 +16,7 @@ import {
 import {
   markCiphertextSha256,
   sealSignatureMark,
+  SIGN_CONSENT_BROWSER_TEXT,
   SIGN_CONSENT_TEXT,
   signingRequestSha256,
   type SigningLayout,
@@ -31,6 +37,7 @@ import {
   PrivateRequestError,
   type UnlockedIdentity,
 } from '../private/keys.ts';
+import { browserOpsOf } from '../private/ops.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import {
   signingApi,
@@ -41,12 +48,17 @@ import { createMarkPad } from './mark-pad.ts';
 
 interface Prepared {
   readonly expiresAt: number;
-  readonly publicKey: PublicKeyCredentialRequestOptions;
+  /** Set for a passkey, absent in an authorized browser, which signs `challenge` itself. */
+  readonly publicKey?: PublicKeyCredentialRequestOptions;
+  readonly challenge: string;
   readonly nonce: string;
   readonly statement: Record<string, unknown>;
   readonly identitySignature: string;
   readonly mark: string;
 }
+
+const REMOVED_BROWSER =
+  'This browser was removed. Its approval no longer signs.';
 
 /** Open only after verifyViewerSigningRequest has accepted the request and file. */
 export function openSignerPanel(input: {
@@ -75,6 +87,9 @@ export function openSignerPanel(input: {
     throw new Error('not_a_signer');
   const signer = request.signers[input.signerIndex]!;
   const api = signingApi(input.deps, input.relicId, input.shareProof);
+  const browserOps = browserOpsOf(input.deps);
+  /** The browser's identity, set once this browser is what approves. */
+  let browserIdentity: string | undefined;
   const panel = document.createElement('aside');
   panel.className = 'access-panel signing-panel';
   panel.setAttribute('role', 'dialog');
@@ -152,6 +167,12 @@ export function openSignerPanel(input: {
     ? `the complete folder "${visibleText(input.folder.name)}", including all ${input.folder.count} ${input.folder.count === 1 ? 'file' : 'files'}`
     : 'this file';
   detail.textContent = `Your passkey approval is your signature on version ${request.version} of ${scope}. It shows that a device holding your passkey for ${signer.email}, signed in to that address, approved that exact version at the time shown. Relik doesn't check who you are, and it doesn't say whether an electronic signature is legally binding where you are.`;
+  /** The approved browser sentence replaces the passkey one, word for word. */
+  function showBrowserConsent(): void {
+    const split = SIGN_CONSENT_BROWSER_TEXT.indexOf('. ') + 1;
+    consentLead.textContent = SIGN_CONSENT_BROWSER_TEXT.slice(0, split);
+    detail.textContent = `${SIGN_CONSENT_BROWSER_TEXT.slice(split + 1)} This is version ${request.version} of ${scope}. It shows that a browser authorized for ${signer.email}, signed in to that address, approved that exact version at the time shown. Relik doesn't check who you are, and it doesn't say whether an electronic signature is legally binding where you are.`;
+  }
   consentText.append(consentLead, document.createElement('br'), detail);
   consentLabel.append(consent, consentText);
   consentSection.append(consentTitle, consentLabel);
@@ -233,6 +254,8 @@ export function openSignerPanel(input: {
       status.textContent = 'Type your name to sign.';
       return;
     }
+    // Which sentence is being agreed to is not known until the browser is.
+    if (consent.disabled) return;
     if (!consent.checked) {
       status.textContent = 'Tick the box above to sign.';
       return;
@@ -256,7 +279,10 @@ export function openSignerPanel(input: {
         if (current !== generation || !positionValid()) return;
         prepared = value;
         sign.disabled = false;
-        status.textContent = 'Your passkey confirms it.';
+        status.textContent =
+          browserIdentity === undefined
+            ? 'Your passkey confirms it.'
+            : 'Press Sign to approve in this browser.';
       })
       .catch((error: unknown) => {
         if (current !== generation) return;
@@ -314,6 +340,12 @@ export function openSignerPanel(input: {
     if (!Number.isFinite(expiresAt) || expiresAt <= now()) {
       throw new Error('The signing request expired. Try again.');
     }
+    const byBrowser = browserIdentity !== undefined;
+    const expectedPasskey =
+      !byBrowser &&
+      options.public_key !== null &&
+      options.public_key.rpId === new URL(input.deps.serviceOrigin).hostname &&
+      options.public_key.userVerification === 'required';
     if (
       options.request_id !== request.request_id ||
       options.version !== request.version ||
@@ -322,10 +354,11 @@ export function openSignerPanel(input: {
       options.request_sha256 !== signingRequestSha256(request) ||
       options.signer_index !== input.signerIndex ||
       options.signer_identity_id !== signer.identity_id ||
-      options.consent.id !== SIGN_CONSENT_ID ||
-      options.consent.text !== SIGN_CONSENT_TEXT ||
-      options.public_key.rpId !== new URL(input.deps.serviceOrigin).hostname ||
-      options.public_key.userVerification !== 'required' ||
+      options.consent.id !==
+        (byBrowser ? SIGN_CONSENT_BROWSER_ID : SIGN_CONSENT_ID) ||
+      options.consent.text !==
+        (byBrowser ? SIGN_CONSENT_BROWSER_TEXT : SIGN_CONSENT_TEXT) ||
+      !(byBrowser ? options.public_key === null : expectedPasskey) ||
       (request.require_opened
         ? options.opened_receipt_sha256 === null
         : options.opened_receipt_sha256 !== null)
@@ -334,7 +367,8 @@ export function openSignerPanel(input: {
     }
     if (
       (signer.identity_id !== null &&
-        input.identity?.identityId !== signer.identity_id) ||
+        (input.identity?.identityId !== signer.identity_id ||
+          (byBrowser && browserIdentity !== signer.identity_id))) ||
       (signer.identity_id === null && input.identity !== undefined)
     )
       throw new Error('The signing identity changed.');
@@ -356,7 +390,10 @@ export function openSignerPanel(input: {
     const statement = {
       at: input.deps.now ? input.deps.now() : Date.now(),
       ciphertext_sha256: request.ciphertext_sha256,
-      consent: SIGN_CONSENT_ID,
+      consent:
+        browserIdentity === undefined
+          ? SIGN_CONSENT_ID
+          : SIGN_CONSENT_BROWSER_ID,
       content_mac: request.content_mac,
       mark_sha256: markCiphertextSha256(mark),
       opened_receipt_sha256: options.opened_receipt_sha256,
@@ -379,17 +416,20 @@ export function openSignerPanel(input: {
             (message) => input.identity!.sign(message),
             bytes
           );
-    const challenge = await attestationChallenge(
-      decodeBase64url(options.nonce),
-      [bytes]
+    const challenge = encodeBase64url(
+      await attestationChallenge(decodeBase64url(options.nonce), [bytes])
     );
-    const publicKey = requestOptionsFromJSON({
-      ...options.public_key,
-      challenge: encodeBase64url(challenge),
-    });
     return {
       expiresAt,
-      publicKey,
+      ...(options.public_key === null
+        ? {}
+        : {
+            publicKey: requestOptionsFromJSON({
+              ...options.public_key,
+              challenge,
+            }),
+          }),
+      challenge,
       nonce: options.nonce,
       statement,
       identitySignature,
@@ -493,21 +533,39 @@ export function openSignerPanel(input: {
       changed();
       return;
     }
-    const credentials = input.deps.credentials ?? navigator.credentials;
-    let pending: Promise<Credential | null>;
-    try {
-      pending = credentials.get({
-        publicKey: current.publicKey,
-        signal: ceremonySignal(),
+    let approval: Promise<
+      { readonly credential: unknown } | { readonly browser: unknown }
+    >;
+    if (browserIdentity !== undefined) {
+      // This button is the confirmation; the browser's key needs no other.
+      approval = browserOps
+        .signAssertion(input.deps, {
+          purpose: 'sign',
+          challenge: current.challenge,
+          identityId: browserIdentity,
+        })
+        .then((browser) => ({ browser }));
+    } else {
+      const credentials = input.deps.credentials ?? navigator.credentials;
+      let pending: Promise<Credential | null>;
+      try {
+        pending = credentials.get({
+          publicKey: current.publicKey!,
+          signal: ceremonySignal(),
+        });
+      } catch (error) {
+        pending = Promise.reject(error);
+      }
+      approval = pending.then((credential) => {
+        if (credential === null) throw new Error('Passkey cancelled.');
+        return { credential: authenticationResponseToJSON(credential) };
       });
-    } catch (error) {
-      pending = Promise.reject(error);
     }
     sign.disabled = true;
-    status.textContent = 'Waiting for passkey';
-    void pending
-      .then(async (credential) => {
-        if (credential === null) throw new Error('Passkey cancelled.');
+    status.textContent =
+      browserIdentity === undefined ? 'Waiting for passkey' : 'Signing.';
+    void approval
+      .then(async (evidence) => {
         if (!positionValid()) throw new Error('Signature positions changed.');
         await api.signature(
           request.request_id,
@@ -520,7 +578,7 @@ export function openSignerPanel(input: {
                 identity_signature: current.identitySignature,
               },
             ],
-            credential: authenticationResponseToJSON(credential),
+            ...evidence,
           },
           current.mark
         );
@@ -529,13 +587,41 @@ export function openSignerPanel(input: {
       })
       .catch((error: unknown) => {
         status.textContent =
-          error instanceof Error ? error.message : 'Could not sign.';
+          error instanceof PrivateRequestError &&
+          error.code === 'browser_revoked'
+            ? REMOVED_BROWSER
+            : error instanceof Error
+              ? error.message
+              : 'Could not sign.';
         cached = undefined;
         prepared = undefined;
         changed();
       });
   });
   updateMode();
+  if (browserOps.isAuthorized(input.deps)) {
+    consent.disabled = true;
+    status.textContent = 'Checking this browser.';
+    void browserOps
+      .ensureSession(input.deps)
+      .then((session) => {
+        // Another address, or no session: this signature takes the passkey.
+        if (
+          session.kind === 'signed_in' &&
+          normalizeEmail(session.email) === signer.email
+        ) {
+          browserIdentity = session.identityId;
+          showBrowserConsent();
+        }
+        consent.disabled = false;
+        changed();
+        if (session.kind === 'removed') status.textContent = REMOVED_BROWSER;
+      })
+      .catch(() => {
+        status.textContent =
+          'Could not check this browser. Close this panel and try again.';
+      });
+  }
   document.body.appendChild(panel);
   name.focus();
   return panel;

@@ -96,6 +96,7 @@ import {
   type ServedWrap,
 } from './access.ts';
 import { ownerParty } from './context.ts';
+import { isRemoved } from './browsers.ts';
 import { verifyOwnerBind } from './devices.ts';
 import {
   type EditorStanding,
@@ -2005,8 +2006,7 @@ export async function completeSeal(
     if (device === undefined || device.ownerIdentityId !== owner.identityId) {
       throw new ProblemError('invalid_seal', { seal_check: 'signer' });
     }
-    if (device.revokedAt !== undefined)
-      throw new ProblemError('device_revoked');
+    if (await isRemoved(env, device)) throw new ProblemError('device_revoked');
     if (device.notAfter < statement.at) {
       throw new ProblemError('device_revoked', { device_check: 'expired' });
     }

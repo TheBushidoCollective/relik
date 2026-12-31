@@ -1,6 +1,8 @@
 /**
- * Passkey signing for relik versions (`docs/plans/signing/plan.md` 3.1, 5.3,
- * 5.4; `docs/spec/format.md` 3.21). Reached as `@relic/format/signing`.
+ * Signing relik versions with a passkey or an authorized browser
+ * (`docs/plans/signing/plan.md` 3.1, 5.3, 5.4; `docs/spec/format.md` 3.21;
+ * `docs/plans/authorized-browsers/plan.md` S6). Reached as
+ * `@relic/format/signing`.
  *
  * It defines what a signature commits to, how a signature's content and
  * appearance are keyed, the completion certificate, and the offline verifier
@@ -17,20 +19,29 @@ import { RelicFormatError } from './errors.ts';
 import { entryPathRule } from './multi.ts';
 import {
   attestationChallenge,
+  browserFingerprint,
+  browserIdOf,
   decodeBase64url,
   deviceFingerprint,
   deviceIdOf,
   encodeBase64url,
   identityIdOf,
   parseStatement,
+  SIGN_CONSENT_BROWSER_ID,
   SIGN_CONSENT_ID,
   type SignatureStatement,
+  type SignedStatementBody,
   type OpenReceiptStatement,
   type SigningRequestStatement,
   statementBytes,
+  verifySignedStatement,
   verifyStatement,
 } from './private.ts';
-import type { DevicePublicJSON, IdentityPublicJSON } from './private-wire.ts';
+import type {
+  BrowserAssertionJSON,
+  DevicePublicJSON,
+  IdentityPublicJSON,
+} from './private-wire.ts';
 import type { AuthenticationResponseJSON } from './passkey.ts';
 import { Sha256, sha256Hex } from './sha256.ts';
 import {
@@ -38,7 +49,7 @@ import {
   WebauthnAssertionError,
 } from './webauthn-verify.ts';
 
-export { SIGN_CONSENT_ID } from './private.ts';
+export { SIGN_CONSENT_BROWSER_ID, SIGN_CONSENT_ID } from './private.ts';
 export {
   type AssertionExpectation,
   verifyWebauthnAssertion,
@@ -53,8 +64,15 @@ export type {
 /** The words a signer agrees to. Shown verbatim beside the consent box. */
 export const SIGN_CONSENT_TEXT =
   'I agree to sign this document electronically. My passkey approval is my signature on this exact version.';
+/** The words of a signer who approves in an authorized browser (`SIGN_CONSENT_BROWSER_ID`). */
+export const SIGN_CONSENT_BROWSER_TEXT =
+  'I agree to sign this document electronically. My approval in this authorized browser is my signature on this exact version.';
 
+/** A certificate whose every approval is a passkey's (or, for the request, a machine's). */
 export const SIGNING_CERTIFICATE_FORMAT = 'relic/signing-certificate/v1';
+/** A certificate with at least one approval by an authorized browser. Verifiers of v1 refuse it. */
+export const SIGNING_CERTIFICATE_BROWSER_FORMAT =
+  'relic/signing-certificate/v2';
 export const SIGNING_MAX_SIGNERS = 20;
 export const SIGNING_MAX_BOXES_PER_SIGNER = 20;
 export const SIGNING_MAX_PAGE = 10_000;
@@ -439,26 +457,45 @@ export interface SigningSummaryJSON {
   readonly locked_versions: readonly number[];
 }
 
+/** An authorized browser's approval, with everything needed to check it offline. */
+export interface BrowserProofJSON {
+  readonly nonce: string;
+  readonly assertion: BrowserAssertionJSON;
+  /** The `browser_cert` statement for this browser, signed by `identity`. */
+  readonly cert: SignedStatementBody;
+  readonly kem_public_key: string;
+  readonly sig_public_key: string;
+  /** The identity that certified the browser. */
+  readonly identity: IdentityPublicJSON;
+}
+
+/** What approved a signature: a passkey assertion, or else an authorized browser. */
+export type SignatureEvidenceJSON =
+  | { readonly webauthn: WebAuthnProofJSON; readonly browser?: never }
+  | { readonly webauthn: null; readonly browser: BrowserProofJSON };
+
 /** One signer's recorded signature. `identity_signature` is `''` on a public relik. */
-export interface SignatureRecordJSON {
+export type SignatureRecordJSON = {
   readonly statement: Record<string, unknown>;
   readonly identity_signature: string | null;
   readonly mark_ciphertext: string;
-  readonly webauthn: WebAuthnProofJSON;
   readonly recorded_at: string;
   readonly opened_receipt_withheld?: boolean;
   readonly opened_receipt: {
     readonly statement: Record<string, unknown>;
     readonly identity_signature: string;
   } | null;
-}
+} & SignatureEvidenceJSON;
 
 /** The signed request as the service stores it. */
 export interface SigningRequestPayload {
   readonly statement: Record<string, unknown>;
   readonly signature: string;
   readonly signer_kind: 'identity' | 'device';
+  /** The owner's passkey. Null for a machine's request and for a browser's. */
   readonly attestation: WebAuthnProofJSON | null;
+  /** Set only when the owner approved the request in an authorized browser. */
+  readonly browser?: BrowserProofJSON;
   readonly layout_ciphertext: string;
 }
 
@@ -488,6 +525,7 @@ export interface SigningRequestJSON {
     readonly signature: string;
     readonly signer_kind: 'identity' | 'device';
     readonly attestation: WebAuthnProofJSON | null;
+    readonly browser?: BrowserProofJSON;
   } | null;
 }
 
@@ -513,13 +551,12 @@ export interface SigningCertificateOwner {
   readonly device: DevicePublicJSON | null;
 }
 
-export interface SigningCertificateSignature {
+export type SigningCertificateSignature = SignatureEvidenceJSON & {
   readonly signer_index: number;
   readonly statement: Record<string, unknown>;
   readonly identity_signature: string;
   readonly signer_identity: IdentityPublicJSON | null;
   readonly mark_ciphertext: string;
-  readonly webauthn: WebAuthnProofJSON;
   /** The service's clock when it recorded the signature. Unsigned. */
   readonly recorded_at: string;
   /** Null on a public relik, which has no receipts. */
@@ -531,11 +568,13 @@ export interface SigningCertificateSignature {
       readonly identity_signature: string;
     } | null;
   } | null;
-}
+};
 
 /** The certificate a completed request yields. `signing_key` appears only in a copy the reader or relic-mcp built. */
 export interface SigningCertificate {
-  readonly format: typeof SIGNING_CERTIFICATE_FORMAT;
+  readonly format:
+    | typeof SIGNING_CERTIFICATE_FORMAT
+    | typeof SIGNING_CERTIFICATE_BROWSER_FORMAT;
   readonly service: { readonly origin: string; readonly rp_id: string };
   readonly relic_id: string;
   readonly access: 'public' | 'private';
@@ -564,6 +603,7 @@ export type CertificateCheckId =
   | 'signature_binding'
   | 'mark_hash'
   | 'signature_webauthn'
+  | 'signature_browser'
   | 'signature_identity'
   | 'opened_receipt'
   | 'order'
@@ -590,6 +630,10 @@ export interface CertificateSigner {
   readonly opened: boolean | null;
   /** The name the signer typed, shown only when the signing key was given. */
   readonly name: string | null;
+  /** Set on a v2 certificate: what approved this signature. A v1 report has none, and means a passkey. */
+  readonly evidence?: 'passkey' | 'authorized_browser';
+  /** The authorized browser, when it approved the signature. */
+  readonly browser_id?: string;
 }
 
 export interface CertificateReport {
@@ -603,6 +647,11 @@ export interface CertificateReport {
       readonly method: 'identity_id' | 'trust_on_first_use';
     }[];
   };
+  /**
+   * Consistent, the owner trusted, and no signer contradicted. Never true when
+   * an authorized browser signed a link relik: nothing there ties its address
+   * to the identity that certified it.
+   */
   readonly valid: boolean;
   readonly checks: readonly CertificateCheck[];
   readonly relic_id: string | null;
@@ -620,6 +669,8 @@ export interface CertificateReport {
   } | null;
   readonly signers: readonly CertificateSigner[];
   readonly content: 'match' | 'mismatch' | 'not_checked';
+  /** Set on a v2 certificate: what approved the signing request. */
+  readonly request_evidence?: 'passkey' | 'authorized_browser' | 'device';
 }
 
 export interface CertificateVerifyOptions {
@@ -652,6 +703,7 @@ export type SignatureCheckId =
   | 'signature_binding'
   | 'mark_hash'
   | 'signature_webauthn'
+  | 'signature_browser'
   | 'signature_identity'
   | 'opened_receipt';
 
@@ -680,8 +732,12 @@ export function parseSigningCertificate(value: unknown): SigningCertificate {
     ],
     ['signing_key']
   );
-  if (top.format !== SIGNING_CERTIFICATE_FORMAT)
+  if (
+    top.format !== SIGNING_CERTIFICATE_FORMAT &&
+    top.format !== SIGNING_CERTIFICATE_BROWSER_FORMAT
+  )
     refuse('certificate', 'format');
+  const browsers = top.format === SIGNING_CERTIFICATE_BROWSER_FORMAT;
   const service = exactObject(top.service, 'certificate', ['origin', 'rp_id']);
   requireString(service.origin, 'origin');
   requireString(service.rp_id, 'rp_id');
@@ -704,7 +760,7 @@ export function parseSigningCertificate(value: unknown): SigningCertificate {
   if (top.signing_key !== undefined) {
     requireBase64url(top.signing_key, 'signing_key', 32);
   }
-  const request = parseRequestPayload(top.request);
+  const request = parseRequestPayload(top.request, browsers);
   const owner = parseOwner(top.owner);
   if (!Array.isArray(top.signatures)) refuse('certificate', 'signatures');
   if (top.signatures.length > SIGNING_MAX_SIGNERS)
@@ -717,9 +773,18 @@ export function parseSigningCertificate(value: unknown): SigningCertificate {
   ).signers;
   if (top.signatures.length > requestSigners.length)
     refuse('certificate', 'too many signatures for request');
-  const signatures = (top.signatures as unknown[]).map(parseSignature);
+  const signatures = (top.signatures as unknown[]).map((signature) =>
+    parseSignature(signature, browsers)
+  );
+  if (
+    browsers &&
+    request.browser === undefined &&
+    signatures.every((signature) => signature.browser === undefined)
+  ) {
+    refuse('certificate', 'format v2 needs an authorized browser');
+  }
   const certificate: SigningCertificate = {
-    format: SIGNING_CERTIFICATE_FORMAT,
+    format: top.format as SigningCertificate['format'],
     service: {
       origin: service.origin as string,
       rp_id: service.rp_id as string,
@@ -818,7 +883,7 @@ export async function verifySigningCertificate(
         statement: signature.statement,
         identity_signature: signature.identity_signature,
         mark_ciphertext: signature.mark_ciphertext,
-        webauthn: signature.webauthn,
+        ...signatureEvidence(signature),
         signer_identity: signature.signer_identity,
         opened_receipt: signature.receipts?.opened ?? null,
       },
@@ -905,19 +970,27 @@ export async function verifySigningCertificate(
   );
 }
 
+/** The evidence fields of a signature, and nothing else of it. */
+export function signatureEvidence(
+  signature: SignatureEvidenceJSON
+): SignatureEvidenceJSON {
+  return signature.browser === undefined
+    ? { webauthn: signature.webauthn }
+    : { webauthn: null, browser: signature.browser };
+}
+
 /**
  * Check one signature record of a request: the statement, its binding to the
- * request and file, the mark, the identity (private), the passkey assertion,
- * and the opened receipt when one is required. Never throws; each failure is a
- * named result.
+ * request and file, the mark, the identity (private), the passkey or
+ * authorized-browser approval and the consent that matches it, and the opened
+ * receipt when one is required. Never throws; each failure is a named result.
  */
 export async function verifySignatureRecord(input: {
   readonly request: SigningRequestPayload;
-  readonly record: {
+  readonly record: SignatureEvidenceJSON & {
     readonly statement: Record<string, unknown>;
     readonly identity_signature: string;
     readonly mark_ciphertext: string;
-    readonly webauthn: WebAuthnProofJSON;
     readonly signer_identity: IdentityPublicJSON | null;
     readonly opened_receipt: {
       readonly statement: Record<string, unknown>;
@@ -960,8 +1033,12 @@ export async function verifySignatureRecord(input: {
   );
   results.push(
     await runCheck('consent', () => {
-      if (signature().consent !== SIGN_CONSENT_ID)
-        refuse('certificate', 'consent');
+      // Each sentence names how it was approved, so it must match the evidence.
+      const expected =
+        record.browser === undefined
+          ? SIGN_CONSENT_ID
+          : SIGN_CONSENT_BROWSER_ID;
+      if (signature().consent !== expected) refuse('certificate', 'consent');
     })
   );
   results.push(
@@ -1009,19 +1086,31 @@ export async function verifySignatureRecord(input: {
     })
   );
   results.push(
-    await runCheck('signature_webauthn', async () => {
-      const challenge = await attestedChallenge(record.webauthn.nonce, [
-        statementBytes('signature', signature()),
-      ]);
-      await verifyWebauthnAssertion(record.webauthn.credential, {
-        challenge,
-        origin: input.origin,
-        rpId: input.rpId,
-        publicKeyJwk: record.webauthn.public_key_jwk,
-        alg: record.webauthn.alg,
-        credentialId: record.webauthn.credential_id,
-      });
-    })
+    record.browser === undefined
+      ? await runCheck('signature_webauthn', async () => {
+          const challenge = await attestedChallenge(record.webauthn.nonce, [
+            statementBytes('signature', signature()),
+          ]);
+          await verifyWebauthnAssertion(record.webauthn.credential, {
+            challenge,
+            origin: input.origin,
+            rpId: input.rpId,
+            publicKeyJwk: record.webauthn.public_key_jwk,
+            alg: record.webauthn.alg,
+            credentialId: record.webauthn.credential_id,
+          });
+        })
+      : await runCheck('signature_browser', async () => {
+          if (record.webauthn !== null)
+            refuse('certificate', 'a signature has two approvals');
+          await verifyBrowserProof(record.browser, {
+            purpose: 'sign',
+            statements: [statementBytes('signature', signature())],
+            origin: input.origin,
+            identityId: signerEntry().identity_id,
+            email: signerEntry().email,
+          });
+        })
   );
   results.push(
     await runCheck('signature_identity', async () => {
@@ -1098,7 +1187,8 @@ export async function verifySignatureRecord(input: {
 /**
  * Check a signed request: its statement and binding to the file, the signer
  * (an owner identity, or an owner device under its owner-signed certificate),
- * and the owner's passkey assertion for an identity request. Never throws.
+ * and the owner's passkey or authorized-browser approval for an identity
+ * request. Never throws.
  */
 export async function verifySigningRequest(input: {
   readonly request: SigningRequestPayload;
@@ -1177,9 +1267,21 @@ export async function verifySigningRequest(input: {
   results.push(
     await runCheck('request_attestation', async () => {
       if (request.signer_kind === 'device') {
-        if (request.attestation !== null) {
+        if (request.attestation !== null || request.browser !== undefined) {
           refuse('certificate', 'a device request carries an attestation');
         }
+        return;
+      }
+      if (request.browser !== undefined) {
+        if (request.attestation !== null)
+          refuse('certificate', 'the request has two approvals');
+        await verifyBrowserProof(request.browser, {
+          purpose: 'signing_request',
+          statements: [statementBytes('signing_request', statement())],
+          origin: expect.origin,
+          identityId: owner.identity.identity_id,
+          email: null,
+        });
         return;
       }
       const attestation = request.attestation;
@@ -1199,6 +1301,70 @@ export async function verifySigningRequest(input: {
     })
   );
   return results;
+}
+
+/**
+ * Check an authorized browser's approval of exactly `statements`: the identity
+ * certified this browser's keys, and the browser's key signed a challenge over
+ * those statements for this purpose and origin. `identityId` and `email`, when
+ * set, pin the identity to the signer or owner the request names.
+ */
+async function verifyBrowserProof(
+  proof: BrowserProofJSON,
+  expect: {
+    readonly purpose: 'sign' | 'signing_request';
+    readonly statements: Uint8Array[];
+    readonly origin: string;
+    readonly identityId: string | null;
+    readonly email: string | null;
+  }
+): Promise<void> {
+  const identity = await identityKeys(proof.identity);
+  if (
+    (expect.identityId !== null && identity.id !== expect.identityId) ||
+    (expect.email !== null && proof.identity.email !== expect.email)
+  ) {
+    refuse('certificate', 'the browser belongs to another identity');
+  }
+  const cert = await verifySignedStatement(
+    'browser_cert',
+    proof.cert,
+    identity.sig
+  );
+  if (cert === undefined)
+    refuse('certificate', 'the browser certificate is not identity-signed');
+  const sig = decodeBase64url(proof.sig_public_key);
+  if (
+    cert.owner_identity_id !== identity.id ||
+    cert.kem_public_key !== proof.kem_public_key ||
+    cert.sig_public_key !== proof.sig_public_key ||
+    cert.browser_id !==
+      (await browserIdOf(decodeBase64url(proof.kem_public_key), sig)) ||
+    cert.browser_fingerprint !== (await browserFingerprint(cert.browser_id))
+  ) {
+    refuse('certificate', 'the browser certificate names another browser');
+  }
+  const assertion = parseStatement(
+    'browser_assertion',
+    proof.assertion.statement
+  );
+  if (
+    proof.assertion.browser_id !== cert.browser_id ||
+    assertion.browser_id !== cert.browser_id ||
+    assertion.identity_id !== identity.id ||
+    assertion.purpose !== expect.purpose ||
+    assertion.origin !== expect.origin ||
+    assertion.challenge !==
+      (await attestedChallenge(proof.nonce, expect.statements))
+  ) {
+    refuse('certificate', 'the browser approved something else');
+  }
+  const ok = await verifyStatement(
+    sig,
+    statementBytes('browser_assertion', assertion),
+    proof.assertion.signature
+  );
+  if (!ok) refuse('certificate', 'the browser signature does not verify');
 }
 
 async function verifyDeviceRequest(
@@ -1509,14 +1675,53 @@ function isUnitDecimal(value: unknown): value is number {
   );
 }
 
-function parseRequestPayload(value: unknown): SigningRequestPayload {
+function parseBrowserProof(value: unknown): BrowserProofJSON {
   const object = exactObject(value, 'certificate', [
-    'attestation',
-    'layout_ciphertext',
+    'assertion',
+    'cert',
+    'identity',
+    'kem_public_key',
+    'nonce',
+    'sig_public_key',
+  ]);
+  const assertion = exactObject(object.assertion, 'certificate', [
+    'browser_id',
     'signature',
-    'signer_kind',
     'statement',
   ]);
+  requireString(assertion.browser_id, 'browser_id');
+  requireString(assertion.signature, 'browser signature');
+  if (!isPlainObject(assertion.statement))
+    refuse('certificate', 'browser assertion');
+  const cert = exactObject(object.cert, 'certificate', [
+    'identity_signature',
+    'statement',
+  ]);
+  if (!isPlainObject(cert.statement)) refuse('certificate', 'browser cert');
+  requireString(cert.identity_signature, 'browser cert signature');
+  requireString(object.nonce, 'nonce');
+  requireString(object.kem_public_key, 'browser kem key');
+  requireString(object.sig_public_key, 'browser sig key');
+  parseIdentity(object.identity);
+  return object as unknown as BrowserProofJSON;
+}
+
+function parseRequestPayload(
+  value: unknown,
+  browsers: boolean
+): SigningRequestPayload {
+  const object = exactObject(
+    value,
+    'certificate',
+    [
+      'attestation',
+      'layout_ciphertext',
+      'signature',
+      'signer_kind',
+      'statement',
+    ],
+    browsers ? ['browser'] : []
+  );
   if (!isPlainObject(object.statement))
     refuse('certificate', 'request statement');
   requireString(object.signature, 'request signature');
@@ -1529,12 +1734,20 @@ function parseRequestPayload(value: unknown): SigningRequestPayload {
   if (object.signer_kind !== 'identity' && object.signer_kind !== 'device') {
     refuse('certificate', 'signer_kind');
   }
+  const byBrowser = Object.hasOwn(object, 'browser');
+  if (
+    byBrowser &&
+    (object.attestation !== null || object.signer_kind !== 'identity')
+  ) {
+    refuse('certificate', 'the request has two approvals');
+  }
   return {
     statement: object.statement,
     signature: object.signature as string,
     signer_kind: object.signer_kind,
     attestation:
       object.attestation === null ? null : parseAttestation(object.attestation),
+    ...(byBrowser ? { browser: parseBrowserProof(object.browser) } : {}),
     layout_ciphertext: object.layout_ciphertext as string,
   };
 }
@@ -1625,17 +1838,28 @@ function parseAttestation(value: unknown): WebAuthnProofJSON {
   return object as unknown as WebAuthnProofJSON;
 }
 
-function parseSignature(value: unknown): SigningCertificateSignature {
-  const object = exactObject(value, 'certificate', [
-    'identity_signature',
-    'mark_ciphertext',
-    'receipts',
-    'recorded_at',
-    'signer_identity',
-    'signer_index',
-    'statement',
-    'webauthn',
-  ]);
+function parseSignature(
+  value: unknown,
+  browsers: boolean
+): SigningCertificateSignature {
+  const object = exactObject(
+    value,
+    'certificate',
+    [
+      'identity_signature',
+      'mark_ciphertext',
+      'receipts',
+      'recorded_at',
+      'signer_identity',
+      'signer_index',
+      'statement',
+      'webauthn',
+    ],
+    browsers ? ['browser'] : []
+  );
+  const byBrowser = Object.hasOwn(object, 'browser');
+  if (byBrowser && object.webauthn !== null)
+    refuse('certificate', 'a signature has two approvals');
   if (
     !Number.isSafeInteger(object.signer_index) ||
     (object.signer_index as number) < 0
@@ -1656,7 +1880,9 @@ function parseSignature(value: unknown): SigningCertificateSignature {
     object.signer_identity === null
       ? null
       : parseIdentity(object.signer_identity);
-  const webauthn = parseAttestation(object.webauthn);
+  const evidence: SignatureEvidenceJSON = byBrowser
+    ? { webauthn: null, browser: parseBrowserProof(object.browser) }
+    : { webauthn: parseAttestation(object.webauthn) };
   let receipts: SigningCertificateSignature['receipts'] = null;
   if (object.receipts !== null) {
     const r = exactObject(object.receipts, 'certificate', [
@@ -1691,7 +1917,7 @@ function parseSignature(value: unknown): SigningCertificateSignature {
     identity_signature: object.identity_signature as string,
     signer_identity: identity,
     mark_ciphertext: object.mark_ciphertext as string,
-    webauthn,
+    ...evidence,
     recorded_at: object.recorded_at as string,
     receipts,
   };
@@ -1771,6 +1997,7 @@ async function finishReport(
   opts: CertificateVerifyOptions = {}
 ): Promise<CertificateReport> {
   const owner = await ownerSummary(parsed);
+  const browsers = parsed.format === SIGNING_CERTIFICATE_BROWSER_FORMAT;
   const signers: CertificateSigner[] = [];
   for (const [index, entry] of (requestStatement?.signers ?? []).entries()) {
     const signature = signatures.find(
@@ -1782,10 +2009,18 @@ async function finishReport(
       email: entry.email,
       signed_at: signature === undefined ? null : signedAt(signature),
       recorded_at: signature?.recorded_at ?? null,
-      credential_id: signature?.webauthn.credential_id ?? null,
+      credential_id: signature?.webauthn?.credential_id ?? null,
       identity_fingerprint: await signerFingerprint(signature),
       opened: parsed.access === 'private' ? opened !== null : null,
       name: names.get(index) ?? null,
+      ...(!browsers || signature === undefined
+        ? {}
+        : signature.browser === undefined
+          ? { evidence: 'passkey' as const }
+          : {
+              evidence: 'authorized_browser' as const,
+              browser_id: signature.browser.assertion.browser_id,
+            }),
     });
   }
   const ownerTrust =
@@ -1812,10 +2047,18 @@ async function finishReport(
   });
   const internalConsistency =
     checks.every((check) => check.ok) && checks.length > 0;
+  // A browser proof carries its own identity and address. Only an identity the
+  // owner signed into the request says they belong together.
+  const unpinnedBrowser = signers.some(
+    (signer) =>
+      signer.evidence === 'authorized_browser' &&
+      signerTrust[signer.index]?.method === 'trust_on_first_use'
+  );
   return {
     valid:
       internalConsistency &&
       ownerTrust === 'matches' &&
+      !unpinnedBrowser &&
       signerTrust.every((s) => s.status !== 'mismatch'),
     internal_consistency: internalConsistency,
     trust: { owner: ownerTrust, signers: signerTrust },
@@ -1828,6 +2071,16 @@ async function finishReport(
     owner,
     signers,
     content,
+    ...(browsers
+      ? {
+          request_evidence:
+            parsed.request.browser !== undefined
+              ? ('authorized_browser' as const)
+              : parsed.request.signer_kind === 'device'
+                ? ('device' as const)
+                : ('passkey' as const),
+        }
+      : {}),
   };
 }
 

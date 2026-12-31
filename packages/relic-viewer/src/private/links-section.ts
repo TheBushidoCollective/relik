@@ -49,6 +49,8 @@ import { formatUtcDay } from './access-log.ts';
 import {
   h,
   icon,
+  passkeyFree,
+  passkeyLabel,
   privateApi,
   PrivateApiError,
   problemMessage,
@@ -826,7 +828,7 @@ export function createLinksSection(options: {
       submit.toggleAttribute('data-waiting', pending);
       setChildren(
         submit,
-        state.pending ?? (held ? 'Send' : 'Send with passkey')
+        state.pending ?? (held ? 'Send' : passkeyLabel(deps, 'Send'))
       );
       said.className = `dash-outcome ${state.bad ? 'is-bad' : 'is-ok'}`;
       setChildren(said, state.said);
@@ -853,7 +855,11 @@ export function createLinksSection(options: {
         input.focus();
         return;
       }
-      state.pending = held ? 'Sending' : 'Waiting for your passkey';
+      state.pending = held
+        ? 'Sending'
+        : passkeyFree(deps)
+          ? 'Waiting'
+          : 'Waiting for your passkey';
       report('', false);
       void (async () => {
         try {
@@ -1342,7 +1348,9 @@ export function createLinksSection(options: {
     const paintSubmit = (): void => {
       setChildren(
         submit,
-        state.level === 'edit' ? 'Make edit link with passkey' : 'Make link'
+        state.level === 'edit'
+          ? passkeyLabel(deps, 'Make edit link')
+          : 'Make link'
       );
     };
     paintSubmit();
@@ -1503,7 +1511,7 @@ export function createLinksSection(options: {
       const button = h(
         'button',
         { type: 'button', class: 'btn is-small', 'data-action': 'link-names' },
-        'Show link names with passkey'
+        passkeyLabel(deps, 'Show link names')
       );
       button.addEventListener('click', () => {
         const restore = waiting(button);

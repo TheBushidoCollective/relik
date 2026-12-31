@@ -184,6 +184,8 @@ export type ClientCode =
   | 'device_not_eligible'
   | 'device_key_unavailable'
   | 'local_device_label_invalid'
+  | 'local_browser_label_invalid'
+  | 'browser_authority_required'
   | 'owner_pin_mismatch'
   | 'recipient_key_mismatch'
   | 'recipient_uncertified_device'

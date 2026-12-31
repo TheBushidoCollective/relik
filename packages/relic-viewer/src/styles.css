@@ -8910,3 +8910,62 @@ ol:has(> .task) {
   .mail-form .add-row { grid-template-columns: minmax(0, 1fr); }
   .mail-form .add-row .action { min-height: 2.6rem; justify-content: center; }
 }
+
+/* ---------- Authorized browsers ---------- */
+.ab-stage h1:focus { outline: none; }
+.ab-stage .card > p { margin: 0 0 0.9rem; }
+.ab-stage .card > .card-title, .ab-stage .card > .fp-caption { margin-bottom: 0.35rem; }
+.ab-stage .card > .card-meta { margin-bottom: 1.1rem; }
+.ab-stage .card > .card-note { margin: 1.1rem 0 0; }
+.ab-stage .card > p:last-child { margin-bottom: 0; }
+.ab-stage .card > .dash-outcome:empty { display: none; }
+.ab-stage a.action { text-decoration: none; }
+
+/* The code to scan, with the eight characters both screens show. The plate
+   stays white in the dark theme: many cameras can't read a light-on-dark code. */
+.ab-scan { display: grid; gap: 1.1rem 1.4rem; margin: 1.2rem 0 1.4rem; }
+.ab-qr { background: #fff; border: 1px solid var(--rule-strong); }
+.ab-qr svg { display: block; width: 100%; height: auto; }
+.ab-side { display: grid; gap: 1.1rem; align-content: space-between; }
+.ab-side > div { display: grid; gap: 0.45rem; }
+.ab-side p { margin: 0; }
+.fingerprint.ab-code { grid-template-columns: repeat(2, max-content); justify-content: start; font-size: 1.4rem; }
+.card > .ab-code { margin-bottom: 0.9rem; }
+.ab-wait { font-size: 0.9rem; }
+.ab-link { padding-top: 1.1rem; border-top: 1px solid var(--rule); }
+.ab-link .action { justify-self: start; border: 1px solid var(--rule-strong); padding: 0.45rem 0.8rem; }
+@container (min-width: 27rem) { .ab-scan { grid-template-columns: 15.5rem minmax(0, 1fr); } }
+
+/* What the browser gets, said before the tap. */
+.ab-can { margin: 0 0 1.1rem; padding: 0; list-style: none; border-top: 1px solid var(--rule); font-size: 0.9rem; }
+.ab-can li { padding: 0.42rem 0; border-bottom: 1px solid var(--rule); }
+.ab-can-lead, .ab-stage .card > .ab-can-lead { margin: 1.1rem 0 0.45rem; font-size: 0.9rem; font-weight: 600; }
+.ab-below { margin-top: 1.1rem; }
+.dashboard-section > .fp-instruction { margin: 0 0 1.1rem; }
+
+/* Rows that carry two controls, and names inside dialogs. */
+.row-main .is-here { color: var(--patina-ink); font-weight: 500; }
+.ab-goes-lead { font-size: 0.9rem; font-weight: 600; }
+.ab-goes { margin: -0.45rem 0 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); font-size: 0.9rem; }
+.ab-goes li { display: grid; gap: 0.05rem; padding: 0.45rem 0; border-bottom: 1px solid var(--rule); }
+.ab-goes strong { font-weight: 500; }
+.ab-goes span { font-size: 0.8rem; color: var(--ink-soft); }
+[data-browser-removed-card] > .card-actions { margin-bottom: 1.1rem; }
+[data-browser-removed-card] h2:focus { outline: none; }
+.row-list > li > .row-end { display: flex; flex: 0 0 auto; align-items: center; gap: 0.5rem; }
+/* On a narrow screen a row with two controls puts them under its name. */
+@media (max-width: 34rem) {
+  .row-list > li:has(> .row-end > .btn + .btn) { flex-direction: column; align-items: stretch; }
+  .row-list > li:has(> .row-end > .btn + .btn) > .row-end { flex-wrap: wrap; }
+  :is([data-device], [data-browser]) .btn.is-small { min-height: 2.75rem; }
+}
+
+/* A stamp made without a passkey says so wherever it is read. */
+.decision-how { grid-column: 2 / -1; color: var(--ink-soft); font-size: 0.76rem; }
+
+@media (max-width: 34rem) {
+  .ab-stage .card-actions > *, .ab-link .action, .ab-stage .account-setup > .action, .ab-stage .passkey-sign-in .action.passkey-button { min-height: 2.75rem; justify-content: center; }
+  /* The phone in your hand is where most approvals happen, so the page starts at the top. */
+  .ab-stage { padding: 0.9rem 0.75rem 2rem; }
+  .ab-stage > .card { margin: 0 auto; padding: 1.25rem 1.1rem 1.35rem; }
+}

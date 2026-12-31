@@ -9,6 +9,8 @@
 
 import {
   attestationChallenge,
+  browserFingerprint,
+  browserIdOf,
   deviceFingerprint,
   deviceIdOf,
   encodeBase64url,
@@ -31,7 +33,10 @@ import {
   SIGNING_CERTIFICATE_FORMAT,
   sealSignatureMark,
   sealSigningLayout,
+  SIGN_CONSENT_BROWSER_ID,
+  SIGNING_CERTIFICATE_BROWSER_FORMAT,
   signingRequestSha256,
+  type BrowserProofJSON,
   type SigningLayout,
   type WebAuthnProofJSON,
 } from '../../src/signing.ts';
@@ -62,6 +67,10 @@ export interface BuildOptions {
   readonly requestSigner?: 'identity' | 'device';
   /** Per-signer signing times. Defaults to one minute apart, in order. */
   readonly signAt?: readonly number[];
+  /** Signer indices that approve in an authorized browser, not with a passkey. */
+  readonly browserSigners?: readonly number[];
+  /** The owner approves the request in an authorized browser. */
+  readonly browserRequest?: boolean;
   readonly deviceNotAfter?: number;
   /** Test only: name a signer other than the one signing the request. */
   readonly signerIdOverride?: string;
@@ -170,6 +179,7 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
 
   let requestSignature: string;
   let attestation: WebAuthnProofJSON | null = null;
+  let requestBrowser: BrowserProofJSON | undefined;
   let deviceWire: Record<string, unknown> | null = null;
   if (device !== undefined && deviceId !== undefined) {
     const certStatement = {
@@ -202,6 +212,15 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
       sig_public_key: certStatement.sig_public_key,
     };
     requestSignature = await signStatement(signWith(device), requestBytes);
+  } else if (options.browserRequest === true) {
+    requestSignature = await signStatement(signWith(owner), requestBytes);
+    requestBrowser = await browserProof({
+      identity: owner,
+      email: ownerWire.email,
+      purpose: 'signing_request',
+      statements: [requestBytes],
+      origin,
+    });
   } else {
     requestSignature = await signStatement(signWith(owner), requestBytes);
     const nonce = crypto.getRandomValues(new Uint8Array(32));
@@ -246,10 +265,11 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
             version: VERSION,
           }
         : null;
+    const byBrowser = options.browserSigners?.includes(i) === true;
     const statement: SignatureStatement = {
       at,
       ciphertext_sha256: ciphertextSha256,
-      consent: SIGN_CONSENT_ID,
+      consent: byBrowser ? SIGN_CONSENT_BROWSER_ID : SIGN_CONSENT_ID,
       content_mac: mac,
       mark_sha256: markCiphertextSha256(markCiphertext),
       opened_receipt_sha256:
@@ -268,23 +288,40 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
         ? ''
         : await signStatement(signWith(signerKey), signatureBytes);
 
-    const passkey = passkeys[i] as VirtualPasskey;
-    const nonce = crypto.getRandomValues(new Uint8Array(32));
-    const credential = await passkey.assert({
-      challenge: encodeBase64url(
-        await attestationChallenge(nonce, [signatureBytes])
-      ),
-      origin,
-      rpId,
-    });
-    const webauthn: WebAuthnProofJSON = {
-      nonce: encodeBase64url(nonce),
-      credential,
-      credential_id: passkey.credentialId,
-      public_key_jwk: passkey.publicKeyJwk,
-      alg: -7,
-      passkey_registered_at: null,
-    };
+    let evidence: Record<string, unknown>;
+    if (byBrowser) {
+      evidence = {
+        webauthn: null,
+        browser: await browserProof({
+          // A public signature names no identity; the browser still has one.
+          identity: signerKey ?? (await generateIdentityKeys()),
+          email: emails[i] as string,
+          purpose: 'sign',
+          statements: [signatureBytes],
+          origin,
+        }),
+      };
+    } else {
+      const passkey = passkeys[i] as VirtualPasskey;
+      const nonce = crypto.getRandomValues(new Uint8Array(32));
+      const credential = await passkey.assert({
+        challenge: encodeBase64url(
+          await attestationChallenge(nonce, [signatureBytes])
+        ),
+        origin,
+        rpId,
+      });
+      evidence = {
+        webauthn: {
+          nonce: encodeBase64url(nonce),
+          credential,
+          credential_id: passkey.credentialId,
+          public_key_jwk: passkey.publicKeyJwk,
+          alg: -7,
+          passkey_registered_at: null,
+        } satisfies WebAuthnProofJSON,
+      };
+    }
 
     let receipts: Record<string, unknown> | null = null;
     if (isPrivate) {
@@ -310,14 +347,17 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
           ? null
           : identityWire(signerKey, emails[i] as string),
       mark_ciphertext: markCiphertext,
-      webauthn,
+      ...evidence,
       recorded_at: iso(at + 1),
       receipts,
     });
   }
 
   const cert = {
-    format: SIGNING_CERTIFICATE_FORMAT,
+    format:
+      requestBrowser !== undefined || (options.browserSigners?.length ?? 0) > 0
+        ? SIGNING_CERTIFICATE_BROWSER_FORMAT
+        : SIGNING_CERTIFICATE_FORMAT,
     service: { origin, rp_id: rpId },
     relic_id: RELIC_ID,
     access: options.access,
@@ -330,6 +370,7 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
       signature: requestSignature,
       signer_kind: requestSigner,
       attestation,
+      ...(requestBrowser === undefined ? {} : { browser: requestBrowser }),
       layout_ciphertext: layoutCiphertext,
     },
     owner: { identity: ownerWire, device: deviceWire },
@@ -348,6 +389,62 @@ export async function buildCertificate(options: BuildOptions): Promise<Built> {
     markCiphertexts,
     origin,
     rpId,
+  };
+}
+
+/** A browser the identity certified, and its approval of exactly `statements`. */
+export async function browserProof(input: {
+  readonly identity: IdentityKeys;
+  readonly email: string;
+  readonly purpose: 'sign' | 'signing_request';
+  readonly statements: Uint8Array[];
+  readonly origin: string;
+}): Promise<BrowserProofJSON> {
+  const browser = await generateIdentityKeys();
+  const browserId = await browserIdOf(
+    browser.kemPublicKey,
+    browser.sigPublicKey
+  );
+  const cert = {
+    at: T0 - 60_000,
+    browser_fingerprint: await browserFingerprint(browserId),
+    browser_id: browserId,
+    kem_public_key: encodeBase64url(browser.kemPublicKey),
+    label: 'test browser',
+    owner_identity_id: input.identity.identityId,
+    sig_public_key: encodeBase64url(browser.sigPublicKey),
+  };
+  const nonce = crypto.getRandomValues(new Uint8Array(32));
+  const assertion = {
+    at: T0,
+    browser_id: browserId,
+    challenge: encodeBase64url(
+      await attestationChallenge(nonce, input.statements)
+    ),
+    identity_id: input.identity.identityId,
+    origin: input.origin,
+    purpose: input.purpose,
+  };
+  return {
+    nonce: encodeBase64url(nonce),
+    assertion: {
+      browser_id: browserId,
+      statement: assertion,
+      signature: await signStatement(
+        signWith(browser),
+        statementBytes('browser_assertion', assertion)
+      ),
+    },
+    cert: {
+      statement: { ...cert },
+      identity_signature: await signStatement(
+        signWith(input.identity),
+        statementBytes('browser_cert', cert)
+      ),
+    },
+    kem_public_key: cert.kem_public_key,
+    sig_public_key: cert.sig_public_key,
+    identity: identityWire(input.identity, input.email),
   };
 }
 

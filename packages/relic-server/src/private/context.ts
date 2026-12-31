@@ -52,6 +52,11 @@ export interface PrivateEnv {
   readonly config: RelicConfig;
   /** The request's clock. Every expiry and freshness check reads this. */
   readonly now: number;
+  /**
+   * The authorized browser the request's session belongs to. Browser evidence
+   * is accepted only in that browser's own session; absent, it is refused.
+   */
+  readonly sessionBrowserId?: (() => Promise<string | undefined>) | undefined;
   /** The time right now, for work that outlasts the check that let it start. */
   readonly clock: () => number;
   /** One message to one address. The caller decides whether a failure matters. */
@@ -186,11 +191,16 @@ export interface SignedStatementJSON {
   readonly identity_signature: string;
 }
 
-/** The first statement of a stored attestation, or null when there is none. */
+/**
+ * The first statement of a stored attestation that `of` accepts, or null when
+ * there is none.
+ */
 export function signedStatementJson(
-  attestation: StoredAttestation | undefined
+  attestation: StoredAttestation | undefined,
+  of: (statement: StoredAttestation['statements'][number]) => boolean = () =>
+    true
 ): SignedStatementJSON | null {
-  const first = attestation?.statements[0];
+  const first = attestation?.statements.find(of);
   if (first === undefined) return null;
   return {
     statement: first.statement,
@@ -225,7 +235,13 @@ export function deviceJson(record: DeviceRecord): DevicePublicJSON {
       statement: cert.statement,
       identity_signature: cert.identitySignature,
     },
-    revocation: signedStatementJson(record.revocation),
+    // One removal signs several machines' revocations together.
+    revocation: signedStatementJson(
+      record.revocation,
+      (s) =>
+        s.kind === 'device_revocation' &&
+        s.statement['device_id'] === record.deviceId
+    ),
   };
 }
 

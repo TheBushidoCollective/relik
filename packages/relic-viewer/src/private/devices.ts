@@ -7,7 +7,8 @@
  */
 
 import {
-  type DevicePublicJSON,
+  type BrowserListRowJSON,
+  type DeviceListRowJSON,
   decodeBase64url,
   deviceFingerprint,
   deviceIdOf,
@@ -19,6 +20,24 @@ import {
 import type { ViewerDeps } from '../viewer.ts';
 import { formatUtcDay, formatUtcMinute } from './access-log.ts';
 import {
+  askSheet,
+  CASCADE_CHANGED,
+  cascadeChanged,
+  deviceRevocations,
+  type Goes,
+  goesList,
+  goesLists,
+  goesWith,
+  listed,
+  nameOfBrowser,
+  type OwnerAccess,
+  readOwnerAccess,
+  showRemovedHere,
+  signedLabel,
+  thisBrowserId,
+} from './browsers.ts';
+import { forgetBrowser } from './browser-key.ts';
+import {
   h,
   privateApi,
   problemMessage,
@@ -27,7 +46,7 @@ import {
   waiting,
   fingerprintGroups,
 } from './fingerprint-input.ts';
-import type { UnlockedIdentity } from './keys.ts';
+import { nowMs, type StatementDraft, type UnlockedIdentity } from './keys.ts';
 import {
   CAN_LABEL,
   listLinks,
@@ -37,6 +56,7 @@ import {
   turnOffLink,
   unlockOwner,
 } from './links-section.ts';
+import { SealMismatchError, verifyDeviceCert } from './open.ts';
 import { privateKeysOf } from './ops.ts';
 
 /** A device certificate lasts a year (config `deviceCertMaxDays`). */
@@ -57,6 +77,8 @@ export interface DevicesContext {
   readonly state: IdentityStateJSON;
   /** The owner's reliks, for the links each machine made. */
   readonly relics?: Promise<readonly LinkHolder[]>;
+  /** Browsers and machines the page already asked for. Read here otherwise. */
+  readonly access?: OwnerAccess;
   /** The outcome of the last action, carried across the page's re-render. */
   readonly notice?: DeviceNotice;
   /** Called after a device is revoked or approved. */
@@ -212,7 +234,7 @@ export function devicesSection(ctx: DevicesContext): HTMLElement {
     h(
       'p',
       { class: 'dashboard-section-note' },
-      'Agents such as relic-mcp that publish private reliks for you without a passkey tap. Each one can read every private relik you own. Revoking one deletes its keys.'
+      'Agents such as relic-mcp that publish private reliks for you without a passkey tap. Each one can read every private relik you own, and one you let authorize browsers can act as you. Revoking one deletes its keys.'
     ),
     list,
     outcome,
@@ -227,11 +249,11 @@ async function loadDevices(
   dialog: HTMLDialogElement
 ): Promise<void> {
   try {
-    const answer = await privateApi<{ devices: DevicePublicJSON[] }>(
-      ctx.deps,
-      'GET',
-      '/api/devices'
-    );
+    const access = ctx.access ?? readOwnerAccess(ctx.deps, ctx.state);
+    const devices = await access.devices;
+    // Naming browsers is all this needs them for.
+    const browsers = await access.browsers.catch(() => []);
+    const current = await thisBrowserId(ctx.deps);
     // Without the listing, revoking still works; it just offers no links. With
     // sharing off, the dashboard is as it was: links made earlier are turned
     // off from each relik's Access panel.
@@ -246,29 +268,48 @@ async function loadDevices(
         )
         .catch(() => undefined);
     }
-    const rows = await Promise.all(
-      answer.devices.map((device) =>
-        deviceRow(ctx, device, outcome, dialog, made)
-      )
+    const page = {
+      browsers,
+      devices,
+      current,
+      outcome,
+      dialog,
+      made,
+    };
+    setChildren(
+      list,
+      ...(await Promise.all(
+        devices.map((device) => deviceRow(ctx, device, page))
+      ))
     );
-    setChildren(list, ...rows);
+    if (ctx.notice?.text) outcome.scrollIntoView?.({ block: 'nearest' });
   } catch (error) {
     setChildren(outcome, problemMessage(error));
     outcome.className = 'dash-outcome is-bad';
   }
 }
 
+interface DevicePage {
+  readonly browsers: readonly BrowserListRowJSON[];
+  readonly devices: readonly DeviceListRowJSON[];
+  /** The authorized browser this page is in, if it is one. */
+  readonly current: string | undefined;
+  readonly outcome: HTMLElement;
+  readonly dialog: HTMLDialogElement;
+  readonly made: MadeLinks | undefined;
+}
+
 async function deviceRow(
   ctx: DevicesContext,
-  device: DevicePublicJSON,
-  outcome: HTMLElement,
-  dialog: HTMLDialogElement,
-  made: MadeLinks | undefined
+  device: DeviceListRowJSON,
+  page: DevicePage
 ): Promise<HTMLElement> {
+  const { outcome, made } = page;
   const fingerprint = formatFingerprint(
     await deviceFingerprint(device.device_id)
   );
   const revoked = device.revoked_at !== null;
+  const may = !revoked && device.authorizes_browsers === true;
   const links = made?.byDevice.get(device.device_id) ?? [];
   let linkLine = '';
   if (made !== undefined && links.length > 0) {
@@ -286,16 +327,56 @@ async function deviceRow(
     },
     'Revoke'
   );
-  button.addEventListener('click', () => {
-    // Turning its links off is the default, also when none are known yet.
-    if (links.length === 0) {
-      void revokeDevice(ctx, device, button, outcome, true);
+  const start = (button: HTMLButtonElement): void => {
+    const goes = goesWith(
+      { deviceId: device.device_id, cascade: device.removal_cascade },
+      page.browsers,
+      page.devices
+    );
+    const removal: Removal = {
+      goes,
+      cascade: device.removal_cascade?.device_ids ?? [],
+      takesThis:
+        page.current !== undefined &&
+        (device.removal_cascade?.browser_ids.includes(page.current) ?? false),
+      links: links.length,
+    };
+    // A device that takes nothing with it is revoked without a dialog. Turning
+    // its links off is the default, also when none are known yet.
+    const alone =
+      goes.removed.length + goes.revoked.length + goes.stops.length === 0;
+    if (links.length === 0 && alone) {
+      void revokeDevice(ctx, device, button, outcome, removal, {
+        turnOff: true,
+        confirmed: false,
+      });
       return;
     }
-    askRevoke(dialog, device, links, (turnOff) => {
-      void revokeDevice(ctx, device, button, outcome, turnOff);
+    askRevoke(ctx, page.dialog, device, links, removal, (turnOff) => {
+      void revokeDevice(ctx, device, button, outcome, removal, {
+        turnOff,
+        confirmed: true,
+      });
     });
-  });
+  };
+  button.addEventListener('click', () => start(button));
+  // A removal that stopped partway still lists what is left under this machine.
+  const left = device.removal_cascade;
+  let finish: HTMLButtonElement | null = null;
+  if (revoked && left && left.browser_ids.length + left.device_ids.length > 0) {
+    const retry = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn is-small is-danger',
+        'data-action': 'finish-removal',
+        'aria-label': `Finish removing ${device.label}`,
+      },
+      'Finish removing'
+    );
+    retry.addEventListener('click', () => start(retry));
+    finish = retry;
+  }
   // A retired machine whose links still work: kept on purpose, or a turn-off
   // that did not finish.
   let again: HTMLButtonElement | null = null;
@@ -328,6 +409,52 @@ async function deviceRow(
     });
     again = retry;
   }
+  let meta: (Node | string | null)[];
+  if (revoked) {
+    meta = [
+      `Revoked ${formatUtcDay(device.revoked_at ?? 0)}.${finish ? ' Its removal did not finish.' : ''}${links.length > 0 ? linkLine : ''}`,
+    ];
+  } else {
+    const approver = page.browsers.find(
+      (browser) => browser.browser_id === device.approved_by_browser
+    );
+    const since = device.browser_authority_granted_at;
+    meta = [
+      `${device.backend}. Certified ${formatUtcDay(device.certified_at)}, until ${formatUtcDay(device.not_after)}.`,
+      typeof device.approved_by_browser === 'string'
+        ? ` Approved from ${approver ? nameOfBrowser(approver) : 'an authorized browser'}.`
+        : null,
+      may ? ' ' : null,
+      may
+        ? h(
+            'span',
+            { class: 'is-here' },
+            `Can authorize browsers as you${since ? ` since ${formatUtcDay(since)}` : ''}.`
+          )
+        : null,
+      linkLine,
+    ];
+  }
+  let end: HTMLElement = button;
+  if (revoked) {
+    end = h(
+      'span',
+      { class: 'row-end' },
+      finish,
+      again,
+      h('span', { class: 'row-kind' }, 'Revoked')
+    );
+  } else {
+    // Taking authority away works with the feature off; granting does not.
+    const authority = may
+      ? stopButton(ctx, device, page)
+      : ctx.state.browser_auth === true && device.not_after > nowMs(ctx.deps)
+        ? letButton(ctx, device)
+        : null;
+    if (authority !== null) {
+      end = h('span', { class: 'row-end' }, authority, button);
+    }
+  }
   return h(
     'li',
     { 'data-device': device.device_id },
@@ -335,34 +462,359 @@ async function deviceRow(
       'span',
       { class: 'row-main' },
       h('strong', {}, device.label),
-      h(
-        'span',
-        { class: 'row-meta' },
-        revoked
-          ? `Revoked ${formatUtcDay(device.revoked_at ?? 0)}.${links.length > 0 ? linkLine : ''}`
-          : `${device.backend}. Certified ${formatUtcDay(device.certified_at)}, until ${formatUtcDay(device.not_after)}.${linkLine}`
-      ),
+      h('span', { class: 'row-meta' }, ...meta),
       h('span', { class: 'row-meta is-mono' }, fingerprint)
     ),
-    revoked
-      ? h(
-          'span',
-          { class: 'row-end' },
-          again,
-          h('span', { class: 'row-kind' }, 'Revoked')
-        )
-      : button
+    end
+  );
+}
+
+/** Opens the grant screen at the top of the dashboard. */
+function letButton(
+  ctx: DevicesContext,
+  device: DeviceListRowJSON
+): HTMLButtonElement {
+  const button = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn is-small',
+      'data-action': 'let-authorize',
+      'aria-label': `Let ${device.label} authorize browsers`,
+    },
+    'Let it authorize browsers'
+  );
+  button.addEventListener('click', () => {
+    const dashboard = button.closest('[data-private-dashboard]');
+    dashboard?.querySelector('#browser-authority')?.remove();
+    const panel = authoritySection(ctx, device.device_id, () => panel.remove());
+    dashboard?.prepend(panel);
+    panel.scrollIntoView?.();
+  });
+  return button;
+}
+
+function stopButton(
+  ctx: DevicesContext,
+  device: DeviceListRowJSON,
+  page: DevicePage
+): HTMLButtonElement {
+  const button = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn is-small',
+      'data-action': 'stop-authorizing',
+      'aria-label': `Stop ${device.label} authorizing browsers`,
+    },
+    'Stop authorizing'
+  );
+  button.addEventListener('click', () => {
+    const stays = page.browsers.filter(
+      (browser) =>
+        browser.revoked_at === null &&
+        browser.authorized_by.kind === 'device' &&
+        browser.authorized_by.device_id === device.device_id
+    );
+    askSheet(
+      page.dialog,
+      {
+        title: `Stop ${device.label} authorizing browsers?`,
+        body: [
+          h(
+            'p',
+            {},
+            `Relik deletes the sealed copy of your private-share key it kept for ${device.label}. ${device.label} can still publish and read your private reliks.`
+          ),
+          ...goesList(
+            'Stays until you remove it',
+            stays.map((browser) => ({
+              name: nameOfBrowser(browser),
+              about: `Browser, authorized ${formatUtcDay(browser.authorized_at)} by ${device.label}`,
+            }))
+          ),
+        ],
+        button: signedLabel(ctx.deps, 'Stop'),
+        action: 'confirm-stop',
+      },
+      () => {
+        void stopAuthorizing(ctx, device, button, page.outcome);
+      }
+    );
+  });
+  return button;
+}
+
+async function stopAuthorizing(
+  ctx: DevicesContext,
+  device: DeviceListRowJSON,
+  button: HTMLButtonElement,
+  outcome: HTMLElement
+): Promise<void> {
+  const restore = waiting(button, 'Waiting');
+  const at = nowMs(ctx.deps);
+  try {
+    const tapped = await privateKeysOf(ctx.deps).attest(ctx.deps, {
+      purpose: 'device_authority',
+      confirmed: true,
+      build: (identityId) => [
+        authorityStatement(device.device_id, false, at, identityId),
+      ],
+    });
+    await privateApi(
+      ctx.deps,
+      'POST',
+      `/api/devices/${device.device_id}/browser-authority`,
+      { attestation: tapped.bundle, sealed_bundle: null }
+    );
+    ctx.onChanged(`${device.label} can no longer authorize browsers.`);
+  } catch (error) {
+    restore();
+    outcome.className = 'dash-outcome is-bad';
+    setChildren(outcome, problemMessage(error));
+  }
+}
+
+function authorityStatement(
+  deviceId: string,
+  authorize: boolean,
+  at: number,
+  identityId: string
+): StatementDraft {
+  return {
+    kind: 'device_authority',
+    statement: {
+      at,
+      authorize_browsers: authorize,
+      device_id: deviceId,
+      owner_identity_id: identityId,
+    },
+  };
+}
+
+/**
+ * The grant screen: for `/dashboard?browser-authority=<deviceId>`, which
+ * relic-mcp hands out, and for a device row. `done` takes it off the page.
+ */
+export function authoritySection(
+  ctx: DevicesContext,
+  deviceId: string,
+  done: () => void
+): HTMLElement {
+  const title = h(
+    'h2',
+    { class: 'dashboard-section-title', id: 'browser-authority-title' },
+    'Let a computer authorize browsers as you?'
+  );
+  const body = h('div', {}, h('p', {}, 'Reading the device…'));
+  const section = h(
+    'section',
+    {
+      class: 'dashboard-section is-attention',
+      id: 'browser-authority',
+      'aria-labelledby': 'browser-authority-title',
+    },
+    title,
+    body
+  );
+  void loadAuthority(ctx, deviceId, title, body, done);
+  return section;
+}
+
+async function loadAuthority(
+  ctx: DevicesContext,
+  deviceId: string,
+  title: HTMLElement,
+  body: HTMLElement,
+  done: () => void
+): Promise<void> {
+  const say = (text: string): void => {
+    const close = h('button', { type: 'button', class: 'action' }, 'Close');
+    close.addEventListener('click', done);
+    setChildren(
+      body,
+      h('p', { class: 'dashboard-section-note' }, text),
+      h('div', { class: 'card-actions' }, close)
+    );
+  };
+  let device: DeviceListRowJSON | undefined;
+  try {
+    const devices = await (ctx.access ?? readOwnerAccess(ctx.deps, ctx.state))
+      .devices;
+    device = devices.find((row) => row.device_id === deviceId);
+  } catch (error) {
+    say(problemMessage(error));
+    return;
+  }
+  if (device === undefined) {
+    say('That device is not on your account.');
+    return;
+  }
+  const { label, backend } = device;
+  title.textContent = `Let ${label} authorize browsers as you?`;
+  if (device.revoked_at !== null || device.not_after <= nowMs(ctx.deps)) {
+    say(
+      `${label} is revoked or its certificate expired. Approve it again from relic-mcp first.`
+    );
+    return;
+  }
+  if (device.authorizes_browsers === true) {
+    say(
+      `${label} can already authorize browsers as you. Go back to your agent and ask again.`
+    );
+    return;
+  }
+  if (ctx.state.identity === null) {
+    say('First set up your private-share key below.');
+    return;
+  }
+  if (ctx.state.browser_auth !== true) {
+    say('Authorizing browsers is not available for your account yet.');
+    return;
+  }
+  const enclave = backend === 'secure-enclave';
+  const granted = device;
+  const allow = h(
+    'button',
+    {
+      type: 'button',
+      class: 'action primary',
+      'data-action': 'allow-authority',
+    },
+    signedLabel(ctx.deps, 'Allow')
+  );
+  const later = h('button', { type: 'button', class: 'action' }, 'Not now');
+  later.addEventListener('click', done);
+  const outcome = h('p', {
+    class: 'dash-outcome',
+    id: 'authority-outcome',
+    role: 'status',
+    'aria-live': 'polite',
+  });
+  allow.addEventListener('click', () => {
+    void grantAuthority(ctx, granted, allow, outcome, done);
+  });
+  setChildren(
+    body,
+    h(
+      'p',
+      { class: 'dashboard-section-note' },
+      `${label} can already publish for you and read every private relik you own. This also gives it your private-share key.`
+    ),
+    h(
+      'dl',
+      { class: 'facts' },
+      h('dt', {}, 'DEVICE'),
+      h('dd', {}, label),
+      h('dt', {}, 'ITS OWN KEY'),
+      h('dd', {}, enclave ? 'In the Secure Enclave' : 'In a file')
+    ),
+    h('p', { class: 'ab-can-lead' }, `Agents on ${label} will be able to`),
+    h(
+      'ul',
+      { class: 'ab-can' },
+      h('li', {}, 'Sign any browser in as you, without asking you'),
+      h(
+        'li',
+        {},
+        'Do anything you can do in Relik, stamping and signing included'
+      )
+    ),
+    h(
+      'p',
+      { class: 'fp-instruction' },
+      enclave
+        ? `Its own key can’t be copied off this Mac, but any program running as you there can use it. This lasts until you turn it off or revoke ${label}.`
+        : `Anyone who copies that file can act as you from anywhere, until you turn this off or revoke ${label}.`
+    ),
+    h('div', { class: 'card-actions' }, allow, later),
+    outcome,
+    h(
+      'p',
+      { class: 'dashboard-section-note' },
+      'Relik emails you when you allow this, and each time a browser is added.'
+    )
   );
 }
 
 /**
+ * One tap signs the grant and seals the identity to the machine. The sealed
+ * copy is sent only after the machine’s keys are shown to be the ones the
+ * owner certified, so the service cannot substitute its own.
+ */
+async function grantAuthority(
+  ctx: DevicesContext,
+  device: DeviceListRowJSON,
+  button: HTMLButtonElement,
+  outcome: HTMLElement,
+  done: () => void
+): Promise<void> {
+  const restore = waiting(button, 'Waiting');
+  setChildren(outcome);
+  const at = nowMs(ctx.deps);
+  try {
+    const tapped = await privateKeysOf(ctx.deps).attest(ctx.deps, {
+      purpose: 'device_authority',
+      confirmed: true,
+      handOffTo: {
+        kind: 'device',
+        id: device.device_id,
+        kemPublicKey: decodeBase64url(device.kem_public_key),
+      },
+      build: (identityId) => [
+        authorityStatement(device.device_id, true, at, identityId),
+      ],
+    });
+    await verifyDeviceCert(
+      device,
+      tapped.identity.sigPublicKey,
+      tapped.identity.identityId,
+      at
+    );
+    await privateApi(
+      ctx.deps,
+      'POST',
+      `/api/devices/${device.device_id}/browser-authority`,
+      { attestation: tapped.bundle, sealed_bundle: tapped.sealed }
+    );
+    done();
+    ctx.onChanged(
+      `${device.label} can now authorize browsers as you. Go back to your agent and ask again.`
+    );
+  } catch (error) {
+    restore();
+    outcome.className = 'dash-outcome is-bad';
+    setChildren(
+      outcome,
+      error instanceof SealMismatchError
+        ? `The keys listed for ${device.label} are not the ones you approved, so nothing was sent.`
+        : problemMessage(error)
+    );
+  }
+}
+
+/** What revoking one machine takes with it. */
+interface Removal {
+  readonly goes: Goes;
+  /** Other machines it revokes, each needing a signature. */
+  readonly cascade: readonly string[];
+  /** The browser this page is in goes too. */
+  readonly takesThis: boolean;
+  /** Live links the machine made. */
+  readonly links: number;
+}
+
+/**
  * Mock state 11: revoking a machine that made links offers to turn them off,
- * on by default, and says what keeping them means.
+ * on by default, and says what keeping them means. It names everything else
+ * that goes with the machine.
  */
 function askRevoke(
+  ctx: DevicesContext,
   dialog: HTMLDialogElement,
-  device: DevicePublicJSON,
+  device: DeviceListRowJSON,
   links: readonly MadeLink[],
+  removal: Removal,
   revoke: (turnOff: boolean) => void
 ): void {
   const check = h('input', {
@@ -382,90 +834,111 @@ function askRevoke(
   };
   paintFine();
   check.addEventListener('change', paintFine);
-  const confirm = h(
-    'button',
-    { type: 'button', class: 'action danger', 'data-action': 'confirm-device' },
-    'Revoke with passkey'
-  );
-  const cancel = h('button', { type: 'button', class: 'btn' }, 'Cancel');
-  cancel.addEventListener('click', () => dialog.close());
-  confirm.addEventListener('click', () => {
-    dialog.close();
-    revoke(check.checked);
-  });
-  setChildren(
+  const can =
+    device.authorizes_browsers === true
+      ? 'open your reliks, make links or authorize browsers'
+      : 'open your reliks or make links';
+  askSheet(
     dialog,
-    h(
-      'div',
-      { class: 'sheet-body' },
-      h('h2', { id: 'device-dialog-title' }, `Revoke ${device.label}?`),
-      h(
-        'p',
-        { class: 'sheet-warning' },
-        'It can\u2019t publish, open your reliks or make links any more. Reliks it already published keep opening. Files it already read may still be on it.'
-      ),
-      h(
-        'div',
-        {},
+    {
+      title:
+        device.revoked_at === null
+          ? `Revoke ${device.label}?`
+          : `Finish removing ${device.label}?`,
+      body: [
         h(
-          'label',
-          { class: 'sheet-check' },
-          check,
-          h(
-            'span',
-            {},
-            count === 1
-              ? 'Turn off the link it made'
-              : `Turn off the ${count} links it made`
-          )
+          'p',
+          { class: 'sheet-warning' },
+          `It can\u2019t publish, ${can} any more. Reliks it already published keep opening. Files it already read may still be on it.`
         ),
-        h(
-          'ul',
-          { class: 'under-check' },
-          ...links.map(({ relicId, json }) =>
-            h(
-              'li',
-              {},
-              'Link ',
-              h('span', { class: 'is-mono' }, shortLinkId(json.link_id)),
-              `, ${CAN_LABEL[json.level].toLowerCase()}, on `,
-              h('a', { href: `/${relicId}` }, relicId),
-              json.last_opened_at === null
-                ? '. Not opened yet.'
-                : `. Last opened ${formatUtcDay(json.last_opened_at)}.`
+        removal.takesThis
+          ? h(
+              'p',
+              { class: 'sheet-warning' },
+              'The browser you are using goes with it: it signs out, and its key is deleted.'
             )
-          )
-        )
+          : null,
+        count === 0
+          ? null
+          : h(
+              'div',
+              {},
+              h(
+                'label',
+                { class: 'sheet-check' },
+                check,
+                h(
+                  'span',
+                  {},
+                  count === 1
+                    ? 'Turn off the link it made'
+                    : `Turn off the ${count} links it made`
+                )
+              ),
+              h(
+                'ul',
+                { class: 'under-check' },
+                ...links.map(({ relicId, json }) =>
+                  h(
+                    'li',
+                    {},
+                    'Link ',
+                    h('span', { class: 'is-mono' }, shortLinkId(json.link_id)),
+                    `, ${CAN_LABEL[json.level].toLowerCase()}, on `,
+                    h('a', { href: `/${relicId}` }, relicId),
+                    json.last_opened_at === null
+                      ? '. Not opened yet.'
+                      : `. Last opened ${formatUtcDay(json.last_opened_at)}.`
+                  )
+                )
+              )
+            ),
+        ...goesLists(removal.goes),
+        count === 0 ? null : fine,
+      ],
+      button: signedLabel(
+        ctx.deps,
+        device.revoked_at === null ? 'Revoke' : 'Finish removing'
       ),
-      fine,
-      h('div', { class: 'sheet-actions' }, confirm, cancel)
-    )
+      action: 'confirm-device',
+    },
+    () => revoke(check.checked)
   );
-  dialog.showModal();
+}
+
+function revokedLine(label: string, goes: Goes): string {
+  const revoked = [label, ...goes.revoked.map((item) => item.name)];
+  const removed = goes.removed.map((item) => item.name);
+  const [its, it] = revoked.length > 1 ? ['Their', 'them'] : ['Its', 'it'];
+  const also = removed.length > 0 ? ` and removed ${listed(removed)}` : '';
+  const stops =
+    goes.stops.length > 0
+      ? ` ${listed(goes.stops.map((item) => item.name))} can no longer authorize browsers.`
+      : '';
+  return `Revoked ${listed(revoked)}${also}. ${its} keys are deleted, and new versions aren’t wrapped to ${it}.${stops}`;
 }
 
 async function revokeDevice(
   ctx: DevicesContext,
-  device: DevicePublicJSON,
+  device: DeviceListRowJSON,
   button: HTMLButtonElement,
   outcome: HTMLElement,
-  turnOff: boolean
+  removal: Removal,
+  { turnOff, confirmed }: { turnOff: boolean; confirmed: boolean }
 ): Promise<void> {
   const restore = waiting(button, 'Waiting');
-  const at = Date.now();
+  const at = nowMs(ctx.deps);
   try {
     const tapped = await privateKeysOf(ctx.deps).attest(ctx.deps, {
       purpose: 'device_revoke',
-      build: (identityId) => [
-        {
-          kind: 'device_revocation',
-          statement: {
-            at,
-            device_id: device.device_id,
-            owner_identity_id: identityId,
-          },
-        },
-      ],
+      // A dialog, when one was shown, was the confirmation.
+      confirmed,
+      build: (identityId) =>
+        deviceRevocations(
+          [device.device_id, ...removal.cascade],
+          at,
+          identityId
+        ),
     });
     await privateApi(
       ctx.deps,
@@ -473,21 +946,33 @@ async function revokeDevice(
       `/api/devices/${device.device_id}/revoke`,
       { attestation: tapped.bundle }
     );
-    // The retirement above is the fence; only now is the list of links final.
+    if (removal.takesThis) {
+      // The session ends with the browser, so nothing more can be turned off.
+      await forgetBrowser(ctx.deps).catch(() => {});
+      showRemovedHere(
+        button,
+        turnOff && removal.links > 0
+          ? `Links ${device.label} made may still work. Turn them off from a device with your passkey.`
+          : undefined
+      );
+      return;
+    }
     const swept =
       turnOff && sharingOf(ctx.state)?.links === true
         ? await turnOffDeviceLinks(ctx.deps, tapped.identity, device.device_id)
         : undefined;
-    restore();
     const bad = swept !== undefined && (swept.failed > 0 || swept.unread);
     outcome.className = `dash-outcome ${bad ? 'is-bad' : 'is-ok'}`;
     const links = swept === undefined ? '' : ` ${sweptLine(swept)}`;
-    const message =
-      `Revoked ${device.label}. Its keys are deleted, and new versions aren\u2019t wrapped to it.${links}`.trim();
+    const message = `${revokedLine(device.label, removal.goes)}${links}`.trim();
     setChildren(outcome, message);
     ctx.onChanged(message, bad);
   } catch (error) {
     restore();
+    if (cascadeChanged(error)) {
+      ctx.onChanged(CASCADE_CHANGED, true);
+      return;
+    }
     outcome.className = 'dash-outcome is-bad';
     setChildren(outcome, problemMessage(error));
   }
@@ -603,7 +1088,7 @@ async function loadEnrollment(
       'data-action': 'approve-device',
       disabled: true,
     },
-    'Approve with passkey'
+    signedLabel(ctx.deps, 'Approve')
   );
   const outcome = h('p', {
     class: 'dash-outcome',

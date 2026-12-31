@@ -13,7 +13,21 @@ import {
   parseTypedFingerprint,
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
+import { browserMarker } from './browser-marker.ts';
 import { VerificationRefusedError } from './refusal.ts';
+
+/** Whether this is an authorized browser, which acts with no passkey. */
+export function passkeyFree(deps?: Pick<ViewerDeps, 'browserKeys'>): boolean {
+  return (deps?.browserKeys?.marker() ?? browserMarker()) === 'active';
+}
+
+/** A button's words. An authorized browser is asked for no passkey. */
+export function passkeyLabel(
+  deps: Pick<ViewerDeps, 'browserKeys'>,
+  label: string
+): string {
+  return passkeyFree(deps) ? label : `${label} with passkey`;
+}
 
 export type Attrs = Readonly<
   Record<string, string | boolean | null | undefined | ((event: Event) => void)>
@@ -195,6 +209,15 @@ export async function privateApi<T>(
 /** The sentence a refusal shows, by problem code. Unknown codes get a generic line. */
 export function problemMessage(error: unknown): string {
   if (error instanceof VerificationRefusedError) return error.message;
+  // Raised by the API and by the key operations alike.
+  switch (error instanceof Error && 'code' in error ? error.code : undefined) {
+    case 'browser_revoked':
+      return 'This browser was removed, so it can\u2019t act as you any more.';
+    case 'browser_auth_unavailable':
+      return 'Relik isn\u2019t authorizing browsers right now.';
+    case 'browser_limit_reached':
+      return 'You already have the most authorized browsers. Remove one first.';
+  }
   if (error instanceof PrivateApiError) {
     switch (error.code) {
       case 'grant_exists':

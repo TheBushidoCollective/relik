@@ -8,6 +8,7 @@ import {
 import {
   deriveSigningKey,
   openSignatureMark,
+  signatureEvidence,
   verifySignatureRecord,
   type SigningRequestJSON,
   type SigningLayout,
@@ -114,7 +115,7 @@ export async function verifyViewerSignatures(input: {
           statement: record.statement,
           identity_signature: record.identity_signature ?? '',
           mark_ciphertext: record.mark_ciphertext,
-          webauthn: record.webauthn,
+          ...signatureEvidence(record),
           signer_identity: row.identity,
           opened_receipt: record.opened_receipt,
         },

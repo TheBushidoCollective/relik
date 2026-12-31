@@ -13,6 +13,7 @@ import type { ViewerDeps } from '../viewer.ts';
 import { privateKeysOf } from './ops.ts';
 import {
   h,
+  passkeyLabel,
   privateApi,
   problemMessage,
   setChildren,
@@ -142,7 +143,7 @@ export function accessLogSection(ctx: AccessLogContext): HTMLElement {
   const save = h(
     'button',
     { type: 'submit', class: 'btn', 'data-action': 'save-retention' },
-    'Save with passkey'
+    passkeyLabel(ctx.deps, 'Save')
   );
   const outcome = h('p', {
     class: 'dash-outcome',

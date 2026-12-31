@@ -118,6 +118,17 @@ variable "sharing_links" {
   default     = ""
 }
 
+variable "authorized_browsers" {
+  description = <<-EOT
+    Who may authorize a browser and use one: empty is nobody, a
+    comma-separated list of signed-in addresses, or `all`. Listing and removing
+    browsers work either way.
+  EOT
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 variable "link_publish" {
   description = <<-EOT
     `refused` closes new link-relik publishes; republishing existing ones still

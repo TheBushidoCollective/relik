@@ -11,9 +11,12 @@
 
 import { MAX_FILENAME_BYTES, normalizeTitle } from '@relic/format';
 import { prepareBrowserDirectory } from './browser-folder-source.ts';
-import { readSession, type SessionState } from './comments.ts';
+import type { SessionState } from './comments.ts';
 import { droppedFrom } from './drop-anywhere.ts';
 import { mountSecondWayPrompt, mountSignIn } from './private/account-setup.ts';
+import { authorizeBrowserOffer } from './private/browser-marker.ts';
+import { passkeyFree } from './private/fingerprint-input.ts';
+import { readOwnSession } from './private/own-session.ts';
 import {
   loadIdentityState,
   PrfUnavailableError,
@@ -294,6 +297,7 @@ export type PublishPrivateSetup =
       readonly kind: 'blocked';
       readonly message: string;
       readonly retryable?: boolean;
+      readonly offerBrowser?: boolean;
     };
 
 export type PublishReviewResult = PublishResult & {
@@ -359,7 +363,7 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
   return {
     prepareSource: preparePublishSource,
     generateCover: generateCoverPreview,
-    session: () => readSession(privateDeps),
+    session: async () => (await readOwnSession(privateDeps)).session,
     signIn: (slot, signal, intro, onSignedIn) =>
       mountSignIn(slot, {
         deps: privateDeps,
@@ -1449,6 +1453,9 @@ function createPublisher(
       setupSlot.replaceChildren();
       if (result.kind === 'blocked') {
         setupStatus.textContent = result.message;
+        if (result.offerBrowser === true) {
+          setupSlot.appendChild(authorizeBrowserOffer('/publish'));
+        }
         retrySetup.hidden = result.retryable !== true;
       } else if (
         Number.isSafeInteger(result.defaultTtlDays) &&
@@ -1513,7 +1520,8 @@ function createPublisher(
       ttlField.label.textContent = on ? 'Days' : 'Expires after (days)';
       titleField.label.textContent = on ? 'Title' : 'Public title';
       titleField.help.textContent = on ? '' : titleHelp;
-      const label = on ? 'Publish with passkey' : 'Encrypt and publish';
+      const label =
+        on && !passkeyFree() ? 'Publish with passkey' : 'Encrypt and publish';
       go.setAttribute('aria-label', label);
       go.querySelector('span')!.textContent = label;
       newLink.textContent = on
@@ -1926,7 +1934,7 @@ function createPublisher(
         'p',
         'pub-help',
         submission.private
-          ? 'This link contains no key. Open the relik with your passkey to manage who can read it. Open the link before you share it. If it does not open, publish again.'
+          ? `This link contains no key. Open the relik${passkeyFree() ? '' : ' with your passkey'} to manage who can read it. Open the link before you share it. If it does not open, publish again.`
           : 'This link holds the key. Copy it now: this page does not keep it, and we cannot recover it for you.'
       )
     );
@@ -1987,7 +1995,9 @@ function createPublisher(
       const setUp = el(
         'a',
         'pub-manage',
-        'Set up your passkey to manage this relik'
+        passkeyFree()
+          ? 'Manage this relik on your dashboard'
+          : 'Set up your passkey to manage this relik'
       );
       setUp.href = '/dashboard';
       setUp.target = '_blank';

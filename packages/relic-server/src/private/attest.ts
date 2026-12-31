@@ -7,11 +7,17 @@
  * `attestationChallenge(nonce, statements)`, so the assertion commits to
  * exactly the bytes the service stores. A stored attestation carries
  * everything needed to verify it again without the live store.
+ *
+ * An authorized browser signs the same challenge with its own key in place of
+ * the passkey (`docs/plans/authorized-browsers` 3.2); `private/browsers.ts`
+ * holds the one check of that signature.
  */
 
 import {
   attestationChallenge,
   type AttestPurpose,
+  type BrowserAssertionPurpose,
+  browserIdOf,
   decodeBase64url,
   encodeBase64url,
   InvalidStatementError,
@@ -26,8 +32,14 @@ import {
 } from '@relic/format/signing';
 import { verifyAssertion, WebauthnError } from '../webauthn.ts';
 import { ProblemError } from '../problems.ts';
-import type { PasskeyRecord, StoredAttestation } from '../store.ts';
+import type {
+  BrowserAttestation,
+  PasskeyRecord,
+  StoredAttestation,
+} from '../store.ts';
+import { parseBrowserAssertion, verifyBrowserAssertion } from './browsers.ts';
 import {
+  originOf,
   type PrivateEnv,
   randomBytes,
   sameString,
@@ -57,6 +69,9 @@ export const PURPOSE_KINDS: Readonly<
   public_copy_settings: ['public_copy_settings'],
   link_edit: ['link_grant'],
   access_level: ['access_level'],
+  browser_approve: ['browser_cert'],
+  browser_revoke: ['browser_revocation'],
+  device_authority: ['device_authority'],
 };
 
 /**
@@ -81,6 +96,15 @@ const PURPOSE_OPTIONAL: Partial<Record<AttestPurpose, StatementKind>> = {
   revoke: 'editor_block',
 };
 
+/**
+ * A kind a fixed bundle may repeat after its own: the revocations of the
+ * other machines a removal takes with it.
+ */
+const PURPOSE_TRAILING: Partial<Record<AttestPurpose, StatementKind>> = {
+  device_revoke: 'device_revocation',
+  browser_revoke: 'device_revocation',
+};
+
 /** A statement as it was verified: its kind, its parsed fields and its signature. */
 export interface VerifiedStatement {
   readonly kind: StatementKind;
@@ -88,23 +112,61 @@ export interface VerifiedStatement {
   readonly identitySignature: string;
 }
 
-export interface VerifiedAttestation {
+export type VerifiedAttestation = {
   readonly attestation: StoredAttestation;
   readonly statements: readonly VerifiedStatement[];
-  /** The passkey the assertion came from. */
-  readonly credentialId: string;
-}
+} & (
+  | {
+      /** The passkey the assertion came from. */
+      readonly credentialId: string;
+      readonly browserId?: undefined;
+    }
+  | {
+      /** The authorized browser that signed. */
+      readonly browserId: string;
+      readonly credentialId?: undefined;
+    }
+);
 
-/** A WebAuthn assertion body as the browser returns it, from the bundle. */
-export interface AttestationBundle {
+/** The bundle: a WebAuthn assertion body, or an authorized browser's signature. */
+export type AttestationBundle = {
   readonly nonce: string;
   readonly statements: readonly {
     readonly kind: string;
     readonly statement: Record<string, unknown>;
     readonly identity_signature: string;
   }[];
-  readonly credential: Record<string, unknown>;
-}
+} & (
+  | {
+      readonly credential: Record<string, unknown>;
+      readonly browser?: undefined;
+    }
+  | { readonly browser: unknown; readonly credential?: undefined }
+);
+
+/** What the browser needs to make an assertion for this nonce. */
+export type AttestNonce = {
+  readonly nonce: string;
+  readonly expires_at: string;
+} & (
+  | {
+      readonly public_key: {
+        rpId: string;
+        timeout: number;
+        userVerification: 'required';
+        allowCredentials: {
+          type: 'public-key';
+          id: string;
+          transports: string[];
+        }[];
+      };
+      readonly browser?: undefined;
+    }
+  | {
+      readonly public_key: null;
+      readonly browser: { readonly browser_id: string };
+    }
+);
 
 const NONCE_BYTES = 32;
 
@@ -124,23 +186,40 @@ export async function issueAttestNonce(
     readonly signingRequestId?: string | undefined;
     readonly credentialId?: string | undefined;
     readonly allowedCredentialIds?: readonly string[] | undefined;
+    /** The session's authorized browser, which signs in place of a passkey. */
+    readonly browserId?: string | undefined;
   }
-): Promise<{
-  nonce: string;
-  expires_at: string;
-  public_key: {
-    rpId: string;
-    timeout: number;
-    userVerification: 'required';
-    allowCredentials: {
-      type: 'public-key';
-      id: string;
-      transports: string[];
-    }[];
-  };
-}> {
+): Promise<AttestNonce> {
   if (input.purpose === 'sign' && input.signingRequestId === undefined)
     throw new ProblemError('invalid_statement', { statement_check: 'purpose' });
+  const nonce = encodeBase64url(randomBytes(NONCE_BYTES));
+  const expiresAt = env.now + env.config.passkeyChallengeTtlSeconds * 1000;
+  const row = {
+    challengeHash: await sha256Hex(nonce),
+    email: input.email,
+    purpose: 'attest',
+    attestPurpose: input.purpose,
+    ...(input.relicId === undefined ? {} : { relicId: input.relicId }),
+    ...(input.signingRequestId === undefined
+      ? {}
+      : { signingRequestId: input.signingRequestId }),
+    expiresAt,
+  } as const;
+
+  // Registering and binding are passkey ceremonies, whatever the session.
+  if (input.browserId !== undefined && !PASSKEY_ONLY[input.purpose]) {
+    await env.store.putWebauthnChallenge({
+      ...row,
+      browserId: input.browserId,
+    });
+    return {
+      nonce,
+      expires_at: new Date(expiresAt).toISOString(),
+      public_key: null,
+      browser: { browser_id: input.browserId },
+    };
+  }
+
   const passkeys = input.passkeys;
   if (passkeys === undefined || passkeys.credentials.length === 0) {
     throw new ProblemError('passkey_required');
@@ -167,21 +246,11 @@ export async function issueAttestNonce(
     if (allowed.length === 0) throw new ProblemError('passkey_required');
   }
 
-  const nonce = encodeBase64url(randomBytes(NONCE_BYTES));
-  const expiresAt = env.now + env.config.passkeyChallengeTtlSeconds * 1000;
   await env.store.putWebauthnChallenge({
-    challengeHash: await sha256Hex(nonce),
-    email: input.email,
-    purpose: 'attest',
-    attestPurpose: input.purpose,
-    ...(input.relicId === undefined ? {} : { relicId: input.relicId }),
-    ...(input.signingRequestId === undefined
-      ? {}
-      : { signingRequestId: input.signingRequestId }),
+    ...row,
     ...(input.credentialId === undefined
       ? {}
       : { credentialId: input.credentialId }),
-    expiresAt,
   });
 
   return {
@@ -207,6 +276,12 @@ function refuseStatement(check: string): never {
   throw new ProblemError('invalid_statement', { statement_check: check });
 }
 
+/** The purposes a browser's signature never stands for (plan 3.5 rule 4). */
+const PASSKEY_ONLY: Partial<Record<AttestPurpose, true>> = {
+  identity_register: true,
+  identity_bind: true,
+};
+
 function bundleShape(bundle: unknown): AttestationBundle {
   if (typeof bundle !== 'object' || bundle === null || Array.isArray(bundle)) {
     throw new ProblemError('invalid_statement', { statement_check: 'shape' });
@@ -216,9 +291,13 @@ function bundleShape(bundle: unknown): AttestationBundle {
     typeof b['nonce'] !== 'string' ||
     !Array.isArray(b['statements']) ||
     b['statements'].length === 0 ||
-    typeof b['credential'] !== 'object' ||
-    b['credential'] === null
+    // Exactly one kind of evidence: a passkey's or a browser's.
+    (b['credential'] === undefined) === (b['browser'] === undefined)
   ) {
+    refuseStatement('shape');
+  }
+  const evidence = b['credential'] ?? b['browser'];
+  if (typeof evidence !== 'object' || evidence === null) {
     refuseStatement('shape');
   }
   for (const item of b['statements'] as unknown[]) {
@@ -261,11 +340,45 @@ export type SignerKey = (
   statement: Record<string, unknown>
 ) => Uint8Array | undefined;
 
+type ParsedStatement = {
+  kind: StatementKind;
+  statement: Record<string, unknown>;
+};
+
+/** Each statement under its signer's key, or unsigned for an identity-free signature. */
+async function signedStatements(
+  bundle: AttestationBundle,
+  parsed: readonly ParsedStatement[],
+  byteList: readonly Uint8Array[],
+  input: { readonly signerKey: SignerKey; readonly identityFree?: boolean }
+): Promise<VerifiedStatement[]> {
+  const verified: VerifiedStatement[] = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const { kind, statement } = parsed[i] as ParsedStatement;
+    const signature = bundle.statements[i]?.identity_signature ?? '';
+    if (input.identityFree) {
+      if (signature !== '') refuseStatement('signature');
+    } else {
+      const key = input.signerKey(kind, statement);
+      if (key === undefined) refuseStatement('signer');
+      const valid = await verifyStatement(
+        key,
+        byteList[i] as Uint8Array,
+        signature
+      );
+      if (!valid) refuseStatement('signature');
+    }
+    verified.push({ kind, statement, identitySignature: signature });
+  }
+  return verified;
+}
+
 /**
  * Verifies a fresh attestation for one purpose, end to end: the nonce is
  * this purpose's and unspent, every statement parses and is fresh, the
- * assertion is for the session's own passkey and commits to these
- * statements, and each statement carries the signature its signer made.
+ * assertion is for the session's own passkey or authorized browser and
+ * commits to these statements, and each statement carries the signature its
+ * signer made.
  *
  * Throws `ProblemError` with the refusal the plan names. Nothing is written
  * here; the caller stores the result after its own checks pass.
@@ -294,10 +407,20 @@ export async function verifyAttestation(
       refuseStatement('purpose');
   }
   const bundle = bundleShape(input.bundle);
-  if ('clientExtensionResults' in bundle.credential) {
+  if (
+    bundle.credential !== undefined &&
+    'clientExtensionResults' in bundle.credential
+  ) {
     // PRF output never reaches the service (plan 2.19). Refusing the field
     // outright keeps the invariant from depending on a serializer.
     refuseStatement('prf_output');
+  }
+  const assertion =
+    bundle.browser === undefined
+      ? undefined
+      : parseBrowserAssertion(bundle.browser);
+  if (assertion !== undefined && PASSKEY_ONLY[input.purpose]) {
+    refuseStatement('purpose');
   }
 
   const repeat = PURPOSE_REPEAT[input.purpose];
@@ -308,9 +431,11 @@ export async function verifyAttestation(
       optional !== undefined && bundle.statements.length > fixed.length
         ? [...fixed, optional]
         : fixed;
+    const trailing = PURPOSE_TRAILING[input.purpose];
     if (
-      bundle.statements.length !== expected.length ||
-      bundle.statements.some((s, i) => s.kind !== expected[i])
+      bundle.statements.length < expected.length ||
+      (trailing === undefined && bundle.statements.length > expected.length) ||
+      bundle.statements.some((s, i) => s.kind !== (expected[i] ?? trailing))
     ) {
       refuseStatement('kinds');
     }
@@ -336,8 +461,7 @@ export async function verifyAttestation(
     }
   }
 
-  const parsed: { kind: StatementKind; statement: Record<string, unknown> }[] =
-    [];
+  const parsed: ParsedStatement[] = [];
   for (const item of bundle.statements) {
     const kind = item.kind as StatementKind;
     let statement: Record<string, unknown>;
@@ -379,9 +503,14 @@ export async function verifyAttestation(
     (input.purpose === 'sign' &&
       (input.signingRequestId === undefined ||
         row.signingRequestId !== input.signingRequestId)) ||
+    // A browser's nonce answers only that browser, a passkey's only a passkey.
+    row.browserId !== assertion?.browser_id ||
     (row.credentialId !== undefined &&
-      !sameString(row.credentialId, String(bundle.credential['id'] ?? '')))
+      !sameString(row.credentialId, String(bundle.credential?.['id'] ?? '')))
   ) {
+    if (assertion !== undefined) {
+      throw new ProblemError('invalid_browser', { browser_check: 'nonce' });
+    }
     throw new ProblemError('passkey_verification_failed', {
       passkey_check: 'nonce',
     });
@@ -394,6 +523,41 @@ export async function verifyAttestation(
     await attestationChallenge(nonceBytes(bundle.nonce), byteList)
   );
 
+  if (assertion !== undefined) {
+    if ((await env.sessionBrowserId?.()) !== assertion.browser_id) {
+      throw new ProblemError('invalid_browser', { browser_check: 'session' });
+    }
+    const { record } = await verifyBrowserAssertion(env, {
+      evidence: assertion,
+      purpose: input.purpose,
+      challenge,
+      email: input.email,
+    });
+    const statements = await signedStatements(bundle, parsed, byteList, input);
+    return {
+      browserId: record.browserId,
+      statements,
+      attestation: {
+        statements: statements.map((v) => ({
+          kind: v.kind,
+          statement: v.statement,
+          identitySignature: v.identitySignature,
+        })),
+        nonce: bundle.nonce,
+        browser: {
+          assertion,
+          sigPublicKey: record.sigPublicKey,
+          label: record.label,
+          cert: record.cert,
+        },
+        rpId: new URL(env.config.serviceOrigin).hostname,
+        origin: originOf(env.config),
+        verifiedAt: env.now,
+      },
+    };
+  }
+
+  const passed = bundle.credential as Record<string, unknown>;
   if (input.passkeys === undefined) {
     throw new ProblemError('passkey_required');
   }
@@ -403,14 +567,14 @@ export async function verifyAttestation(
     input.purpose === 'sign'
   ) {
     const credential = input.passkeys.credentials.find(
-      (item) => item.credentialId === bundle.credential['id']
+      (item) => item.credentialId === passed['id']
     );
     if (credential === undefined)
       throw new ProblemError('passkey_verification_failed', {
         passkey_check: 'credential',
       });
     try {
-      await verifyWebauthnAssertion(bundle.credential, {
+      await verifyWebauthnAssertion(passed, {
         challenge,
         origin: new URL(env.config.serviceOrigin).origin,
         rpId: new URL(env.config.serviceOrigin).hostname,
@@ -429,37 +593,20 @@ export async function verifyAttestation(
       throw error;
     }
   }
-  const assertion = await env.assertPasskey(
+  const asserted = await env.assertPasskey(
     input.passkeys,
-    bundle.credential,
+    passed,
     challenge,
     env.now
   );
-  if (!assertion.ok) {
-    throw new ProblemError(assertion.code, { passkey_check: assertion.check });
+  if (!asserted.ok) {
+    throw new ProblemError(asserted.code, { passkey_check: asserted.check });
   }
 
-  const verified: VerifiedStatement[] = [];
-  for (let i = 0; i < parsed.length; i++) {
-    const { kind, statement } = parsed[i] as (typeof parsed)[number];
-    const signature = bundle.statements[i]?.identity_signature ?? '';
-    if (input.identityFree) {
-      if (signature !== '') refuseStatement('signature');
-    } else {
-      const key = input.signerKey(kind, statement);
-      if (key === undefined) refuseStatement('signer');
-      const valid = await verifyStatement(
-        key,
-        byteList[i] as Uint8Array,
-        signature
-      );
-      if (!valid) refuseStatement('signature');
-    }
-    verified.push({ kind, statement, identitySignature: signature });
-  }
+  const verified = await signedStatements(bundle, parsed, byteList, input);
 
   const credential = input.passkeys.credentials.find(
-    (c) => c.credentialId === assertion.credentialId
+    (c) => c.credentialId === asserted.credentialId
   );
   if (credential === undefined) {
     throw new ProblemError('passkey_verification_failed', {
@@ -468,7 +615,7 @@ export async function verifyAttestation(
   }
 
   return {
-    credentialId: assertion.credentialId,
+    credentialId: asserted.credentialId,
     statements: verified,
     attestation: {
       statements: verified.map((v) => ({
@@ -477,8 +624,8 @@ export async function verifyAttestation(
         identitySignature: v.identitySignature,
       })),
       nonce: bundle.nonce,
-      credential: bundle.credential as never,
-      credentialId: assertion.credentialId,
+      credential: passed as never,
+      credentialId: asserted.credentialId,
       credentialPublicKeyJwk: credential.publicKeyJwk,
       credentialAlg: credential.alg,
       rpId: new URL(env.config.serviceOrigin).hostname,
@@ -511,6 +658,103 @@ export async function verifyStoredAttestation(
   const challenge = encodeBase64url(
     await attestationChallenge(nonceBytes(attestation.nonce), byteList)
   );
+  if (attestation.browser !== undefined) {
+    if (!(await verifyStoredBrowser(attestation, challenge, signerKey))) {
+      return false;
+    }
+  } else if (!(await verifyStoredPasskey(attestation, challenge))) {
+    return false;
+  }
+  for (let i = 0; i < attestation.statements.length; i++) {
+    const s = attestation.statements[
+      i
+    ] as (typeof attestation.statements)[number];
+    if (identityFree) {
+      if (s.identitySignature !== '') return false;
+      continue;
+    }
+    const key = signerKey(s.kind, s.statement);
+    if (key === undefined) return false;
+    const ok = await verifyStatement(
+      key,
+      byteList[i] as Uint8Array,
+      s.identitySignature
+    );
+    if (!ok) return false;
+  }
+  return true;
+}
+
+/**
+ * A stored browser signature: the assertion commits to these statements, the
+ * identity certified the key that made it, and the key verifies it.
+ * `signerKey('browser_cert', ...)` must answer with the identity's key.
+ */
+async function verifyStoredBrowser(
+  attestation: BrowserAttestation,
+  challenge: string,
+  signerKey: SignerKey
+): Promise<boolean> {
+  const { assertion, sigPublicKey, label, cert } = attestation.browser;
+  try {
+    const signed = parseStatement('browser_assertion', assertion.statement);
+    const certified = parseStatement('browser_cert', cert.statement);
+    const allowed = purposeKinds(signed.purpose);
+    if (
+      signed.browser_id !== assertion.browser_id ||
+      signed.challenge !== challenge ||
+      signed.origin !== attestation.origin ||
+      !attestation.statements.every((s) => allowed.has(s.kind)) ||
+      certified.browser_id !== assertion.browser_id ||
+      certified.sig_public_key !== sigPublicKey ||
+      certified.label !== label ||
+      certified.owner_identity_id !== signed.identity_id ||
+      (await browserIdOf(
+        decodeBase64url(certified.kem_public_key),
+        decodeBase64url(sigPublicKey)
+      )) !== assertion.browser_id
+    ) {
+      return false;
+    }
+    const identityKey = signerKey('browser_cert', cert.statement);
+    return (
+      identityKey !== undefined &&
+      (await verifyStatement(
+        identityKey,
+        statementBytes('browser_cert', certified),
+        cert.identity_signature
+      )) &&
+      (await verifyStatement(
+        decodeBase64url(sigPublicKey),
+        statementBytes('browser_assertion', signed),
+        assertion.signature
+      ))
+    );
+  } catch (error) {
+    if (error instanceof InvalidStatementError) return false;
+    throw error;
+  }
+}
+
+/** The statement kinds one purpose may carry. None for `decide` and `sign_in`. */
+function purposeKinds(
+  purpose: BrowserAssertionPurpose
+): ReadonlySet<StatementKind> {
+  if (purpose === 'decide' || purpose === 'sign_in') return new Set();
+  const companion = PURPOSE_COMPANION[purpose];
+  const optional = PURPOSE_OPTIONAL[purpose];
+  return new Set([
+    ...PURPOSE_KINDS[purpose],
+    ...(PURPOSE_REPEAT[purpose] ?? []),
+    ...(companion === undefined ? [] : [companion]),
+    ...(optional === undefined ? [] : [optional]),
+  ]);
+}
+
+async function verifyStoredPasskey(
+  attestation: Exclude<StoredAttestation, BrowserAttestation>,
+  challenge: string
+): Promise<boolean> {
   const credential = attestation.credential as unknown as Record<
     string,
     unknown
@@ -554,23 +798,6 @@ export async function verifyStoredAttestation(
     )
       return false;
     throw error;
-  }
-  for (let i = 0; i < attestation.statements.length; i++) {
-    const s = attestation.statements[
-      i
-    ] as (typeof attestation.statements)[number];
-    if (identityFree) {
-      if (s.identitySignature !== '') return false;
-      continue;
-    }
-    const key = signerKey(s.kind, s.statement);
-    if (key === undefined) return false;
-    const ok = await verifyStatement(
-      key,
-      byteList[i] as Uint8Array,
-      s.identitySignature
-    );
-    if (!ok) return false;
   }
   return true;
 }

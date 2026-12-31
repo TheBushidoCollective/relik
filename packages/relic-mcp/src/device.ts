@@ -198,6 +198,8 @@ export interface DeviceContext {
   readonly recovery: VerifiedReader | undefined;
   /** What this owner may use, or undefined when the service predates sharing. */
   readonly sharing: SharingCapability | undefined;
+  /** Whether the owner allowed this machine to authorize browsers. The service enforces it. */
+  readonly browserAuthority: boolean;
 }
 
 /**
@@ -327,12 +329,17 @@ async function storeEntry(origin: string, entry: DeviceEntry): Promise<void> {
   await rename(temp, path);
 }
 
-function validateLabel(label: string): void {
+export function validateLabel(
+  label: string,
+  what: 'device' | 'browser' = 'device'
+): void {
   const bytes = new TextEncoder().encode(label).length;
   if (bytes < 1 || bytes > 64 || /\p{Cc}/u.test(label)) {
     throw new PublishError(
-      'local_device_label_invalid',
-      'a device label is 1 to 64 bytes with no control characters'
+      what === 'device'
+        ? 'local_device_label_invalid'
+        : 'local_browser_label_invalid',
+      `a ${what} label is 1 to 64 bytes with no control characters`
     );
   }
 }
@@ -920,6 +927,7 @@ export async function fetchDeviceContext(
     devices: admittedDevices(devices, floor),
     recovery: designation?.reader,
     sharing: parseSharing(body['sharing']),
+    browserAuthority: body['browser_authority'] === true,
   };
 }
 

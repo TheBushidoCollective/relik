@@ -184,8 +184,24 @@ import {
   enrollDevice,
   enrollmentStatus,
   listOwnerDevices,
+  openBrowserAuthority,
   revokeDevice,
+  setBrowserAuthority,
 } from './private/devices.ts';
+import {
+  approveBrowser,
+  approveBrowserByDevice,
+  browserEnrollmentStatus,
+  browserSignIn,
+  browserSignInOptions,
+  enrollBrowser,
+  identityHolds,
+  listBrowsers,
+  liveBrowser,
+  revokeBrowser,
+  verifyBrowserAssertion,
+  parseBrowserAssertion,
+} from './private/browsers.ts';
 import {
   logAccess,
   ownerRecord,
@@ -322,6 +338,12 @@ function coverJson(row: RelicRow) {
       };
 }
 
+/**
+ * The most an authorized-browser request may send. A removal that carries a
+ * hundred machine revocations fits.
+ */
+const BROWSER_BODY_MAX_BYTES = 65_536;
+
 export function createApp(options: AppOptions = {}): RelicApp {
   const config: RelicConfig = { ...DEFAULT_CONFIG, ...options.config };
   assertConfig(config);
@@ -457,7 +479,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         const marked = (await store.listIndexedMarkers()).filter(
           isValidRelicId
         );
-        allowed = (await listableCopies(privateEnv(now), marked))
+        allowed = (await listableCopies(privateEnv(now, request), marked))
           .map((id) => `Allow: /${id}$\n`)
           .join('');
       } catch (error) {
@@ -504,6 +526,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (head === 'dashboard' || head === 'dashb0ard') {
       if (segments.length === 1 && request.method === 'GET') {
         return shell(config, { view: 'dashboard' }, store, now, assets);
+      }
+      if (segments.length === 1) {
+        return new Response('Method not allowed', { status: 405 });
+      }
+      return new Response('Not found', { status: 404 });
+    }
+
+    // Where a browser without passkeys is authorized. The page reads its
+    // fragment in the browser; the shell carries no data.
+    if (head === 'authorize-browser' || head === 'auth0r1ze-br0wser') {
+      if (segments.length === 1 && request.method === 'GET') {
+        return shell(config, { view: 'authorize-browser' }, store, now, assets);
       }
       if (segments.length === 1) {
         return new Response('Method not allowed', { status: 405 });
@@ -1146,7 +1180,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const email = await copyWriter(request, now);
           const body = await copyBody(request);
           return Response.json(
-            await setCopySettings(privateEnv(now), {
+            await setCopySettings(privateEnv(now, request), {
               email,
               copyId: relicId,
               passkeys: await store.getPasskeys(email),
@@ -1180,7 +1214,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return guarded(async () => {
         const email = await copyWriter(request, now);
         return Response.json(
-          await createCopy(privateEnv(now), {
+          await createCopy(privateEnv(now, request), {
             email,
             originId: relicId,
             passkeys: await store.getPasskeys(email),
@@ -1197,7 +1231,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         if (session === undefined) return refuse('sign_in_required');
         return Response.json({
           copies: await listCopies(
-            privateEnv(now),
+            privateEnv(now, request),
             normalizeEmail(session.email),
             relicId
           ),
@@ -1256,7 +1290,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return refuse('relic_removed', { relic_id: row.id });
     }
     return Response.json(
-      await completeCopy(privateEnv(now), {
+      await completeCopy(privateEnv(now, request), {
         email,
         row,
         body: await copyBody(request),
@@ -1270,7 +1304,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     request: Request,
     now: number
   ): Promise<Response> {
-    const env = privateEnv(now);
+    const env = privateEnv(now, request);
     const row = await liveRelic(env, relicId);
     const session = await sessionOf(request, now);
     const manage =
@@ -1295,7 +1329,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
   // --- private shares -----------------------------------------------------
 
   /** The private-share environment, for one request's clock. */
-  function privateEnv(now: number): PrivateEnv {
+  function privateEnv(now: number, request?: Request): PrivateEnv {
     return {
       store,
       storage,
@@ -1303,6 +1337,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
       config,
       now,
       clock,
+      sessionBrowserId:
+        request === undefined
+          ? undefined
+          : async () => (await sessionOf(request, now))?.browserId,
       sendMail: async (to, mail) => {
         if (mailer?.sendMail !== undefined) await mailer.sendMail(to, mail);
       },
@@ -1403,9 +1441,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const token = sessionCookie(request);
     if (token === undefined) return undefined;
     const session = await store.getSession(await sha256Hex(token));
-    return session !== undefined && session.expiresAt > now
-      ? session
-      : undefined;
+    if (session === undefined || session.expiresAt <= now) return undefined;
+    // A browser's session ends the moment that browser is removed or gated
+    // off (`docs/plans/authorized-browsers` 3.5 rule 1).
+    if (session.browserId !== undefined || session.via === 'browser') {
+      const live =
+        session.browserId === undefined
+          ? undefined
+          : await liveBrowser(privateEnv(now), session.browserId);
+      if (live?.owner.email !== normalizeEmail(session.email)) {
+        return undefined;
+      }
+    }
+    return session;
   }
 
   /** Read only once a caller is already over, so ordinary mints pay nothing. */
@@ -1421,20 +1469,28 @@ export function createApp(options: AppOptions = {}): RelicApp {
     );
   }
 
-  /** A JSON object body, under the route's own malformed-request code. */
+  /**
+   * A JSON object body, under the route's own malformed-request code. With
+   * `maxBytes`, a larger body is refused before it is buffered whole.
+   */
   async function privateBody(
     request: Request,
-    code: ProblemCode
+    code: ProblemCode,
+    maxBytes?: number
   ): Promise<Record<string, unknown>> {
     const type = request.headers.get('content-type') ?? '';
     if (!type.toLowerCase().startsWith('application/json')) {
       throw new ProblemError(code);
     }
     let parsed: unknown;
-    try {
-      parsed = await request.json();
-    } catch {
-      throw new ProblemError(code);
+    if (maxBytes === undefined) {
+      try {
+        parsed = await request.json();
+      } catch {
+        throw new ProblemError(code);
+      }
+    } else {
+      parsed = await readBoundedJson(request, code, maxBytes);
     }
     if (
       typeof parsed !== 'object' ||
@@ -1523,7 +1579,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     const [first, second, third, fourth, fifth] = rest;
     const post = request.method === 'POST';
     const get = request.method === 'GET';
-    const env = privateEnv(now);
+    const env = privateEnv(now, request);
 
     if (first === 'attest' && second === 'nonce' && rest.length === 2 && post) {
       return guarded(async () => {
@@ -1613,6 +1669,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
             passkeys: await store.getPasskeys(email),
             relicId,
             allowedCredentialIds,
+            browserId: session.browserId,
             credentialId:
               typeof body['credential_id'] === 'string'
                 ? body['credential_id']
@@ -1651,7 +1708,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
             ...(await identityState(
               env,
               email,
-              await store.getPasskeys(email)
+              await store.getPasskeys(email),
+              session.browserId
             )),
             sharing: sharingJson(config, email),
           });
@@ -1820,6 +1878,168 @@ export function createApp(options: AppOptions = {}): RelicApp {
               body,
               auth: body['device_auth'],
             })
+          );
+        }
+        if (third === 'browser-authority' && fourth === undefined && post) {
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          const email = normalizeEmail(session.email);
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
+          env.limit('identity-write', email, config.privateRateLimit);
+          return Response.json({
+            device: await setBrowserAuthority(env, {
+              email,
+              deviceId: second ?? '',
+              passkeys: await store.getPasskeys(email),
+              body,
+            }),
+          });
+        }
+        if (
+          third === 'browser-authority' &&
+          fourth === 'open' &&
+          fifth === undefined &&
+          post
+        ) {
+          const body = await privateBody(
+            request,
+            'invalid_device',
+            BROWSER_BODY_MAX_BYTES
+          );
+          return Response.json(
+            await openBrowserAuthority(env, {
+              deviceId: second ?? '',
+              path: url.pathname,
+              body,
+            }),
+            { headers: { 'cache-control': 'no-store' } }
+          );
+        }
+        return new Response('Method not allowed', { status: 405 });
+      });
+    }
+
+    if (first === 'browsers') {
+      return guarded(async () => {
+        if (second === 'enrollments' && third === undefined && post) {
+          env.limit('browser-enroll', ip, config.deviceEnrollmentRateLimit);
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
+          return Response.json(await enrollBrowser(env, body), { status: 201 });
+        }
+        if (
+          second === 'enrollments' &&
+          third !== undefined &&
+          fourth === undefined &&
+          get
+        ) {
+          return Response.json(await browserEnrollmentStatus(env, third));
+        }
+        if (
+          second === 'enrollments' &&
+          fourth === 'approve' &&
+          fifth === undefined &&
+          post
+        ) {
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
+          const enrollmentId = third ?? '';
+          // A machine approves with its own signature, a person with a session.
+          if (body['device_auth'] !== undefined) {
+            return Response.json(
+              await approveBrowserByDevice(env, {
+                enrollmentId,
+                path: url.pathname,
+                body,
+              })
+            );
+          }
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          const email = normalizeEmail(session.email);
+          env.limit('identity-write', email, config.privateRateLimit);
+          return Response.json(
+            await approveBrowser(env, {
+              email,
+              enrollmentId,
+              passkeys: await store.getPasskeys(email),
+              body,
+            })
+          );
+        }
+        if (second === undefined && get) {
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          return Response.json(
+            await listBrowsers(env, normalizeEmail(session.email))
+          );
+        }
+        if (third === 'revoke' && fourth === undefined && post) {
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          const email = normalizeEmail(session.email);
+          const body = await privateBody(
+            request,
+            'invalid_statement',
+            BROWSER_BODY_MAX_BYTES
+          );
+          return Response.json(
+            await revokeBrowser(env, {
+              email,
+              browserId: second ?? '',
+              passkeys: await store.getPasskeys(email),
+              attestation: body['attestation'],
+            })
+          );
+        }
+        return new Response('Method not allowed', { status: 405 });
+      });
+    }
+
+    if (first === 'auth' && second === 'browser') {
+      return guarded(async () => {
+        if (third === 'options' && fourth === undefined && post) {
+          env.limit(
+            'browser-sign-in-options',
+            ip,
+            config.passkeySignInOptionsRateLimit
+          );
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
+          return Response.json(await browserSignInOptions(env, body), {
+            headers: { 'cache-control': 'no-store' },
+          });
+        }
+        if (third === undefined && post) {
+          env.limit('browser-sign-in', ip, config.passkeySignInRateLimit);
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
+          const signedIn = await browserSignIn(env, body);
+          const cookie = await mintReaderSession(
+            signedIn.email,
+            now,
+            'browser',
+            signedIn.browserId
+          );
+          return Response.json(
+            { email: signedIn.email },
+            { headers: { 'set-cookie': cookie, 'cache-control': 'no-store' } }
           );
         }
         return new Response('Method not allowed', { status: 405 });
@@ -2419,7 +2639,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number
   ): Promise<Response> {
     return guarded(async () => {
-      const env = privateEnv(now);
+      const env = privateEnv(now, request);
       if (row.expiresAt !== undefined && now >= row.expiresAt) {
         return refuse('relic_expired', { relic_id: relicId });
       }
@@ -2590,7 +2810,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number
   ): Promise<Response> {
     return guarded(async () => {
-      const env = privateEnv(now);
+      const env = privateEnv(now, request);
       const body = await privateBody(request, 'invalid_seal');
       const row = await liveRelic(env, relicId);
       const object = await storage.stat(objectKey(relicId, row.version));
@@ -2926,17 +3146,20 @@ export function createApp(options: AppOptions = {}): RelicApp {
       const currentTime = clock();
       const session = await sessionOf(request, currentTime);
       if (session === undefined) return refuse('sign_in_required');
-      const verdict = await checkOwnerPublish(privateEnv(currentTime), {
-        body,
-        relicId,
-        declaredSizeBytes: declared,
-        email: session.email,
-        passkeys: await store.getPasskeys(normalizeEmail(session.email)),
-      });
+      const verdict = await checkOwnerPublish(
+        privateEnv(currentTime, request),
+        {
+          body,
+          relicId,
+          declaredSizeBytes: declared,
+          email: session.email,
+          passkeys: await store.getPasskeys(normalizeEmail(session.email)),
+        }
+      );
       privateOwner = verdict.owner;
       expiresAt = verdict.expiresAt;
     } else if (isPrivate) {
-      const verdict = await checkPrivatePublish(privateEnv(clock()), {
+      const verdict = await checkPrivatePublish(privateEnv(clock(), request), {
         body,
         relicId,
         declaredSizeBytes: declared,
@@ -2952,7 +3175,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       }
       const currentTime = clock();
       try {
-        publisher = await verifyPublisher(privateEnv(currentTime), {
+        publisher = await verifyPublisher(privateEnv(currentTime, request), {
           request,
           body,
           session: await sessionOf(request, currentTime),
@@ -3012,7 +3235,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         at: now,
       });
     } else if (publisher !== undefined) {
-      await recordOwner(privateEnv(now), publisher, {
+      await recordOwner(privateEnv(now, request), publisher, {
         id: relicId,
         access: undefined,
         grantedAt: now,
@@ -3281,7 +3504,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     let publisher: Publisher | undefined;
     let binding: OwnerBinding | undefined;
     let ownerCheck: ProblemCode | undefined;
-    const env = privateEnv(clock());
+    const env = privateEnv(clock(), request);
     try {
       const verified = await verifyPublisher(env, {
         request,
@@ -3636,8 +3859,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
       if (
         request.headers.get('origin') !==
           new URL(config.serviceOrigin).origin ||
-        (await currentIdentity(privateEnv(now), session.email))?.identityId !==
-          row.ownerIdentityId
+        (await currentIdentity(privateEnv(now, request), session.email))
+          ?.identityId !== row.ownerIdentityId
       ) {
         return refuse('owner_required', { relic_id: relicId });
       }
@@ -3654,7 +3877,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       const copy = await resolveCopy(store, row, now);
       if (copy.state === 'dead') {
         if (copy.reason === 'removed') {
-          await finishSweep(privateEnv(now), row);
+          await finishSweep(privateEnv(now, request), row);
         }
         return refuse(
           copy.reason === 'expired' ? 'relic_expired' : 'relic_removed',
@@ -4762,19 +4985,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
         });
       }
 
-      const token = sessionCookie(request);
-      if (token === undefined) {
-        return refuse('invalid_session', { relic_id: relicId });
-      }
-      const session = await store.getSession(await sha256Hex(token));
-      if (session === undefined || session.expiresAt <= now) {
+      const session = await sessionOf(request, now);
+      if (session === undefined) {
         return refuse('invalid_session', { relic_id: relicId });
       }
 
       if (row.access === 'private') {
         // Readers of a private relic prove access by a live wrap, not a fragment proof (plan 4.7).
         // Registering addresses takes the identity's own standing, never a link.
-        const env = privateEnv(now);
+        const env = privateEnv(now, request);
         const identity = await currentIdentity(env, session.email);
         const standing =
           identity === undefined
@@ -5136,7 +5355,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     // A takedown of a copy destroys its key. The original is not removed: the
     // operator is told which it is and decides.
     if (row?.publicCopy !== undefined) {
-      await destroyCopy(privateEnv(now), copyRef(row), {
+      await destroyCopy(privateEnv(now, request), copyRef(row), {
         kind: 'operator',
         operator,
         reasonClass,
@@ -5190,7 +5409,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       }
 
       publicCopiesDeleted = await sweepCopies(
-        privateEnv(now),
+        privateEnv(now, request),
         relicId,
         cascade
       );
@@ -5214,7 +5433,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
       await store.blocklist(hash);
     }
     // The second sweep, after the tombstone, catches a copy made meanwhile.
-    publicCopiesDeleted += await sweepCopies(privateEnv(now), relicId, cascade);
+    publicCopiesDeleted += await sweepCopies(
+      privateEnv(now, request),
+      relicId,
+      cascade
+    );
 
     // Resume every sweep idempotently, whether first run or retrying an existing tombstone
     const maxVersion = row?.version ?? 1;
@@ -5356,7 +5579,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     publishToken: unknown
   ): Promise<Caller> {
     const session = await sessionOf(request, now);
-    return resolveCaller(privateEnv(now), row, request, {
+    return resolveCaller(privateEnv(now, request), row, request, {
       publishToken,
       email: session?.email,
     });
@@ -5518,7 +5741,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         session === undefined
           ? undefined
           : await currentIdentity(
-              privateEnv(now),
+              privateEnv(now, request),
               normalizeEmail(session.email)
             );
       if (identity === undefined || identity.identityId !== row.ownerIdentityId)
@@ -5794,7 +6017,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         session === undefined
           ? undefined
           : await currentIdentity(
-              privateEnv(now),
+              privateEnv(now, request),
               normalizeEmail(session.email)
             );
       if (identity === undefined || identity.identityId !== row.ownerIdentityId)
@@ -5888,12 +6111,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return undefined;
     }
 
-    const token = sessionCookie(request);
-    if (token === undefined) return undefined;
-    const session = await store.getSession(await sha256Hex(token));
-    if (session === undefined) return undefined;
-    if (session.expiresAt <= clock()) return undefined;
-    return session.email;
+    return (await sessionOf(request, clock()))?.email;
   }
 
   // --- magic-link sign-in -------------------------------------------------
@@ -6094,7 +6312,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
   async function mintReaderSession(
     email: string,
     now: number,
-    via: 'link' | 'passkey' | 'code'
+    via: 'link' | 'passkey' | 'code' | 'browser',
+    browserId?: string
   ): Promise<string> {
     const session = newAuthToken();
     await store.putSession({
@@ -6103,6 +6322,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       createdAt: now,
       expiresAt: now + config.sessionTtlSeconds * 1000,
       via,
+      ...(browserId === undefined ? {} : { browserId }),
     });
     await store.recordVerifiedIdentity(email, now);
 
@@ -6212,13 +6432,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
    * the public surface is not allowed to emit except on a write.
    */
   async function authSession(request: Request, now: number): Promise<Response> {
-    const token = sessionCookie(request);
-    if (token === undefined) return json({ email: null });
-    const session = await store.getSession(await sha256Hex(token));
-    if (session === undefined || session.expiresAt <= now) {
-      return json({ email: null });
-    }
-    return json({ email: session.email });
+    const session = await sessionOf(request, now);
+    if (session === undefined) return json({ email: null });
+    return json({
+      email: session.email,
+      ...(session.browserId === undefined
+        ? {}
+        : { browser_id: session.browserId }),
+    });
   }
 
   /**
@@ -6229,12 +6450,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
    * Absent, tombstoned, and expired relics are filtered out.
    */
   async function authRelics(request: Request, now: number): Promise<Response> {
-    const token = sessionCookie(request);
-    if (token === undefined) return refuse('invalid_session');
-    const session = await store.getSession(await sha256Hex(token));
-    if (session === undefined || session.expiresAt <= now) {
-      return refuse('invalid_session');
-    }
+    const session = await sessionOf(request, now);
+    if (session === undefined) return refuse('invalid_session');
 
     const commented = await store.listCommentedRelics(session.email);
     const items = await Promise.all(
@@ -6547,7 +6764,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       throw new ProblemError('invalid_signing_request', {
         signing_check: 'shape',
       });
-    const env = privateEnv(now);
+    const env = privateEnv(now, request);
     const session = await sessionOf(request, now);
     if (operation === 'opened') {
       const result = await postOpenedReceipt(env, row, session, body);
@@ -6664,13 +6881,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
       const session = await sessionOf(request, now);
       if (session === undefined) throw new ProblemError('sign_in_required');
       const identity = await currentIdentity(
-        privateEnv(now),
+        privateEnv(now, request),
         normalizeEmail(session.email)
       );
       if (identity === undefined) throw new ProblemError('identity_required');
       if (identity.identityId !== row.ownerIdentityId)
         throw new ProblemError('owner_required');
-      const proof = await verifyAttestation(privateEnv(now), {
+      const proof = await verifyAttestation(privateEnv(now, request), {
         bundle: body['attestation'],
         purpose: 'relic_settings',
         email: identity.email,
@@ -6678,11 +6895,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         signerKey: identitySigner(identity),
         relicId,
       });
-      if (
-        !identity.credentials.some(
-          (credential) => credential.credentialId === proof.credentialId
-        )
-      )
+      if (!(await identityHolds(privateEnv(now, request), identity, proof)))
         throw new ProblemError('passkey_verification_failed', {
           passkey_check: 'credential',
         });
@@ -6766,8 +6979,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
     // its original outlives. A change that then fails gives them back the
     // lifetime the original still has.
     const restoreCopies = async (error: unknown): Promise<never> => {
-      await syncCopies(privateEnv(now), relicId).catch((failed: unknown) =>
-        console.error('relic: public copy lifetime sync failed:', failed)
+      await syncCopies(privateEnv(now, request), relicId).catch(
+        (failed: unknown) =>
+          console.error('relic: public copy lifetime sync failed:', failed)
       );
       throw error;
     };
@@ -6776,7 +6990,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       row.expiresAt !== undefined &&
       (expiresAt === undefined || expiresAt > row.expiresAt)
     ) {
-      await raiseCopies(privateEnv(now), relicId, expiresAt).catch(
+      await raiseCopies(privateEnv(now, request), relicId, expiresAt).catch(
         restoreCopies
       );
     }
@@ -6858,7 +7072,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     }
     if ('ttl_days' in changes) {
       try {
-        await syncCopies(privateEnv(now), relicId);
+        await syncCopies(privateEnv(now, request), relicId);
       } catch (error) {
         console.error('relic: public copy lifetime sync failed:', error);
         throw new ProblemError('service_paused', {
@@ -6884,7 +7098,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     });
     if (row.access === 'private' && row.ownerIdentityId !== undefined)
       await logAccess(
-        privateEnv(now),
+        privateEnv(now, request),
         row.ownerIdentityId,
         relicId,
         'settings',
@@ -6904,6 +7118,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     readonly email: string;
     readonly version: number;
     readonly verdict: DecisionVerdict;
+    /** The session's authorized browser, which confirms in place of a passkey. */
+    readonly browserId: string | undefined;
   }
 
   async function checkDecisionPrefix(
@@ -6964,12 +7180,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
       throw new ProblemError('decision_requires_reader', { relic_id: relicId });
     }
 
-    const token = sessionCookie(request);
-    if (token === undefined) {
-      throw new ProblemError('sign_in_required', { relic_id: relicId });
-    }
-    const session = await store.getSession(await sha256Hex(token));
-    if (session === undefined || session.expiresAt <= now) {
+    const session = await sessionOf(request, now);
+    if (session === undefined) {
       throw new ProblemError('sign_in_required', { relic_id: relicId });
     }
     const email = normalizeEmail(session.email);
@@ -7011,7 +7223,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
       }
     }
 
-    return { relicId, row, body, email, version, verdict };
+    return {
+      relicId,
+      row,
+      body,
+      email,
+      version,
+      verdict,
+      browserId: session.browserId,
+    };
   }
 
   async function postDecisionOptions(
@@ -7021,13 +7241,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number
   ): Promise<Response> {
     try {
-      const { relicId, row, email, version, verdict } =
+      const { relicId, row, email, version, verdict, browserId } =
         await checkDecisionPrefix(rawId, request, ip, now);
 
-      const passkeyRecord = await store.getPasskeys(email);
+      const passkeyRecord =
+        browserId === undefined ? await store.getPasskeys(email) : undefined;
       if (
-        passkeyRecord === undefined ||
-        passkeyRecord.credentials.length === 0
+        browserId === undefined &&
+        (passkeyRecord === undefined || passkeyRecord.credentials.length === 0)
       ) {
         return refuse('passkey_required', { relic_id: relicId });
       }
@@ -7047,7 +7268,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
         relicId,
         version,
         verdict,
+        ...(browserId === undefined ? {} : { browserId }),
       });
+
+      if (browserId !== undefined || passkeyRecord === undefined) {
+        return json({
+          version,
+          version_digest: digest,
+          public_key: null,
+          browser: { browser_id: browserId, challenge },
+        });
+      }
 
       const rpId = new URL(config.serviceOrigin).hostname;
 
@@ -7179,7 +7410,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     now: number
   ): Promise<Response> {
     try {
-      const { relicId, row, body, email, version, verdict } =
+      const { relicId, row, body, email, version, verdict, browserId } =
         await checkDecisionPrefix(rawId, request, ip, now);
 
       const clientDigest = body['version_digest'];
@@ -7190,57 +7421,86 @@ export function createApp(options: AppOptions = {}): RelicApp {
         return refuse('invalid_decision', { relic_id: relicId });
       }
 
-      const credential = body['credential'];
-      if (
-        typeof credential !== 'object' ||
-        credential === null ||
-        Array.isArray(credential)
-      ) {
-        return refuse('invalid_passkey', { passkey_check: 'shape' });
-      }
-
-      const passkeyRecord = await store.getPasskeys(email);
-      if (
-        passkeyRecord === undefined ||
-        passkeyRecord.credentials.length === 0
-      ) {
-        return refuse('passkey_required', { relic_id: relicId });
-      }
-
-      let clientChallenge: string;
-      try {
-        clientChallenge = extractClientDataChallenge(credential);
-      } catch (err) {
-        if (err instanceof ProblemError) {
-          return refuse(err.code, err.options);
+      // The challenge answers one relik, version and verdict, in one session.
+      const spend = async (challenge: string): Promise<boolean> => {
+        const issued = await store.consumeWebauthnChallenge(
+          await sha256Hex(challenge)
+        );
+        return (
+          issued !== undefined &&
+          issued.purpose === 'decide' &&
+          issued.email === email &&
+          issued.relicId === relicId &&
+          issued.version === version &&
+          issued.verdict === verdict &&
+          issued.browserId === browserId &&
+          issued.expiresAt >= now
+        );
+      };
+      let confirmedWith: { credentialId: string } | { browserId: string };
+      if (browserId !== undefined || body['browser'] !== undefined) {
+        const assertion = parseBrowserAssertion(body['browser']);
+        if (
+          body['credential'] !== undefined ||
+          assertion.browser_id !== browserId
+        ) {
+          return refuse('invalid_browser', { browser_check: 'session' });
         }
-        return refuse('invalid_passkey', { passkey_check: 'shape' });
-      }
-
-      const challengeHash = await sha256Hex(clientChallenge);
-      const challengeRow = await store.consumeWebauthnChallenge(challengeHash);
-      if (
-        challengeRow === undefined ||
-        challengeRow.purpose !== 'decide' ||
-        challengeRow.email !== email ||
-        challengeRow.relicId !== relicId ||
-        challengeRow.version !== version ||
-        challengeRow.verdict !== verdict ||
-        challengeRow.expiresAt < now
-      ) {
-        return refuse('passkey_verification_failed', {
-          passkey_check: 'challenge',
+        const { challenge } = assertion.statement;
+        if (!(await spend(challenge))) {
+          return refuse('invalid_browser', { browser_check: 'nonce' });
+        }
+        await verifyBrowserAssertion(privateEnv(now, request), {
+          evidence: assertion,
+          purpose: 'decide',
+          challenge,
+          email,
         });
-      }
+        confirmedWith = { browserId };
+      } else {
+        const credential = body['credential'];
+        if (
+          typeof credential !== 'object' ||
+          credential === null ||
+          Array.isArray(credential)
+        ) {
+          return refuse('invalid_passkey', { passkey_check: 'shape' });
+        }
 
-      const verified = await verifyStoredAssertion(
-        passkeyRecord,
-        credential,
-        clientChallenge,
-        now
-      );
-      if (!verified.ok) {
-        return refuse(verified.code, { passkey_check: verified.check });
+        const passkeyRecord = await store.getPasskeys(email);
+        if (
+          passkeyRecord === undefined ||
+          passkeyRecord.credentials.length === 0
+        ) {
+          return refuse('passkey_required', { relic_id: relicId });
+        }
+
+        let clientChallenge: string;
+        try {
+          clientChallenge = extractClientDataChallenge(credential);
+        } catch (err) {
+          if (err instanceof ProblemError) {
+            return refuse(err.code, err.options);
+          }
+          return refuse('invalid_passkey', { passkey_check: 'shape' });
+        }
+
+        if (!(await spend(clientChallenge))) {
+          return refuse('passkey_verification_failed', {
+            passkey_check: 'challenge',
+          });
+        }
+
+        const verified = await verifyStoredAssertion(
+          passkeyRecord,
+          credential,
+          clientChallenge,
+          now
+        );
+        if (!verified.ok) {
+          return refuse(verified.code, { passkey_check: verified.check });
+        }
+        confirmedWith = { credentialId: verified.credentialId };
       }
 
       const recordDigest = await digestOnRecord(row, version);
@@ -7264,7 +7524,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
         author: email,
         createdAt,
         versionDigest: recordDigest,
-        credentialId: verified.credentialId,
+        ...confirmedWith,
       };
       const tombstoneBefore = await store.getTombstone(relicId);
       if (tombstoneBefore !== undefined) {
@@ -7297,6 +7557,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
           author: email,
           created_at: new Date(createdAt).toISOString(),
           version_digest: recordDigest,
+          confirmed_by:
+            decisionRow.browserId === undefined
+              ? 'passkey'
+              : 'authorized_browser',
         },
         201
       );
@@ -7428,6 +7692,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
         a.id.localeCompare(b.id)
     );
 
+    // A caller that does not send `evidence: 2` predates authorized browsers:
+    // its strict schema has no `confirmed_by`, and it reports every row as
+    // passkey-confirmed. It gets passkey rows as before, and is refused when
+    // any row in scope is not one.
+    const namesEvidence = body['evidence'] === 2;
+    if (!namesEvidence && filtered.some((d) => d.browserId !== undefined)) {
+      return refuse('client_outdated', {
+        relic_id: relicId,
+        detail: DECISION_CLIENT_OUTDATED_DETAIL,
+      });
+    }
+
     return json({
       relic_id: relicId,
       current_version: row.version,
@@ -7438,6 +7714,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
         author: d.author,
         created_at: new Date(d.createdAt).toISOString(),
         version_digest: d.versionDigest,
+        ...(namesEvidence
+          ? {
+              confirmed_by:
+                d.browserId === undefined ? 'passkey' : 'authorized_browser',
+            }
+          : {}),
       })),
     });
   }
@@ -7447,12 +7729,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     ip: string,
     now: number
   ): Promise<Response> {
-    const token = sessionCookie(request);
-    if (token === undefined) {
-      return refuse('sign_in_required');
-    }
-    const session = await store.getSession(await sha256Hex(token));
-    if (session === undefined || session.expiresAt <= now) {
+    const session = await sessionOf(request, now);
+    if (session === undefined) {
       return refuse('sign_in_required');
     }
     const email = normalizeEmail(session.email);
@@ -7679,12 +7957,8 @@ export function createApp(options: AppOptions = {}): RelicApp {
     ip: string,
     now: number
   ): Promise<Response> {
-    const token = sessionCookie(request);
-    if (token === undefined) {
-      return refuse('sign_in_required');
-    }
-    const session = await store.getSession(await sha256Hex(token));
-    if (session === undefined || session.expiresAt <= now) {
+    const session = await sessionOf(request, now);
+    if (session === undefined) {
       return refuse('sign_in_required');
     }
     const email = normalizeEmail(session.email);
@@ -8567,6 +8841,11 @@ const CLIENT_OUTDATED_DETAIL =
   'out. Nothing was uploaded. Update the Relik plugin, or use relic-mcp ' +
   '0.28.0 or later, restart your agent and publish again.';
 
+const DECISION_CLIENT_OUTDATED_DETAIL =
+  'A decision here was confirmed in an authorized browser, not with a ' +
+  'passkey, and this client cannot say which. Nothing is listed. Update the ' +
+  'Relik plugin or relic-mcp, restart your agent and read the decisions again.';
+
 const LINK_PUBLISH_CLOSED_DETAIL =
   'New reliks are private now. Nothing was uploaded. Update the Relik plugin, ' +
   'or use relic-mcp 0.28.0 or later, restart your agent and publish again. In ' +
@@ -8582,6 +8861,7 @@ async function shell(
     | string
     | { readonly view: 'dashboard' }
     | { readonly view: 'publish' }
+    | { readonly view: 'authorize-browser' }
     | {
         readonly view: 'document';
         readonly path: string;
@@ -8671,9 +8951,7 @@ async function shell(
         : `${serviceOrigin}/`
       : doc !== undefined
         ? `${serviceOrigin}${doc.path}`
-        : target.view === 'publish'
-          ? `${serviceOrigin}/publish`
-          : `${serviceOrigin}/dashboard`;
+        : `${serviceOrigin}/${target.view}`;
   const ogImage =
     storedCover !== undefined && canonicalId !== undefined
       ? `${serviceOrigin}/${canonicalId}/cover/${storedCover.sha256}.${coverExtension(storedCover.type)}`
@@ -8717,7 +8995,7 @@ async function shell(
         ? `data-view="document" data-document="${escapeHtml(doc.path)}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`
-        : `data-view="${publishView ? 'publish' : 'dashboard'}" data-usercontent-origin="${escapeHtml(
+        : `data-view="${target.view}" data-usercontent-origin="${escapeHtml(
             new URL(config.usercontentOrigin).origin
           )}"`;
   const rootAttributes = `${baseRootAttributes}${storedCopy ? ' data-relic-access="public-copy"' : ''}${gone ? ' data-relic-state="gone"' : ''}${storedPrivate ? ' data-relic-access="private"' : ''}${storedPrivate && config.privateBfcacheReauthorization ? ' data-private-bfcache-reauthorization="true"' : ''}${config.revision === undefined ? '' : ` data-revision="${config.revision}"`}`;
@@ -9594,7 +9872,8 @@ stopped early but never see the key.
 **A public relik is the exception to everything above: the service receives its
 key, stores it, and can read the file.** The owner of a private relik, or of a
 link relik they own, can make one from a single version, in their browser, with
-one passkey tap. Agents and the publishing tool cannot. The browser encrypts that
+one passkey tap or one confirmation in a browser they authorized. The publishing
+tool cannot; an agent that drives an authorized browser can. The browser encrypts that
 version again under a fresh key and sends the key to us. The new link has no
 \`#\`, so anyone who has it can open the file. The original's key never leaves
 the owner's browser, and the copy carries no comments, decisions or signatures.
@@ -9622,7 +9901,8 @@ key and the ciphertext restorable by us for 7 days after deletion.
 ## Relik settings
 
 The publisher can change settings with the publish token. A signed-in owner can
-change them with a passkey. An unowned link relik has no owner settings control.
+change them with a passkey or an authorized browser. An unowned link relik has no
+owner settings control.
 A public relik has two controls, both the owner's: search indexing and
 revocation.
 Closing comments stops new reader comments and edits, but the publisher and owner
@@ -9731,7 +10011,7 @@ the same publisher in a dialog and starts a new relik. Publishing here needs
 sign-in, and we record you as the relik's owner. Nothing about your file is sent
 until you confirm it. The file is encrypted by JavaScript in your browser.
 For link reliks, the link holds the key; we cannot recover it. A private
-relik's link has no key, and access requires an authorized passkey. A public
+relik's link has no key, and access requires an authorized passkey or browser. A public
 relik is made later from one of these, and we hold its key. No model receives a
 key through this publishing path.
 
@@ -9805,11 +10085,36 @@ Each update is encrypted in your browser with a key derived from the relik's key
 
 What we do see: that a browser at your IP address joined a room, when it connected and left, how many browsers share the room, and when yours is sending updates, which shows when you are suggesting. The room's name is derived from that key and does not name the relik, but we can usually match it to the relik from your IP address and timing. Your browser sends your sign-in cookie with the connection, as with every request to Relik; the relay does not read it. Connection records are kept with our other request logs for ${retention} days.
 
+## Authorized browsers
+
+Where we offer it for your address, you can authorize a browser that cannot use
+a passkey to act as you until you remove it. You approve it with a passkey on
+another device, from a browser you already authorized, or from a machine you
+allowed. An authorized browser signs in without email, opens your private
+reliks, takes every owner action, approves and rejects, and signs documents,
+with no passkey tap. **Anything that can drive that browser can do the same,
+including an AI agent.** A machine you allow can authorize browsers, so whoever
+holds that machine's key can act as you until you revoke it.
+
+To do this we store, for each browser, its public keys, the name it gave itself,
+when and how it was authorized, when it last signed in, your signed statement
+certifying it, and a copy of your private-share key encrypted to a key that only
+that browser holds. For a machine you allow, we store a copy encrypted to the
+machine's key. We cannot open either copy. The JavaScript that uses them comes
+from this service, and while a browser is authorized it could use your keys with
+no tap. We email you each time a browser is authorized or a machine is allowed.
+
+Removing a browser on your dashboard refuses its next request and deletes our
+copy of the key for it, along with the browsers and machines that came from it.
+We keep a record that it was removed, and the deleted copy stays in soft-delete
+for 7 days. Removal cannot recall a file already opened, a download already
+issued, or a key already copied out of a browser or machine.
+
 ## Decisions and passkeys
 
-**Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
+**Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey or authorized browser that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
 
-**Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
+**Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. A browser that reader authorized can do both too. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
 
 **Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and uses no key. Public reliks, whose keys we do hold, take no decisions.
 
@@ -9936,7 +10241,7 @@ ${config.downloadCap} times before the link stops working. A public relik has no
 open limit, and it lives no longer than its original: it expires when the
 original does and follows changes to the original's lifetime.
 
-> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. One unlock covers every private relik that person can read in that browser: a later open needs a valid sign-in and current access to that relik, but not another passkey tap, and neither does showing their own fingerprint. Granting and revoking access still ask for the passkey. Clearing this site's data removes the remembered unlock, and removing the passkey or replacing the private-share key ends it. Someone who can use your signed-in browser can open every private relik you can read. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
+> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey, and a further copy for each browser or machine they authorized. After a successful unlock, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. One unlock covers every private relik that person can read in that browser: a later open needs a valid sign-in and current access to that relik, but not another passkey tap, and neither does showing their own fingerprint. Granting and revoking access still ask for the passkey. Clearing this site's data removes the remembered unlock, and removing the passkey or replacing the private-share key ends it. Someone who can use your signed-in browser can open every private relik you can read. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
 > **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that reaches us only if the owner has us email the link. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
 

@@ -1,8 +1,9 @@
 import { normalizeEmail } from '@relic/format';
 import type { IdentityStateJSON } from '@relic/format/private';
-import { readSession } from '../comments.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import { mountIdentitySetup, mountSignIn } from './account-setup.ts';
+import { passkeyFree } from './fingerprint-input.ts';
+import { readOwnSession } from './own-session.ts';
 import {
   loadIdentityState,
   loadReviewedIdentity,
@@ -48,6 +49,8 @@ export type PrivateSetupOutcome =
       readonly kind: 'blocked';
       readonly message: string;
       readonly retryable?: boolean;
+      /** This browser has no passkey support, so offer to authorize it. */
+      readonly offerBrowser?: boolean;
     };
 
 /** Mount sign-in and key setup inside the existing review form. */
@@ -60,15 +63,18 @@ export async function mountPrivatePublishSetup(
 ): Promise<PrivateSetupOutcome> {
   if (signal.aborted)
     return { kind: 'blocked', message: 'Private setup was cancelled.' };
-  if (
+  const insecure =
     (deps.secureContext !== undefined && !deps.secureContext()) ||
-    (typeof window !== 'undefined' && !window.isSecureContext) ||
-    (deps.credentials === undefined &&
-      (typeof navigator === 'undefined' || navigator.credentials === undefined))
-  ) {
+    (typeof window !== 'undefined' && !window.isSecureContext);
+  const noPasskeys =
+    !passkeyFree(deps) &&
+    deps.credentials === undefined &&
+    (typeof navigator === 'undefined' || navigator.credentials === undefined);
+  if (insecure || noPasskeys) {
     return {
       kind: 'blocked',
       message: 'Private publishing requires a secure browser and a passkey.',
+      ...(insecure ? {} : { offerBrowser: true }),
     };
   }
   let capability: { defaultTtlDays: number; maxTtlDays: number };
@@ -162,7 +168,7 @@ export async function mountPrivatePublishSetup(
 
   const afterSignIn = async (): Promise<void> => {
     try {
-      const session = await readSession(deps);
+      const { session } = await readOwnSession(deps);
       if (settled) return;
       if (session.kind === 'unknown') {
         finish({

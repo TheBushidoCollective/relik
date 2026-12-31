@@ -839,6 +839,34 @@ describe('decisions and passkeys end to end (S2 acceptance)', () => {
       'approve',
       'reject',
     ]);
+    // A client that does not ask for `confirmed_by` has a schema that refuses
+    // it, so its passkey rows stay the shape they were.
+    expect(listV3Body.decisions.map((d) => Object.keys(d).sort())).toEqual(
+      Array.from({ length: 2 }, () => [
+        'author',
+        'created_at',
+        'id',
+        'verdict',
+        'version',
+        'version_digest',
+      ])
+    );
+
+    const named = await app.fetch(
+      req(`/api/relics/${relic.id}/decisions/list`, {
+        method: 'POST',
+        body: JSON.stringify({
+          version: 3,
+          share_proof: relic.shareProof,
+          evidence: 2,
+        }),
+      })
+    );
+    expect(
+      ((await named.json()) as { decisions: DecisionRecord[] }).decisions.map(
+        (d) => d.confirmed_by
+      )
+    ).toEqual(['passkey', 'passkey']);
 
     // Republish to v4
     await republishRelic(relic, 4, 'content v4');

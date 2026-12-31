@@ -1,0 +1,1315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relik authorized browsers: clickable mock</title>
+<!--
+  A clickable mock of authorized browsers (docs/plans/authorized-browsers/plan.md,
+  slice M). Nothing here talks to a service. Every person, id, code and link is
+  made up.
+
+  The dark column is a review frame: a list of states, a width and a theme, and
+  buttons for what happens outside the screen shown, such as scanning the code
+  with a phone. The product beside it draws in one sized box in this same
+  document, so the viewer's width rules answer to the box. #2b opens a state;
+  #2b/phone/dark sets width and theme.
+
+  In the product styles, the first block is the viewer's own rules
+  (packages/relic-viewer/src/styles.css and confirmation-ui.css), cut down to
+  what the mock uses. "New for authorized browsers" is what this feature adds.
+-->
+<style>
+.product { container: product / size; contain: layout; position: relative; width: 100%; height: 100%; overflow: clip; text-align: left; font-family: var(--sans); }
+.product {
+  & { color-scheme: light; color: var(--ink); }
+  &[data-theme="dark"] { color-scheme: dark; }
+  & { color-scheme: light dark; --ground: #f1f2f0; --surface: #fbfbfa; --ink: #16191a; --ink-soft: #5a6163; --rule: #d2d5d2; --rule-strong: #b3b8b4; --patina: #1f6b64; --patina-ink: #0f3b37; --oxide: #8c4a2f; --diff-added: #dfeeea; --diff-added-strong: #a7d6ca; --diff-removed: #f3e5df; --diff-removed-strong: #ddb6a6; --serif: Charter, "Iowan Old Style", "Source Serif Pro", Palatino, "Palatino Linotype", Georgia, serif; --mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --bar-height: 3.25rem; }
+  &[data-theme="dark"] { --ground: #101314; --surface: #171b1c; --ink: #e6e9e7; --ink-soft: #969e9d; --rule: #2a3032; --rule-strong: #3b4345; --patina: #4fb3a6; --patina-ink: #a7ded6; --oxide: #c98058; --diff-added: #15332f; --diff-added-strong: #24564e; --diff-removed: #34231d; --diff-removed-strong: #684331; }
+  * { box-sizing: border-box; }
+  &, .page { margin: 0; padding: 0; height: 100%; }
+  .page { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.55; -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+  .relic-row { position: relative; display: flex; flex: 1 1 auto; min-height: 0; }
+  .stage-wrap { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; }
+  .bar { position: sticky; top: 0; z-index: 10; display: flex; align-items: stretch; gap: 0; flex: none; min-height: var(--bar-height); background: var(--surface); border-bottom: 1px solid var(--rule-strong); }
+  .mark { display: flex; align-items: center; padding: 0 1rem; font-family: var(--mono); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.01em; color: var(--ink); border-right: 1px solid var(--rule); white-space: nowrap; }
+  .identity { display: flex; flex-direction: column; justify-content: center; gap: 0.1rem; padding: 0.4rem 1rem; min-width: 0; flex: 1; }
+  .filename { flex: 0 0 auto; font-size: 0.9rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .accession { font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
+  .identity-meta { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
+  .identity-meta .accession { min-width: 0; flex: 0 1 auto; }
+  .version { position: relative; flex: none; }
+  .version-label { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0; padding: 0.05rem 0.35rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink-soft); font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.06em; white-space: nowrap; }
+  .version-short { display: none; }
+  .actions { display: flex; align-items: stretch; border-left: 1px solid var(--rule); }
+  .action { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0 0.9rem; border: 0; border-right: 1px solid var(--rule); background: transparent; color: var(--ink); font: inherit; font-size: 0.82rem; text-decoration: none; cursor: pointer; white-space: nowrap; }
+  .actions .action:last-child { border-right: 0; }
+  .action:hover { background: var(--ground); color: var(--patina-ink); }
+  .action:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+  .action.primary { background: var(--patina); color: var(--surface); border: 0; padding: 0.55rem 1rem; align-self: flex-start; }
+  .action.primary:hover { background: var(--patina-ink); color: var(--surface); }
+  .icon { width: 14px; height: 14px; flex: none; fill: currentColor; }
+  .action-count { min-width: 1.1rem; padding: 0 0.25rem; border: 1px solid var(--rule-strong); color: var(--ink-soft); font-family: var(--mono); font-size: 0.68rem; line-height: 1.4; text-align: center; }
+  .action:hover .action-count { border-color: var(--patina); color: var(--patina-ink); }
+  @container product (max-width: 34rem) {
+    .action span:not(.action-count, .decision-tally, .decision-tally > span):not(:is(.share-panel, .decision-panel, .copy-panel, .band-more-list, .card-actions, .large-open, .dashboard-layout) span) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+    .action span.action-count { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip-path: none; white-space: normal; display: inline-block; }
+    .action { padding: 0 0.75rem; }
+    .mark { display: none; }
+    .version-long { display: none; }
+    .version-short { display: inline; }
+    .identity { padding: 0.4rem 0.7rem; }
+    .identity-meta { gap: 0.4rem; }
+  }
+  @container product (max-width: 24rem) {
+    .action-comments, .action-relics { display: none; }
+  }
+  .stage { padding: 2rem 1.25rem 5rem; }
+  .doc { max-width: 46rem; margin: 0 auto; }
+  .stage-markdown .doc, .stage-markdown .notice { max-width: 8.5in; }
+  .prose { font-family: var(--serif); font-size: 1.06rem; line-height: 1.7; }
+  .prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 { font-family: var(--sans); line-height: 1.25; margin: 2rem 0 0.6rem; letter-spacing: -0.01em; }
+  .prose h1 { font-size: 1.7rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--rule); }
+  .prose h2 { font-size: 1.32rem; }
+  .prose p { margin: 0 0 1.1rem; }
+  .card { max-width: 34rem; margin: 3rem auto; padding: 1.75rem; background: var(--surface); border: 1px solid var(--rule); border-top: 3px solid var(--rule-strong); }
+  .card-title { font-family: var(--sans); font-size: 1.15rem; font-weight: 600; margin: 0 0 0.35rem; word-break: break-word; }
+  .card-meta { font-family: var(--mono); font-size: 0.76rem; color: var(--ink-soft); margin-bottom: 1.25rem; word-break: break-word; }
+  .card-note { margin: 1.25rem 0 0; font-size: 0.86rem; color: var(--ink-soft); }
+  .card-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1.25rem; }
+  .card-actions .action { padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); }
+  .card-actions .action.primary { border-color: var(--patina); }
+  .compose { display: grid; gap: 0.75rem; padding: 1.25rem; background: var(--surface); border: 1px solid var(--rule-strong); border-top: 2px solid var(--patina); }
+  .compose-fine { margin: 0; color: var(--ink-soft); font-size: 0.78rem; line-height: 1.5; }
+  .compose-field { display: grid; gap: 0.3rem; }
+  .compose-field > span { font-family: var(--sans); font-size: 0.76rem; font-weight: 600; letter-spacing: 0.02em; }
+  .compose-input, .compose-textarea { width: 100%; padding: 0.5rem 0.6rem; background: var(--ground); border: 1px solid var(--rule-strong); color: var(--ink); font: inherit; font-size: 0.9rem; }
+  .compose-input:focus-visible, .compose-textarea:focus-visible { outline: 2px solid var(--patina); outline-offset: 1px; }
+  .account-setup { display: grid; justify-items: start; gap: 0.6rem; }
+  .account-setup .compose-field { justify-self: stretch; max-width: 24rem; font-size: 0.86rem; }
+  .account-setup > .action { padding: 0.55rem 0.9rem; border: 1px solid var(--rule-strong); }
+  .account-setup > .action:disabled { color: var(--ink-soft); cursor: not-allowed; }
+  .compose .action.primary { justify-self: start; align-self: center; }
+  @container product (max-width: 34rem) {
+    .compose { padding: 1rem; }
+  }
+  .toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); width: max-content; max-width: calc(100cqw - 2rem); padding: 0.7rem 1rem; background: var(--ink); color: var(--ground); font-size: 0.84rem; border-left: 3px solid var(--patina); z-index: 30; }
+  @media (prefers-reduced-motion: no-preference) {
+    .toast { animation: rise 180ms ease-out; }
+  }
+  .copy-row { display: grid; gap: 0.5rem; }
+  .copy-label { margin: 0; font-size: 0.76rem; font-weight: 600; letter-spacing: 0.02em; }
+  .copy-value { margin: 0; padding: 0.5rem 0.7rem; font-family: var(--mono); font-size: 0.8rem; line-height: 1.6; overflow-wrap: anywhere; background: var(--ground); border: 1px solid var(--rule); }
+  .copy-note { margin: 0; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.5; }
+  .identity { min-width: 12rem; }
+  @container product (max-width: 88rem) {
+    .bar .actions > .action-relics > span:not([class]), .bar .actions > .action-history > span:not([class]), .bar .actions > .action-download > span:not([class]), .bar .actions > .action-report > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  }
+  @container product (max-width: 70rem) {
+    .bar .actions > .action > span:not([class]) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  }
+  @container product (max-width: 52rem) {
+    .identity { min-width: 8rem; padding: 0.4rem 0.7rem; }
+    .identity-meta { gap: 0.4rem; }
+    .mark, .version-long { display: none; }
+    .version-short { display: inline; }
+    .actions .action { padding: 0 0.6rem; }
+    .action span.decision-tally, .action .decision-tally > span { display: inline-flex; }
+    .action .decision-tally > span { gap: 0.1rem; padding: 0 0.2rem; }
+    .action-decisions > .icon { display: none; }
+  }
+  @container product (max-width: 34rem) {
+    .identity { min-width: 5.5rem; }
+    .bar .actions > .action.marker, .bar .actions > .action-relics, .bar .actions > .action-download, .bar .actions > .action-report { display: none; }
+  }
+  .stage-dashboard { display: flex; justify-content: center; align-items: flex-start; padding: 2.5rem 1.5rem 5rem; width: 100%; overflow-y: auto; }
+  .dashboard-container { max-width: 48rem; width: 100%; padding-bottom: 2rem; }
+  .dashboard-title { font-family: var(--sans); font-size: 1.5rem; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 1.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--rule-strong); color: var(--ink); }
+  .dashboard-section { background: var(--surface); border: 1px solid var(--rule); border-top: 3px solid var(--patina); padding: 1.5rem; margin-bottom: 2rem; }
+  .dashboard-section-title { font-family: var(--sans); font-size: 1.15rem; font-weight: 600; margin: 0 0 0.35rem; color: var(--ink); }
+  .dashboard-section-note { margin: 0 0 1.25rem; font-size: 0.86rem; color: var(--ink-soft); line-height: 1.5; }
+  .dashboard-session-info { margin: 0 0 1.25rem; font-size: 0.86rem; color: var(--patina); font-weight: 500; }
+  .decision-tally { display: inline-flex; align-items: stretch; border: 1px solid var(--rule-strong); font-family: var(--mono); font-size: 0.68rem; line-height: 1.4; }
+  .decision-tally > span { display: inline-flex; align-items: center; gap: 0.15rem; padding: 0 0.3rem; }
+  .decision-tally > span + span { border-left: 1px solid var(--rule-strong); }
+  .decision-tally .icon { width: 10px; height: 10px; }
+  .decision-tally > span[data-zero="true"] { color: var(--ink-soft); }
+  .decision-tally > span[data-zero="true"] .icon { fill: var(--rule-strong); }
+  .action-decisions[aria-expanded="true"] { background: var(--ground); box-shadow: inset 0 -2px 0 var(--ink); }
+  .decision-panel { position: fixed; inset: var(--decision-top, var(--bar-height)) var(--decision-right, 0) auto auto; z-index: 8; width: min(27rem, 100cqw); max-width: 100cqw; max-height: calc(100cqh - var(--decision-top, var(--bar-height))); margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; color: var(--ink); font-family: var(--sans); background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px double var(--ink); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+  .decision-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 2.75rem; padding: 0 0.4rem 0 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+  .decision-title { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; margin: 0; font-size: 1rem; font-weight: 600; }
+  .decision-title:focus { outline: none; }
+  .decision-title .accession { font-weight: 400; }
+  .decision-close { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0; color: var(--ink-soft); background: transparent; border: 0; cursor: pointer; }
+  .decision-close:hover { color: var(--patina-ink); background: var(--ground); }
+  .decision-close:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+  .decision-body { display: grid; gap: 1rem; padding: 1.1rem 1.25rem 1.4rem; }
+  .decision-body > * { min-width: 0; margin: 0; }
+  .decision-section-title { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin: 0 0 0.35rem; color: var(--ink-soft); font-family: var(--mono); font-size: 0.66rem; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; }
+  .decision-section-title .decision-digest-chip { letter-spacing: 0.04em; text-transform: none; font-weight: 400; }
+  .decision-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+  .decision-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; column-gap: 0.65rem; row-gap: 0.25rem; padding: 0.6rem 0; border-bottom: 1px solid var(--rule); }
+  .decision-who { min-width: 0; font-family: var(--mono); font-size: 0.76rem; overflow-wrap: anywhere; }
+  .decision-you { margin-left: 0.35rem; color: var(--ink-soft); font-family: var(--sans); font-size: 0.72rem; }
+  .decision-time { color: var(--ink-soft); font-family: var(--mono); font-size: 0.68rem; white-space: nowrap; }
+  .decision-mark { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.05rem 0.4rem; font-family: var(--mono); font-size: 0.62rem; font-weight: 700; letter-spacing: 0.12em; line-height: 1.5; text-transform: uppercase; white-space: nowrap; border: 1.5px solid currentColor; }
+  .decision-mark .icon { width: 10px; height: 10px; }
+  .decision-mark.is-approve { color: var(--patina); background: color-mix(in srgb, var(--patina) 7%, transparent); }
+  .decision-identity { margin: 0; color: var(--ink-soft); font-size: 0.8rem; }
+  .decision-identity strong { color: var(--ink); font-family: var(--mono); font-size: 0.78rem; font-weight: 500; overflow-wrap: anywhere; }
+  .decision-verdicts { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+  .decision-verdict { display: inline-flex; align-items: center; justify-content: center; gap: 0.45rem; min-height: 2.75rem; padding: 0.55rem 0.75rem; color: var(--ink); font: inherit; font-size: 0.86rem; font-weight: 600; background: var(--surface); border: 1px solid var(--rule-strong); border-top-width: 3px; cursor: pointer; }
+  .decision-verdict.is-approve { border-top-color: var(--patina); }
+  .decision-verdict.is-approve .icon { fill: var(--patina); }
+  .decision-verdict.is-reject { border-top-color: var(--oxide); }
+  .decision-verdict.is-reject .icon { fill: var(--oxide); }
+  .decision-verdict.is-approve:hover { color: var(--patina-ink); background: color-mix(in srgb, var(--patina) 8%, var(--surface)); }
+  .decision-verdict.is-reject:hover { color: var(--oxide); background: color-mix(in srgb, var(--oxide) 8%, var(--surface)); }
+  .decision-verdict:focus-visible, .decision-confirm:focus-visible, .decision-secondary:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+  .decision-verdict:disabled { color: var(--ink-soft); cursor: default; }
+  .decision-fine { margin: 0; color: var(--ink-soft); font-size: 0.78rem; line-height: 1.5; }
+  .decision-ticket { display: grid; gap: 0.75rem; padding: 0.9rem 1rem 1rem; background: var(--ground); border: 1px solid var(--rule); border-left: 3px solid var(--patina); }
+  .decision-ticket h3 { margin: 0; font-size: 0.95rem; font-weight: 600; }
+  .decision-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.3rem 0.85rem; margin: 0; font-size: 0.82rem; }
+  .decision-facts dt { padding-top: 0.1rem; color: var(--ink-soft); font-family: var(--mono); font-size: 0.64rem; letter-spacing: 0.12em; text-transform: uppercase; }
+  .decision-facts dd { margin: 0; overflow-wrap: anywhere; }
+  .decision-digest-chip { font-family: var(--mono); font-size: 0.76rem; letter-spacing: 0.04em; }
+  .decision-digest-chip b { color: var(--ink); font-weight: 600; }
+  .decision-digest-chip span { color: var(--ink-soft); }
+  .decision-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; }
+  .decision-confirm { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; padding: 0.55rem 1rem; color: var(--surface); font: inherit; font-size: 0.88rem; font-weight: 600; background: var(--patina); border: 0; cursor: pointer; }
+  .decision-confirm:hover { background: var(--patina-ink); }
+  .decision-confirm .icon { width: 16px; height: 16px; }
+  .decision-confirm:disabled { color: var(--ink-soft); background: var(--rule); cursor: default; }
+  .decision-secondary { justify-self: start; padding: 0; color: var(--patina-ink); font: inherit; font-size: 0.82rem; text-decoration: underline; text-underline-offset: 2px; background: none; border: 0; cursor: pointer; }
+  .decision-waiting { position: relative; height: 2px; overflow: hidden; background: var(--rule); }
+  .decision-waiting::after { position: absolute; inset: 0 auto 0 0; width: 30%; content: ""; background: var(--ink); }
+  @media (prefers-reduced-motion: no-preference) {
+    .decision-waiting::after { animation: decision-wait 1.4s ease-in-out infinite alternate; }
+  }
+  .decision-outcome { display: grid; gap: 0.75rem; }
+  .decision-stamp { justify-self: center; display: grid; justify-items: center; gap: 0.25rem; max-width: 100%; margin: 0.4rem 0 0.2rem; padding: 0.7rem 1.1rem 0.75rem; color: var(--patina); text-align: center; border: 4px double currentColor; transform: rotate(-1.5deg); }
+  .decision-stamp-verdict { font-family: var(--mono); font-size: 1.35rem; font-weight: 800; letter-spacing: 0.22em; line-height: 1.1; text-transform: uppercase; }
+  .decision-stamp-line { font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.06em; overflow-wrap: anywhere; }
+  .decision-note { margin: 0; color: var(--ink); font-size: 0.86rem; line-height: 1.55; }
+  @container product (max-width: 34rem) {
+    .decision-panel { width: 100cqw; border-right: 0; border-left: 0; }
+    .decision-head { padding-left: 1rem; }
+    .decision-body { padding: 1rem 1rem 1.25rem; }
+    .action span.decision-tally { display: inline-flex; }
+    .action .decision-tally > span { display: inline-flex; }
+    .action-decisions > .icon { display: none; }
+    .action-relics { display: none; }
+    .actions .action { padding: 0 0.6rem; }
+    .decision-row { grid-template-columns: auto minmax(0, 1fr); }
+    .decision-time { grid-column: 2; }
+  }
+  .decision-choose { display: grid; gap: 0.65rem; }
+  @container product (max-width: 34rem) {
+    .action .decision-tally > span { gap: 0.1rem; padding: 0 0.2rem; }
+  }
+  @container product (max-width: 24rem) {
+    .actions .action { padding: 0 0.4rem; }
+  }
+  .passkey-sign-in { display: grid; gap: 0.6rem; justify-items: start; }
+  .passkey-or { display: flex; align-items: center; gap: 0.6rem; width: 100%; margin: 0.15rem 0 0; color: var(--ink-soft); font-family: var(--mono); font-size: 0.72rem; line-height: 1; }
+  .passkey-or::after { flex: 1 1 auto; content: ""; border-top: 1px solid var(--rule); }
+  .passkey-sign-in .action.passkey-button { position: relative; gap: 0.5rem; padding: 0.55rem 1rem; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-strong); }
+  .passkey-sign-in .action.passkey-button .icon { color: var(--patina); }
+  .passkey-sign-in .action.passkey-button:hover { color: var(--patina-ink); background: var(--ground); border-color: var(--patina); }
+  .passkey-sign-in .action.passkey-button:disabled { cursor: progress; }
+  .passkey-fallback { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.5rem; font-size: 0.82rem; line-height: 1.5; }
+  .passkey-fallback-lead { color: var(--ink-soft); }
+  .passkey-link { padding: 0; color: var(--patina-ink); font: inherit; font-size: 0.82rem; line-height: 1.5; text-align: left; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; background: transparent; border: 0; cursor: pointer; }
+  .passkey-link:hover { text-decoration-thickness: 2px; }
+  .passkey-link:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+  @container product (max-width: 34rem) {
+    .passkey-sign-in .action.passkey-button[type="button"] > span { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip-path: none; white-space: nowrap; }
+  }
+  .card.is-refusal { border-top-color: var(--oxide); }
+  .btn { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.55rem 1rem; border: 1px solid var(--rule-strong); background: var(--surface); color: var(--ink); font: inherit; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+  .btn:hover { border-color: var(--patina); color: var(--patina-ink); background: var(--ground); }
+  .btn.is-small { padding: 0.35rem 0.75rem; font-size: 0.78rem; }
+  .btn.is-danger:hover { border-color: var(--oxide); color: var(--oxide); background: var(--diff-removed); }
+  .action.danger { background: var(--oxide); color: var(--surface); border: 0; padding: 0.55rem 1rem; }
+  .action.danger:hover { background: color-mix(in srgb, var(--oxide) 78%, var(--ink)); color: var(--surface); }
+  .signin { display: grid; gap: 1rem; }
+  .signin-form { display: grid; gap: 0.75rem; justify-items: start; }
+  .signin-form .compose-field { width: 100%; }
+  .card-fine { margin: 0; color: var(--ink-soft); font-size: 0.8rem; line-height: 1.45; }
+  .card > .disclosure { margin-top: 1.5rem; }
+  .disclosure blockquote { margin: 0.6rem 0 0 1.25rem; font-size: 0.88rem; line-height: 1.5; color: var(--ink-soft); }
+  .card, .dashboard-section, .found-party, .fp-field, .approval-steps > li { container-type: inline-size; }
+  .fingerprint { display: grid; grid-template-columns: repeat(4, max-content); gap: 0.25rem 0.85em; margin: 0; padding: 0.85rem 1rem; background: var(--ground); border: 1px solid var(--rule-strong); border-left: 3px solid var(--patina); font-family: var(--mono); font-size: 1.12rem; font-weight: 600; letter-spacing: 0.08em; color: var(--ink); user-select: all; font-variant-numeric: tabular-nums; }
+  @container (min-width: 36rem) {
+    .fingerprint, .fp-echo { grid-template-columns: repeat(8, max-content); }
+  }
+  .fp-caption { margin: 0 0 0.35rem; font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+  .fp-instruction { margin: 0.85rem 0 0; padding: 0.75rem 0.9rem; border: 1px solid var(--rule); border-left: 3px solid var(--oxide); font-size: 0.92rem; }
+  .private-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; padding: 0.6rem 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); font-size: 0.82rem; color: var(--ink-soft); }
+  .private-strip strong { color: var(--ink); font-weight: 500; }
+  @container product (max-width: 34rem) {
+    .private-strip { padding: 0.6rem 0.75rem; }
+  }
+  .bar > [data-action="open-access-panel"] .icon, .action-new-version .icon { fill: none; }
+  @container product (max-width: 95rem) {
+    .bar:has(> [data-action="open-access-panel"]) :is(.action-relics, .action-history, .action-report, .action-upload, .action-new-version) > span { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  }
+  @container product (max-width: 80rem) {
+    .bar:has(> [data-action="open-access-panel"]) .actions .action > span:not(.action-count, .decision-tally) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  }
+  .access-panel { position: fixed; top: var(--panel-top, var(--bar-height)); right: 0; z-index: 8; width: min(28rem, 100%); max-height: calc(100cqh - var(--panel-top, var(--bar-height))); overflow-y: auto; overscroll-behavior: contain; background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px double var(--ink); box-shadow: 0 6px 18px rgb(0 0 0 / 18%); }
+  .panel-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 2.75rem; padding: 0 0.4rem 0 1.25rem; background: var(--surface); border-bottom: 1px solid var(--rule); }
+  .panel-title { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; margin: 0; font-size: 1rem; font-weight: 600; }
+  .panel-title .accession { font-weight: 400; }
+  .panel-close { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0; border: 0; background: none; color: var(--ink-soft); cursor: pointer; }
+  .panel-close:hover { color: var(--patina-ink); background: var(--ground); }
+  .panel-close:focus-visible { outline: 2px solid var(--patina); outline-offset: -2px; }
+  .panel-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding: 1.1rem 1.25rem 1.5rem; }
+  .panel-section { display: grid; gap: 0.6rem; }
+  .panel-section > h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; margin: 0; padding-bottom: 0.35rem; border-bottom: 1px solid var(--rule); font-size: 0.78rem; font-family: var(--mono); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+  .panel-empty { margin: 0; font-size: 0.86rem; color: var(--ink-soft); }
+  .row-list { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+  .row-list > li { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem 1rem; padding: 0.7rem 0.25rem; border-bottom: 1px solid var(--rule); }
+  .row-main { display: grid; gap: 0.1rem; min-width: 0; }
+  .row-main strong { font-weight: 500; font-size: 0.92rem; word-break: break-word; }
+  .row-meta { font-size: 0.78rem; color: var(--ink-soft); word-break: break-word; }
+  .row-meta.is-mono, .is-mono { font-family: var(--mono); }
+  .row-kind { font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-soft); border: 1px solid var(--rule-strong); padding: 0 0.3rem; white-space: nowrap; }
+  .row-dot .icon, .row-end .btn .icon, .panel-close .icon { fill: none; }
+  .access-panel .action.primary:disabled, .invite-banner .action.primary:disabled { color: var(--ink-soft); background: var(--ground); box-shadow: inset 0 0 0 1px var(--rule-strong); cursor: default; }
+  dialog.sheet { width: min(32rem, calc(100cqw - 1.5rem)); max-height: calc(100cqh - 2rem); padding: 0; overflow-y: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-strong); border-top: 3px solid var(--oxide); box-shadow: 0 10px 30px rgb(0 0 0 / 28%); }
+  dialog.sheet::backdrop { background: rgb(16 19 20 / 45%); }
+  .sheet-body { display: grid; gap: 0.9rem; padding: 1.4rem 1.5rem 1.5rem; }
+  .sheet-body h2 { margin: 0; font-size: 1.1rem; font-weight: 600; }
+  .sheet-body p { margin: 0; }
+  .sheet-warning { padding: 0.75rem 0.9rem; background: var(--ground); border-left: 3px solid var(--oxide); font-size: 0.95rem; }
+  .sheet-fine { font-size: 0.8rem; color: var(--ink-soft); }
+  .sheet-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.25rem; }
+  .sheet-actions .btn, .sheet-actions .action { padding: 0.55rem 1rem; }
+  .rekey-steps { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+  .rekey-steps li { display: grid; grid-template-columns: 1.1rem minmax(0, 1fr); gap: 0.5rem; align-items: center; padding: 0.45rem 0.25rem; border-bottom: 1px solid var(--rule); font-family: var(--mono); font-size: 0.78rem; color: var(--ink-soft); }
+  .rekey-steps li .tick { width: 0.9rem; height: 0.9rem; border: 1px solid var(--rule-strong); display: inline-flex; align-items: center; justify-content: center; }
+  .rekey-steps li .tick .icon { width: 10px; height: 10px; visibility: hidden; }
+  .rekey-steps li[data-step-state="done"] { color: var(--ink); }
+  .rekey-steps li[data-step-state="done"] .tick { border-color: var(--patina); color: var(--patina); }
+  .rekey-steps li[data-step-state="done"] .tick .icon { visibility: visible; }
+  .rekey-steps li[data-step-state="active"] { color: var(--ink); font-weight: 600; background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--patina) 14%, transparent) 0 1px, transparent 1px 6px); }
+  .rekey-steps li[data-step-state="active"] .tick { border-color: var(--patina); }
+  .dashboard-section.is-attention { border-top-color: var(--oxide); }
+  .dash-sub { margin: 1.5rem 0 0.6rem; font-size: 0.78rem; font-family: var(--mono); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-soft); }
+  .dash-outcome { margin: 0.75rem 0 0; font-size: 0.86rem; color: var(--ink-soft); min-height: 1.3em; }
+  .dash-outcome.is-ok { color: var(--patina); }
+  .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.25rem 1rem; margin: 0 0 1rem; font-size: 0.86rem; }
+  .facts dt { color: var(--ink-soft); font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.06em; padding-top: 0.15rem; }
+  .facts dd { margin: 0; word-break: break-word; }
+  & { --peer-1: #7b4a8c; --peer-2: #8a6514; --peer-3: #33598a; --peer-4: #8c4a2f; }
+  &[data-theme="dark"] { --peer-1: #c8a0dc; --peer-2: #dbb45e; --peer-3: #93b4e0; --peer-4: #d58f68; }
+  .sheet h2:focus { outline: none; }
+  .btn:focus-visible, .sheet input:focus-visible, .access-panel input:focus-visible, .access-panel a:focus-visible { outline: 2px solid var(--patina); outline-offset: 2px; }
+  .sheet .btn:disabled, .sheet .action:disabled { opacity: 0.7; }
+  .sheet-actions .action { border: 1px solid transparent; }
+  .rekey-steps .icon, .btn .icon.is-line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  @container product (max-width: 34rem) {
+    .sheet-body { padding: 1.15rem 1.1rem 1.25rem; }
+    .sheet-actions .btn, .sheet-actions .action, #settings-panel .panel-section > .btn, .pc-copy .btn { min-height: 2.75rem; justify-content: center; }
+    .sheet-actions > * { flex: 1 1 auto; }
+  }
+  .panel-section > .dash-outcome { margin: 0; min-height: 0; }
+  .row-main strong { overflow-wrap: anywhere; }
+  .row-main .is-mono { font-size: 0.86em; }
+  .sheet h2 { overflow-wrap: anywhere; }
+
+  .page { height: 100%; min-height: 0; overflow: hidden auto; }
+
+  /* ---- New for authorized browsers. ---- */
+  /* The mock's own dialog layer, held inside the sized box instead of the browser's top layer. */
+  .sheet-back { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; background: rgb(16 19 20 / 45%); }
+  .sheet-back > dialog.sheet { position: static; margin: 0; }
+  .sheet.is-plain { border-top-color: var(--patina); }
+  h1:focus, h2:focus { outline: none; }
+  .card > p { margin: 0 0 0.9rem; }
+  .card > .card-title, .card > .fp-caption { margin-bottom: 0.35rem; }
+  .card > .card-meta { margin-bottom: 1.1rem; }
+  .card > .card-note { margin: 1.1rem 0 0; }
+  .card > p:last-child { margin-bottom: 0; }
+  .ab-below { margin-top: 1.1rem; }
+  .dashboard-section a { color: var(--patina-ink); text-underline-offset: 2px; }
+
+  /* The code to scan, with the eight characters both screens show. The plate
+     stays white in the dark theme: many cameras can't read a light-on-dark code. */
+  .ab-scan { display: grid; gap: 1.1rem 1.4rem; margin: 1.2rem 0 1.4rem; }
+  .ab-qr { background: #fff; border: 1px solid var(--rule-strong); }
+  .ab-qr svg { display: block; width: 100%; height: auto; }
+  .ab-side { display: grid; gap: 1.1rem; align-content: space-between; }
+  .ab-side > div { display: grid; gap: 0.45rem; }
+  .ab-side p { margin: 0; }
+  .fingerprint.ab-code { grid-template-columns: repeat(2, max-content); justify-content: start; font-size: 1.4rem; }
+  .card > .ab-code { margin-bottom: 0.9rem; }
+  .ab-wait { font-size: 0.9rem; }
+  .ab-link { padding-top: 1.1rem; border-top: 1px solid var(--rule); }
+  .ab-link .btn { justify-self: start; }
+  @container (min-width: 27rem) { .ab-scan { grid-template-columns: 15.5rem minmax(0, 1fr); } }
+
+  /* What the browser gets, said before the tap. */
+  .ab-can { margin: 0 0 1.1rem; padding: 0; list-style: none; border-top: 1px solid var(--rule); font-size: 0.9rem; }
+  .ab-can li { padding: 0.42rem 0; border-bottom: 1px solid var(--rule); }
+  .ab-can-lead, .card > .ab-can-lead { margin: 1.1rem 0 0.45rem; font-size: 0.9rem; font-weight: 600; }
+  .dashboard-section > .fp-instruction { margin: 0 0 1.1rem; }
+
+  /* Rows that carry two controls, and names inside dialogs. */
+  .row-main .is-here { color: var(--patina-ink); font-weight: 500; }
+  .row-list > li > .row-end { display: flex; flex: 0 0 auto; gap: 0.5rem; }
+  .ab-goes-lead { font-size: 0.9rem; font-weight: 600; }
+  .ab-goes { margin: -0.45rem 0 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); font-size: 0.9rem; }
+  .ab-goes li { display: grid; gap: 0.05rem; padding: 0.45rem 0; border-bottom: 1px solid var(--rule); }
+  .ab-goes strong { font-weight: 500; }
+  .ab-goes span { font-size: 0.8rem; color: var(--ink-soft); }
+
+  /* A stamp made without a passkey says so wherever it is read. */
+  .decision-how { grid-column: 2 / -1; color: var(--ink-soft); font-size: 0.76rem; }
+  .access-panel .action.primary { justify-self: start; }
+
+  @container product (max-width: 34rem) {
+    .card-actions > *, .ab-link .btn, .account-setup > .action, .signin .action.primary, .compose > .action.primary, .passkey-sign-in .action.passkey-button, .row-list .btn.is-small, .access-panel .action.primary { min-height: 2.75rem; }
+    .row-list > li:has(> .row-end > .btn + .btn) { flex-direction: column; align-items: stretch; }
+    /* The phone in your hand is where most approvals happen, so the page starts at the top. */
+    .ab-stage { padding: 0.9rem 0.75rem 2rem; }
+    .ab-stage > .card { margin: 0 auto; padding: 1.25rem 1.1rem 1.35rem; }
+  }
+}
+@keyframes rise { from { opacity: 0; transform: translate(-50%, 0.5rem); }; }
+@keyframes decision-wait { from { transform: translateX(0); } to { transform: translateX(233%); }; }
+
+/* The review frame around the mock. None of this is product. */
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { display: grid; grid-template-columns: 17rem minmax(0, 1fr); background: #24292a; color: #dfe3e1; font: 0.84rem/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.review { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #111; }
+.review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 0.9rem; border-bottom: 1px solid #3a4143; }
+.review-head p { flex: 1 1 100%; margin: 0; font-weight: 600; }
+.seg { display: inline-flex; border: 1px solid #59625f; }
+.review button, .review select { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; }
+.seg button { min-height: 1.9rem; padding: 0 0.55rem; }
+.seg button[aria-pressed="true"] { background: #dfe3e1; color: #1b1f20; }
+#list-toggle { min-height: 1.9rem; padding: 0 0.55rem; border: 1px solid #59625f; }
+#pick { display: none; min-height: 2.75rem; flex: 1 1 100%; min-width: 0; padding: 0 0.5rem; border: 1px solid #59625f; background: #24292a; }
+.outside { display: grid; gap: 0.4rem; padding: 0.7rem 0.9rem 0.8rem; border-bottom: 1px solid #3a4143; }
+.outside p { margin: 0; color: #a9b2af; }
+.outside div { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.review .outside button { min-height: 1.9rem; padding: 0.2rem 0.6rem; border: 1px solid #59625f; text-align: left; }
+.review .outside button:hover { background: #323839; }
+.review nav { overflow-y: auto; padding: 0.4rem 0 1.5rem; }
+.review nav h2 { margin: 0.8rem 0.9rem 0.2rem; font-size: 0.76rem; font-weight: 600; color: #a9b2af; }
+.review nav button { display: grid; grid-template-columns: 2.1rem 1fr; width: 100%; padding: 0.28rem 0.9rem; text-align: left; }
+.review nav button span:first-child { font-family: ui-monospace, Menlo, monospace; color: #a9b2af; }
+.review nav button:hover { background: #323839; }
+.review nav button[aria-current="true"] { background: #dfe3e1; color: #1b1f20; }
+.review nav button[aria-current="true"] span { color: inherit; }
+.review button:focus-visible, .review select:focus-visible { outline: 2px solid #7fd0c4; outline-offset: -2px; }
+.screen { min-width: 0; min-height: 0; display: grid; place-items: center; overflow: auto; }
+body[data-width="phone"] .product { width: 390px; height: min(844px, 100%); }
+body[data-list="off"] nav { display: none; }
+body[data-list="off"] .review { flex-direction: row; flex-wrap: wrap; border: 0; }
+body[data-list="off"] .review-head { flex: 1 1 auto; order: 1; justify-content: flex-end; padding: 0.4rem 0.9rem; border: 0; }
+body[data-list="off"] .review-head p { flex: 0 1 auto; }
+body[data-list="off"] .outside { grid-auto-flow: column; justify-content: start; align-items: center; gap: 0.8rem; padding: 0.4rem 0.9rem; border: 0; }
+@media (max-width: 760px) {
+  body, body[data-list="off"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .review { border: 0; }
+  nav, #list-toggle, #widths, .outside p { display: none; }
+  .review-head p { flex: 1 1 0; }
+  .review-head { padding: 0.5rem 0.7rem; }
+  .outside { padding: 0.45rem 0.7rem; }
+  .review .outside button { min-height: 2.4rem; }
+  #pick { display: block; }
+  body[data-width="phone"] .product { width: 100%; height: 100%; }
+}
+</style>
+</head>
+<body data-list="on" data-width="desktop">
+<aside class="review" data-relik-state="off" aria-label="Mock states, not product">
+  <div class="review-head">
+    <p>Authorized browsers mock</p>
+    <div class="seg" id="widths" role="group" aria-label="Width"><button type="button" data-width-to="desktop">Desktop</button><button type="button" data-width-to="phone">Phone</button></div>
+    <div class="seg" role="group" aria-label="Theme"><button type="button" data-theme-to="light">Light</button><button type="button" data-theme-to="dark">Dark</button></div>
+    <button type="button" id="list-toggle">Hide</button>
+    <select id="pick" aria-label="State"></select>
+  </div>
+  <div class="outside" hidden><p>What happens next, outside this screen</p><div></div></div>
+  <nav aria-label="States"></nav>
+</aside>
+<div class="screen"><section class="product" data-relik-state="off" data-theme="light" aria-label="Relik, mocked"><div class="page"></div></section></div>
+
+<script>
+(() => {
+  'use strict';
+  /* ---------- glyphs: the viewer's own paths ---------- */
+  const FILL = {
+    key: 'M5 5.5a3 3 0 1 1 5.6 1.5l4.4 4.4V14h-2.2v-1.3h-1.3v-1.3h-1.3L7.5 8.6A3 3 0 0 1 5 5.5zm2.5-1.2a1 1 0 1 0 0 2 1 1 0 0 0 0-2z',
+    copy: 'M5 2h7a1 1 0 0 1 1 1v8h-1V3H5V2zM3 4h7a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm0 1v8h7V5H3z',
+    comment: 'M2 2h12v9H7.5L4 14v-3H2V2zm1 1v7h2v2.1L7.1 10H13V3H3z',
+    grid: 'M2 2h4.5v4.5H2V2zm7.5 0H14v4.5H9.5V2zM2 9.5h4.5V14H2V9.5zm7.5 0H14V14H9.5V9.5z',
+    close:
+      'M4.2 3.5 8 7.3l3.8-3.8.7.7L8.7 8l3.8 3.8-.7.7L8 8.7l-3.8 3.8-.7-.7L7.3 8 3.5 4.2z',
+    approve: 'M6.2 11.6 2.6 8l1-1 2.6 2.6 6.2-6.2 1 1z',
+    reject: 'M4 3 8 7l4-4 1 1-4 4 4 4-1 1-4-4-4 4-1-1 4-4-4-4z',
+  };
+  const LINE = {
+    check: ['M3.5 8.5l3 3 6-6.5'],
+    cross: ['M4 4l8 8', 'M12 4l-8 8'],
+    users: [
+      'M6 3.3a2.3 2.3 0 1 1 0 4.6a2.3 2.3 0 1 1 0-4.6z',
+      'M1.8 13.5c.5-2.5 2.1-3.7 4.2-3.7s3.7 1.2 4.2 3.7',
+      'M10.6 3.6a2.2 2.2 0 0 1 0 4.2',
+      'M12.2 9.9c1 .5 1.7 1.7 2 3.6',
+    ],
+  };
+  const ic = (name) =>
+    LINE[name]
+      ? `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" style="fill:none;stroke:currentColor;stroke-width:1.3">${LINE[name].map((d) => `<path d="${d}"/>`).join('')}</svg>`
+      : `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="${FILL[name]}"/></svg>`;
+
+  /* ---------- made-up data ---------- */
+  const ME = 'ines@harborstudio.example';
+  const THEO = 'theo@harborstudio.example';
+  const MARTIN = 'martin@keelproperty.example';
+  const ID = 'mx4d1jbx14jjgy7fbtatd1g7bm';
+  const NAME = 'Studio lease, Unit 4B.md';
+  const LINK = [
+    'https://relik.link/authorize-browser',
+    '#a=k3vtn8xq0r5mwy2hfd7cjb4ase.',
+    '7QK4M2XD9RTE4HWN6PZCVB3J8YGK5DFS',
+  ];
+  /* A real, scannable code for that link: level M, four quiet modules a side. */
+  const QR = '<svg viewBox="0 0 49 49" role="img" aria-label="QR code for the link below" shape-rendering="crispEdges"><path d="M4 4h7v1h-7zM13 4h1v1h-1zM15 4h1v1h-1zM18 4h1v1h-1zM21 4h2v1h-2zM26 4h1v1h-1zM28 4h3v1h-3zM33 4h2v1h-2zM38 4h7v1h-7zM4 5h1v1h-1zM10 5h1v1h-1zM12 5h1v1h-1zM16 5h2v1h-2zM19 5h1v1h-1zM22 5h2v1h-2zM25 5h3v1h-3zM32 5h3v1h-3zM38 5h1v1h-1zM44 5h1v1h-1zM4 6h1v1h-1zM6 6h3v1h-3zM10 6h1v1h-1zM12 6h2v1h-2zM20 6h1v1h-1zM30 6h1v1h-1zM32 6h2v1h-2zM36 6h1v1h-1zM38 6h1v1h-1zM40 6h3v1h-3zM44 6h1v1h-1zM4 7h1v1h-1zM6 7h3v1h-3zM10 7h1v1h-1zM12 7h1v1h-1zM16 7h1v1h-1zM19 7h2v1h-2zM22 7h3v1h-3zM27 7h1v1h-1zM30 7h2v1h-2zM34 7h1v1h-1zM38 7h1v1h-1zM40 7h3v1h-3zM44 7h1v1h-1zM4 8h1v1h-1zM6 8h3v1h-3zM10 8h1v1h-1zM13 8h5v1h-5zM20 8h2v1h-2zM23 8h2v1h-2zM27 8h1v1h-1zM29 8h2v1h-2zM34 8h3v1h-3zM38 8h1v1h-1zM40 8h3v1h-3zM44 8h1v1h-1zM4 9h1v1h-1zM10 9h1v1h-1zM13 9h3v1h-3zM17 9h1v1h-1zM19 9h1v1h-1zM21 9h1v1h-1zM24 9h3v1h-3zM28 9h3v1h-3zM32 9h3v1h-3zM36 9h1v1h-1zM38 9h1v1h-1zM44 9h1v1h-1zM4 10h7v1h-7zM12 10h1v1h-1zM14 10h1v1h-1zM16 10h1v1h-1zM18 10h1v1h-1zM20 10h1v1h-1zM22 10h1v1h-1zM24 10h1v1h-1zM26 10h1v1h-1zM28 10h1v1h-1zM30 10h1v1h-1zM32 10h1v1h-1zM34 10h1v1h-1zM36 10h1v1h-1zM38 10h7v1h-7zM12 11h1v1h-1zM18 11h1v1h-1zM20 11h1v1h-1zM24 11h1v1h-1zM26 11h1v1h-1zM28 11h1v1h-1zM31 11h1v1h-1zM34 11h1v1h-1zM36 11h1v1h-1zM4 12h1v1h-1zM10 12h1v1h-1zM12 12h1v1h-1zM15 12h3v1h-3zM19 12h3v1h-3zM26 12h5v1h-5zM33 12h1v1h-1zM36 12h3v1h-3zM41 12h3v1h-3zM8 13h1v1h-1zM11 13h1v1h-1zM13 13h2v1h-2zM16 13h3v1h-3zM20 13h2v1h-2zM23 13h1v1h-1zM25 13h4v1h-4zM30 13h3v1h-3zM34 13h2v1h-2zM39 13h2v1h-2zM5 14h3v1h-3zM10 14h1v1h-1zM13 14h6v1h-6zM20 14h1v1h-1zM25 14h1v1h-1zM29 14h1v1h-1zM31 14h4v1h-4zM36 14h1v1h-1zM38 14h2v1h-2zM44 14h1v1h-1zM4 15h1v1h-1zM7 15h1v1h-1zM9 15h1v1h-1zM11 15h7v1h-7zM19 15h1v1h-1zM27 15h2v1h-2zM30 15h2v1h-2zM34 15h3v1h-3zM39 15h3v1h-3zM5 16h1v1h-1zM8 16h1v1h-1zM10 16h4v1h-4zM15 16h2v1h-2zM20 16h1v1h-1zM24 16h1v1h-1zM32 16h1v1h-1zM34 16h1v1h-1zM36 16h4v1h-4zM43 16h1v1h-1zM4 17h2v1h-2zM7 17h1v1h-1zM9 17h1v1h-1zM12 17h3v1h-3zM17 17h1v1h-1zM19 17h3v1h-3zM24 17h1v1h-1zM26 17h1v1h-1zM28 17h3v1h-3zM32 17h1v1h-1zM34 17h1v1h-1zM36 17h2v1h-2zM39 17h3v1h-3zM44 17h1v1h-1zM5 18h4v1h-4zM10 18h1v1h-1zM13 18h7v1h-7zM23 18h1v1h-1zM25 18h2v1h-2zM34 18h2v1h-2zM37 18h1v1h-1zM41 18h1v1h-1zM8 19h2v1h-2zM13 19h2v1h-2zM19 19h1v1h-1zM22 19h2v1h-2zM28 19h2v1h-2zM31 19h1v1h-1zM35 19h3v1h-3zM40 19h1v1h-1zM42 19h1v1h-1zM4 20h1v1h-1zM6 20h2v1h-2zM10 20h1v1h-1zM12 20h1v1h-1zM16 20h1v1h-1zM22 20h3v1h-3zM33 20h1v1h-1zM36 20h2v1h-2zM39 20h1v1h-1zM42 20h2v1h-2zM4 21h2v1h-2zM9 21h1v1h-1zM11 21h1v1h-1zM13 21h2v1h-2zM17 21h1v1h-1zM19 21h3v1h-3zM27 21h4v1h-4zM35 21h1v1h-1zM37 21h4v1h-4zM42 21h1v1h-1zM44 21h1v1h-1zM5 22h1v1h-1zM8 22h3v1h-3zM14 22h3v1h-3zM19 22h2v1h-2zM24 22h5v1h-5zM31 22h1v1h-1zM33 22h4v1h-4zM39 22h4v1h-4zM44 22h1v1h-1zM5 23h5v1h-5zM12 23h3v1h-3zM19 23h1v1h-1zM21 23h4v1h-4zM26 23h1v1h-1zM28 23h2v1h-2zM34 23h2v1h-2zM37 23h2v1h-2zM40 23h2v1h-2zM44 23h1v1h-1zM4 24h2v1h-2zM10 24h1v1h-1zM12 24h5v1h-5zM23 24h3v1h-3zM27 24h1v1h-1zM30 24h2v1h-2zM34 24h1v1h-1zM39 24h1v1h-1zM42 24h3v1h-3zM4 25h6v1h-6zM14 25h1v1h-1zM17 25h2v1h-2zM22 25h3v1h-3zM27 25h5v1h-5zM34 25h2v1h-2zM37 25h1v1h-1zM39 25h1v1h-1zM41 25h1v1h-1zM4 26h5v1h-5zM10 26h3v1h-3zM14 26h2v1h-2zM19 26h1v1h-1zM21 26h2v1h-2zM25 26h1v1h-1zM28 26h1v1h-1zM30 26h3v1h-3zM36 26h2v1h-2zM39 26h2v1h-2zM8 27h1v1h-1zM11 27h3v1h-3zM15 27h1v1h-1zM19 27h1v1h-1zM22 27h2v1h-2zM26 27h2v1h-2zM32 27h1v1h-1zM35 27h1v1h-1zM37 27h7v1h-7zM4 28h1v1h-1zM10 28h1v1h-1zM14 28h2v1h-2zM18 28h1v1h-1zM20 28h1v1h-1zM23 28h2v1h-2zM28 28h1v1h-1zM32 28h1v1h-1zM35 28h2v1h-2zM38 28h1v1h-1zM43 28h2v1h-2zM4 29h3v1h-3zM9 29h1v1h-1zM14 29h3v1h-3zM19 29h1v1h-1zM22 29h3v1h-3zM26 29h2v1h-2zM31 29h2v1h-2zM34 29h2v1h-2zM38 29h1v1h-1zM40 29h2v1h-2zM4 30h1v1h-1zM6 30h2v1h-2zM9 30h2v1h-2zM12 30h1v1h-1zM16 30h1v1h-1zM18 30h2v1h-2zM21 30h1v1h-1zM25 30h1v1h-1zM28 30h7v1h-7zM36 30h1v1h-1zM40 30h1v1h-1zM43 30h1v1h-1zM6 31h3v1h-3zM11 31h1v1h-1zM16 31h1v1h-1zM18 31h2v1h-2zM27 31h1v1h-1zM30 31h1v1h-1zM32 31h1v1h-1zM35 31h1v1h-1zM38 31h7v1h-7zM6 32h1v1h-1zM8 32h1v1h-1zM10 32h5v1h-5zM18 32h1v1h-1zM21 32h1v1h-1zM24 32h1v1h-1zM27 32h4v1h-4zM32 32h2v1h-2zM35 32h2v1h-2zM38 32h2v1h-2zM41 32h3v1h-3zM4 33h1v1h-1zM7 33h2v1h-2zM17 33h1v1h-1zM25 33h2v1h-2zM30 33h1v1h-1zM34 33h1v1h-1zM36 33h1v1h-1zM38 33h7v1h-7zM4 34h5v1h-5zM10 34h1v1h-1zM12 34h1v1h-1zM15 34h3v1h-3zM21 34h3v1h-3zM25 34h2v1h-2zM28 34h2v1h-2zM31 34h1v1h-1zM34 34h4v1h-4zM39 34h1v1h-1zM42 34h3v1h-3zM4 35h1v1h-1zM7 35h3v1h-3zM12 35h3v1h-3zM17 35h2v1h-2zM21 35h1v1h-1zM25 35h3v1h-3zM29 35h1v1h-1zM35 35h1v1h-1zM38 35h1v1h-1zM40 35h2v1h-2zM43 35h1v1h-1zM4 36h1v1h-1zM7 36h1v1h-1zM9 36h2v1h-2zM12 36h1v1h-1zM17 36h4v1h-4zM22 36h1v1h-1zM24 36h1v1h-1zM27 36h2v1h-2zM30 36h2v1h-2zM33 36h1v1h-1zM36 36h5v1h-5zM42 36h3v1h-3zM12 37h1v1h-1zM14 37h2v1h-2zM17 37h1v1h-1zM24 37h2v1h-2zM27 37h2v1h-2zM30 37h5v1h-5zM36 37h1v1h-1zM40 37h4v1h-4zM4 38h7v1h-7zM13 38h1v1h-1zM15 38h4v1h-4zM22 38h2v1h-2zM26 38h1v1h-1zM31 38h3v1h-3zM35 38h2v1h-2zM38 38h1v1h-1zM40 38h1v1h-1zM42 38h1v1h-1zM4 39h1v1h-1zM10 39h1v1h-1zM13 39h1v1h-1zM17 39h1v1h-1zM19 39h1v1h-1zM25 39h1v1h-1zM27 39h2v1h-2zM30 39h1v1h-1zM32 39h5v1h-5zM40 39h2v1h-2zM43 39h1v1h-1zM4 40h1v1h-1zM6 40h3v1h-3zM10 40h1v1h-1zM13 40h1v1h-1zM18 40h5v1h-5zM25 40h1v1h-1zM27 40h5v1h-5zM33 40h1v1h-1zM35 40h7v1h-7zM43 40h1v1h-1zM4 41h1v1h-1zM6 41h3v1h-3zM10 41h1v1h-1zM14 41h1v1h-1zM16 41h1v1h-1zM20 41h1v1h-1zM23 41h2v1h-2zM27 41h1v1h-1zM29 41h3v1h-3zM33 41h2v1h-2zM36 41h1v1h-1zM39 41h1v1h-1zM42 41h1v1h-1zM4 42h1v1h-1zM6 42h3v1h-3zM10 42h1v1h-1zM14 42h3v1h-3zM18 42h2v1h-2zM25 42h2v1h-2zM28 42h1v1h-1zM31 42h2v1h-2zM36 42h6v1h-6zM4 43h1v1h-1zM10 43h1v1h-1zM20 43h2v1h-2zM24 43h1v1h-1zM32 43h1v1h-1zM34 43h2v1h-2zM37 43h2v1h-2zM40 43h1v1h-1zM42 43h1v1h-1zM44 43h1v1h-1zM4 44h7v1h-7zM12 44h1v1h-1zM15 44h2v1h-2zM18 44h2v1h-2zM22 44h1v1h-1zM24 44h1v1h-1zM26 44h1v1h-1zM28 44h4v1h-4zM33 44h1v1h-1zM35 44h1v1h-1zM38 44h5v1h-5z"/></svg>';
+  const DOC = `<h1>Studio lease, Unit 4B</h1>
+<p>This letter sits alongside the studio lease for Unit 4B and records what the Landlord and Harbor Studio LLC agreed about the darkroom before the term starts on 1 January 2027.</p>
+<h2>Drains and chemicals</h2><p>The Tenant may use the darkroom sink for rinse water only. Developer, fixer and any other chemical waste is collected in the sealed containers the Landlord supplies and taken away by the licensed contractor on the first Monday of each month.</p>
+<h2>Ventilation</h2><p>The Landlord services the extractor fan before the start date and every six months after that. The Tenant does not run the enlarger room with the fan off.</p>
+<h2>Keys</h2><p>Two keys to the darkroom are handed over with the studio keys. A lost key is replaced at the Tenant's cost, and the lock is changed if both are lost.</p>`;
+
+  /* ---------- small parts ----------
+     A control names the state it leads to ("4c"), with what that state is
+     about after a colon ("4c:tern"). wait is what it says while it works. */
+  const TAP = 'Waiting for your passkey';
+  const btn = (label, go, cls = 'btn', extra = '') =>
+    `<button type="button" class="${cls}"${go ? ` data-go="${go}"` : ''} ${extra}>${label}</button>`;
+  const slab = (label, go, wait, cls = 'primary') =>
+    btn(label, go, `action ${cls}`, wait ? `data-wait="${wait}"` : '');
+  const stub = (label, cls, says) =>
+    btn(label, '', cls, `data-toast="${says}"`);
+  const mail = (s) => s.replace('@', '<wbr>@');
+  const acts = (...b) => `<div class="card-actions">${b.join('')}</div>`;
+  const note = (text) => `<p class="card-note">${text}</p>`;
+  const NOTHING = note('Nothing was authorized.');
+  const CODE =
+    '<p class="fp-caption">Code</p><p class="fingerprint ab-code"><span>7QK4</span><span>M2XD</span></p>';
+  const topBar = (title, meta) =>
+    `<header class="bar"><div class="mark">Relik</div><div class="identity"><div class="filename">${title}</div><div class="identity-meta"><div class="accession">${meta}</div></div></div></header>`;
+  const card = (side, title, body, { refused = false, signed = false } = {}) =>
+    `${topBar('Authorize a browser', side)}<main class="stage ab-stage"><div class="card${refused ? ' is-refusal' : ''}"><h1 class="card-title" tabindex="-1">${title}</h1>${signed ? `<p class="card-meta">Signed in as ${ME}</p>` : ''}${body}</div></main>`;
+  const here = (title, body, o) => card('THIS BROWSER', title, body, o);
+  const there = (title, body, o) =>
+    card('ANOTHER BROWSER', title, body, { signed: true, ...o });
+  const REFUSED = { refused: true };
+  const field = (label, value = '') =>
+    `<label class="compose-field"><span>${label}</span><input class="compose-input" type="email" value="${value}" placeholder="you@example.com"></label>`;
+  const noPasskey = `<div class="passkey-fallback"><span class="passkey-fallback-lead">No passkey in this browser?</span>${btn('Authorize this browser', '1a', 'passkey-link')}</div>`;
+  const passkeyOr = (go) =>
+    `<div class="passkey-sign-in" data-state="ready"><p class="passkey-or">or</p>${btn(`${ic('key')}<span>Sign in with passkey</span>`, go, 'action passkey-button', `data-wait="${TAP}"`)}${noPasskey}</div>`;
+  const canList = (lead, list) =>
+    `<p class="ab-can-lead">${lead}</p><ul class="ab-can">${list.map((x) => `<li>${x}</li>`).join('')}</ul>`;
+
+  /* ---------- dialogs ---------- */
+  const sheet = (title, body, yes, back, plain = false) =>
+    `<div class="sheet-back"><dialog open class="sheet${plain ? ' is-plain' : ''}" aria-modal="true" aria-labelledby="sheet-title"><div class="sheet-body"><h2 id="sheet-title" tabindex="-1">${title}</h2>${body}<div class="sheet-actions">${yes}${btn('Cancel', back, 'btn', 'data-cancel')}</div></div></dialog></div>`;
+  const warn = (text) => `<p class="sheet-warning">${text}</p>`;
+  const fine = (text) => `<p class="sheet-fine">${text}</p>`;
+  const goes = (lead, list) =>
+    `<p class="ab-goes-lead">${lead}</p><ul class="ab-goes">${list.map(([a, b]) => `<li><strong>${a}</strong><span>${b}</span></li>`).join('')}</ul>`;
+  /* In an authorized browser no passkey is asked for, so no button says so. */
+  const signed = (label, go, self, cls) =>
+    slab(
+      self ? label : `${label} with passkey`,
+      go,
+      self ? 'Working' : TAP,
+      cls
+    );
+
+  /* ---------- 1 the new browser ---------- */
+  const scan = () =>
+    here(
+      'Authorize this browser',
+      `<p>Scan this with a phone or computer that has your passkey, then tap once there. This browser is then signed in as you until you remove it.</p>
+<div class="ab-scan"><div class="ab-qr">${QR}</div>
+<div class="ab-side"><div>${CODE}<p class="card-fine">Your other device shows the same code. Check that they match.</p></div>
+<div role="status"><p class="ab-wait">Waiting for you to approve it</p><div class="decision-waiting"></div><p class="card-fine">Expires in 14 minutes.</p></div></div></div>
+<div class="copy-row ab-link"><p class="copy-label">Can't scan it? Open this link on that device</p><p class="copy-value">${LINK.join('<wbr>')}</p>${stub(`${ic('copy')}<span>Copy link</span>`, 'btn', 'Link copied.')}<p class="copy-note">The link does nothing until you approve it with your passkey.</p></div>
+<details class="disclosure"><summary>What an authorized browser can do</summary><blockquote>It opens every private relik you can open, and it can share, change, delete, stamp and sign as you. You can remove it from your dashboard at any time. Files it already opened may stay on this computer.</blockquote></details>`
+    );
+  const authorized = (toRelik) =>
+    here(
+      'This browser is authorized',
+      `<p>It opens your private reliks and acts as you, with no passkey or email code, until you remove it.</p>${
+        toRelik
+          ? acts(slab('Open the relik', '7a'), btn('Go to your dashboard', '4f:mac'))
+          : acts(slab('Go to your dashboard', '4f:mac'))
+      }${note("Remove it any time under Browsers on your dashboard. If this browser clears its saved data, you'll need to authorize it again.")}`,
+      { signed: true }
+    );
+
+  /* ---------- 3 started by an agent: every way the computer can refuse ---------- */
+  const QR_INSTEAD = acts(slab('Use a QR code instead', '1a'));
+  const refusal = (title, why) => () =>
+    here(title, `<p>${why}</p>${QR_INSTEAD}${NOTHING}`, REFUSED);
+
+  /* ---------- 4 and 5 the dashboard ---------- */
+  const BROWSERS = {
+    tern: [
+      'Tern',
+      'Authorized 31 Dec 2026 by studio-mac.',
+      'Last signed in today.', '5CGA 8KJY',
+    ],
+    mac: [
+      'Safari on macOS',
+      'Authorized 29 Dec 2026 with your passkey.',
+      'Last signed in 30 Dec 2026.', '7QK4 M2XD',
+    ],
+    ipad: [
+      'Safari on iPad',
+      'Authorized 30 Dec 2026 from Safari on macOS.',
+      'Last signed in 30 Dec 2026.',
+      '9TXB 7MQE',
+    ],
+  };
+  const DEVICES = {
+    'studio-mac': [
+      'secure-enclave. Certified 3 Dec 2026, until 3 Dec 2027.',
+      'K7QD 2MXA 9RTE 4HWN 6PZC VB3J 8YGK 5DFS',
+    ],
+    'render-box': [
+      'file. Certified 30 Dec 2026, until 30 Dec 2027. Approved from Safari on macOS.',
+      'T4NC 8JWE 3KPX 7QHA 9VMD 2RZG 6BYT 5FSK',
+    ],
+  };
+  const row = (name, meta, tail = '', mono = '') =>
+    `<li><span class="row-main"><strong>${name}</strong><span class="row-meta">${meta}</span>${mono ? `<span class="row-meta is-mono">${mono}</span>` : ''}</span>${tail}</li>`;
+  const small = (label, go, name, cls = 'is-danger', extra = '') =>
+    btn(
+      label,
+      go,
+      `btn is-small ${cls}`,
+      `aria-label="${label}: ${name}" ${extra}`
+    );
+  const kind = (t) => `<span class="row-kind">${t}</span>`;
+  const said = (text) =>
+    text ? `<p class="dash-outcome is-ok" role="status">${text}</p>` : '';
+  const section = (id, title, lead, body, cls = '') =>
+    `<section class="dashboard-section ${cls}" id="${id}"><h2 class="dashboard-section-title">${title}</h2>${lead ? `<p class="dashboard-section-note">${lead}</p>` : ''}${body}</section>`;
+
+  /* have: live and removed browsers to list. out: removed just now, with why.
+     can: devices allowed to authorize browsers. revoked: devices revoked.
+     self: the authorized browser this dashboard is open in, if it is in one. */
+  function dashboard({
+    have = ['tern', 'mac', 'ipad'],
+    out = {},
+    can = ['studio-mac'],
+    revoked = [],
+    self = '',
+    said4,
+    said5,
+    top = '',
+  } = {}) {
+    const tail = self ? `:${self}` : '';
+    const browserRow = (id) => {
+      const [name, by, last, code] = BROWSERS[id];
+      if (id in out)
+        return row(name, `Removed 31 Dec 2026${out[id]}.`, kind('Removed'));
+      const mine = id === self;
+      return row(
+        name,
+        `${by} ${mine ? '<span class="is-here">You are using it now.</span>' : last}`,
+        small(
+          'Remove',
+          mine ? `4g:${id}` : id === 'mac' ? `4d:mac${tail}` : `4c:${id}${tail}`,
+          name
+        ),
+        code
+      );
+    };
+    const deviceRow = (name) => {
+      const [about, fp] = DEVICES[name];
+      if (revoked.includes(name))
+        return row(name, 'Revoked 31 Dec 2026.', kind('Revoked'));
+      const may = can.includes(name);
+      /* As today, a device that takes nothing with it is revoked without a dialog. */
+      const plain =
+        name === 'render-box' || !have.includes('tern') || 'tern' in out;
+      return row(
+        name,
+        `${about}${may ? ' <span class="is-here">Can authorize browsers as you since 31 Dec 2026.</span>' : ''} No links.`,
+        `<span class="row-end">${may ? small('Stop authorizing', `5g:${name}${tail}`, name, '') : small('Let it authorize browsers', `5b:${name}${tail}`, name, '')}${plain ? small('Revoke', `5j:${name}${tail}`, name, 'is-danger', `data-wait="${self ? 'Working' : TAP}"`) : small('Revoke', `5i:${name}${tail}`, name)}</span>`,
+        fp
+      );
+    };
+    return `${topBar('Dashboard', 'CATALOGUE')}<main class="stage stage-dashboard"><div class="dashboard-container"><h1 class="dashboard-title">Relik Dashboard</h1>${top}${section(
+      'identity',
+      'Private-share key',
+      '',
+      `<p class="dashboard-session-info">Signed in as ${ME}</p><h3 class="dash-sub">Passkeys</h3><ul class="row-list">${row('Passkey ending x4Tq9A', 'Holds your key.', kind('Bound'))}</ul>${self ? '<p class="dash-outcome">To add a passkey, use a browser that already has one of yours.</p>' : ''}`
+    )}${section(
+      'browsers',
+      'Browsers',
+      'Browsers that act as you without a passkey. Each one can open, share, change, delete, stamp and sign until you remove it.',
+      `${have.length ? `<ul class="row-list">${have.map(browserRow).join('')}${row('Chrome on Linux', 'Removed 12 Dec 2026.', kind('Removed'))}</ul>` : '<p class="panel-empty">No browsers yet. To add one, open <a href="#" data-go="1a">relik.link/authorize-browser</a> in it.</p>'}${said(said4)}`
+    )}${section(
+      'devices',
+      'Devices',
+      'Agents such as relic-mcp that publish private reliks for you without a passkey tap. Each one can read every private relik you own. Revoking one deletes its keys.',
+      `<ul class="row-list">${Object.keys(DEVICES).map(deviceRow).join('')}</ul>${said(said5)}`
+    )}</div></main>`;
+  }
+  const home = (self) => (self ? `4f:${self}` : '4b');
+  const MAC_LET_IN = `${goes('Also removed with it', [['Safari on iPad', 'Browser, authorized 30 Dec 2026 from Safari on macOS']])}${goes('Also revoked with it', [['render-box', "Device, approved 30 Dec 2026. It can't publish or open your reliks any more."]])}`;
+  const removeOne = (id = 'ipad', self) =>
+    dashboard({ self }) +
+    sheet(
+      `Remove ${BROWSERS[id][0]}?`,
+      `${warn("Its next request is refused. After that it can't open your private reliks or act as you.")}${fine('Files it already opened may still be on that computer.')}${id === 'tern' ? fine('studio-mac approved it and can approve it again. To prevent that, choose Stop authorizing under Devices.') : ''}`,
+      signed('Remove', `4e:${id}${self ? `:${self}` : ''}`, self, 'danger'),
+      home(self)
+    );
+  const removeWithOthers = (_id, self) =>
+    dashboard({ self }) +
+    sheet(
+      'Remove Safari on macOS?',
+      `${warn("Its next request is refused. After that it can't open your private reliks or act as you.")}${MAC_LET_IN}${fine('Files they already opened may still be on those computers.')}`,
+      signed(
+        'Remove all 3',
+        `4e:mac${self ? `:${self}` : ''}`,
+        self,
+        'danger'
+      ),
+      home(self)
+    );
+  const removed = (id = 'mac', self) =>
+    dashboard({
+      self,
+      out:
+        id === 'mac'
+          ? { mac: '', ipad: ', with Safari on macOS' }
+          : { [id]: '' },
+      revoked: id === 'mac' ? ['render-box'] : [],
+      said4:
+        id === 'mac'
+          ? 'Removed Safari on macOS and Safari on iPad. Their next requests are refused. Revoked render-box.'
+          : `Removed ${BROWSERS[id][0]}. Its next request is refused.`,
+    });
+
+  const allow = (name = 'studio-mac', self) => {
+    const enclave = name === 'studio-mac';
+    return dashboard({
+      self,
+      have: self ? undefined : ['mac', 'ipad'],
+      can: self ? undefined : [],
+      top: section(
+        'browser-authority',
+        `Let ${name} authorize browsers as you?`,
+        `${name} can already publish for you and read every private relik you own. This also gives it your private-share key.`,
+        `<dl class="facts"><dt>DEVICE</dt><dd>${name}</dd><dt>ITS OWN KEY</dt><dd>${enclave ? 'In the Secure Enclave' : 'In a file'}</dd></dl>${canList(`Agents on ${name} will be able to`, ['Sign any browser in as you, without asking you', 'Do anything you can do in Relik, stamping and signing included'])}<p class="fp-instruction">${
+          enclave
+            ? "Its own key can't be copied off this Mac, but any program running as you there can use it. This lasts until you turn it off or revoke studio-mac."
+            : 'Anyone who copies that file can act as you from anywhere, until you turn this off or revoke render-box.'
+        }</p>${acts(signed('Allow', `${enclave ? '5d' : '5e'}${self ? `:${name}:${self}` : ''}`, self), btn('Not now', self ? home(self) : '5a'))}${note('Relik emails you when you allow this, and each time a browser is added.')}`,
+        'is-attention'
+      ),
+    });
+  };
+  const allowed = (name, self) =>
+    dashboard({
+      self,
+      have: self ? undefined : ['mac', 'ipad'],
+      can: self ? ['studio-mac', name] : [name],
+      said5: `${name} can now authorize browsers as you. Go back to your agent and ask again.`,
+    });
+  const stop = (name = 'studio-mac', self) =>
+    dashboard({ self, can: ['studio-mac', name] }) +
+    sheet(
+      `Stop ${name} authorizing browsers?`,
+      `<p>Relik deletes the sealed copy of your private-share key it kept for ${name}. ${name} can still publish and read your private reliks.</p>${name === 'studio-mac' ? goes('Stays until you remove it', [['Tern', 'Browser, authorized 31 Dec 2026 by studio-mac']]) : ''}`,
+      signed('Stop', `5h:${name}${self ? `:${self}` : ''}`, self, 'danger'), self ? home(self) : '5f'
+    );
+  const stopped = (name = 'studio-mac', self) =>
+    dashboard({
+      self,
+      can: name === 'studio-mac' ? [] : ['studio-mac'],
+      said5: `${name} can no longer authorize browsers.`,
+    });
+  const revoke = (_name, self) =>
+    dashboard({ self }) +
+    sheet(
+      'Revoke studio-mac?',
+      `${warn("It can't publish, open your reliks, make links or authorize browsers any more. Reliks it already published keep opening. Files it already read may still be on it.")}${self === 'tern' ? warn('The browser you are using goes with it: it signs out, and its key is deleted.') : ''}${goes('Also removed with it', [['Tern', 'Browser, authorized 31 Dec 2026 by studio-mac']])}`,
+      signed('Revoke', self === 'tern' ? '1e' : `5j:studio-mac${self ? `:${self}` : ''}`, self, 'danger'), self ? home(self) : '5f'
+    );
+  const revoked = (name = 'studio-mac', self) =>
+    name === 'studio-mac'
+      ? dashboard({
+          self,
+          revoked: [name],
+          out: { tern: ', with studio-mac' },
+          said5:
+            "Revoked studio-mac and removed Tern. Its keys are deleted, and new versions aren't wrapped to it.",
+        })
+      : dashboard({
+          self,
+          revoked: [name],
+          said5: `Revoked ${name}. Its keys are deleted, and new versions aren't wrapped to it.`,
+        });
+
+  /* ---------- 7 an open relik ---------- */
+  const tally = (n, v) => `<span${n ? '' : ' data-zero="true"'}>${ic(v)}${n}</span>`;
+  const relik = (panel = '', open = '', [yes, no] = [1, 0]) =>
+    `<header class="bar"><div class="mark">Relik</div><div class="identity"><div class="filename">${NAME}</div><div class="identity-meta"><div class="accession">${ID}</div><div class="version"><span class="version-label"><span class="version-long">version 3</span><span class="version-short">v3</span></span></div></div></div><div class="actions"><button type="button" class="action action-relics" data-go="4f" title="Reliks">${ic('grid')}<span>Reliks</span></button><button type="button" class="action action-comments" data-toast="Comments work as they do today." title="Comments">${ic('comment')}<span>Comments</span><span class="action-count">2</span></button><button type="button" class="action action-decisions" data-go="${open === 'decide' ? '7a' : '7e'}" title="Decisions" aria-expanded="${open === 'decide'}">${ic('approve')}<span>Decisions</span><span class="decision-tally">${tally(yes, 'approve')}${tally(no, 'reject')}</span></button></div><button type="button" class="action" data-action="open-access-panel" data-go="${open === 'share' ? '7a' : '7b'}" title="Share" aria-expanded="${open === 'share'}">${ic('users')}<span>Share</span></button></header><div class="private-strip"><span><strong>Private.</strong> Open to you and 1 person.</span><span>This browser is authorized as ${mail(ME)}</span></div><div class="relic-row"><div class="stage-wrap"><main class="stage stage-markdown ready-stage"><article class="doc prose">${DOC}</article></main></div></div>${panel}`;
+  const share = (done) =>
+    relik(
+      `<aside class="access-panel" role="dialog" aria-labelledby="panel-title"><div class="panel-head"><h2 class="panel-title" id="panel-title" tabindex="-1">Share <span class="accession">version 3</span></h2><button type="button" class="panel-close" data-go="7a" aria-label="Close">${ic('cross')}</button></div><div class="panel-body"><section class="panel-section"><h3>People</h3><ul class="row-list">${row(mail(THEO), 'Can comment. Since 9 Dec 2026.')}${done ? row(mail(MARTIN), 'Can view. Added today.') : ''}</ul>${done ? said(`Shared with ${MARTIN}. Relik emailed them.`) : ''}</section>${done ? '' : `<section class="panel-section"><h3>Add someone</h3>${field('Email address', MARTIN)}${slab('Share', '7c')}</section>`}</div></aside>`,
+      'share'
+    );
+  const PAST = { approve: 'Approved', reject: 'Rejected' };
+  const VERB = { approve: 'Approve', reject: 'Reject' };
+  const DIGEST =
+    '<span class="decision-digest-chip"><span>sha256 </span><b>5b1e9c70d2af</b><span>&hellip;</span></span>';
+  const stampRow = (who, v, when, how, you = '') =>
+    `<li class="decision-row"><span class="decision-mark is-${v}">${ic(v)}${PAST[v]}</span><span class="decision-who">${mail(who)}${you}</span><time class="decision-time">${when}</time><span class="decision-how">${how}</span></li>`;
+  const deciding = (body, mine = '', counts) =>
+    relik(
+      `<dialog open class="decision-panel" aria-labelledby="decision-title"><div class="decision-head"><h2 class="decision-title" id="decision-title" tabindex="-1">Decisions<span class="accession">version 3 of 3</span></h2><button type="button" class="decision-close" data-go="7a" aria-label="Close decisions">${ic('close')}</button></div><div class="decision-body"><section class="decision-current"><h3 class="decision-section-title"><span>Current on version 3</span>${DIGEST}</h3><ol class="decision-list">${stampRow(THEO, 'approve', 'Dec 30, 09:12', 'Made with a passkey')}${mine}</ol></section>${body}</div></dialog>`, 'decide', counts
+    );
+  const choose = () =>
+    deciding(
+      `<section class="decision-choose"><h3 class="decision-section-title"><span>Your decision</span></h3><p class="decision-identity">Deciding as <strong>${mail(ME)}</strong></p><div class="decision-verdicts">${['approve', 'reject'].map((v) => btn(`${ic(v)}<span>${VERB[v]} v3</span>`, `7f:${v}`, `decision-verdict is-${v}`)).join('')}</div><p class="decision-fine">You choose here, then confirm. A later decision replaces this one as yours; both stay on the record.</p></section>`
+    );
+  const confirmStamp = (v = 'approve') =>
+    deciding(
+      `<section class="decision-ticket" data-verdict="${v}"><h3>${VERB[v]} version 3</h3><dl class="decision-facts"><dt>Verdict</dt><dd>${PAST[v]}</dd><dt>Version</dt><dd>3 of 3</dd><dt>File</dt><dd>${DIGEST}</dd><dt>As</dt><dd>${mail(ME)}</dd><dt>From</dt><dd>An authorized browser, not a passkey</dd></dl><p class="decision-fine">The decision is bound to this file. If the relik is republished, it stays with this version and does not carry over.</p><div class="decision-actions">${btn(`${ic(v)}<span>${VERB[v]} version 3</span>`, `7g:${v}`, 'decision-confirm', `data-verdict="${v}" data-wait="Recording"`)}${btn('Choose again', '7e', 'decision-secondary')}</div></section>`
+    );
+  const stamped = (v = 'approve') =>
+    deciding(
+      `<div class="decision-outcome" data-state="recorded" role="status"><figure class="decision-stamp is-${v}"><div class="decision-stamp-verdict">${PAST[v]}</div><div class="decision-stamp-line">Version 3 &middot; sha256 5b1e9c70d2af</div><div class="decision-stamp-line">${ME} &middot; Dec 31, 14:26 UTC</div><div class="decision-stamp-line">Authorized browser</div></figure><p class="decision-note">Recorded. Anyone who can open this relik can read it. It cannot be edited or deleted; a later decision from you becomes your current one and this stays on the record.</p><div class="decision-actions">${slab('Done', '7a')}${btn('Change my decision', '7e', 'decision-secondary')}</div></div>`,
+      stampRow(
+        ME,
+        v,
+        'Dec 31, 14:26',
+        'Made in an authorized browser',
+        '<span class="decision-you">you</span>'), v === 'approve' ? [2, 0] : [1, 1]
+    );
+
+  /* ---------- the states ----------
+     [key, title, draw, { flow: [[label, key, width]], see }]
+     flow is what happens outside this screen. see scrolls to a part of it. */
+  const GROUPS = {
+    1: 'The new browser',
+    2: 'The device with your passkey',
+    3: 'Started by an agent',
+    4: 'Dashboard: browsers',
+    5: 'Dashboard: devices',
+    6: 'Where a passkey is asked for',
+    7: 'Inside an authorized browser',
+  };
+  const BROWSERS_PART = { see: '#browsers' };
+  const DEVICES_PART = { see: '#devices' };
+  const GONE = [['Look at the removed browser', '1e']];
+  const STATES = [
+    [
+      '1a',
+      'Code to scan',
+      scan,
+      {
+        flow: [
+          ['Scan it with your phone', '2b', 'phone'],
+          ['Scan it, signed out', '2a', 'phone'],
+          ['Let it expire', '1b'],
+        ],
+      },
+    ],
+    [
+      '1b',
+      'Code expired',
+      () =>
+        here(
+          'This code expired',
+          `<p>Codes last 15 minutes. Make a new one and scan it with a device that has your passkey.</p>${acts(slab('Make a new code', '1a'))}${NOTHING}`,
+          REFUSED
+        ),
+    ],
+    [
+      '1c',
+      'Authorized',
+      () => authorized(false),
+      { flow: [['Remove it from another device', '1e']] },
+    ],
+    ['1d', 'Authorized, back to a relik', () => authorized(true)],
+    [
+      '1e',
+      'Removed',
+      () =>
+        here(
+          'This browser was removed',
+          `<p>It can't open your private reliks or act as you any more. Its key is deleted from this browser.</p>${acts(slab('Authorize it again', '1a'), btn('Sign in with email', '6b'))}${note("Didn't expect this? Open your dashboard on a device with your passkey and check the list of browsers.")}`,
+          REFUSED
+        ),
+    ],
+    [
+      '1f',
+      "Can't save a key",
+      () =>
+        here(
+          "This browser can't keep a key",
+          `<p>Relik has to save a key here, and this browser won't let it. That is usually a private window, or saved data turned off for relik.link.</p>${acts(slab('Try again', '1a'), btn('Sign in with email', '6b'))}${note('Nothing was authorized. Email signs you in, but private reliks still need your key.')}`,
+          REFUSED
+        ),
+    ],
+    [
+      '1g',
+      'Turned off',
+      () =>
+        here(
+          "Relik isn't authorizing browsers right now",
+          `<p>Use a browser that has your passkey, or sign in here with email. Private reliks still need your key.</p>${acts(slab('Sign in with email', '6b'))}${note('You can still remove browsers you authorized earlier, from your dashboard.')}`,
+          REFUSED
+        ),
+    ],
+
+    [
+      '2a',
+      'Signed out',
+      () =>
+        card(
+          'ANOTHER BROWSER',
+          'Sign in to check a request',
+          `<p>A browser is asking to act as you. Sign in first. Then you see which one, and decide.</p><div class="account-setup">${slab('Sign in with passkey', '2b', TAP)}${field('Email address')}${stub('Email me a code', 'action', 'Email sign-in works as it does today.')}</div>${note('The request waits 13 more minutes.')}`
+        ),
+    ],
+    [
+      '2b',
+      'Check and approve',
+      () =>
+        there(
+          'Let this browser act as you?',
+          `<dl class="facts"><dt>BROWSER</dt><dd>Calls itself Safari on macOS</dd><dt>ASKED</dt><dd>1 minute ago, 29 Dec 2026 09:41 UTC</dd></dl>${CODE}<p class="fp-instruction">Approve only if that browser is in front of you and shows this code. If someone sent you this link, don't approve it.</p>${canList('Until you remove it, it can', ['Open every private relik you can open', 'Share, change and delete your reliks', 'Stamp and sign documents as you', 'Authorize other browsers and approve devices'])}${acts(slab('Authorize with passkey', '2h', TAP), btn("Don't authorize", '2g'))}${note('Relik emails you whenever a browser is added.')}`
+        ),
+    ],
+    [
+      '2c',
+      "Codes don't match",
+      () =>
+        there(
+          "Don't trust this request",
+          `<p>The key Relik holds for this request isn't the one in the link you opened. Someone may have swapped it.</p>${acts(slab('See your browsers', '4b'))}${note('Nothing was authorized. Make a new code in the other browser and scan that one. If this happens again, stop and tell the people who run Relik.')}`,
+          REFUSED
+        ),
+    ],
+    [
+      '2d',
+      'Already used',
+      () =>
+        there(
+          'This request was already approved',
+          `<p>Each code works once. If you approved it, there is nothing left to do. If you didn't, check your browsers and remove any you don't know.</p>${acts(slab('See your browsers', '4b'))}`,
+          REFUSED
+        ),
+    ],
+    [
+      '2e',
+      'Expired',
+      () =>
+        there(
+          'This request expired',
+          `<p>Codes last 15 minutes. Make a new one in the other browser and scan it again.</p>${NOTHING}`,
+          REFUSED
+        ),
+    ],
+    [
+      '2f',
+      'Not on for this address',
+      () =>
+        there(
+          "You can't authorize browsers yet",
+          `<p>Relik hasn't turned this on for your address. The other browser can still sign in with email, but private reliks need your key.</p>${NOTHING}`,
+          REFUSED
+        ),
+    ],
+    [
+      '2g',
+      "Didn't approve",
+      () =>
+        there(
+          'Nothing was authorized',
+          `<p>You can close this page. The code stops working in 12 minutes.</p>${acts(btn('Check it again', '2b'))}`
+        ),
+    ],
+    [
+      '2h',
+      'Done',
+      () =>
+        there(
+          'Safari on macOS is authorized',
+          `<p>Go back to it. It signs in by itself.</p>${acts(slab('See your browsers', '4b'))}${note('Relik emailed you about it. If this was a mistake, remove it under Browsers on your dashboard.')}`
+        ),
+      { flow: [['Look at the new browser', '1c', 'desktop']] },
+    ],
+
+    [
+      '3a',
+      'Working',
+      () =>
+        here(
+          'Authorizing this browser',
+          `<p>An agent on this computer asked Relik to sign this browser in as you. You don't need to do anything.</p><ol class="rekey-steps"><li data-step-state="done"><span class="tick">${ic('check')}</span><span>Make a key in this browser</span></li><li data-step-state="active"><span class="tick">${ic('check')}</span><span>Ask this computer to approve it</span></li><li><span class="tick">${ic('check')}</span><span>Sign in as you</span></li></ol>${note("Didn't ask for this? Close this page, then check Browsers on your dashboard.")}`
+        ),
+      {
+        flow: [
+          ['It finishes', '3b'],
+          ['It is refused', '3c'],
+        ],
+      },
+    ],
+    [
+      '3b',
+      'Done',
+      () =>
+        here(
+          'This browser is authorized',
+          `<p>studio-mac approved it. It opens your private reliks and acts as you until you remove it.</p>${acts(slab('Go to your dashboard', '4f'))}${note('Relik emailed you about it.')}`,
+          { signed: true }
+        ),
+    ],
+    [
+      '3c',
+      'Refused: not allowed yet',
+      () =>
+        here(
+          "This computer can't authorize browsers yet",
+          `<p>You haven't allowed it, or you turned it off. Open your dashboard on a device with your passkey, find this computer under Devices, and choose Let it authorize browsers.</p>${QR_INSTEAD}${NOTHING}`,
+          REFUSED
+        ),
+      { flow: [['Open the dashboard on your phone', '5b', 'phone']] },
+    ],
+    [
+      '3d',
+      'Refused: too slow',
+      refusal(
+        'This took too long',
+        'The computer waits two minutes for a browser. Ask the agent to start again, or use a QR code.'
+      ),
+    ],
+    [
+      '3e',
+      'Refused: used already',
+      refusal(
+        'That address was already used',
+        'Each address an agent gives works once. Ask it for a new one, or use a QR code.'
+      ),
+    ],
+    [
+      '3f',
+      'Refused: another browser',
+      refusal(
+        "This browser didn't start the request",
+        'The request began in a different browser, so the computer stopped. Ask the agent to start again and open the new address here.'
+      ),
+    ],
+    [
+      '3g',
+      "Refused: keys don't match",
+      refusal(
+        "The keys don't match",
+        "The key Relik holds for this browser isn't the one this browser made, so the computer stopped. Ask the agent to start again. If it happens twice, stop and check your browsers."
+      ),
+    ],
+    [
+      '3h',
+      'Refused: another account',
+      refusal(
+        'This computer belongs to another account',
+        "The key it was given isn't for the person who approved it. Approve it again from relic-mcp, or use a QR code."
+      ),
+    ],
+    [
+      '3i',
+      'Refused: revoked',
+      refusal(
+        'This computer was revoked',
+        "It was revoked under Devices, so it can't act for you. Approve it again from relic-mcp, or use a QR code."
+      ),
+    ],
+    [
+      '3j',
+      'Refused: no connection',
+      refusal(
+        "The computer couldn't reach Relik",
+        'Check its connection and ask the agent to start again, or use a QR code.'
+      ),
+    ],
+
+    ['4a', 'None', () => dashboard({ have: [], can: [] }), BROWSERS_PART],
+    ['4b', 'Several', () => dashboard(), BROWSERS_PART],
+    ['4c', 'Remove one', removeOne, BROWSERS_PART],
+    ['4d', 'Remove one that let others in', removeWithOthers, BROWSERS_PART],
+    ['4e', 'Removed', removed, { ...BROWSERS_PART, flow: GONE }],
+    [
+      '4f',
+      'Seen from an authorized browser',
+      (self = 'tern') => dashboard({ self }), BROWSERS_PART,
+    ],
+    [
+      '4g',
+      'Remove the one in use',
+      (self = 'tern') => dashboard({ self }) + sheet('Remove this browser?', `${warn('You are using it now. It signs out, and its key is deleted.')}${self === 'mac' ? MAC_LET_IN : ''}${fine('To use it again, authorize it from a device with your passkey, or from studio-mac.')}`, slab('Remove this browser', '1e', 'Working', 'danger'), home(self)),
+      BROWSERS_PART,
+    ],
+
+    [
+      '5a',
+      "Can't authorize browsers",
+      () => dashboard({ have: ['mac', 'ipad'], can: [] }),
+      DEVICES_PART,
+    ],
+    ['5b', 'Allow it', allow],
+    ['5c', 'Allow it, key in a file', () => allow('render-box')],
+    [
+      '5d',
+      'Allowed',
+      (name = 'studio-mac', self) => allowed(name, self),
+      { ...DEVICES_PART, flow: [['The agent tries again', '3a', 'desktop']] },
+    ],
+    [
+      '5e',
+      'Allowed, key in a file',
+      (name = 'render-box', self) => allowed(name, self),
+      DEVICES_PART,
+    ],
+    ['5f', 'Can authorize browsers', () => dashboard(), DEVICES_PART],
+    ['5g', 'Stop it authorizing', stop, DEVICES_PART],
+    ['5h', 'Stopped', stopped, DEVICES_PART],
+    ['5i', 'Revoke one that let browsers in', revoke, DEVICES_PART],
+    ['5j', 'Revoked', revoked, { ...DEVICES_PART, flow: GONE }],
+
+    [
+      '6a',
+      'A private relik, signed out',
+      () =>
+        `${topBar('Private relik', ID)}<main class="stage"><div class="card"><h1 class="card-title" tabindex="-1">This relik is private</h1><p class="card-meta">Its link carries no key.</p><p>Only people the owner lets in can open it. Enter your email address to ask the owner for access.</p><div class="signin"><div class="signin-form">${field('Email address')}${stub('Request access', 'action primary', 'Asking for access works as it does today.')}<p class="card-fine">Relik emails you a code to confirm the address. Then the owner is asked.</p></div>${passkeyOr('7a')}</div></div></main>`,
+      { flow: [['Authorize it, then come back', '1d']] },
+    ],
+    [
+      '6b',
+      'The dashboard, signed out',
+      () =>
+        `${topBar('Dashboard', 'CATALOGUE')}<main class="stage stage-dashboard"><div class="dashboard-container"><h1 class="dashboard-title">Relik Dashboard</h1><section class="dashboard-section"><h2 class="dashboard-section-title">Reliks you have commented on</h2><p class="dashboard-section-note">Sign in with your email address to view reliks you have commented on.</p><div class="compose compose-identity-dashboard">${field('Email address:')}<p class="compose-fine">Sending the sign-in email means handling your address in the clear. There is no other way to post it.</p>${stub('Email me a code', 'action primary', 'Email sign-in works as it does today.')}${passkeyOr('4b')}</div></section></div></main>`,
+    ],
+    [
+      '6c',
+      'Signed in, key locked',
+      () =>
+        `${topBar('Private relik', ID)}<main class="stage"><div class="card"><h1 class="card-title" tabindex="-1">You have access</h1><p class="card-meta">Signed in as ${ME}</p><p>Your passkey unlocks your key in this browser. The relik is decrypted here; the key never leaves.</p><p>This browser can remember the unlock while you're signed in and still have access. Clearing site data removes it. Actions like granting access still need your passkey.</p>${acts(slab('Unlock with passkey', '7a', TAP))}<div class="passkey-sign-in ab-below">${noPasskey}</div></div></main>`,
+      { flow: [['Authorize it, then come back', '1d']] },
+    ],
+
+    ['7a', 'A private relik opens by itself', () => relik()],
+    ['7b', 'Share it', () => share(false)],
+    [
+      '7c',
+      'Confirm an action',
+      () =>
+        share(false) +
+        sheet(
+          `Share with ${mail(MARTIN)}?`,
+          `<p>They can view version 3 and later ones. Relik emails them.</p>${fine(`You are doing this as ${mail(ME)}, from an authorized browser.`)}`,
+          slab('Share', '7d', 'Sharing'),
+          '7b',
+          true
+        ),
+    ],
+    ['7d', 'Shared', () => share(true)],
+    ['7e', 'Decide', choose],
+    ['7f', 'Confirm the stamp', confirmStamp],
+    ['7g', 'Stamped, marked authorized browser', stamped],
+  ];
+
+  /* ---------- drawing and pressing ---------- */
+  const $ = (s, at = document) => at.querySelector(s);
+  const $$ = (s) => document.querySelectorAll(s);
+  const root = $('.product');
+  const page = $('.page', root);
+  const byKey = new Map(STATES.map((s) => [s[0], s]));
+  /* #2b opens a state. #2b/phone/dark also sets the width and theme. */
+  const address = () => {
+    try {
+      return location.hash.slice(1).split('/');
+    } catch {
+      return [];
+    }
+  };
+  const asked = address();
+  let state = byKey.has(asked[0]) ? asked[0] : '1a';
+  let about = [];
+  let width = asked.includes('phone') ? 'phone' : 'desktop';
+  let theme =
+    asked.find((p) => p === 'dark' || p === 'light') ??
+    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  let run = 0;
+
+  function draw(focus = false) {
+    const [key, , view, { flow = [], see } = {}] = byKey.get(state);
+    run += 1;
+    document.body.dataset.width = width;
+    root.dataset.theme = theme;
+    root
+      .querySelectorAll(':scope > .sheet-back, :scope > .toast')
+      .forEach((n) => n.remove());
+    page.innerHTML = view(...about);
+    const dialog = $('.sheet-back', page);
+    if (dialog) root.append(dialog);
+    page.inert = Boolean(dialog);
+    page.scrollTop = 0;
+    /* Panels hang below the strip on a wide screen and below the bar on a phone. */
+    const strip = root.clientWidth >= 1024 ? $('.private-strip', page) : null;
+    const under = strip ?? $('.bar', page);
+    const top = `${Math.round(under.getBoundingClientRect().bottom - root.getBoundingClientRect().top)}px`;
+    root.style.setProperty('--panel-top', top);
+    root.style.setProperty('--decision-top', top);
+    if (see) {
+      const stage = $('.stage-dashboard', page);
+      const box = stage.scrollHeight > stage.clientHeight + 1 ? stage : page;
+      const offset = (at) =>
+        at.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      box.scrollTop += offset($(see, page)) - (box === page ? 68 : 16);
+      const outcome = $(`${see} .dash-outcome`, page);
+      if (outcome)
+        box.scrollTop += Math.max(0, offset(outcome) + 72 - box.clientHeight);
+    }
+    if (focus)
+      $(
+        dialog ? '.sheet h2' : '.panel-title, .decision-title, .card-title',
+        root
+      )?.focus({ preventScroll: true });
+
+    for (const b of $$('[data-width-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.widthTo === width));
+    for (const b of $$('[data-theme-to]'))
+      b.setAttribute('aria-pressed', String(b.dataset.themeTo === theme));
+    for (const b of $$('.review nav button'))
+      b.setAttribute('aria-current', String(b.dataset.key === key));
+    $('#pick').value = key;
+    $('.outside').hidden = flow.length === 0;
+    $('.outside div').replaceChildren(
+      ...flow.map(([label, to, w]) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.onclick = () => go(to, w);
+        return b;
+      })
+    );
+    try {
+      history.replaceState(
+        null,
+        '',
+        `#${key}${width === 'phone' ? '/phone' : ''}/${theme}`
+      );
+    } catch {
+      /* sandboxed: the address stays as it is */
+    }
+  }
+  function go(to, w) {
+    const [key, ...rest] = to.split(':');
+    state = key;
+    about = rest;
+    if (w) width = w;
+    draw(true);
+  }
+  function toast(text) {
+    $('.toast', root)?.remove();
+    const mine = Object.assign(document.createElement('div'), {
+      className: 'toast',
+      textContent: text,
+    });
+    mine.setAttribute('role', 'status');
+    root.append(mine);
+    setTimeout(() => mine.remove(), 2600);
+  }
+  root.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-go], [data-toast]');
+    if (!t || t.disabled) return;
+    e.preventDefault();
+    if (t.dataset.toast) return toast(t.dataset.toast);
+    if (!t.dataset.wait) return go(t.dataset.go);
+    /* A tap or a request is shown the way the viewer shows it: the control waits, then acts. */
+    t.disabled = true;
+    t.setAttribute('data-waiting', '');
+    t.textContent = t.dataset.wait;
+    const mine = run;
+    setTimeout(() => mine === run && go(t.dataset.go), 900);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape')
+      (
+        $('.sheet [data-cancel]') ?? $('.panel-close, .decision-close')
+      )?.click();
+  });
+
+  for (const [n, title] of Object.entries(GROUPS)) {
+    const group = Object.assign(document.createElement('optgroup'), {
+      label: title,
+    });
+    $('.review nav').append(
+      Object.assign(document.createElement('h2'), { textContent: title })
+    );
+    for (const [key, name] of STATES.filter(([k]) => k[0] === n)) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.key = key;
+      for (const t of [key, name])
+        b.append(
+          Object.assign(document.createElement('span'), { textContent: t })
+        );
+      b.onclick = () => go(key);
+      $('.review nav').append(b);
+      group.append(new Option(`${key}  ${name}`, key));
+    }
+    $('#pick').append(group);
+  }
+  $('#pick').onchange = (e) => go(e.target.value);
+  for (const b of $$('[data-width-to]'))
+    b.onclick = () => {
+      width = b.dataset.widthTo;
+      draw();
+    };
+  for (const b of $$('[data-theme-to]'))
+    b.onclick = () => {
+      theme = b.dataset.themeTo;
+      draw();
+    };
+  $('#list-toggle').onclick = (e) => {
+    const off = document.body.dataset.list !== 'off';
+    document.body.dataset.list = off ? 'off' : 'on';
+    e.currentTarget.textContent = off ? 'Show states' : 'Hide';
+    draw();
+  };
+  addEventListener('hashchange', () => {
+    const [key] = address();
+    if (byKey.has(key) && key !== state) go(key);
+  });
+  draw();
+  $('.review nav [aria-current="true"]')?.scrollIntoView({ block: 'nearest' });
+})();
+</script>
+</body>
+</html>

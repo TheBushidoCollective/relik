@@ -15,7 +15,11 @@ import { normalizeEmail } from './email.ts';
 import { RelicFormatError } from './errors.ts';
 import { encodeCrockford } from './id.ts';
 import { hpkeOpen, hpkeSeal, type HpkeRecipient } from './hpke.ts';
-import type { AccessLevel, AccessSubjectKind } from './private-wire.ts';
+import type {
+  AccessLevel,
+  AccessSubjectKind,
+  BrowserAssertionPurpose,
+} from './private-wire.ts';
 
 export type { HpkeRecipient } from './hpke.ts';
 export * from './private-wire.ts';
@@ -40,10 +44,13 @@ const WRAP_LABEL = utf8('relic/wrap/v1');
 const KEY_COMMIT_LABEL = utf8('relic/key-commit/v1');
 const KEK_LABEL = utf8('relic/identity-kek/v1');
 const BUNDLE_LABEL = utf8('relic/identity-bundle/v1');
+const HANDOFF_LABEL = utf8('relic/identity-handoff/v1');
 const ATTEST_LABEL = utf8('relic-attest/v1');
 const STATEMENT_PREFIX = 'relic-statement/v1';
 /** The consent a signer agrees to, bound into every signature statement. */
 export const SIGN_CONSENT_ID = 'relic/sign-consent/v1';
+/** The consent of a signer whose approval is an authorized browser's, not a passkey's. */
+export const SIGN_CONSENT_BROWSER_ID = 'relic/sign-consent/v2';
 
 /** The statement kinds, one per signed or device-signed message (section 4.3). */
 export type StatementKind =
@@ -78,7 +85,12 @@ export type StatementKind =
   | 'access_level'
   | 'link_join'
   | 'edit_publish'
-  | 'editor_block';
+  | 'editor_block'
+  | 'browser_enroll'
+  | 'browser_cert'
+  | 'browser_revocation'
+  | 'browser_assertion'
+  | 'device_authority';
 
 export interface IdentityRegisterStatement {
   readonly at: number;
@@ -297,12 +309,13 @@ export interface SigningCancelStatement {
 /**
  * One signer's signature on one exact version. A public signature carries no
  * identity (`signer_identity_id` and `opened_receipt_sha256` are null); the
- * passkey assertion is its only proof.
+ * passkey assertion, or the authorized browser's, is its only proof. `consent`
+ * is v2 exactly when that proof is a browser's.
  */
 export interface SignatureStatement {
   readonly at: number;
   readonly ciphertext_sha256: string;
-  readonly consent: typeof SIGN_CONSENT_ID;
+  readonly consent: typeof SIGN_CONSENT_ID | typeof SIGN_CONSENT_BROWSER_ID;
   readonly content_mac: string;
   readonly mark_sha256: string;
   readonly opened_receipt_sha256: string | null;
@@ -419,6 +432,56 @@ export interface PublicCopySettingsStatement {
   readonly relic_id: string;
 }
 
+/** A new browser proving it holds the keys it enrolls. Signed by the browser key. */
+export interface BrowserEnrollStatement {
+  readonly at: number;
+  readonly browser_id: string;
+  readonly label: string;
+}
+
+/** The owner identity's certificate for one authorized browser. */
+export interface BrowserCertStatement {
+  readonly at: number;
+  readonly browser_fingerprint: string;
+  readonly browser_id: string;
+  readonly kem_public_key: string;
+  readonly label: string;
+  readonly owner_identity_id: string;
+  readonly sig_public_key: string;
+}
+
+/** The owner identity's removal of one authorized browser. */
+export interface BrowserRevocationStatement {
+  readonly at: number;
+  readonly browser_id: string;
+  readonly owner_identity_id: string;
+}
+
+/**
+ * What an authorized browser signs in place of a passkey assertion. For an
+ * attestation `challenge` is the base64url of `attestationChallenge`; for
+ * `decide` and `sign_in` it is the server's random challenge.
+ */
+export interface BrowserAssertionStatement {
+  readonly at: number;
+  readonly browser_id: string;
+  readonly challenge: string;
+  readonly identity_id: string;
+  readonly origin: string;
+  readonly purpose: BrowserAssertionPurpose;
+}
+
+/**
+ * The owner's choice of whether one machine may authorize browsers. It is not a
+ * field of `device_cert`, whose parser in installed clients refuses new keys.
+ */
+export interface DeviceAuthorityStatement {
+  readonly at: number;
+  readonly authorize_browsers: boolean;
+  readonly device_id: string;
+  readonly owner_identity_id: string;
+}
+
 export interface StatementMap {
   readonly identity_register: IdentityRegisterStatement;
   readonly identity_bind: IdentityBindStatement;
@@ -452,6 +515,11 @@ export interface StatementMap {
   readonly link_join: LinkJoinStatement;
   readonly edit_publish: EditPublishStatement;
   readonly editor_block: EditorBlockStatement;
+  readonly browser_enroll: BrowserEnrollStatement;
+  readonly browser_cert: BrowserCertStatement;
+  readonly browser_revocation: BrowserRevocationStatement;
+  readonly browser_assertion: BrowserAssertionStatement;
+  readonly device_authority: DeviceAuthorityStatement;
 }
 
 /** The reason a statement was refused. The service reports it as `statement_check`. */
@@ -895,6 +963,14 @@ export function deviceIdOf(
   return keyPairId('relic/device/v1', kemPub, sigPub);
 }
 
+/** `browserId = hex(SHA-256("relic/browser/v1" || 0x00 || kemPub || sigPub))`. */
+export function browserIdOf(
+  kemPub: Uint8Array,
+  sigPub: Uint8Array
+): Promise<string> {
+  return keyPairId('relic/browser/v1', kemPub, sigPub);
+}
+
 /** `kemKeyId = SHA-256(kemPub)`, 32 raw bytes. The wrap AAD and the wire `recipient_key_id`. */
 export async function kemKeyIdOf(kemPub: Uint8Array): Promise<Uint8Array> {
   requireLength(kemPub, 65, 'KEM public key');
@@ -1000,6 +1076,16 @@ export async function identityFingerprint(
 /** The device fingerprint: the first 20 bytes of SHA-256("relic/device-fp/v1" || 0x00 || deviceId). */
 export async function deviceFingerprint(deviceId: string): Promise<string> {
   const digest = await sha256(utf8('relic/device-fp/v1'), NUL, hex32(deviceId));
+  return encodeCrockford(digest.subarray(0, 20));
+}
+
+/** The browser fingerprint: the first 20 bytes of SHA-256("relic/browser-fp/v1" || 0x00 || browserId). */
+export async function browserFingerprint(browserId: string): Promise<string> {
+  const digest = await sha256(
+    utf8('relic/browser-fp/v1'),
+    NUL,
+    hex32(browserId)
+  );
   return encodeCrockford(digest.subarray(0, 20));
 }
 
@@ -1281,6 +1367,88 @@ export async function decryptIdentityBundle(
   });
 }
 
+/** An authorized browser or a machine that the identity bundle is sealed to. */
+export interface Holder {
+  readonly kind: 'browser' | 'device';
+  /** `browserIdOf` or `deviceIdOf` of the holder's keys. */
+  readonly id: string;
+  readonly kemPublicKey: Uint8Array;
+}
+
+/** Where a handoff reads the identity from: a passkey bundle, or a holder's own seal. */
+export type IdentitySource =
+  | {
+      readonly kind: 'passkey';
+      readonly kek: CryptoKey;
+      readonly bundle: string;
+      readonly rawCredentialId: Uint8Array;
+    }
+  | {
+      readonly kind: 'holder';
+      readonly holder: Holder;
+      readonly recipient: HpkeRecipient;
+      readonly sealed: string;
+    };
+
+/**
+ * Seal an identity bundle to one holder: base64url of HPKE `enc || ct`, bound
+ * to the identity, the holder's kind and id, and its KEM key. Refuses, with
+ * `IdentityBundleError`, a source that does not open or whose keys are not
+ * `identityId`. The plaintext is zeroed and never leaves this function.
+ */
+export async function handOffIdentity(p: {
+  source: IdentitySource;
+  identityId: string;
+  to: Holder;
+}): Promise<string> {
+  let plaintext: Uint8Array | undefined;
+  try {
+    const { source } = p;
+    plaintext =
+      source.kind === 'passkey'
+        ? await decryptBundle(
+            source.kek,
+            source.bundle,
+            bundleAad(p.identityId, source.rawCredentialId)
+          )
+        : await openHandoff({ ...source, identityId: p.identityId });
+    await identityFrom(plaintext, p.identityId);
+    const { enc, ct } = await hpkeSeal({
+      recipientPublicKey: p.to.kemPublicKey,
+      info: handoffInfo(p.identityId, p.to),
+      aad: await kemKeyIdOf(p.to.kemPublicKey),
+      plaintext,
+    });
+    return encodeBase64url(concat(enc, ct));
+  } catch {
+    throw new IdentityBundleError();
+  } finally {
+    plaintext?.fill(0);
+  }
+}
+
+/**
+ * Open a handed identity and rebuild non-extractable keys. Refuses, with
+ * `IdentityBundleError`, another holder's keys, a wrong kind, holder id or
+ * identity id, and a tampered seal.
+ */
+export async function openHandedIdentity(p: {
+  holder: Holder;
+  recipient: HpkeRecipient;
+  sealed: string;
+  identityId: string;
+}): Promise<IdentityKeys> {
+  let plaintext: Uint8Array | undefined;
+  try {
+    plaintext = await openHandoff(p);
+    return await identityFrom(plaintext, p.identityId);
+  } catch {
+    throw new IdentityBundleError();
+  } finally {
+    plaintext?.fill(0);
+  }
+}
+
 export function encodeBase64url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -1479,6 +1647,37 @@ function base64urlBytes(min: number, max: number, firstByte?: number): Rule {
   };
 }
 
+/** Every purpose a browser assertion may name. Typed so a new purpose cannot be left out. */
+const BROWSER_PURPOSES: Readonly<Record<BrowserAssertionPurpose, true>> = {
+  identity_register: true,
+  identity_bind: true,
+  identity_settings: true,
+  access_request: true,
+  grant: true,
+  revoke: true,
+  delete: true,
+  device_approve: true,
+  device_revoke: true,
+  recovery_designate: true,
+  owner_publish: true,
+  relic_settings: true,
+  public_copy: true,
+  public_copy_settings: true,
+  signing_request: true,
+  signing_cancel: true,
+  sign: true,
+  link_edit: true,
+  access_level: true,
+  browser_approve: true,
+  browser_revoke: true,
+  device_authority: true,
+  decide: true,
+  sign_in: true,
+};
+
+/** A web origin: scheme and authority, with no path, query or trailing slash. */
+const ORIGIN: Rule = text(/^https?:\/\/[^\s/?#]+$/);
+
 const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
   {
     identity_register: {
@@ -1667,7 +1866,10 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
     signature: {
       at: AT,
       ciphertext_sha256: HEX_ID,
-      consent: literal(SIGN_CONSENT_ID),
+      consent: either(
+        literal(SIGN_CONSENT_ID),
+        literal(SIGN_CONSENT_BROWSER_ID)
+      ),
       content_mac: HEX_ID,
       mark_sha256: HEX_ID,
       opened_receipt_sha256: nullable(HEX_ID),
@@ -1732,6 +1934,39 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
       reader_identity_id: HEX_ID,
       relic_id: RELIC_ID,
       version: integer(1),
+    },
+    browser_enroll: {
+      at: AT,
+      browser_id: HEX_ID,
+      label: LABEL,
+    },
+    browser_cert: {
+      at: AT,
+      browser_fingerprint: FINGERPRINT_TYPED,
+      browser_id: HEX_ID,
+      kem_public_key: PUBLIC_KEY,
+      label: LABEL,
+      owner_identity_id: HEX_ID,
+      sig_public_key: PUBLIC_KEY,
+    },
+    browser_revocation: {
+      at: AT,
+      browser_id: HEX_ID,
+      owner_identity_id: HEX_ID,
+    },
+    browser_assertion: {
+      at: AT,
+      browser_id: HEX_ID,
+      challenge: NONCE,
+      identity_id: HEX_ID,
+      origin: ORIGIN,
+      purpose: oneOf(...Object.keys(BROWSER_PURPOSES)),
+    },
+    device_authority: {
+      at: AT,
+      authorize_browsers: BOOL,
+      device_id: HEX_ID,
+      owner_identity_id: HEX_ID,
     },
   };
 
@@ -1897,9 +2132,22 @@ export async function openKeyPairs(
   bundle: string,
   aad: Uint8Array
 ): Promise<BundledKeyPairs> {
+  const plaintext = await decryptBundle(key, bundle, aad);
+  try {
+    return await keyPairsFrom(plaintext);
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+async function decryptBundle(
+  key: CryptoKey,
+  bundle: string,
+  aad: Uint8Array
+): Promise<Uint8Array> {
   const sealed = decodeBase64url(bundle);
   if (sealed.length < 12 + 16) throw new IdentityBundleError();
-  const plaintext = new Uint8Array(
+  return new Uint8Array(
     await crypto.subtle.decrypt(
       {
         name: 'AES-GCM',
@@ -1911,6 +2159,10 @@ export async function openKeyPairs(
       bufferSource(sealed.subarray(12))
     )
   );
+}
+
+/** Parse a bundle's plaintext and import its keys as non-extractable. */
+async function keyPairsFrom(plaintext: Uint8Array): Promise<BundledKeyPairs> {
   const payload: unknown = JSON.parse(
     new TextDecoder('utf-8', { fatal: true }).decode(plaintext)
   );
@@ -1974,17 +2226,58 @@ async function openBundle(
   identityId: string,
   rawCredentialId: Uint8Array
 ): Promise<IdentityKeys> {
-  const keys = await openKeyPairs(
+  const plaintext = await decryptBundle(
     kek,
     bundle,
     bundleAad(identityId, rawCredentialId)
   );
+  try {
+    return await identityFrom(plaintext, identityId);
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+/** The bundle's keys, refused unless their public halves hash to `identityId`. */
+async function identityFrom(
+  plaintext: Uint8Array,
+  identityId: string
+): Promise<IdentityKeys> {
+  const keys = await keyPairsFrom(plaintext);
   if (
     (await identityIdOf(keys.kemPublicKey, keys.sigPublicKey)) !== identityId
   ) {
     throw new IdentityBundleError();
   }
   return { ...keys, identityId };
+}
+
+function handoffInfo(identityId: string, holder: Holder): Uint8Array {
+  return concat(
+    HANDOFF_LABEL,
+    NUL,
+    hex32(identityId),
+    utf8(holder.kind),
+    NUL,
+    hex32(holder.id)
+  );
+}
+
+async function openHandoff(p: {
+  holder: Holder;
+  recipient: HpkeRecipient;
+  sealed: string;
+  identityId: string;
+}): Promise<Uint8Array> {
+  const bytes = decodeBase64url(p.sealed);
+  // Copies, so a recipient's `dh` that reads `peer.buffer` sees only the point.
+  return hpkeOpen({
+    recipient: p.recipient,
+    enc: bytes.slice(0, 65),
+    ct: bytes.slice(65),
+    info: handoffInfo(p.identityId, p.holder),
+    aad: await kemKeyIdOf(p.holder.kemPublicKey),
+  });
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

@@ -23,7 +23,9 @@ import type { ViewerDeps } from '../viewer.ts';
 export interface SigningOptions {
   readonly nonce: string;
   readonly expires_at: string;
-  readonly public_key: Omit<RequestOptionsJSON, 'challenge'>;
+  /** Null in an authorized browser's session, which signs with its own key. */
+  readonly public_key: Omit<RequestOptionsJSON, 'challenge'> | null;
+  readonly browser?: { readonly browser_id: string };
   readonly request_id: string;
   readonly version: number;
   readonly version_digest: string;

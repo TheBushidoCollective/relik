@@ -23,6 +23,7 @@ import {
   parseSigningCertificate,
   layoutCiphertextSha256,
   sealSigningLayout,
+  signatureEvidence,
   signingRequestSha256,
   verifySigningCertificate,
   verifySigningRequest,
@@ -267,7 +268,7 @@ export async function requestSignatures(
       ? signers.map(({ email }) => {
           const url = relicUrl(deps.relicOrigin, input.relicId, key);
           const subject = 'Please sign this relik';
-          const text = `Please open this link to review and sign:\n\n${url}\n\nYour passkey approval signs this exact version. Relik does not verify identity or claim electronic signatures are legally binding.`;
+          const text = `Please open this link to review and sign:\n\n${url}\n\nYour approval, by passkey or an authorized browser, signs this exact version. Relik does not verify identity or claim electronic signatures are legally binding.`;
           return {
             to: email,
             subject,
@@ -436,7 +437,7 @@ export async function readSigning(
                 statement: record.statement,
                 identity_signature: record.identity_signature ?? '',
                 mark_ciphertext: record.mark_ciphertext,
-                webauthn: record.webauthn,
+                ...signatureEvidence(record),
                 signer_identity: signer.identity,
                 opened_receipt: record.opened_receipt,
               },
@@ -468,6 +469,10 @@ export async function readSigning(
           served_at: signer.served_at,
           opened_at: signer.opened_at,
           signature_verification: signatureVerification,
+          ...(signatureVerification === 'cryptographically_valid' &&
+          record?.browser !== undefined
+            ? { evidence: 'authorized_browser' as const }
+            : {}),
           signer_identity_trust:
             local.access === 'private' &&
             signatureVerification === 'cryptographically_valid'

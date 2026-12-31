@@ -50,15 +50,26 @@ import {
   registrationResponseToJSON,
   requestOptionsFromJSON,
 } from './passkey-common.ts';
+import { announceRemoved } from './private/browser-key.ts';
+import { authorizeBrowserOffer } from './private/browser-marker.ts';
+import { passkeyFree } from './private/fingerprint-input.ts';
+import { browserOpsOf } from './private/ops.ts';
+import { readOwnSession } from './private/own-session.ts';
 
 /* ---------- copy ---------- */
 
 export const DECISION_LEAD =
-  'A decision is a stamp on one exact version, made with a passkey. It is ' +
-  'separate from comments: nothing written in a comment counts as one.';
+  'A decision is a stamp on one exact version, made with a passkey or an ' +
+  'authorized browser. It is separate from comments: nothing written in a ' +
+  'comment counts as one.';
+/** The lead in an authorized browser, which is asked for no passkey. */
+const DECISION_LEAD_OWN =
+  'A decision is a stamp on one exact version. It is separate from ' +
+  'comments: nothing written in a comment counts as one.';
 export const DECISION_TOFU =
-  'The first passkey set up for an address becomes the only way to record ' +
-  'decisions as that address. Adding another later needs this one.';
+  'The first passkey set up for an address controls who can record decisions ' +
+  'as that address: that passkey, ones added with it, and browsers it ' +
+  'authorizes. Adding another passkey needs this one.';
 export const DECISION_LINK_REQUIRED = `${COPY_LINK_REQUIRED_LEAD} Email a new code, type it here, and setting up the passkey carries on. Nothing was recorded.`;
 export const DECISION_CANCELLED = 'Cancelled. Nothing was recorded.';
 export const DECISION_UNAVAILABLE =
@@ -130,7 +141,29 @@ export interface DecisionPanelHandle {
 interface DecisionOptions {
   readonly version: number;
   readonly versionDigest: string;
-  readonly publicKey: RequestOptionsJSON;
+  /** What confirms it: a passkey, or this authorized browser's own key. */
+  readonly confirm:
+    | { readonly kind: 'passkey'; readonly publicKey: RequestOptionsJSON }
+    | { readonly kind: 'browser'; readonly challenge: string };
+}
+
+function confirmationOf(
+  body: Record<string, unknown>
+): DecisionOptions['confirm'] | undefined {
+  const { browser } = body;
+  if (typeof browser === 'object' && browser !== null) {
+    const { challenge } = browser as Record<string, unknown>;
+    return typeof challenge === 'string'
+      ? { kind: 'browser', challenge }
+      : undefined;
+  }
+  const publicKey = parseRequestOptions(body.public_key);
+  return publicKey === undefined ? undefined : { kind: 'passkey', publicKey };
+}
+
+/** The line that offers to authorize this browser, where it has no key. */
+function offer(deps: ViewerDeps): HTMLElement[] {
+  return passkeyFree(deps) ? [] : [authorizeBrowserOffer()];
 }
 
 type PasskeyStep =
@@ -329,6 +362,9 @@ function parseRecord(value: unknown): DecisionRecord | undefined {
     author: r.author,
     created_at: r.created_at,
     version_digest: r.version_digest,
+    ...(r.confirmed_by === 'passkey' || r.confirmed_by === 'authorized_browser'
+      ? { confirmed_by: r.confirmed_by }
+      : {}),
   };
 }
 
@@ -355,6 +391,14 @@ export function openDecisionPanel(
   let session: SessionState | undefined;
   let lapsed = false;
   let step: Step = { kind: 'choose' };
+  /** This browser's own key signed it in, so deciding asks for no passkey. */
+  let own = false;
+  const browser = browserOpsOf(deps);
+  const readSession = async (): Promise<SessionState> => {
+    const answer = await readOwnSession(deps, options.readSession);
+    own = answer.own;
+    return answer.session;
+  };
   let open = true;
   let inFlight: Promise<void> = Promise.resolve();
   let channel: BroadcastChannel | undefined;
@@ -487,6 +531,17 @@ export function openDecisionPanel(
         who.appendChild(el('span', 'decision-you', 'you'));
       }
       row.append(mark(record.verdict), who, timeEl(record.created_at));
+      if (record.confirmed_by !== undefined) {
+        row.appendChild(
+          el(
+            'span',
+            'decision-how',
+            record.confirmed_by === 'authorized_browser'
+              ? 'Made in an authorized browser'
+              : 'Made with a passkey'
+          )
+        );
+      }
       if (entry.history.length > 0) {
         const details = el('details', 'decision-history');
         const n = entry.history.length;
@@ -561,9 +616,11 @@ export function openDecisionPanel(
         'p',
         'decision-fine',
         asking === undefined
-          ? 'You choose here, then confirm with your passkey. A later ' +
+          ? `You choose here, then confirm${own ? '' : ' with your passkey'}. A later ` +
               'decision replaces this one as yours; both stay on the record.'
-          : 'Asking Relik for a passkey challenge.'
+          : own
+            ? 'Asking Relik.'
+            : 'Asking Relik for a passkey challenge.'
       )
     );
     return box;
@@ -815,7 +872,7 @@ export function openDecisionPanel(
         ICON_KEY
       );
       add.setAttribute('data-passkey-add', '');
-      box.append(add, notNow);
+      box.append(add, notNow, ...offer(deps));
       return box;
     }
     if (passkey.phase === 'working') {
@@ -892,7 +949,8 @@ export function openDecisionPanel(
         'Your device keeps the private key. Relik stores the public key, ' +
           'under a hash of your address, and never receives the private one.'
       ),
-      notNow
+      notNow,
+      ...offer(deps)
     );
     return box;
   };
@@ -905,12 +963,16 @@ export function openDecisionPanel(
     const box = el('section', 'decision-ticket');
     box.setAttribute('data-verdict', verdict);
     box.appendChild(el('h3', '', `${verb(verdict)} version ${view.version}`));
+    const inBrowser = decisionOptions.confirm.kind === 'browser';
     box.appendChild(
       facts([
         ['Verdict', pastTense(verdict)],
         ['Version', `${view.version} of ${newest()}`],
         ['File', digestChip(decisionOptions.versionDigest)],
         ['As', plain(sessionEmail() ?? '')],
+        ...(inBrowser
+          ? [['From', 'An authorized browser, not a passkey'] as const]
+          : []),
       ])
     );
     box.appendChild(
@@ -925,10 +987,12 @@ export function openDecisionPanel(
     const go = pressable(
       'decision-confirm',
       working
-        ? 'Waiting for your passkey'
-        : `${verb(verdict)} version ${view.version} with your passkey`,
+        ? inBrowser
+          ? 'Recording'
+          : 'Waiting for your passkey'
+        : `${verb(verdict)} version ${view.version}${inBrowser ? '' : ' with your passkey'}`,
       () => confirmDecision(verdict, decisionOptions),
-      ICON_KEY
+      inBrowser ? ICON_VERDICT[verdict] : ICON_KEY
     );
     go.setAttribute('data-verdict', verdict);
     go.setAttribute('data-decision-confirm', '');
@@ -944,14 +1008,18 @@ export function openDecisionPanel(
     }
     box.appendChild(actions);
     if (working) {
-      box.append(
-        el('div', 'decision-waiting'),
-        el(
-          'p',
-          'decision-fine',
-          'Confirm on your device. Nothing is recorded until it answers.'
-        )
-      );
+      box.appendChild(el('div', 'decision-waiting'));
+      if (!inBrowser) {
+        box.appendChild(
+          el(
+            'p',
+            'decision-fine',
+            'Confirm on your device. Nothing is recorded until it answers.'
+          )
+        );
+      }
+    } else if (!inBrowser) {
+      box.append(...offer(deps));
     }
     return box;
   };
@@ -1038,8 +1106,15 @@ export function openDecisionPanel(
         return {
           title: 'This browser cannot use passkeys',
           detail:
-            'A decision has to be confirmed with a passkey. Open this link ' +
-            'in a browser that supports them. Nothing was recorded.',
+            'A decision is confirmed with a passkey or an authorized browser. ' +
+            'Open this link in a browser that supports passkeys, or authorize ' +
+            'this one. Nothing was recorded.',
+          extra: authorizeBrowserOffer(),
+        };
+      case 'browser_revoked':
+        return {
+          title: 'This browser was removed',
+          detail: 'It can no longer act as you. Nothing was recorded.',
         };
       case 'service_paused':
         return {
@@ -1091,6 +1166,11 @@ export function openDecisionPanel(
           `${plain(record.author)} \u00b7 ${when(record.created_at)} UTC`
         )
       );
+      if (record.confirmed_by === 'authorized_browser') {
+        stamp.appendChild(
+          el('div', 'decision-stamp-line', 'Authorized browser')
+        );
+      }
       const actions = el('div', 'decision-actions');
       actions.append(
         pressable('action primary', 'Done', () => closePanel(true)),
@@ -1143,7 +1223,8 @@ export function openDecisionPanel(
           ),
           pressable('decision-secondary', 'Add a passkey on this device', () =>
             enterPasskey(verdict)
-          )
+          ),
+          ...offer(deps)
         );
       }
       return box;
@@ -1187,7 +1268,9 @@ export function openDecisionPanel(
   const body = (): HTMLElement => {
     const box = el('div', 'decision-body');
     box.append(...staleNotice());
-    box.appendChild(el('p', 'decision-lead', DECISION_LEAD));
+    box.appendChild(
+      el('p', 'decision-lead', own ? DECISION_LEAD_OWN : DECISION_LEAD)
+    );
     if (view.folder) {
       box.appendChild(
         el(
@@ -1355,6 +1438,8 @@ export function openDecisionPanel(
     paint();
     track(
       (async () => {
+        // A lapsed session would answer with a passkey ceremony instead.
+        if (own) await readSession();
         const reply = await api(decisionsPath('/options'), {
           version: view.version,
           verdict,
@@ -1364,9 +1449,9 @@ export function openDecisionPanel(
         });
         if (!open) return;
         if (reply.ok) {
-          const publicKey = parseRequestOptions(reply.body.public_key);
+          const confirm = confirmationOf(reply.body);
           const digest = reply.body.version_digest;
-          if (publicKey === undefined || !isDigest(digest)) {
+          if (confirm === undefined || !isDigest(digest)) {
             showOutcome(verdict, {
               state: 'error',
               code: 'malformed_options',
@@ -1391,7 +1476,7 @@ export function openDecisionPanel(
             options: {
               version: view.version,
               versionDigest: digest,
-              publicKey,
+              confirm,
             },
           };
           paint();
@@ -1653,11 +1738,115 @@ export function openDecisionPanel(
     );
   }
 
+  /** Sends what confirmed the decision, and paints the answer. */
+  async function submitDecision(
+    verdict: DecisionVerdict,
+    decisionOptions: DecisionOptions,
+    proof:
+      | { readonly credential: AuthenticationResponseJSON }
+      | { readonly browser: unknown }
+  ): Promise<void> {
+    const reply = await api(decisionsPath(''), {
+      version: decisionOptions.version,
+      verdict,
+      ...(options.shareProof === undefined
+        ? {}
+        : { share_proof: await options.shareProof() }),
+      // The digest of the bytes this page decrypted, never the service's
+      // echo: the binding must not rest on the equality check above.
+      version_digest: view.versionDigest,
+      ...proof,
+    });
+    if (!open) return;
+    if (reply.ok) {
+      const record = parseRecord(reply.body);
+      if (record === undefined) {
+        showOutcome(verdict, {
+          state: 'error',
+          code: 'malformed_decision',
+          from: 'decide',
+        });
+        return;
+      }
+      if (list.kind === 'listed') {
+        const records = list.records.some((r) => r.id === record.id)
+          ? list.records
+          : [...list.records, record];
+        settleList({
+          kind: 'listed',
+          currentVersion: list.currentVersion,
+          records,
+        });
+      }
+      showOutcome(verdict, {
+        state: 'recorded',
+        code: 'recorded',
+        record,
+        from: 'decide',
+      });
+      await refreshList();
+      return;
+    }
+    if (reply.code === 'passkey_required') {
+      enterPasskey(verdict);
+      return;
+    }
+    if (needsSignIn(reply.code)) {
+      lapse();
+      return;
+    }
+    if (reply.code === 'browser_revoked') announceRemoved();
+    errorOutcome(verdict, reply, 'decide');
+  }
+
+  /** The press on the confirm button is the whole ceremony here. */
+  function signDecision(
+    verdict: DecisionVerdict,
+    decisionOptions: DecisionOptions,
+    challenge: string
+  ): void {
+    step = { kind: 'working', verdict, options: decisionOptions };
+    paint();
+    track(
+      (async () => {
+        let assertion: unknown;
+        try {
+          assertion = await browser.signAssertion(deps, {
+            purpose: 'decide',
+            challenge,
+          });
+        } catch (error) {
+          if (!open) return;
+          const code =
+            error instanceof Error &&
+            'code' in error &&
+            typeof error.code === 'string'
+              ? error.code
+              : 'browser_key_failed';
+          if (needsSignIn(code)) {
+            lapse();
+            return;
+          }
+          if (code === 'browser_revoked') announceRemoved();
+          showOutcome(verdict, { state: 'error', code, from: 'decide' });
+          return;
+        }
+        if (!open) return;
+        await submitDecision(verdict, decisionOptions, { browser: assertion });
+      })()
+    );
+  }
+
   /** Step 5: the ceremony, started synchronously inside the confirm press. */
   function confirmDecision(
     verdict: DecisionVerdict,
     decisionOptions: DecisionOptions
   ): void {
+    if (decisionOptions.confirm.kind === 'browser') {
+      signDecision(verdict, decisionOptions, decisionOptions.confirm.challenge);
+      return;
+    }
+    const { publicKey } = decisionOptions.confirm;
     const api_ = credentials();
     if (api_ === undefined) {
       showOutcome(verdict, {
@@ -1670,7 +1859,7 @@ export function openDecisionPanel(
     let pending: Promise<Credential | null>;
     try {
       pending = api_.get({
-        publicKey: requestOptionsFromJSON(decisionOptions.publicKey),
+        publicKey: requestOptionsFromJSON(publicKey),
         signal: ceremonySignal(),
       });
     } catch (error) {
@@ -1713,56 +1902,7 @@ export function openDecisionPanel(
           });
           return;
         }
-        const reply = await api(decisionsPath(''), {
-          version: decisionOptions.version,
-          verdict,
-          ...(options.shareProof === undefined
-            ? {}
-            : { share_proof: await options.shareProof() }),
-          // The digest of the bytes this page decrypted, never the service's
-          // echo: the binding must not rest on the equality check above.
-          version_digest: view.versionDigest,
-          credential: json,
-        });
-        if (!open) return;
-        if (reply.ok) {
-          const record = parseRecord(reply.body);
-          if (record === undefined) {
-            showOutcome(verdict, {
-              state: 'error',
-              code: 'malformed_decision',
-              from: 'decide',
-            });
-            return;
-          }
-          if (list.kind === 'listed') {
-            const records = list.records.some((r) => r.id === record.id)
-              ? list.records
-              : [...list.records, record];
-            settleList({
-              kind: 'listed',
-              currentVersion: list.currentVersion,
-              records,
-            });
-          }
-          showOutcome(verdict, {
-            state: 'recorded',
-            code: 'recorded',
-            record,
-            from: 'decide',
-          });
-          await refreshList();
-          return;
-        }
-        if (reply.code === 'passkey_required') {
-          enterPasskey(verdict);
-          return;
-        }
-        if (needsSignIn(reply.code)) {
-          lapse();
-          return;
-        }
-        errorOutcome(verdict, reply, 'decide');
+        await submitDecision(verdict, decisionOptions, { credential: json });
       })()
     );
   }
@@ -1771,7 +1911,7 @@ export function openDecisionPanel(
 
   const recheck = async (): Promise<void> => {
     if (!open || session === undefined) return;
-    const discovered = await options.readSession();
+    const discovered = await readSession();
     if (!open) return;
     const before = session.kind === 'verified' ? session.email : session.kind;
     const after =
@@ -1833,15 +1973,14 @@ export function openDecisionPanel(
   opener.setAttribute('aria-expanded', 'true');
   paint('title');
 
-  const ready = Promise.all([
-    options.listDecisions(),
-    options.readSession(),
-  ]).then(([listed, discovered]) => {
-    if (!open) return;
-    session = discovered;
-    settleList(listed);
-    paint('title');
-  });
+  const ready = Promise.all([options.listDecisions(), readSession()]).then(
+    ([listed, discovered]) => {
+      if (!open) return;
+      session = discovered;
+      settleList(listed);
+      paint('title');
+    }
+  );
 
   return {
     element: dialog,

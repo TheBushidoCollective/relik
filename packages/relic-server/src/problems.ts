@@ -146,6 +146,15 @@ export type ProblemCode =
   | 'request_not_found'
   | 'request_limit_reached'
   | 'grant_not_found'
+  // Authorized browsers (`docs/plans/authorized-browsers` 3.4).
+  | 'browser_auth_unavailable'
+  | 'browser_not_found'
+  | 'browser_revoked'
+  | 'browser_sign_in_failed'
+  | 'invalid_browser'
+  | 'browser_authority_required'
+  | 'browser_limit_reached'
+  | 'device_revocations_required'
   // Sharing links (`docs/plans/sharing-links` D6).
   | SharingProblemCode
   // Public copies (`docs/plans/public-copy` 3.3).
@@ -270,6 +279,14 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   request_not_found: 404,
   request_limit_reached: 409,
   grant_not_found: 404,
+  browser_auth_unavailable: 403,
+  browser_not_found: 404,
+  browser_revoked: 401,
+  browser_sign_in_failed: 401,
+  invalid_browser: 400,
+  browser_authority_required: 403,
+  browser_limit_reached: 409,
+  device_revocations_required: 409,
   ...SHARING_PROBLEM_STATUS,
   public_copies_disabled: 403,
   invalid_public_copy: 400,
@@ -396,6 +413,16 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
     'Delete the whole relik to remove its current version',
   request_not_found: 'No such access request',
   grant_not_found: 'No such grant',
+  browser_auth_unavailable:
+    'Authorized browsers are not available for this address',
+  browser_not_found: 'No such authorized browser',
+  browser_revoked: 'This browser was removed',
+  browser_sign_in_failed: 'Browser sign-in did not work',
+  invalid_browser: 'Invalid authorized browser payload',
+  browser_authority_required: 'This machine may not authorize browsers',
+  browser_limit_reached: 'This address has too many authorized browsers',
+  device_revocations_required:
+    'Sign the revocation of every machine this removes',
   link_not_found: 'No such link',
   link_revoked: 'This link was turned off',
   link_expired: 'This link expired',
@@ -487,6 +514,9 @@ export interface ProblemExtensions {
   readonly needs?: 'view' | 'comment' | 'edit' | 'owner';
   readonly seal_check?: string;
   readonly device_check?: string;
+  readonly browser_check?: string;
+  /** The machines whose `device_revocation` a removal is missing. */
+  readonly device_ids?: readonly string[];
   readonly access_epoch?: number;
   readonly owner_epoch?: number;
   readonly copy_check?:

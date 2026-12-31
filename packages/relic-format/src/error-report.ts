@@ -128,6 +128,7 @@ export const ERROR_CLASSES = Object.freeze([
   'ChangedDuringOpen',
   'JsxCompilerUnavailableError',
   'PrivateApiError',
+  'BrowserStorageError',
   'PrfUnavailableError',
   'NoIdentityError',
   'PrivateRequestError',
@@ -302,6 +303,7 @@ export const MCP_ROUTES = Object.freeze([
   'relic_confirm_device',
   'relic_bind_owner',
   'relic_apply_suggestions',
+  'relic_authorize_browser',
   'process',
 ] as const);
 

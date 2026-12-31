@@ -37,6 +37,13 @@ export interface RelicConfig {
    * D10): an address list, or `all`. Opening and revoking always work.
    */
   readonly sharingLinks: 'all' | readonly string[];
+  /**
+   * Who may authorize browsers and use one (`docs/plans/authorized-browsers`
+   * 3.5): an address list, or `all`. It gates approval, machine authority,
+   * sign-in and every browser assertion. Listing and removal always work, so
+   * emptying it is a kill switch.
+   */
+  readonly authorizedBrowsers: 'all' | readonly string[];
   /** `refused` closes new old-style (link) publishes. Republishing them works. */
   readonly linkPublish: 'allowed' | 'refused';
   /** Link open, key and mint together, per IP. */
@@ -305,6 +312,7 @@ export const DEFAULT_CONFIG: RelicConfig = {
   privateBfcacheReauthorization: false,
   publicCopies: [],
   sharingLinks: [],
+  authorizedBrowsers: [],
   linkPublish: 'allowed',
   linkOpenRateLimit: { limit: 600, windowSeconds: 3600 },
   linkCreateRateLimit: { limit: 60, windowSeconds: 3600 },
