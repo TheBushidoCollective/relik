@@ -13,6 +13,7 @@ import {
   rememberIdentity,
   resumeIdentity,
 } from '../src/private/resume-store.ts';
+import { MemoryIndexedDB } from './memory-indexeddb.ts';
 import type { ViewerDeps } from '../src/viewer.ts';
 
 const ORIGIN = 'https://relik.test';
@@ -20,90 +21,6 @@ const RELIC = '01234567890123456789012345';
 const OTHER_RELIC = '99999999999999999999999999';
 const IDENTITY_ROUTE = '/api/identity/read-resume';
 const EXPIRY = '2026-12-08T12:00:00.000Z';
-
-// This fake serializes transactions and clones records like IndexedDB. The
-// existing browser proof exercises the same operations against native IndexedDB.
-class MemoryRequest {
-  result: unknown;
-  onsuccess: (() => void) | null = null;
-}
-
-class MemoryTransaction {
-  readonly pending: (() => void)[] = [];
-  oncomplete: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onabort: (() => void) | null = null;
-
-  constructor(private readonly db: MemoryIndexedDB) {}
-
-  objectStore(): {
-    get: (key: string) => MemoryRequest;
-    getAll: () => MemoryRequest;
-    put: (value: { relicId: string }) => MemoryRequest;
-    delete: (key: string) => MemoryRequest;
-  } {
-    const request = (operation: () => unknown): MemoryRequest => {
-      const result = new MemoryRequest();
-      this.pending.push(() => {
-        result.result = operation();
-        result.onsuccess?.();
-      });
-      return result;
-    };
-    return {
-      get: (key) => request(() => structuredClone(this.db.rows.get(key))),
-      getAll: () => request(() => structuredClone([...this.db.rows.values()])),
-      put: (value) =>
-        request(() => {
-          this.db.rows.set(value.relicId, structuredClone(value));
-          return value.relicId;
-        }),
-      delete: (key) =>
-        request(() => {
-          this.db.rows.delete(key);
-          return undefined;
-        }),
-    };
-  }
-
-  run(): void {
-    try {
-      while (this.pending.length > 0) this.pending.shift()?.();
-      this.oncomplete?.();
-      const after = this.db.afterTransaction;
-      this.db.afterTransaction = undefined;
-      after?.();
-    } catch {
-      this.onabort?.();
-    }
-  }
-}
-
-class MemoryIndexedDB {
-  readonly rows = new Map<string, unknown>();
-  afterTransaction: (() => void) | undefined;
-  private tail = Promise.resolve();
-
-  open(): unknown {
-    const request = {
-      result: {
-        createObjectStore() {},
-        transaction: () => {
-          const tx = new MemoryTransaction(this);
-          this.tail = this.tail.then(() => tx.run());
-          return tx;
-        },
-        close() {},
-      },
-      onupgradeneeded: null as (() => void) | null,
-      onsuccess: null as (() => void) | null,
-      onerror: null as (() => void) | null,
-      onblocked: null as (() => void) | null,
-    };
-    queueMicrotask(() => request.onsuccess?.());
-    return request;
-  }
-}
 
 function savedKey(identityId: string): string {
   return JSON.stringify([identityId]);
@@ -127,10 +44,11 @@ interface TestPerson {
   /** The paths the fake service was asked for a seed on, in order. */
   asked: string[];
   seedFor: (path: string) => string;
+  keys: Awaited<ReturnType<typeof generateIdentityKeys>>;
 }
 
-async function person(): Promise<TestPerson> {
-  const keys = await generateIdentityKeys();
+/** One passkey bound to `keys`: what its authenticator holds and answers. */
+async function passkeyFor(keys: TestPerson['keys']) {
   const rawId = crypto.getRandomValues(new Uint8Array(32));
   const prf = crypto.getRandomValues(new Uint8Array(32));
   const credentialId = encodeBase64url(rawId);
@@ -139,27 +57,6 @@ async function person(): Promise<TestPerson> {
     keys,
     rawId
   );
-  const state: IdentityStateJSON = {
-    identity: {
-      identity_id: keys.identityId,
-      email: `${keys.identityId}@example.com`,
-      kem_public_key: encodeBase64url(keys.kemPublicKey),
-      sig_public_key: encodeBase64url(keys.sigPublicKey),
-      created_at: EXPIRY,
-      retired_at: null,
-      credentials: [
-        {
-          credential_id: credentialId,
-          encrypted_bundle: encryptedBundle,
-          bound_at: EXPIRY,
-        },
-      ],
-      recovery: null,
-      access_log_retention_days: 1,
-      recipients_epoch: 0,
-    },
-    passkeys: [{ credential_id: credentialId, bound: true }],
-  };
   const bytes = (text: string) => new TextEncoder().encode(text).buffer;
   const credential = {
     id: credentialId,
@@ -175,6 +72,37 @@ async function person(): Promise<TestPerson> {
       prf: { results: { first: prf.buffer } },
     }),
   } as unknown as Credential;
+  return {
+    rawId,
+    prf,
+    credential,
+    binding: {
+      credential_id: credentialId,
+      encrypted_bundle: encryptedBundle,
+      bound_at: EXPIRY,
+    },
+  };
+}
+
+async function person(): Promise<TestPerson> {
+  const keys = await generateIdentityKeys();
+  const { rawId, prf, credential, binding } = await passkeyFor(keys);
+  const credentialId = binding.credential_id;
+  const state: IdentityStateJSON = {
+    identity: {
+      identity_id: keys.identityId,
+      email: `${keys.identityId}@example.com`,
+      kem_public_key: encodeBase64url(keys.kemPublicKey),
+      sig_public_key: encodeBase64url(keys.sigPublicKey),
+      created_at: EXPIRY,
+      retired_at: null,
+      credentials: [binding],
+      recovery: null,
+      access_log_retention_days: 1,
+      recipients_epoch: 0,
+    },
+    passkeys: [{ credential_id: credentialId, bound: true }],
+  };
   // Like the service: one seed per path, so each relik's differs.
   const seeds = new Map<string, string>();
   const seedFor = (path: string) => {
@@ -197,11 +125,35 @@ async function person(): Promise<TestPerson> {
     prf,
     asked,
     seedFor,
+    keys,
     deps: {
       serviceOrigin: ORIGIN,
       locationHref: `${ORIGIN}/r`,
       keyVault: { remember() {}, recall: () => undefined, forget() {} },
       fetch,
+      credentials: { get: async () => credential, create: async () => null },
+    },
+  };
+}
+
+/** The same person with a second bound passkey, and deps that tap it. */
+async function secondPasskey(a: TestPerson): Promise<TestPerson> {
+  const { rawId, prf, credential, binding } = await passkeyFor(a.keys);
+  const identity = a.state.identity!;
+  const state: IdentityStateJSON = {
+    identity: { ...identity, credentials: [...identity.credentials, binding] },
+    passkeys: [
+      ...a.state.passkeys,
+      { credential_id: binding.credential_id, bound: true },
+    ],
+  };
+  return {
+    ...a,
+    state,
+    rawId,
+    prf,
+    deps: {
+      ...a.deps,
       credentials: { get: async () => credential, create: async () => null },
     },
   };
@@ -342,6 +294,89 @@ describe('private resume storage', () => {
     expect(await resumeIdentity(a.deps, removed)).toBeUndefined();
     expect(a.asked).toEqual([]);
     expect(db.rows.size).toBe(0);
+  });
+
+  test('removing one of two bound passkeys ends the unlock it made', async () => {
+    const a = await person();
+    const both = await secondPasskey(a);
+    await remember(a);
+    a.asked.length = 0;
+    // The service drops the registered passkey but keeps the identity binding.
+    const removed: IdentityStateJSON = {
+      ...both.state,
+      passkeys: both.state.passkeys.slice(1),
+    };
+    expect(await resumeIdentity(a.deps, removed)).toBeUndefined();
+    expect(a.asked).toEqual([]);
+    expect(db.rows.size).toBe(0);
+  });
+
+  test('the passkey prompt offers only bound passkeys that are still registered', async () => {
+    const a = await person();
+    const both = await secondPasskey(a);
+    const offered: string[][] = [];
+    const get = both.deps.credentials!.get;
+    const deps: ViewerDeps = {
+      ...both.deps,
+      credentials: {
+        ...both.deps.credentials!,
+        get: (options) => {
+          offered.push(
+            [...(options?.publicKey?.allowCredentials ?? [])].map((item) =>
+              encodeBase64url(new Uint8Array(item.id as ArrayBuffer))
+            )
+          );
+          return get(options);
+        },
+      },
+    };
+    await unlock(deps, {
+      ...both.state,
+      passkeys: both.state.passkeys.slice(1),
+    });
+    expect(offered).toEqual([[encodeBase64url(both.rawId)]]);
+  });
+
+  test('a passkey removed between the state read and the seed forgets only that unlock', async () => {
+    const a = await person();
+    await remember(a);
+    const deps: ViewerDeps = {
+      ...a.deps,
+      fetch: (async () =>
+        Response.json(
+          { code: 'passkey_not_bound' },
+          { status: 409 }
+        )) as unknown as typeof globalThis.fetch,
+    };
+    expect(await resumeIdentity(deps, a.state)).toBeUndefined();
+    expect(db.rows.size).toBe(0);
+  });
+
+  test('a move from an earlier record never replaces a newer unlock from another tab', async () => {
+    const a = await person();
+    const b = await secondPasskey(a);
+    await saveEarlier(db, a, JSON.stringify([RELIC, a.id]));
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const deps: ViewerDeps = {
+      ...a.deps,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        // The move's last request before it writes.
+        if (String(input).endsWith(IDENTITY_ROUTE)) {
+          paused.resolve();
+          await resume.promise;
+        }
+        return a.deps.fetch!(input, init);
+      }) as typeof globalThis.fetch,
+    };
+    const moving = resumeIdentity(deps, b.state, earlier);
+    await paused.promise;
+    await remember(b);
+    const fresh = savedRecord(db, a.id);
+    resume.resolve();
+    expect((await moving)?.identityId).toBe(a.id);
+    expect(savedRecord(db, a.id)).toEqual(fresh);
+    expect([...db.rows.keys()]).toEqual([savedKey(a.id)]);
   });
 
   for (const [form, key] of [

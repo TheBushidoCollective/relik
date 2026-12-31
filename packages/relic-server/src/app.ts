@@ -1634,6 +1634,15 @@ export function createApp(options: AppOptions = {}): RelicApp {
         (second === 'read-resume' && third === undefined && post);
       if (!matched) return undefined;
       return guarded(async () => {
+        // The browser asks for a seed on every private open, so it has its own
+        // budgets: per IP before the session is read, per account below.
+        if (second === 'read-resume') {
+          env.limit(
+            'resume-ip',
+            clientIp(request, config),
+            config.resumeIpRateLimit
+          );
+        }
         const session = await sessionOf(request, now);
         if (session === undefined) return refuse('sign_in_required');
         const email = normalizeEmail(session.email);
@@ -1715,7 +1724,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
         }
         if (second === 'read-resume') {
           requireOwnerOrigin(request);
-          const body = await privateBody(request, 'invalid_statement');
+          env.limit('resume', email, config.resumeRateLimit);
+          // Room for one credential ID and nothing else worth buffering.
+          const body = await readBoundedJson(
+            request,
+            'invalid_statement',
+            4096
+          );
           return Response.json(await readIdentityResumeSeed(env, email, body), {
             headers: { 'cache-control': 'no-store' },
           });

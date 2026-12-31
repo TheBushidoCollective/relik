@@ -6,11 +6,15 @@ import { DAY_MS, liveRelic, privateRow, type PrivateEnv } from './context.ts';
 import { currentIdentity } from './identity.ts';
 import type { IdentityRecord } from '../store.ts';
 
-/** The signed-in identity, if the passkey still holds it. */
+/**
+ * The signed-in identity, if the passkey still holds it. No current identity is
+ * an access refusal; a passkey that no longer holds it refuses with `stale`.
+ */
 async function holder(
   env: PrivateEnv,
   email: string,
   credentialId: unknown,
+  stale: 'passkey_not_bound' | 'private_access_denied',
   relicId?: string
 ): Promise<{ identity: IdentityRecord; credentialId: string }> {
   if (
@@ -23,16 +27,15 @@ async function holder(
   const address = normalizeEmail(email);
   const identity = await currentIdentity(env, address);
   const passkeys = await env.store.getPasskeys(address);
+  const about = relicId === undefined ? {} : { relic_id: relicId };
+  if (identity === undefined || identity.retiredAt !== undefined) {
+    throw new ProblemError('private_access_denied', about);
+  }
   if (
-    identity === undefined ||
-    identity.retiredAt !== undefined ||
     !identity.credentials.some((item) => item.credentialId === credentialId) ||
     !passkeys?.credentials.some((item) => item.credentialId === credentialId)
   ) {
-    throw new ProblemError(
-      'private_access_denied',
-      relicId === undefined ? {} : { relic_id: relicId }
-    );
+    throw new ProblemError(stale, about);
   }
   return { identity, credentialId };
 }
@@ -63,12 +66,16 @@ async function deriveSeed(
 export async function readIdentityResumeSeed(
   env: PrivateEnv,
   email: string,
-  body: Record<string, unknown>
+  body: unknown
 ): Promise<{ seed: string }> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new ProblemError('invalid_statement');
+  }
   const { identity, credentialId } = await holder(
     env,
     email,
-    body['credential_id']
+    (body as Record<string, unknown>)['credential_id'],
+    'passkey_not_bound'
   );
   return {
     seed: await deriveSeed(
@@ -106,6 +113,7 @@ export async function readResumeSeed(
     env,
     email,
     requested,
+    'private_access_denied',
     relicId
   );
   await requireRead(env, row, await ownerRecord(env, row), identity, version);

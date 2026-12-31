@@ -548,6 +548,20 @@ export function boundBundle(
 }
 
 /**
+ * The identity's bindings whose passkey is still registered. A removed passkey
+ * stays bound to the identity, so the bindings alone do not say what works.
+ */
+export function liveBindings(
+  state: IdentityStateJSON
+): NonNullable<IdentityStateJSON['identity']>['credentials'] {
+  return (state.identity?.credentials ?? []).filter((binding) =>
+    state.passkeys.some(
+      (passkey) => passkey.credential_id === binding.credential_id
+    )
+  );
+}
+
+/**
  * Unlock the identity with one tap on a bound passkey. No server call verifies
  * the assertion: the bundle opens only under the PRF output, so a wrong
  * authenticator fails to decrypt rather than gaining access.
@@ -560,13 +574,18 @@ export async function unlock(
 ): Promise<UnlockedIdentity> {
   const identity = state.identity;
   if (identity === null) throw new NoIdentityError('identity_required');
+  // With none still registered, the old bindings are the only way to open the
+  // key, which binding a new passkey needs.
+  const live = liveBindings(state);
   const assertion = await prfAssertion(deps, {
     challenge: randomBase64url(32),
     rpId: rpIdOf(deps),
-    allowCredentials: identity.credentials.map((credential) => ({
-      id: credential.credential_id,
-      type: 'public-key' as const,
-    })),
+    allowCredentials: (live.length > 0 ? live : identity.credentials).map(
+      (credential) => ({
+        id: credential.credential_id,
+        type: 'public-key' as const,
+      })
+    ),
     ...(signal === undefined ? {} : { signal }),
   });
   const credentialId = encodeBase64url(assertion.rawId);

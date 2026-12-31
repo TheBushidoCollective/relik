@@ -5,6 +5,7 @@ import {
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
 import {
+  liveBindings,
   boundBundle,
   postJson,
   PrivateRequestError,
@@ -114,6 +115,7 @@ function readRecord(key: string): Promise<unknown> {
 function validRecord(
   value: unknown,
   key: string,
+  state: IdentityStateJSON,
   identity: StateIdentity
 ): value is ResumeRecord {
   if (typeof value !== 'object' || value === null) return false;
@@ -122,7 +124,7 @@ function validRecord(
     record.relicId === key &&
     record.identityId === identity.identity_id &&
     typeof record.credentialId === 'string' &&
-    identity.credentials.some(
+    liveBindings(state).some(
       (item) => item.credential_id === record.credentialId
     ) &&
     record.localKey?.type === 'secret' &&
@@ -247,7 +249,8 @@ async function saveRecord(
   deps: ViewerDeps,
   identityId: string,
   credentialId: string,
-  kek: CryptoKey
+  kek: CryptoKey,
+  keepExisting = false
 ): Promise<void> {
   const seed = await gateSeed(deps, IDENTITY_SEED_PATH, {
     credential_id: credentialId,
@@ -278,7 +281,10 @@ async function saveRecord(
     revision: crypto.randomUUID(),
   };
   await recordOperation('readwrite', (store) => {
-    store.put(record);
+    const current = store.get(record.relicId);
+    current.onsuccess = () => {
+      if (!keepExisting || current.result === undefined) store.put(record);
+    };
     // This identity's per-relik records are now dead weight.
     const all = store.getAll();
     all.onsuccess = () => {
@@ -309,6 +315,7 @@ export async function rememberIdentity(
 /** Open a per-relik record, then save it as the identity's one record. */
 async function moveEarlier(
   deps: ViewerDeps,
+  state: IdentityStateJSON,
   identity: StateIdentity,
   { relicId, version }: EarlierUnlock
 ): Promise<UnlockedIdentity | undefined> {
@@ -322,7 +329,7 @@ async function moveEarlier(
       recordOperation('readwrite', (store) => {
         store.delete(key);
       });
-    if (!validRecord(value, key, identity)) {
+    if (!validRecord(value, key, state, identity)) {
       await forget();
       return undefined;
     }
@@ -346,10 +353,15 @@ async function moveEarlier(
       await forget();
       return undefined;
     }
-    // A failed move keeps the old record, which still opens this relik.
-    await saveRecord(deps, identity.identity_id, value.credentialId, kek).catch(
-      () => {}
-    );
+    // A failed move keeps the old record, which still opens this relik. An
+    // unlock another tab saved while this one moved is newer, so it stays.
+    await saveRecord(
+      deps,
+      identity.identity_id,
+      value.credentialId,
+      kek,
+      true
+    ).catch(() => {});
     return unlocked;
   }
   return undefined;
@@ -371,19 +383,33 @@ export async function resumeIdentity(
   if (value === undefined) {
     return earlier === undefined
       ? undefined
-      : moveEarlier(deps, identity, earlier);
+      : moveEarlier(deps, state, identity, earlier);
   }
   if (
-    !validRecord(value, key, identity) ||
+    !validRecord(value, key, state, identity) ||
     typeof value.revision !== 'string'
   ) {
     await forgetIfUnchanged(identity.identity_id, value);
     return undefined;
   }
   // Do not turn a network error or server refusal into an offline unlock.
-  const seed = await gateSeed(deps, IDENTITY_SEED_PATH, {
-    credential_id: value.credentialId,
-  });
+  let seed: Uint8Array;
+  try {
+    seed = await gateSeed(deps, IDENTITY_SEED_PATH, {
+      credential_id: value.credentialId,
+    });
+  } catch (error) {
+    // The passkey was removed after the state was read: this unlock is over,
+    // and the reader can tap another.
+    if (
+      !(error instanceof PrivateRequestError) ||
+      error.code !== 'passkey_not_bound'
+    ) {
+      throw error;
+    }
+    await forgetIfUnchanged(identity.identity_id, value);
+    return undefined;
+  }
   try {
     const kek = await unwrapKek(
       value,

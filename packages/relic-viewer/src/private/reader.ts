@@ -592,6 +592,10 @@ class PrivateReader {
   private email: string | undefined;
   private identityState: IdentityStateJSON | undefined;
   private access: AccessView | undefined;
+  /**
+   * The key a passkey tap on this page opened, which may sign what the person
+   * does next. A remembered unlock reads only, so it is never kept here.
+   */
   private identity: UnlockedIdentity | undefined;
   private readonly keyPromises = new Map<number, Promise<Uint8Array>>();
   private pendingVersion = 0;
@@ -938,7 +942,6 @@ class PrivateReader {
         this.identityState
       ).catch(() => undefined);
       if (identity !== undefined) {
-        this.identity = identity;
         this.showRequested(identity.identityId);
         return;
       }
@@ -992,7 +995,6 @@ class PrivateReader {
         onMissing();
         return;
       }
-      this.identity = identity;
       await this.openSealed(identity);
     } catch (error) {
       if (isUnauthenticated(error)) {

@@ -814,7 +814,7 @@ Every new POST that relies on the session cookie requires `content-type: applica
 | `POST /api/devices/{deviceId}/revoke` | session | `{attestation}` | 200 `{device}` | 403 `owner_required`, 404 |
 | `POST /api/devices/{deviceId}/context` | `device_auth` | `{device_auth}` | 200 `{device, owner: PartyJSON, devices: DevicePublicJSON[], recovery: RecoveryJSON \| null, owner_epoch}` | 403 `device_revoked`, 404, 400 `invalid_device` |
 | `GET /api/relics/{id}/access` | session for private; none for public | | 200 `PrivateAccessJSON` or `PublicAccessJSON` | 401 (private), 404, 410 |
-| `POST /api/identity/read-resume` | same-origin JSON and a session with a current identity and a registered bound credential | `{credential_id}` | 200 `{seed}`, `Cache-Control: no-store`; one seed per identity and credential, gating the browser's remembered unlock | 401 `sign_in_required`, 403 `private_access_denied`, 400 `invalid_statement` |
+| `POST /api/identity/read-resume` | same-origin JSON and a session with a current identity and a registered bound credential | `{credential_id}` | 200 `{seed}`, `Cache-Control: no-store`; one seed per identity and credential, gating the browser's remembered unlock | 401 `sign_in_required`, 403 `private_access_denied`, 409 `passkey_not_bound`, 400 `invalid_statement`, 429 `private_rate_limited` |
 | `POST /api/relics/{id}/read-resume` | used only to move an unlock saved per relik; same-origin JSON and a session with a current identity, a registered bound credential and read access to the requested sealed version | `{version, credential_id}` | 200 `{seed, expires_at}`, `Cache-Control: no-store` | 401 `sign_in_required`, 403 `private_access_denied`, 400 `invalid_statement`, 409 `relic_not_yet_published`, 410 `relic_expired`, `relic_removed` or `version_deleted` |
 | `POST /api/relics/{id}/requests` | session | `{attestation}` (`access_request`) | 201 `{status:'pending', requested_at}`; 200 if already pending or granted | 409 `identity_required`, 409 `request_limit_reached`, 429 |
 | `POST /api/relics/{id}/versions/{v}/upload-grant` | owner session | | 200 a new signed upload grant for version `v`, only for the current unsealed version (`uploadFor`) | 409 `version_conflict`, 403 `owner_required`, 401 `sign_in_required` |
@@ -957,6 +957,7 @@ Each event is written with a `retainUntil`, set from the owner's setting when th
 Rate limits, each over a window of 3600 seconds:
 
 - `privateRateLimit`: 60 per IP, for the private routes.
+- `resumeRateLimit` and `resumeIpRateLimit`: 600 per account and 1200 per IP, for `POST /api/identity/read-resume`. The IP budget is charged before the session is read.
 - `deviceEnrollmentRateLimit`: 10 per IP, for device enrollment.
 - `identityLookupRateLimit`: 30 per session address, for identity lookups.
 - `identityLookupIpRateLimit`: 120 addresses per IP; lookup and invitation creation share this budget.

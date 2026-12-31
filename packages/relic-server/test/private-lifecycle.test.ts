@@ -776,12 +776,21 @@ describe("a private relik: publish, seal and the owner's own read", () => {
         )
       ).status
     ).toBe(400);
-    expect((await app.fetch(request(owner.cookie, 'unknown'))).status).toBe(
-      403
-    );
+    const refusal = async (response: Response) => [
+      response.status,
+      ((await response.json()) as { code: string }).code,
+    ];
+    // A passkey the identity does not hold is its own refusal: the browser
+    // drops the unlock that passkey made and asks for a tap.
+    const stale = [409, 'passkey_not_bound'];
+    expect(
+      await refusal(await app.fetch(request(owner.cookie, 'unknown')))
+    ).toEqual(stale);
     const other = await person('other@example.com');
     await registerIdentity(other);
-    expect((await app.fetch(request(other.cookie))).status).toBe(403);
+    expect(await refusal(await app.fetch(request(other.cookie)))).toEqual(
+      stale
+    );
     const theirs = await app.fetch(
       request(other.cookie, other.auth.credentialId)
     );
@@ -791,7 +800,89 @@ describe("a private relik: publish, seal and the owner's own read", () => {
       ...record,
       credentials: [],
     }));
-    expect((await app.fetch(request(owner.cookie))).status).toBe(403);
+    expect(await refusal(await app.fetch(request(owner.cookie)))).toEqual(
+      stale
+    );
+  });
+
+  test('the identity seed is rate limited before the session and before any key read', async () => {
+    const budget = (limit: number) => ({ limit, windowSeconds: 3600 });
+    const limited = async (account: number, ip: number) => {
+      store = new MemoryStore();
+      app = createApp({
+        store,
+        storage,
+        now: () => now,
+        config: {
+          resumeRateLimit: budget(account),
+          resumeIpRateLimit: budget(ip),
+        },
+      });
+      const owner = await person('owner@example.com');
+      await registerIdentity(owner);
+      return () =>
+        app.fetch(
+          req('/api/identity/read-resume', {
+            ...post({ credential_id: owner.auth.credentialId }, owner.cookie),
+            headers: {
+              'content-type': 'application/json',
+              origin: ORIGIN,
+              cookie: owner.cookie,
+            },
+          })
+        );
+    };
+
+    for (const [account, ip, sessionRead] of [
+      [1, 100, true],
+      [100, 1, false],
+    ] as const) {
+      const resume = await limited(account, ip);
+      expect((await resume()).status).toBe(200);
+      const sessions = spyOn(store, 'getSession');
+      const passkeys = spyOn(store, 'getPasskeys');
+      const keys = spyOn(store, 'unsubscribeKey');
+      const refused = await resume();
+      expect(refused.status).toBe(429);
+      expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+      expect(sessions.mock.calls.length > 0).toBe(sessionRead);
+      expect(passkeys).not.toHaveBeenCalled();
+      expect(keys).not.toHaveBeenCalled();
+    }
+  });
+
+  test('the identity seed stops reading an oversized body', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    let pulled = 0;
+    const chunk = new TextEncoder().encode('x'.repeat(1024));
+    const head = new TextEncoder().encode(
+      `{"credential_id":"${owner.auth.credentialId}","ignored":"`
+    );
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled === 1) controller.enqueue(head);
+        else if (pulled <= 1024) controller.enqueue(chunk);
+        else {
+          controller.enqueue(new TextEncoder().encode('"}'));
+          controller.close();
+        }
+      },
+    });
+    const response = await app.fetch(
+      req('/api/identity/read-resume', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: ORIGIN,
+          cookie: owner.cookie,
+        },
+        body,
+      })
+    );
+    expect(response.status).toBe(400);
+    expect(pulled).toBeLessThan(20);
   });
 
   test('a pending upload sealed after shortening keeps its original erasure time', async () => {
