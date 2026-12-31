@@ -17,6 +17,7 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage } from 'node:http';
 import {
   browserFingerprint,
   browserIdOf,
