@@ -132,24 +132,6 @@ export function composePrivateInvitation(p: {
   };
 }
 
-export function composeInviteEmail(p: {
-  readonly url: string;
-  readonly to: readonly string[];
-  readonly expiresAt: string;
-}): ShareEmail {
-  return {
-    to: [...p.to],
-    subject: 'Invitation to a private file on Relik',
-    text: [
-      "I've invited you to a private file on Relik. Open this link and confirm your address with the code Relik emails you, then set up a passkey there to keep access.",
-      '',
-      p.url,
-      '',
-      `The link holds the key to the file, so don't forward it. It works until ${p.expiresAt}.`,
-    ].join('\n'),
-  };
-}
-
 /**
  * A `mailto:` URL that opens the share email as a draft in the sharer's mail
  * app. CRLF line endings, as RFC 6068 requires in a body, and `@` left

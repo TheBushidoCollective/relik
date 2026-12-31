@@ -550,7 +550,7 @@ export function createPublicCopyMaker(
     }
     throw new PublicCopyFailure(
       'unknown',
-      'Relik couldn\u2019t confirm whether the copy was made, so it may be live. Try again to finish it, or check the list in Settings and revoke it there.',
+      'Relik couldn\u2019t confirm whether the copy was made, so it may be live. Try again to finish it, or check the list of public copies and revoke it there.',
       'resume'
     );
   }

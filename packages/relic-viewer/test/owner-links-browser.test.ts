@@ -145,6 +145,14 @@ describe.skipIf(shell === undefined)('owner sharing panel', () => {
     await inBrowser('copyAgain', PHONE, { url });
   }, 60_000);
 
+  test('Send mails the same link from its row and from its card', async () => {
+    await inBrowser('send', PHONE, { url });
+    expect(service.facts.mailed).toEqual([
+      { url, to: ['lin@example.com'] },
+      { url, to: ['sam@example.com'] },
+    ]);
+  }, 60_000);
+
   test('removing a person signs an editor block and the link opens v2', async () => {
     await inBrowser('removePerson', PHONE, { url });
     expect(service.facts.revocationKinds).toEqual([
@@ -183,7 +191,7 @@ describe.skipIf(shell === undefined)('owner sharing panel', () => {
     expect(service.facts.linkAttestations).toEqual(['link_edit']);
   }, 60_000);
 
-  test('with links closed the panel is unchanged', async () => {
+  test('with links closed the panel holds people and offers no link', async () => {
     service.setSharing(undefined);
     await inBrowser('closed', PHONE);
   }, 60_000);

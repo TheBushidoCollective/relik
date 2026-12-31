@@ -9,6 +9,7 @@
  * mailer it returns throws, loudly and with the provider's own reason
  * attached, and the caller decides what a failed send costs the response.
  */
+import type { AccessLevel } from '@relic/format/private';
 import type { BatchMailItem, Mailer } from './app.ts';
 
 const ENDPOINT = 'https://api.resend.com/emails';
@@ -575,22 +576,59 @@ export function directShareMail(p: {
   };
 }
 
-export function inviteNoticeMail(p: {
+function utcDay(at: number): string {
+  const d = new Date(at);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
+
+/** What a link lets its holder do, by the level it was made or set to. */
+const LINK_ALLOWS: Readonly<Record<AccessLevel, string>> = {
+  view: 'You can read it.',
+  comment: 'You can read it and comment.',
+  edit: 'You can read it, comment and upload new versions.',
+};
+
+/**
+ * A share link the owner had Relik send. This and `invitationMail` are the only
+ * messages that carry a link's secret, and nothing in them is the owner's to
+ * word.
+ */
+export function shareLinkMail(p: {
   readonly ownerAddress: string;
+  readonly level: AccessLevel;
+  readonly url: string;
+  readonly expiresAt: number | undefined;
+}): OutboundMail {
+  const paragraphs = [
+    `${p.ownerAddress} shared a private relik with you. ${LINK_ALLOWS[p.level]}`,
+    `Open it: ${p.url}`,
+    `Anyone with this link can open the relik, so don't forward it.${p.expiresAt === undefined ? '' : ` It works until ${utcDay(p.expiresAt)}.`}`,
+    `If you don't know ${p.ownerAddress}, ignore this email.`,
+  ];
+  return {
+    subject: `${p.ownerAddress} shared a relik with you`,
+    text: paragraphs.join('\n\n'),
+    html: htmlParagraphs(paragraphs, [p.url]),
+  };
+}
+
+/** An invitation the owner had Relik send, to the address it names. */
+export function invitationMail(p: {
+  readonly ownerAddress: string;
+  readonly url: string;
   /** When the invitation stops opening, in milliseconds. Shown as a UTC day. */
   readonly expiresAt: number;
 }): OutboundMail {
-  const d = new Date(p.expiresAt);
-  const until = `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
   const paragraphs = [
     `${p.ownerAddress} invited you to open a private relik on Relik.`,
-    `They'll send you the link themselves: it holds the key, and Relik never has it. The link opens only after you confirm this address, and it works until ${until}.`,
+    `Open it: ${p.url}`,
+    `You'll confirm this address, then set up a passkey to keep access. The link holds a key, so don't forward it. It works until ${utcDay(p.expiresAt)}.`,
     `If you don't know ${p.ownerAddress}, ignore this email.`,
   ];
   return {
     subject: `${p.ownerAddress} invited you to a relik`,
     text: paragraphs.join('\n\n'),
-    html: htmlParagraphs(paragraphs, []),
+    html: htmlParagraphs(paragraphs, [p.url]),
   };
 }
 

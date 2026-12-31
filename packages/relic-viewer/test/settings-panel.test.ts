@@ -254,6 +254,34 @@ test('a link relik offers the owner a delete, a private one leaves it to its acc
   expect(deleteButtons(open(true))).toHaveLength(0);
 });
 
+test('a private relik\u2019s Settings say nothing about public copies', () => {
+  let asked = 0;
+  const panel = openSettingsPanel({
+    relicId: 'id',
+    private: true,
+    settings,
+    signable: true,
+    view,
+    deps: {
+      serviceOrigin: 'https://example.test',
+      fetch: async () => {
+        asked++;
+        return Response.json({ can_make_public_copy: true, copies: [] });
+      },
+      privateKeys: { attest: () => {} },
+    } as never,
+    onSaved: () => {},
+    onDeleted: () => {},
+  }) as unknown as Element;
+  expect(asked).toBe(0);
+  expect(panel.all('h3').map((node) => node.textContent)).not.toContain(
+    'Public copies'
+  );
+  expect(
+    panel.all('p').some((node) => /public cop/i.test(node.textContent))
+  ).toBe(false);
+});
+
 test('an unsignable relik offers no Signing switch unless one is already on', () => {
   const switches = (signing: boolean, signable: boolean) =>
     (

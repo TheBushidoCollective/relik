@@ -5,7 +5,7 @@
  * verified with the format package's own checks, and every key is real.
  */
 
-import { encryptRelic, generateKey } from '@relic/format';
+import { encryptRelic, generateKey, linkUrl } from '@relic/format';
 import {
   decodeBase64url,
   deriveLinkSecrets,
@@ -85,6 +85,8 @@ export interface OwnerService {
   readonly facts: {
     revocationKinds: string[];
     linkAttestations: string[];
+    /** Links the owner had the service mail, as the service would send them. */
+    mailed: { url: string; to: readonly string[] }[];
   };
 }
 
@@ -102,6 +104,7 @@ export async function createOwnerService(
   const facts: OwnerService['facts'] = {
     revocationKinds: [],
     linkAttestations: [],
+    mailed: [],
   };
   let sharing: { links: boolean; edits?: boolean } | undefined = {
     links: true,
@@ -562,6 +565,25 @@ export async function createOwnerService(
         revocation,
       };
       return json({ link: link.json });
+    }
+    const send = new RegExp(`^${base}/links/([0-9a-f]{64})/send$`).exec(path);
+    if (send) {
+      const input = await body<{ secret: string; to: string[] }>();
+      const secret = decodeBase64url(input.secret);
+      const link = links.get(send[1]!);
+      const derived = await deriveLinkSecrets(secret, RELIC_ID);
+      if (link === undefined || derived.linkVerifier !== link.verifier) {
+        return problem('invalid_statement', 400);
+      }
+      const sent = input.to.filter((address) => !address.startsWith('bounce@'));
+      facts.mailed.push({
+        url: linkUrl(url.origin, RELIC_ID, secret),
+        to: sent,
+      });
+      return json({
+        sent,
+        failed: input.to.filter((address) => !sent.includes(address)),
+      });
     }
     if (path === `${base}/levels`) {
       const { attestation } = await body<{ attestation: Attestation }>();

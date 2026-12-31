@@ -1,5 +1,5 @@
 /**
- * Making a public copy from the Settings panel: one passkey prompt, a key that
+ * Making a public copy from its section: one passkey prompt, a key that
  * opens exactly the uploaded bytes, and nothing sent when the prompt is
  * cancelled. The service and the storage PUT are stand-ins.
  */
@@ -16,6 +16,7 @@ import {
   createPublicCopyMaker,
   type PublicCopyOptions,
 } from '../src/private/public-copy.ts';
+import { publicCopiesSection } from '../src/private/public-copy-panel.ts';
 import { openSettingsPanel } from '../src/private/settings-panel.ts';
 import type { ReadyView } from '../src/viewer.ts';
 
@@ -435,25 +436,39 @@ const settings = {
   expires_at: EXPIRES,
 };
 
+/** A private relik lists its copies in Access, a link relik in Settings. */
 async function openMakeDialog(
   world: ReturnType<typeof service>,
   isPrivate: boolean
 ): Promise<Element> {
-  openSettingsPanel({
-    relicId: ORIGIN_ID,
-    private: isPrivate,
-    settings,
-    signable: false,
-    view: fileView(bytes),
-    deps: world.deps as never,
-    onSaved: () => {},
-    onDeleted: () => {},
-  });
+  if (isPrivate) {
+    const copies = publicCopiesSection({
+      relicId: ORIGIN_ID,
+      view: fileView(bytes),
+      deps: world.deps as never,
+      link: false,
+      expiresAt: () => EXPIRES,
+      onCopies: () => {},
+    });
+    body.append(copies.element as never);
+    copies.refresh();
+  } else {
+    openSettingsPanel({
+      relicId: ORIGIN_ID,
+      private: false,
+      settings,
+      signable: false,
+      view: fileView(bytes),
+      deps: world.deps as never,
+      onSaved: () => {},
+      onDeleted: () => {},
+    });
+  }
   (await until(() => action(body, 'make-public-copy'))).dispatch('click');
   return until(() => body.querySelector('#make-copy'));
 }
 
-describe('the Settings panel', () => {
+describe('the public copies section', () => {
   for (const isPrivate of [true, false]) {
     test(`makes a link from a ${isPrivate ? 'private' : 'link'} relik with one prompt`, async () => {
       const world = service();

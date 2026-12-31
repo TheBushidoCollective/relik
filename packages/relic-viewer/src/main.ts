@@ -1241,7 +1241,9 @@ export function buildBar(
   }
 
   // The fragment was stripped from the address bar, so re-sharing has to come
-  // from somewhere. This is that affordance, backed by the in-memory key.
+  // from somewhere. This is that affordance, backed by the in-memory key. A
+  // private relik's owner has it in Access, with everything else about who can
+  // open the relik.
   const copyBtn = button('Copy link', ICONS.copy, () => {
     // In a folder the link opens the file on screen, not the folder's default.
     const entryPath = view.folder?.manifest.entries[view.folder.index]?.path;
@@ -1253,7 +1255,7 @@ export function buildBar(
         ? 'Link copied.'
         : view.sharingLink !== undefined
           ? 'Link copied. Anyone you send it to can do what you can.'
-          : LINK_COPIED_NOTE;
+          : 'Link copied. It opens for people the owner has let in.';
       const url = view.sharingLink?.url ?? view.shareUrl;
       void copyText(withEntry(url, entryPath)).then((copied) => {
         toast(copied ? done : COPY_FAILED_NOTE);
@@ -1275,7 +1277,9 @@ export function buildBar(
     copyBtn.setAttribute('aria-controls', COPY_LINK_PANEL_ID);
   }
   copyBtn.title = 'Copy link';
-  actions.appendChild(copyBtn);
+  if (view.access !== 'private' || view.manage !== true) {
+    actions.appendChild(copyBtn);
+  }
 
   // Beside Copy link because it is the same errand done for somebody else:
   // the link still goes out in the reader's own mail, and Relic only learns
@@ -4424,7 +4428,7 @@ export function renderComparison(
   onClose: () => void,
   initialLeft?: number,
   initialRight?: number,
-  afterRender?: (page: HTMLElement) => void
+  afterRender?: (page: HTMLElement, view: ReadyView) => void
 ): () => void {
   const defaultPair = seedComparisonPair(
     current.version,
@@ -4771,8 +4775,8 @@ export function renderComparison(
       onCompare: closeComparison,
       comparisonOpen: true,
       selectedVersion: rightVersion,
-      // A reader who came by a link copies the link; sharing is the owner's.
-      ...(current.sharingLink !== undefined || current.belowComment === true
+      // A private relik is shared from its owner's Access panel.
+      ...(current.access === 'private'
         ? {}
         : {
             onShare: (opener: HTMLElement) => {
@@ -4782,7 +4786,7 @@ export function renderComparison(
     }),
     diffRow
   );
-  afterRender?.(document.body);
+  afterRender?.(document.body, current);
   scaffold.headline.focus();
   void updateSelected();
   return disposeComparison;
@@ -11517,18 +11521,15 @@ export function openSharePanel(
         box.focus();
         return;
       }
-      // A private relic is shared on the owner's session alone, with no key.
-      let key: Uint8Array | undefined;
-      if (view.access !== 'private') {
-        try {
-          key = parseFragment(fragment).key;
-        } catch {
-          // Unreachable from a ready view, which exists only because the
-          // fragment parsed. Caught so no error object holding it escapes.
-          ended = shareRefusal('no_share_key');
-          paint('title');
-          return;
-        }
+      let key: Uint8Array;
+      try {
+        key = parseFragment(fragment).key;
+      } catch {
+        // Unreachable from a ready view, which exists only because the
+        // fragment parsed. Caught so no error object holding it escapes.
+        ended = shareRefusal('no_share_key');
+        paint('title');
+        return;
       }
       submit.disabled = true;
       box.readOnly = true;
@@ -11762,7 +11763,7 @@ export function renderReady(
   relicId: string,
   usercontentOrigin: string,
   deps: ViewerDeps,
-  afterRender?: (page: HTMLElement) => void
+  afterRender?: (page: HTMLElement, view: ReadyView) => void
 ): void {
   disposeReadyReader?.();
   const lifecycle = createLifecycle();
@@ -11879,7 +11880,9 @@ export function renderReady(
       control.dataset['action'] = 'open-signing';
       actions.insertBefore(
         control,
-        actions.querySelector('.action-history, [data-action="copy-link"]')
+        actions.querySelector(
+          '.action-history, [data-action="copy-link"], .action-download'
+        )
       );
     }
 
@@ -11904,7 +11907,7 @@ export function renderReady(
         actions.insertBefore(
           control,
           actions.querySelector(
-            '[data-action="open-signing"], .action-history, [data-action="copy-link"]'
+            '[data-action="open-signing"], .action-history, [data-action="copy-link"], .action-download'
           )
         );
         decide = control;
@@ -12015,9 +12018,8 @@ export function renderReady(
               }
             },
           }),
-      ...(activeView.viewOnly === true ||
-      activeView.belowComment === true ||
-      activeView.sharingLink !== undefined
+      // A private relik is shared from its owner's Access panel.
+      ...(activeView.access === 'private' || activeView.viewOnly === true
         ? {}
         : {
             onShare: (opener: HTMLElement) => {
@@ -12254,7 +12256,7 @@ export function renderReady(
     );
     thread?.attach(wrap);
     statePage.attach(bar, wrap);
-    afterRender?.(document.body);
+    afterRender?.(document.body, activeView);
     trackRenderState(stage, wrap, viewToShow.route, viewToShow.documentKind);
     void import('./signing/controller.ts')
       .then(({ mountSigning }) => {

@@ -3,7 +3,8 @@
  * section I), over what the other paths do not cover: a private relik opened
  * signed out by link, view against comment, turning a link off, a republish
  * and a removal with a live link, a new version uploaded by someone holding an
- * edit link, an old link relik, and an outdated client.
+ * edit link, the owner's Access panel mailing a link, an old link relik, and an
+ * outdated client. RELIC_ACCESS_SHOTS=<dir> keeps screenshots of the panel.
  *
  *   RELIC_CHROME_PATH=<owned headless shell> bun packages/relic-mcp/test/link-sharing-path.ts
  *
@@ -36,6 +37,7 @@ import {
 } from '@relic/format/private';
 import { createApp } from '@relic/server/src/app.ts';
 import { diskAssets } from '@relic/server/src/assets.ts';
+import { memoryKeyWrapper } from '@relic/server/src/key-wrap.ts';
 import { MemoryStorage } from '@relic/server/src/storage.ts';
 import { MemoryStore } from '@relic/server/src/store.ts';
 import { discoverChrome } from '../src/cover/chrome.ts';
@@ -81,6 +83,7 @@ const OWNER = 'owner+links@example.test';
 const INVITEE = 'invitee+links@example.test';
 const COMMENTER = 'commenter+links@example.test';
 const EDITOR = 'editor+links@example.test';
+const NEWCOMER = 'newcomer+links@example.test';
 const VERSION_EDITED = 'Link sharing path, the version an editor uploaded.';
 const EDITOR_COMMENT = 'A comment the editor left on their version.';
 const VERSION_ONE = 'Relik private shares proof document';
@@ -142,7 +145,9 @@ const app = createApp({
     publishIdentity: 'required',
     sharingLinks: [normalizeEmail(OWNER)],
     linkPublish: 'allowed',
+    publicCopies: 'all',
   },
+  keyWrapper: memoryKeyWrapper(),
   store,
   storage,
   now: () => Date.now(),
@@ -549,8 +554,44 @@ async function uploadByEditLink(
   );
 }
 
-/* -------------------------------------------------------------------------- */
-/* The steps of section I                                                     */
+/** Keeps the owner's page at desktop and phone width when RELIC_ACCESS_SHOTS is set. */
+async function shots(browser: RunningProofBrowser, name: string) {
+  const dir = process.env['RELIC_ACCESS_SHOTS'];
+  if (dir === undefined) return;
+  const send = (method: string, params: Record<string, unknown>) =>
+    browser.cdp.send(method, params, browser.sessionId);
+  for (const [width, height] of [
+    [1440, 1000],
+    [390, 844],
+  ] as const) {
+    await send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    await Bun.sleep(300);
+    const panel = `document.querySelector('.access-panel:not([hidden])')`;
+    const pages = await browser.evaluate<number>(
+      `(() => { const p = ${panel}; if (!p) return 1; p.scrollTop = 0; return Math.ceil(p.scrollHeight / p.clientHeight); })()`
+    );
+    for (let page = 0; page < pages; page++) {
+      await browser.evaluate<void>(
+        `(() => { const p = ${panel}; if (p) p.scrollTop = ${page} * (p.clientHeight - 60); })()`
+      );
+      await Bun.sleep(100);
+      const { data } = (await send('Page.captureScreenshot', {
+        format: 'png',
+      })) as { data: string };
+      await Bun.write(
+        join(dir, `${name}-${width}-${page + 1}.png`),
+        Buffer.from(data, 'base64')
+      );
+    }
+  }
+  await send('Emulation.clearDeviceMetricsOverride', {});
+}
+
 /* -------------------------------------------------------------------------- */
 /* The steps of section I                                                     */
 /* -------------------------------------------------------------------------- */
@@ -788,6 +829,133 @@ async function run(owner: Actor, invitee: Actor): Promise<void> {
     'LINK_STEP_EDIT editor=v4 owner=ok view_link=ok machine=opens republish=version_moved'
   );
 
+  // 6c. Everything about who can open the relik is in Access, and nowhere else.
+  const sent = await createLink(relicId, 'comment');
+  await load(owner.browser, relicUrl);
+  await poll('the owner on the open relik', 60000, async () => {
+    if (await owner.browser.evaluate<boolean>(showing(VERSION_EDITED))) {
+      return true;
+    }
+    await owner.browser.evaluate<void>(
+      `document.querySelector('#relic-private[data-private-state="unlock"] [data-action="private-unlock"]')?.click()`
+    );
+    return undefined;
+  });
+  await owner.browser.waitForSelector(
+    '.bar [data-action="open-access-panel"]',
+    25000
+  );
+  const band = await owner.browser.evaluate<string[]>(
+    `[...document.querySelectorAll('.bar button, .bar a')].map((control) => control.textContent.trim())`
+  );
+  // Its label is followed by the count of people waiting.
+  assert.equal(band.filter((label) => /^Access\d*$/.test(label)).length, 1);
+  for (const gone of ['Share', 'Copy link']) {
+    assert.ok(!band.includes(gone), `the owner's band still has ${gone}`);
+  }
+  const readerBand = await viewer.evaluate<string[]>(
+    `[...document.querySelectorAll('.bar button')].map((control) => control.textContent.trim())`
+  );
+  assert.ok(readerBand.includes('Copy link'), 'a reader lost Copy link');
+  assert.ok(!readerBand.includes('Share'), 'a reader has Share');
+  await shots(owner.browser, 'band');
+  await click(owner.browser, '[data-action="open-settings"]');
+  await owner.browser.waitForSelector('#settings-panel form', 25000);
+  assert.equal(
+    await owner.browser.evaluate<boolean>(
+      `/public cop/i.test(document.querySelector('#settings-panel').textContent)`
+    ),
+    false,
+    'Settings mentions public copies'
+  );
+  await shots(owner.browser, 'settings');
+  await click(owner.browser, '#settings-panel .panel-close');
+  await click(owner.browser, '.bar [data-action="open-access-panel"]');
+  const sentRow = `[data-link="${sent.linkId}"]`;
+  await see(
+    owner.browser,
+    'the whole Access panel',
+    `document.querySelector('${sentRow}') && document.querySelector('#access-panel [data-action="make-public-copy"]')`
+  );
+  assert.deepEqual(
+    await owner.browser.evaluate<string[]>(
+      `[...document.querySelectorAll('#access-panel .panel-body > section:not([hidden]) > h3')].map((h) => h.firstChild.textContent.trim())`
+    ),
+    ['People', 'Links', 'Public copies', 'Delete']
+  );
+  assert.equal(
+    await owner.browser.evaluate<string>(
+      `document.querySelector('#access-panel [data-action="copy-address"]').textContent`
+    ),
+    'Copy link'
+  );
+  await shots(owner.browser, 'access');
+
+  // Send mails the link, which opens signed out.
+  await click(owner.browser, `${sentRow} [data-action="send-link"]`);
+  await setField(owner.browser, `${sentRow} [data-mail-to]`, COMMENTER);
+  await shots(owner.browser, 'access-send');
+  const sentSince = mailbox.mark();
+  const sentRequests = received.length;
+  await click(owner.browser, `${sentRow} [data-action="mail-link"]`);
+  const mail = await mailbox.await(
+    COMMENTER,
+    sentSince,
+    (m) => m.subject.includes('shared a relik with you'),
+    'the mailed link'
+  );
+  await see(
+    owner.browser,
+    'what was sent',
+    `document.querySelector('${sentRow} .mail-form [role="status"]').textContent === ${JSON.stringify(`Sent to ${COMMENTER}.`)}`
+  );
+  const mailedUrl = /Open it: (\S+)/.exec(mail.text)?.[1];
+  assert.equal(mailedUrl, sent.url, 'the mail carries another link');
+  const recipient = await newBrowser();
+  await openByLink(recipient, sent, relicId, VERSION_EDITED, 'comment');
+  // Only that request carried the secret. Another link's secret is refused.
+  assert.equal(
+    received
+      .slice(sentRequests)
+      .filter((entry) => entry.includes(encodeBase64url(sent.secret))).length,
+    1
+  );
+  const swapped = await call(`${api}/links/${view.linkId}/send`, {
+    cookie: await cookieHeader(owner.browser),
+    body: { secret: encodeBase64url(sent.secret), to: [COMMENTER] },
+  });
+  assert.deepEqual([swapped.status, swapped.code], [400, 'invalid_statement']);
+  assert.equal(
+    mails.filter((m) => m.subject.includes('shared a relik with you')).length,
+    1,
+    'a refused send mailed someone'
+  );
+
+  // Inviting shows one card per person, with Send first.
+  await click(owner.browser, '[data-action="add-people"]');
+  await setField(owner.browser, '[data-share-input]', NEWCOMER);
+  await click(owner.browser, '[data-add-address]');
+  await owner.browser.waitForSelector('[data-share-invite]', 25000);
+  await shots(owner.browser, 'access-add');
+  await click(owner.browser, '[data-action="share-passkey"]');
+  await owner.browser.waitForSelector('[data-action="invite-send"]', 60000);
+  assert.equal(
+    mails.some((m) => m.to === NEWCOMER),
+    false
+  );
+  await shots(owner.browser, 'access-invite');
+  await click(owner.browser, '[data-action="invite-send"]');
+  await mailbox.await(
+    NEWCOMER,
+    0,
+    (m) => m.text.includes(`/${relicId}?invite=`) && m.text.includes('#k='),
+    'the mailed invitation'
+  );
+  await shots(owner.browser, 'access-invited');
+  console.log(
+    'LINK_STEP_ACCESS band=access_only settings=no_public_copies send=opens_signed_out wrong_secret=refused invite=mailed'
+  );
+
   // 7. An old link relik opens, takes a comment and republishes as before.
   const oldPath = join(scratch, 'old-link.md');
   await Bun.write(oldPath, `${OLD_ONE}\n`);
@@ -843,6 +1011,12 @@ async function run(owner: Actor, invitee: Actor): Promise<void> {
       for (const [where, text] of held) {
         assert.ok(!text.includes(form), `a secret is in the service ${where}`);
       }
+    }
+  }
+  // The link the owner had mailed was received, and is kept nowhere.
+  for (const form of formsOf(sent.secret)) {
+    for (const [where, text] of held.slice(1)) {
+      assert.ok(!text.includes(form), `a mailed secret is in the ${where}`);
     }
   }
   const later = await mcp('relic_revoke_link', {

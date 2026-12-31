@@ -116,6 +116,14 @@ export function icon(name: keyof typeof ICON_PATHS): SVGSVGElement {
   return svg;
 }
 
+/** Starts a side panel at the band's real bottom edge, which wraps taller than its minimum. */
+export function placeUnderBand(panel: HTMLElement): void {
+  const under = document
+    .querySelector?.('.bar')
+    ?.getBoundingClientRect?.().bottom;
+  if (under) panel.style.setProperty('--panel-top', `${under}px`);
+}
+
 /**
  * Disable a button while a passkey or a request is pending, and restore it
  * afterwards. Returns the restore function.
@@ -199,6 +207,13 @@ export function problemMessage(error: unknown): string {
         return 'This invitation expired.';
       case 'invite_revoked':
         return 'This invitation was withdrawn.';
+      case 'mail_failed':
+        return 'Relik couldn\u2019t send that email. Try again, or copy the link.';
+      case 'link_not_found':
+      case 'link_revoked':
+        return 'This link was turned off.';
+      case 'link_expired':
+        return 'This link expired.';
       case 'invite_limit_reached':
         return 'This relik has too many open invitations.';
       case 'identity_exists':
