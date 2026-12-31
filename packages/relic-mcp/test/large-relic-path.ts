@@ -224,13 +224,11 @@ activeHandler = async (request) => {
         receipt.sent += end - offset;
         offset = end;
         // Give the viewer a chance to authenticate record zero and cancel. The stream is paced by
-        // the clock for its first 300 ms, which is at most about 1.2 MiB, and then runs free. The
-        // earlier byte cutoff at 512 KiB paced for as little as 128 ms, after which a loopback
-        // socket takes megabytes in milliseconds: one CI run had sent 3.6 MB by the time of the
-        // check (run 43250043960; its cancel time was not recorded). A viewer that never cancels
-        // is still caught, because the confirmation checks wait 500 ms and the free-running
-        // stream passes their 2 MiB bound long before that.
-        if (performance.now() - startedAt < 300) await Bun.sleep(4);
+        // the clock below 2 MiB/s for its first 3 s, then runs free. A slow runner can take a
+        // second to cancel and stay under the 2 MiB bound, while a viewer that never cancels gets
+        // about 2.5 MiB in the 1.5 s the confirmation checks wait. Shorter pacing failed on CI
+        // runners: a 300 ms window had sent 6 MB by the time of the check (run 52851758571).
+        if (performance.now() - startedAt < 3000) await Bun.sleep(8);
       },
       cancel() {
         receipt.canceled = true;
@@ -545,7 +543,7 @@ try {
     `!!document.querySelector('[data-large-open][open]')`,
     'media confirmation'
   );
-  await Bun.sleep(500);
+  await Bun.sleep(1500);
   const prefixReads = reads.filter((entry) => entry.key === media.id);
   assert.ok(prefixReads.length > 0, 'no authenticated prefix was fetched');
   const beforeOpenBytes = prefixReads.reduce(
@@ -595,7 +593,7 @@ try {
     `!document.querySelector('[data-large-open]')`,
     'confirmation dismissal'
   );
-  await Bun.sleep(500);
+  await Bun.sleep(1500);
   const readsAfterDecline = reads.filter((entry) => entry.key === media.id);
   assert.equal(
     readsAfterDecline.length,
@@ -739,7 +737,7 @@ try {
     true,
     'over-cap alarm has no report action'
   );
-  await Bun.sleep(500);
+  await Bun.sleep(1500);
   const alarmReads = reads
     .slice(alarmReadStart)
     .filter((entry) => entry.key === media.id);
