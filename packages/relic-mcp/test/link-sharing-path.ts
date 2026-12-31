@@ -769,6 +769,13 @@ async function run(owner: Actor, invitee: Actor): Promise<void> {
     comments.everything.includes(EDITOR_COMMENT),
     'the machine did not open the editor version'
   );
+  // The file is unchanged here, but readers now see the editor's: the machine
+  // hears the version moved, not that there is nothing new.
+  const unchanged = await callMcpRaw(env, 'relic_republish', {
+    relic_id: relicId,
+    path: docPath,
+  });
+  assert.match(unchanged.text, /version_moved/);
   await Bun.write(docPath, `${VERSION_TWO} A change made from version 3.\n`);
   const stale = await callMcpRaw(env, 'relic_republish', {
     relic_id: relicId,

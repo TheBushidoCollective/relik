@@ -209,6 +209,13 @@ export interface RelicRow {
   readonly versionOpenedAt?: number | undefined;
   readonly openedBy?: string | undefined;
   /**
+   * Owner writes that can take editing away: how many have begun, and those
+   * still in flight, by token, each with the time it is given up on. An editor's
+   * seal commits only when neither moved since its authority was read.
+   */
+  readonly authoritySeq?: number | undefined;
+  readonly authorityPending?: Readonly<Record<string, number>> | undefined;
+  /**
    * The links whose creation committed. A link row not named here is invisible:
    * it belongs to a create that has not committed, or lost.
    */
@@ -679,6 +686,38 @@ export interface RecipientFence {
   readonly opened: { readonly by: string; readonly at: number };
 }
 
+/**
+ * The cover showing what readers see now: the row's version, or, while a later
+ * one is still being uploaded, the last sealed one.
+ */
+export function currentCover(row: RelicRow): RelicRow['cover'] {
+  const { cover } = row;
+  return cover !== undefined &&
+    (cover.version === row.version || cover.version === row.sealedVersion)
+    ? cover
+    : undefined;
+}
+
+/**
+ * The row with an authority write marked in flight until `until`, or its mark
+ * taken off when `until` is absent.
+ */
+export function withAuthorityMark(
+  row: RelicRow,
+  token: string,
+  until: number | undefined
+): RelicRow {
+  if (until === undefined) {
+    const { [token]: _done, ...pending } = row.authorityPending ?? {};
+    return { ...row, authorityPending: pending };
+  }
+  return {
+    ...row,
+    authoritySeq: (row.authoritySeq ?? 0) + 1,
+    authorityPending: { ...row.authorityPending, [token]: until },
+  };
+}
+
 /** The new version's row, fenced as the republish asked. */
 export function fencedForRecipients(
   row: RelicRow,
@@ -687,11 +726,17 @@ export function fencedForRecipients(
 ): RelicRow {
   if (fence === undefined) return next;
   const { legacy, editor, opened } = fence;
-  if (
-    (legacy !== undefined && (row.linkIds?.length ?? 0) !== legacy.links) ||
-    (editor !== undefined && row.editorSealedVersion !== editor.sealedVersion)
-  ) {
+  if (legacy !== undefined && (row.linkIds?.length ?? 0) !== legacy.links) {
     throw new ProblemError('version_conflict');
+  }
+  if (
+    editor !== undefined &&
+    row.editorSealedVersion !== editor.sealedVersion
+  ) {
+    throw new ProblemError('version_moved', {
+      relic_id: row.id,
+      current_version: row.sealedVersion ?? row.version,
+    });
   }
   return {
     ...next,
@@ -1106,6 +1151,12 @@ export interface RelicStore {
   getCoverBytes(id: string, sha256: string): Promise<Uint8Array | undefined>;
   listCovers(id: string): Promise<readonly string[]>; // sha256 of every stored object for id
   deleteCovers(id: string): Promise<number>; // deletes every object, clears row.cover by CAS, returns the count
+
+  /**
+   * Marks or unmarks an authority write on the row (`withAuthorityMark`). Its
+   * own call, so it is never taken for the commit of anything.
+   */
+  markAuthority(id: string, token: string, until?: number): Promise<void>;
 
   /**
    * Open the relic's next version: increment `version`, adopt the new
@@ -1752,6 +1803,16 @@ export class MemoryStore implements RelicStore {
     const fenced = fencedForRecipients(row, next, recipientFence);
     this.relics.set(id, fenced);
     return fenced;
+  }
+
+  async markAuthority(
+    id: string,
+    token: string,
+    until?: number
+  ): Promise<void> {
+    const row = this.relics.get(id);
+    if (row === undefined) return;
+    this.relics.set(id, withAuthorityMark(row, token, until));
   }
 
   async claimVersionNotice(

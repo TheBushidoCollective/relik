@@ -142,6 +142,7 @@ import {
   type MintLogEntry,
   type OwnerBinding,
   type RecipientFence,
+  currentCover,
   type PasskeyCredential,
   type PasskeyRecord,
   type ReasonClass,
@@ -306,6 +307,18 @@ export interface RelicApp {
   readonly limiter: RateLimiter;
   readonly addressLimiter: RateLimiter;
   fetch(request: Request): Promise<Response>;
+}
+
+/** The cover as an access answer names it, or null when none is current. */
+function coverJson(row: RelicRow) {
+  const cover = currentCover(row);
+  return cover === undefined
+    ? null
+    : {
+        path: `/${row.id}/cover/${cover.sha256}.${coverExtension(cover.type)}`,
+        kind: cover.kind,
+        version: cover.version,
+      };
 }
 
 export function createApp(options: AppOptions = {}): RelicApp {
@@ -1801,14 +1814,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
                       config,
                       session.email
                     ),
-                    cover:
-                      row.cover?.version === row.version
-                        ? {
-                            path: `/${row.id}/cover/${row.cover.sha256}.${coverExtension(row.cover.type)}`,
-                            kind: row.cover.kind,
-                            version: row.cover.version,
-                          }
-                        : null,
+                    cover: coverJson(row),
                   }
                 : {}),
             });
@@ -6257,11 +6263,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
         if (row.publicCopy !== undefined) {
           if ((await resolveCopy(store, row, now)).state !== 'live') return;
         } else if (row.expiresAt !== undefined && now >= row.expiresAt) return;
-        if (row.cover === undefined || row.cover.version !== row.version) {
-          return;
-        }
+        const cover = currentCover(row);
+        if (cover === undefined) return;
         covers[id] =
-          `/${id}/cover/${row.cover.sha256}.${coverExtension(row.cover.type)}`;
+          `/${id}/cover/${cover.sha256}.${coverExtension(cover.type)}`;
       })
     );
     return json({ covers });
@@ -8233,14 +8238,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
     } else if (row.expiresAt !== undefined && now >= row.expiresAt) {
       return coverNotFound();
     }
-    if (row.cover === undefined) return coverNotFound();
-    if (row.cover.version !== row.version) return coverNotFound();
-    if (row.cover.sha256 !== expectedSha256) return coverNotFound();
-    if (coverExtension(row.cover.type) !== expectedExt) return coverNotFound();
+    const cover = currentCover(row);
+    if (cover === undefined) return coverNotFound();
+    if (cover.sha256 !== expectedSha256) return coverNotFound();
+    if (coverExtension(cover.type) !== expectedExt) return coverNotFound();
 
     let bytes: Uint8Array | undefined;
     try {
-      bytes = await store.getCoverBytes(relicId, row.cover.sha256);
+      bytes = await store.getCoverBytes(relicId, cover.sha256);
     } catch {
       return new Response('Service unavailable', {
         status: 503,
@@ -8251,7 +8256,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (bytes === undefined) return coverNotFound();
 
     const headers = {
-      'content-type': row.cover.type,
+      'content-type': cover.type,
       'content-length': String(bytes.byteLength),
       // A copy's image must stop serving soon after it is revoked.
       'cache-control': `public, max-age=${row.publicCopy === undefined ? 86400 : 300}`,
@@ -8576,9 +8581,7 @@ async function shell(
             (row.expiresAt === undefined || now < row.expiresAt)
           ) {
             storedTitle = row.linkPreview.title;
-            if (row.cover !== undefined && row.cover.version === row.version) {
-              storedCover = row.cover;
-            }
+            storedCover = currentCover(row);
           }
         } else {
           let shown = row.expiresAt === undefined || now < row.expiresAt;
@@ -8592,9 +8595,7 @@ async function shell(
             if (row.title !== undefined && row.title.length > 0) {
               storedTitle = row.title;
             }
-            if (row.cover !== undefined && row.cover.version === row.version) {
-              storedCover = row.cover;
-            }
+            storedCover = currentCover(row);
           }
         }
       } catch {

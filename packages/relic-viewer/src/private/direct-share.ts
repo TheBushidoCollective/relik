@@ -249,7 +249,9 @@ export async function shareBatch(
     id: string,
     level: AccessLevel | undefined
   ): StatementDraft[] =>
-    level === undefined || level === 'comment'
+    // Comment is signed too: a level dated after a removal is what adds the
+    // person back to editing.
+    level === undefined
       ? []
       : [
           {

@@ -25,7 +25,7 @@ import {
   publishTokenOk,
   readableVersions,
   type AccessRole,
-  signedGrant,
+  sharingAllowed,
   standingOf,
 } from './access.ts';
 import { type PrivateEnv, sameString } from './context.ts';
@@ -53,6 +53,8 @@ export function linkLevel(link: LinkRow): AccessLevel {
 
 export interface Caller {
   readonly facts: readonly Fact[];
+  /** Whether the owner has editing switched on: an `edit` fact may only then write. */
+  readonly editing: boolean;
   /** Every version some fact at `need` or above covers. Refuses when no fact reaches `need`. */
   reach(need: Level): 'all' | readonly number[];
   /** Refuses unless one fact covers `version` at `need` or above. */
@@ -99,6 +101,8 @@ export interface EditorStanding {
   readonly authority: SealAuthorityJSON;
   /** The earliest time the seal may carry: no fact in the authority is later. */
   readonly notBefore: number;
+  /** The seal is dated before this: the end of the link it is made through. */
+  readonly notAfter?: number | undefined;
 }
 
 function signed(item: {
@@ -125,20 +129,14 @@ export async function editorRestore(
   if (block === undefined) return null;
   const grant = await env.store.getGrant(row.id, identityId);
   if (grant === undefined || grant.revokedAt !== undefined) return undefined;
-  // The level first: it names no address, so a link reader may be served it.
-  // Both times are the owner's, so the service's own clock does not enter.
-  for (const [kind, item] of [
-    ['access_level', grant.level],
-    ['grant', signedGrant(grant)],
-  ] as const) {
-    if (
-      item !== undefined &&
-      Number(item.statement['at']) > Number(block.statement['at'])
-    ) {
-      return { kind, ...signed(item) };
-    }
-  }
-  return undefined;
+  // Only a level adds someone back to editing: it names no address, so every
+  // reader of their version, a link holder too, can be shown it. Both times are
+  // the owner's, so the service's own clock does not enter.
+  const { level } = grant;
+  return level !== undefined &&
+    Number(level.statement['at']) > Number(block.statement['at'])
+    ? { kind: 'access_level', ...signed(level) }
+    : undefined;
 }
 
 /**
@@ -205,6 +203,7 @@ export async function editorStanding(
       ...restored,
     },
     notBefore: latest(link.statement, link.level?.statement, member.statement),
+    notAfter: link.expiresAt,
   };
 }
 
@@ -302,6 +301,7 @@ export async function resolveCaller(
     throw new ProblemError('relic_expired', { relic_id: row.id });
   }
   const facts: Fact[] = [];
+  let editing = false;
   let linkRefusal: ProblemError | undefined;
   let proven: LinkRow | undefined;
   if (
@@ -327,6 +327,7 @@ export async function resolveCaller(
       const me = await currentIdentity(env, input.email);
       if (me !== undefined) {
         const owner = await ownerRecord(env, row);
+        editing = sharingAllowed(env.config, owner.email);
         const { sources } = await identityStanding(env, row, owner, me);
         // A person who joined an edit link edits as themselves, on the
         // versions the link opens, while the link is live and at edit.
@@ -379,6 +380,7 @@ export async function resolveCaller(
 
   return {
     facts,
+    editing,
     atLeast: (need) => enough(need).length > 0,
     reach(need) {
       const qualifying = enough(need);

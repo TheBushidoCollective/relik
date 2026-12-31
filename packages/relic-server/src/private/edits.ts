@@ -284,21 +284,21 @@ export async function openEdit(
       publishedAt: undefined,
       objectLength: undefined,
       objectCrc32c: undefined,
-      cover: undefined,
       noticePending: true,
     };
   });
   if (opened === undefined) {
     throw new ProblemError('relic_not_found', { relic_id: row.id });
   }
-  await env.store.deleteCovers(row.id);
   return {
     ...(await uploadFor(
       env,
       row.id,
       opened.version,
       declared,
-      opened.expiresAt
+      opened.expiresAt,
+      // An editor's upload URL must not replace bytes a seal already names.
+      true
     )),
     access_epoch: opened.accessEpoch ?? 0,
     owner_epoch: owner.recipientsEpoch,

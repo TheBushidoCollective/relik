@@ -182,6 +182,7 @@ export function stateRoutes(deps: StateRouteDeps): {
       const person = caller.facts.filter((fact) => fact.via === 'identity');
       if (person.length > 0) {
         if (
+          caller.editing &&
           person.some(
             (fact) =>
               LEVEL_RANK[fact.level] >= LEVEL_RANK.edit &&

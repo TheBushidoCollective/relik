@@ -1481,6 +1481,24 @@ async function writeState(
   }
 }
 
+/** Whether the service has sealed a version after the one this machine knows. */
+async function hasNewerVersion(
+  deps: PublishDeps,
+  relicId: string,
+  state: PrivatePublishState
+): Promise<boolean> {
+  const answer = expectRecord(
+    await postJson(
+      deps,
+      `${deps.serviceOrigin}/api/relics/${relicId}/recipients`,
+      { publish_token: state.publish_token }
+    ),
+    'recipients'
+  );
+  const sealed = answer['sealed_version'];
+  return typeof sealed === 'number' && sealed > state.version;
+}
+
 /**
  * Publish a new version of a private relic under a fresh key, to the readers
  * the owner currently has. The recipients are verified before any wrap.
@@ -1528,7 +1546,13 @@ export async function republishPrivate(
 
   // Putting this machine's content back over another person's version is a
   // change to readers even when this machine has published it before.
-  if (state.content_sha256 === digest && input.replace_newer !== true) {
+  if (
+    state.content_sha256 === digest &&
+    input.replace_newer !== true &&
+    // Someone may have published since: then readers see other content, and
+    // the republish below says whose.
+    !(await hasNewerVersion(deps, input.relic_id, state))
+  ) {
     throw new PublishError(
       'duplicate_version',
       `version ${state.version} of relik ${input.relic_id} already holds exactly this content under this name, so a new version would show a reader nothing new. Change the file, or leave the relik where it is.`,

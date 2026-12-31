@@ -438,6 +438,43 @@ export function requireSharing(env: PrivateEnv, owner: IdentityRecord): void {
   }
 }
 
+/** Longer than any request lives: past this a marked write is taken to be dead. */
+const AUTHORITY_CHANGE_MS = 5 * 60_000;
+
+/**
+ * Marks the relik before an owner write that can take editing away (a level, a
+ * turned-off link, a removed person) and returns the call that unmarks it. The
+ * mark and the version move are one row, so an editor's seal cannot show a
+ * version between that write and its epoch bump.
+ */
+export async function beginAuthorityChange(
+  env: PrivateEnv,
+  relicId: string
+): Promise<() => Promise<void>> {
+  const token = crypto.randomUUID();
+  await env.store.markAuthority(relicId, token, env.now + AUTHORITY_CHANGE_MS);
+  return () => env.store.markAuthority(relicId, token);
+}
+
+/**
+ * Whether nothing that decides who may edit moved between `read`, the row the
+ * authority was checked against, and `current`, the row being committed.
+ */
+export function authorityUnmoved(
+  read: RelicRow,
+  current: RelicRow,
+  now: number
+): boolean {
+  const inFlight = (row: RelicRow) =>
+    Object.values(row.authorityPending ?? {}).some((until) => until > now);
+  return (
+    !inFlight(read) &&
+    !inFlight(current) &&
+    (read.authoritySeq ?? 0) === (current.authoritySeq ?? 0) &&
+    (read.accessEpoch ?? 0) === (current.accessEpoch ?? 0)
+  );
+}
+
 /** A publish-token bearer, compared in constant time. */
 export async function publishTokenOk(
   row: RelicRow,

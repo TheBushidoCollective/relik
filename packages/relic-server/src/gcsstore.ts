@@ -53,6 +53,7 @@ import {
   type OwnedRelicRow,
   type OwnerBinding,
   type RecipientFence,
+  withAuthorityMark,
   type PublicCopyIndexRow,
   type PasskeyRecord,
   type RelicCover,
@@ -1151,6 +1152,14 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         };
         return fencedForRecipients(row, next, recipientFence);
       });
+    },
+
+    async markAuthority(
+      id: string,
+      token: string,
+      until?: number
+    ): Promise<void> {
+      await mutateRelic(id, (row) => withAuthorityMark(row, token, until));
     },
 
     async claimVersionNotice(

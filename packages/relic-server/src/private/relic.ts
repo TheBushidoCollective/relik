@@ -82,6 +82,8 @@ import {
   grantCovers,
   invitationRevokedByEpoch,
   logAccess,
+  authorityUnmoved,
+  beginAuthorityChange,
   ownerRecord,
   publishTokenOk,
   readableVersions,
@@ -170,14 +172,16 @@ export async function uploadFor(
   relicId: string,
   version: number,
   declaredPlaintextBytes: number,
-  expiresAt: number | undefined
+  expiresAt: number | undefined,
+  createOnly?: boolean
 ) {
   const signed = await env.storage.signUpload(
     env.objectKey(relicId, version),
     encryptedSize(declaredPlaintextBytes),
     env.config.uploadUrlValiditySeconds,
     env.now,
-    expiresAt
+    expiresAt,
+    createOnly
   );
   return {
     relic_id: relicId,
@@ -820,6 +824,8 @@ export async function applyGrants(
   // either the committed epoch or the call fails.
   const epochAtStart = row.accessEpoch ?? 0;
   const commitEpoch = epochAtStart + 1;
+  // A re-grant can lower a level, so its rows are written behind the mark.
+  const changed = await beginAuthorityChange(env, row.id);
   try {
     for (const wrap of grantWraps) {
       const record: WrapRow = {
@@ -966,6 +972,7 @@ export async function applyGrants(
       });
       if (committed === undefined) throw new ProblemError('relic_removed');
     }
+    await changed();
   } catch (error) {
     const crossed = await crossedDeletion().catch((cleanupError: unknown) => {
       console.error('relic: grant deletion cleanup failed:', cleanupError);
@@ -974,6 +981,7 @@ export async function applyGrants(
     await rollback().catch((rollbackError: unknown) => {
       console.error('relic: grant rollback failed:', rollbackError);
     });
+    await changed();
     throw crossed ?? error;
   }
 
@@ -1334,7 +1342,9 @@ export async function revokeAccess(
   }
 
   // 1. Mark. The grant's attestation nonce pins which grant this is: a regrant
-  //    replaces the row, and a mark against the replacement refuses.
+  //    replaces the row, and a mark against the replacement refuses. An
+  //    editor's seal is held off until the revocation commits.
+  const changed = await beginAuthorityChange(env, row.id);
   const marked = await env.store.updateGrant(row.id, granteeId, (current) => {
     if (current.attestation.nonce !== grant.attestation.nonce) {
       throw new ProblemError('grant_not_found');
@@ -1415,11 +1425,13 @@ export async function revokeAccess(
         await env.store.updateGrant(row.id, granteeId, (current) =>
           current.revocation?.nonce === nonce ? grant : current
         );
+        await changed();
       }
       throw failure ?? new ProblemError('relic_removed');
     }
   }
   const landed: RelicRow = committed;
+  await changed();
 
   // 3. Cleanup. The revoked grant and the fence already refuse access; these
   //    only remove what the revocation covers.
@@ -1768,7 +1780,7 @@ export async function deliverKey(
   }
 
   const seal = (await env.store.getSeal(row.id, version)) as SealRow;
-  const signer = await sealSigner(env, row, seal, link !== undefined);
+  const signer = await sealSigner(env, row, seal);
   if (link !== undefined && caller.kind === 'link') {
     // Signed-out opens write no event: the log costs a read per event.
     if (caller.email === undefined) {
@@ -1841,15 +1853,11 @@ async function recipientWrap(
   return wrap;
 }
 
-/**
- * Who sealed a version, as a key answer names them. A reader with no identity
- * of their own is told no address, so an editor's restoring `grant` is left out.
- */
+/** Who sealed a version, as a key answer names them. No fact names an address. */
 async function sealSigner(
   env: PrivateEnv,
   row: RelicRow,
-  seal: SealRow,
-  noAddresses: boolean
+  seal: SealRow
 ): Promise<KeySignerJSON> {
   if (seal.signerKind === 'identity') return { kind: 'identity' };
   if (seal.signerKind === 'device') {
@@ -1861,7 +1869,6 @@ async function sealSigner(
   if (editor === undefined || seal.authority === undefined) {
     throw new Error(`relik ${row.id} has an editor seal without its editor`);
   }
-  const { restored_by: restore, ...authority } = seal.authority;
   const block = row.editorBlocks?.[editor.identityId];
   return {
     kind: 'editor',
@@ -1870,12 +1877,7 @@ async function sealSigner(
       kem_public_key: editor.kemPublicKey,
       sig_public_key: editor.sigPublicKey,
     },
-    authority:
-      restore === undefined ||
-      restore === null ||
-      (noAddresses && 'grantee_email' in restore.statement)
-        ? authority
-        : { ...authority, restored_by: restore },
+    authority: seal.authority,
     blocks:
       block === undefined
         ? []
@@ -1982,9 +1984,11 @@ export async function completeSeal(
     };
     const standing = await requireEditor(row);
     authority = standing.authority;
-    // Readers refuse a seal dated before what let it be made.
+    // Readers refuse a seal dated before what let it be made, or at or after
+    // the end of the link it was made through.
     if (
       statement.at < standing.notBefore ||
+      (standing.notAfter !== undefined && statement.at >= standing.notAfter) ||
       statement.at > env.now + env.config.passkeyChallengeTtlSeconds * 1000
     ) {
       throw new ProblemError('invalid_seal', { seal_check: 'at' });
@@ -2099,10 +2103,14 @@ export async function completeSeal(
   };
   try {
     await env.store.updateRelic(row.id, (cur) => {
-      if (cur.version !== statement.version) {
+      // A newer version, or the upload cancelled since it was checked.
+      if (cur.version !== statement.version || cur.openedBy !== row.openedBy) {
         throw new ProblemError('version_conflict');
       }
-      if ((cur.accessEpoch ?? 0) !== statement.access_epoch) {
+      if (
+        (cur.accessEpoch ?? 0) !== statement.access_epoch ||
+        (requireEditor !== undefined && !authorityUnmoved(row, cur, env.now))
+      ) {
         throw new ProblemError('recipients_changed', {
           access_epoch: cur.accessEpoch ?? 0,
           owner_epoch: owner.recipientsEpoch,
@@ -2141,17 +2149,11 @@ export async function completeSeal(
       owner_epoch: after.recipientsEpoch,
     });
   }
-  // A level or link written after the check above, whose epoch bump landed
-  // after the commit, must still refuse an editor's seal.
-  if (requireEditor !== undefined) {
-    try {
-      await requireEditor(privateRow(await liveRelic(env, row.id)));
-    } catch (error) {
-      await unseal();
-      throw error;
-    }
-  }
   await env.store.recordVersionDigest(row.id, statement.version, input.digest);
+  // The new version is what readers see now: an older cover goes with the old.
+  if (row.cover !== undefined && row.cover.version < statement.version) {
+    await env.store.deleteCovers(row.id);
+  }
   if (row.publishedAt === undefined) {
     await env.store.markPublished(
       row.id,
@@ -2480,7 +2482,7 @@ export async function deliverInviteKey(
     input.ip
   );
   const seal = (await env.store.getSeal(held.row.id, version)) as SealRow;
-  const signer = await sealSigner(env, held.row, seal, true);
+  const signer = await sealSigner(env, held.row, seal);
   const address = normalizeEmail(input.email);
   await logAccess(env, held.owner.identityId, held.row.id, 'wrap_fetch', {
     version,
