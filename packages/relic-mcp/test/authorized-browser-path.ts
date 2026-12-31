@@ -20,6 +20,7 @@
 
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +34,7 @@ import { MemoryStorage } from '@relic/server/src/storage.ts';
 import { MemoryStore } from '@relic/server/src/store.ts';
 
 import { clickPrivateControl } from './confirmation-private-proof.ts';
+import { within } from './decision-proof-steps.ts';
 import { harnessEnv } from './harness-env.ts';
 import {
   type Actor,
@@ -219,7 +221,14 @@ async function startAuthorize(
   const listener = {
     async close() {
       child.stdin.end();
-      await child.exited;
+      await within(
+        'relic-mcp to exit after its stdin closed',
+        child.exited,
+        20_000
+      ).catch((error: unknown) => {
+        child.kill();
+        throw error;
+      });
     },
   };
   listeners.push(listener);
@@ -231,7 +240,10 @@ async function startAuthorize(
   let buffered = '';
   const reader = child.stdout.getReader();
   while (!buffered.includes('\n')) {
-    const { value, done } = await reader.read();
+    const { value, done } = await within(
+      'relic_authorize_browser to answer',
+      reader.read()
+    );
     if (done) break;
     buffered += decoder.decode(value, { stream: true });
   }
@@ -247,6 +259,25 @@ async function startAuthorize(
   assert.match(openUrl, /^http:\/\/127\.0\.0\.1:\d+\/[\w-]+$/);
   return { openUrl, close: listener.close };
 }
+
+/** A connection that never sends a request, as a browser's spare one does not. */
+async function silentConnection(url: string): Promise<Socket> {
+  const { hostname, port } = new URL(url);
+  const socket = connect(Number(port), hostname);
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  socket.once('connect', resolve);
+  socket.on('error', reject);
+  await within('a connection to the loopback listener', promise);
+  return socket;
+}
+
+/** `fetch` against a loopback listener, with a deadline. */
+const ask = (url: string, headers?: Record<string, string>) =>
+  fetch(url, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(20_000),
+    ...(headers === undefined ? {} : { headers }),
+  });
 
 /* ---------------------------------------------------------------- browsers */
 
@@ -759,8 +790,13 @@ try {
   ];
   const wrongFingerprint = `${pendingFingerprint.slice(0, -1)}${pendingFingerprint.endsWith('0') ? '1' : '0'}`;
   const spent = await startAuthorize(envTwo);
+  // A browser holds spare connections open. Neither spending the address nor
+  // closing the transport may wait for one.
+  const spare = await silentConnection(spent.openUrl);
+  const dropped = Promise.withResolvers<void>();
+  spare.once('close', () => dropped.resolve());
   assert.equal(
-    (await fetch(spent.openUrl, { redirect: 'manual' })).status,
+    (await ask(spent.openUrl)).status,
     403,
     'a request that is not a browser navigation was answered'
   );
@@ -768,10 +804,7 @@ try {
     'sec-fetch-mode': 'navigate',
     'sec-fetch-dest': 'document',
   };
-  const opened = await fetch(spent.openUrl, {
-    redirect: 'manual',
-    headers: navigation,
-  });
+  const opened = await ask(spent.openUrl, navigation);
   assert.equal(opened.status, 302);
   const cookie = (opened.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
   const state = /#m=\d+\.([\w-]+)/.exec(
@@ -780,10 +813,7 @@ try {
   assert.ok(cookie && state, 'the listener gave no cookie or state');
   const listener = new URL(spent.openUrl).origin;
   const refusalOf = async (headers: Record<string, string>, e: string) => {
-    const answer = await fetch(`${listener}/approve?s=${state}&e=${e}`, {
-      redirect: 'manual',
-      headers,
-    });
+    const answer = await ask(`${listener}/approve?s=${state}&e=${e}`, headers);
     return answer.headers.get('location')?.split('#')[1];
   };
   assert.equal(
@@ -797,7 +827,11 @@ try {
     ),
     'x=fingerprint'
   );
-  const reused = await fetch(spent.openUrl, { headers: navigation }).then(
+  await within(
+    'the spent address to drop a silent connection',
+    dropped.promise
+  );
+  const reused = await ask(spent.openUrl, navigation).then(
     () => 'answered',
     () => 'closed'
   );
@@ -810,6 +844,14 @@ try {
     'a refused approval was applied'
   );
   await spent.close();
+
+  // An address nobody finished, with a silent connection still on it.
+  const unfinished = await startAuthorize(envTwo);
+  const held = await silentConnection(unfinished.openUrl);
+  // Answered on a later connection, so the silent one has been accepted.
+  assert.equal((await ask(unfinished.openUrl)).status, 403);
+  await unfinished.close();
+  held.destroy();
 
   step = '6';
   const beforeC = mails.length;

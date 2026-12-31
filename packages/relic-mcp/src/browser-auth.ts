@@ -20,6 +20,7 @@
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
+import type { Socket } from 'node:net';
 import {
   browserFingerprint,
   browserIdOf,
@@ -128,8 +129,14 @@ async function listen(
   let opened = false;
   let approved = false;
   let cancelled = false;
+  // Connections that have sent no request. A browser opens spare ones, and
+  // `server.close()` leaves them open with no time limit.
+  const silent = new Set<Socket>();
 
   const server = createServer((request, response) => {
+    silent.delete(request.socket);
+    // Only a connection carrying a request holds the process open.
+    request.socket.ref();
     const headers = {
       'cache-control': 'no-store',
       'referrer-policy': 'no-referrer',
@@ -206,7 +213,7 @@ async function listen(
     approved = true;
 
     // The address is spent: stop listening, and let this answer finish.
-    server.close();
+    shut();
     const ref = ENROLLMENT_REF.exec(url.searchParams.get('e') ?? '');
     const [, enrollmentId, fingerprint] = ref ?? [];
     if (enrollmentId === undefined || fingerprint === undefined) {
@@ -236,6 +243,18 @@ async function listen(
     }
   }
 
+  server.on('connection', (socket) => {
+    socket.unref();
+    silent.add(socket);
+    socket.once('close', () => silent.delete(socket));
+  });
+
+  /** Stop listening and drop the silent connections; answers still finish. */
+  function shut(): void {
+    server.close();
+    for (const socket of silent) socket.destroy();
+  }
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -250,7 +269,7 @@ async function listen(
   }
   port = address.port;
 
-  const expiry = setTimeout(() => server.close(), BROWSER_FLOW_TTL_MS);
+  const expiry = setTimeout(shut, BROWSER_FLOW_TTL_MS);
   // Neither holds the process open once its transport has closed.
   expiry.unref();
   server.unref();
@@ -258,7 +277,7 @@ async function listen(
   cancelCurrent?.();
   cancelCurrent = () => {
     cancelled = true;
-    server.close();
+    shut();
   };
 
   return {

@@ -59,6 +59,7 @@ import type { ObjectStorage } from '@relic/server/src/storage.ts';
 import {
   callMcp,
   launchProofBrowser,
+  within,
   type RunningProofBrowser,
 } from './decision-proof-steps.ts';
 import {
@@ -239,8 +240,10 @@ async function goto(browser: RunningProofBrowser, url: string): Promise<void> {
     sessionId: browser.sessionId,
     timeoutMs: 25000,
   });
-  await browser.cdp.send('Page.navigate', { url }, browser.sessionId);
-  await loaded;
+  await Promise.all([
+    browser.cdp.send('Page.navigate', { url }, browser.sessionId),
+    loaded,
+  ]);
 }
 
 async function currentState(
@@ -857,11 +860,17 @@ async function callMcpRaw(
     `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: toolName, arguments: args } })}\n`
   );
   child.stdin.end();
-  const [stdout, stderr, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+  const [stdout, stderr, exit] = await within(
+    `${toolName} from relic-mcp`,
+    Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+  ).catch((error: unknown) => {
+    child.kill();
+    throw error;
+  });
   assert.equal(exit, 0, `relic-mcp exited ${exit}: ${stderr}`);
   const lines = stdout
     .trim()
