@@ -4,32 +4,22 @@ import { ProblemError } from '../problems.ts';
 import { ownerRecord, requireRead } from './access.ts';
 import { DAY_MS, liveRelic, privateRow, type PrivateEnv } from './context.ts';
 import { currentIdentity } from './identity.ts';
+import type { IdentityRecord } from '../store.ts';
 
-/** A stable, scoped gate for a browser-held encrypted identity KEK. */
-export async function readResumeSeed(
+/** The signed-in identity, if the passkey still holds it. */
+async function holder(
   env: PrivateEnv,
-  relicId: string,
   email: string,
-  body: unknown
-): Promise<{ seed: string; expires_at: string }> {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-    throw new ProblemError('invalid_statement');
-  }
-  const { version, credential_id: credentialId } = body as Record<
-    string,
-    unknown
-  >;
+  credentialId: unknown,
+  relicId?: string
+): Promise<{ identity: IdentityRecord; credentialId: string }> {
   if (
-    typeof version !== 'number' ||
-    !Number.isSafeInteger(version) ||
-    version < 1 ||
     typeof credentialId !== 'string' ||
     credentialId.length === 0 ||
     credentialId.length > 2048
   ) {
     throw new ProblemError('invalid_statement');
   }
-  const row = privateRow(await liveRelic(env, relicId));
   const address = normalizeEmail(email);
   const identity = await currentIdentity(env, address);
   const passkeys = await env.store.getPasskeys(address);
@@ -39,25 +29,95 @@ export async function readResumeSeed(
     !identity.credentials.some((item) => item.credentialId === credentialId) ||
     !passkeys?.credentials.some((item) => item.credentialId === credentialId)
   ) {
-    throw new ProblemError('private_access_denied', { relic_id: relicId });
+    throw new ProblemError(
+      'private_access_denied',
+      relicId === undefined ? {} : { relic_id: relicId }
+    );
   }
+  return { identity, credentialId };
+}
+
+async function deriveSeed(
+  env: PrivateEnv,
+  label: string,
+  ...scope: readonly string[]
+): Promise<string> {
+  // The persistent service key is also used for unsubscribe MACs. A distinct
+  // domain and structured input separate this derivation from those MACs.
+  const key = await env.store.unsubscribeKey();
+  return createHmac('sha256', key)
+    .update(
+      JSON.stringify([
+        label,
+        new URL(env.config.serviceOrigin).origin,
+        ...scope,
+      ])
+    )
+    .digest('base64url');
+}
+
+/**
+ * The gate for the browser's remembered unlock, one per identity and passkey.
+ * Reading any relik still needs that relik's own key and download checks.
+ */
+export async function readIdentityResumeSeed(
+  env: PrivateEnv,
+  email: string,
+  body: Record<string, unknown>
+): Promise<{ seed: string }> {
+  const { identity, credentialId } = await holder(
+    env,
+    email,
+    body['credential_id']
+  );
+  return {
+    seed: await deriveSeed(
+      env,
+      'relic/private-read-resume/v2',
+      identity.identityId,
+      credentialId
+    ),
+  };
+}
+
+/**
+ * The older per-relik gate. The viewer asks for it only to move an unlock saved
+ * before one unlock covered every relik.
+ */
+export async function readResumeSeed(
+  env: PrivateEnv,
+  relicId: string,
+  email: string,
+  body: unknown
+): Promise<{ seed: string; expires_at: string }> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new ProblemError('invalid_statement');
+  }
+  const { version, credential_id: requested } = body as Record<string, unknown>;
+  if (
+    typeof version !== 'number' ||
+    !Number.isSafeInteger(version) ||
+    version < 1
+  ) {
+    throw new ProblemError('invalid_statement');
+  }
+  const row = privateRow(await liveRelic(env, relicId));
+  const { identity, credentialId } = await holder(
+    env,
+    email,
+    requested,
+    relicId
+  );
   await requireRead(env, row, await ownerRecord(env, row), identity, version);
   // A relik that never expires still bounds the remembered unlock.
   const expiresAt =
     row.expiresAt ?? env.now + env.config.privateDefaultTtlDays * DAY_MS;
-  // The persistent service key is also used for unsubscribe MACs. A distinct
-  // domain and structured input separate this derivation from those MACs.
-  const key = await env.store.unsubscribeKey();
-  const seed = createHmac('sha256', key)
-    .update(
-      JSON.stringify([
-        'relic/private-read-resume/v1',
-        new URL(env.config.serviceOrigin).origin,
-        relicId,
-        identity.identityId,
-        credentialId,
-      ])
-    )
-    .digest('base64url');
+  const seed = await deriveSeed(
+    env,
+    'relic/private-read-resume/v1',
+    relicId,
+    identity.identityId,
+    credentialId
+  );
   return { seed, expires_at: new Date(expiresAt).toISOString() };
 }

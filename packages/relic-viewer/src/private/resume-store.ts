@@ -16,7 +16,14 @@ import {
 
 const DATABASE = 'relik-private-resume';
 const STORE = 'records';
+const IDENTITY_SEED_PATH = '/api/identity/read-resume';
 
+/**
+ * One record per identity, so one unlock opens every relik that identity can
+ * read. `relicId` is the store's key path: an identity record holds
+ * `recordKey(identityId)` there. Records saved per relik by earlier viewers
+ * move here the first time their relik opens.
+ */
 interface ResumeRecord {
   readonly relicId: string;
   readonly identityId: string;
@@ -25,6 +32,14 @@ interface ResumeRecord {
   readonly nonce: Uint8Array;
   readonly ciphertext: ArrayBuffer;
   readonly revision?: string;
+}
+
+type StateIdentity = NonNullable<IdentityStateJSON['identity']>;
+
+/** The relik an older record would have been saved under. */
+export interface EarlierUnlock {
+  readonly relicId: string;
+  readonly version: number;
 }
 
 /** Storage failure is optional: the reader can still use a passkey. */
@@ -57,8 +72,8 @@ async function database(): Promise<IDBDatabase | undefined> {
   return promise;
 }
 
-function recordKey(relicId: string, identityId: string): string {
-  return JSON.stringify([relicId, identityId]);
+function recordKey(identityId: string): string {
+  return JSON.stringify([identityId]);
 }
 
 async function recordOperation(
@@ -89,38 +104,27 @@ async function recordOperation(
   }
 }
 
-/** Forget only the currently verified identity's saved unlock. */
-export async function forgetRemembered(
-  relicId: string,
-  identityId: string
-): Promise<void> {
-  await recordOperation('readwrite', (store) => {
-    const current = store.get(recordKey(relicId, identityId));
-    current.onsuccess = () => {
-      if (readField(current.result, 'identityId') === identityId) {
-        store.delete(recordKey(relicId, identityId));
-      }
-    };
-    const legacy = store.get(relicId);
-    legacy.onsuccess = () => {
-      if (readField(legacy.result, 'identityId') === identityId) {
-        store.delete(relicId);
-      }
-    };
+function readRecord(key: string): Promise<unknown> {
+  return recordOperation('readonly', (store, setResult) => {
+    const request = store.get(key);
+    request.onsuccess = () => setResult(request.result);
   });
 }
 
 function validRecord(
   value: unknown,
   key: string,
-  identityId: string
+  identity: StateIdentity
 ): value is ResumeRecord {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Partial<ResumeRecord>;
   return (
     record.relicId === key &&
-    record.identityId === identityId &&
+    record.identityId === identity.identity_id &&
     typeof record.credentialId === 'string' &&
+    identity.credentials.some(
+      (item) => item.credential_id === record.credentialId
+    ) &&
     record.localKey?.type === 'secret' &&
     record.localKey.extractable === false &&
     record.localKey.algorithm?.name === 'HMAC' &&
@@ -132,49 +136,14 @@ function validRecord(
   );
 }
 
-/** Move a legacy record only for its owner, without replacing a newer entry. */
-async function readRecord(
-  relicId: string,
-  identityId: string
-): Promise<unknown> {
-  const key = recordKey(relicId, identityId);
-  return recordOperation('readwrite', (store, setResult) => {
-    const current = store.get(key);
-    current.onsuccess = () => {
-      if (current.result !== undefined) {
-        setResult(current.result);
-        return;
-      }
-      const legacy = store.get(relicId);
-      legacy.onsuccess = () => {
-        const value: unknown = legacy.result;
-        if (readField(value, 'identityId') !== identityId) return;
-        if (!validRecord(value, relicId, identityId)) {
-          store.delete(relicId);
-          return;
-        }
-        const migrated = {
-          ...value,
-          relicId: key,
-          revision: crypto.randomUUID(),
-        };
-        store.put(migrated);
-        store.delete(relicId);
-        setResult(migrated);
-      };
-    };
-  });
-}
-
 /** A stale read must not erase an unlock saved by another tab. */
 async function forgetIfUnchanged(
-  relicId: string,
   identityId: string,
   value: unknown
 ): Promise<void> {
   const revision = readField(value, 'revision');
   if (typeof revision !== 'string') return;
-  const key = recordKey(relicId, identityId);
+  const key = recordKey(identityId);
   await recordOperation('readwrite', (store) => {
     const current = store.get(key);
     current.onsuccess = () => {
@@ -188,48 +157,42 @@ async function forgetIfUnchanged(
   });
 }
 
+/** What the wrapped key is bound to. An older record also names its relik. */
 function context(
   deps: ViewerDeps,
-  relicId: string,
   identityId: string,
-  credentialId: string
+  credentialId: string,
+  relicId?: string
 ): Uint8Array<ArrayBuffer> {
+  const origin = new URL(deps.serviceOrigin).origin;
   return new TextEncoder().encode(
-    JSON.stringify([
-      'relic/private-resume-record/v1',
-      new URL(deps.serviceOrigin).origin,
-      relicId,
-      identityId,
-      credentialId,
-    ])
+    JSON.stringify(
+      relicId === undefined
+        ? ['relic/private-resume-record/v2', origin, identityId, credentialId]
+        : [
+            'relic/private-resume-record/v1',
+            origin,
+            relicId,
+            identityId,
+            credentialId,
+          ]
+    )
   );
 }
 
 async function gateSeed(
   deps: ViewerDeps,
-  relicId: string,
-  version: number,
-  credentialId: string
+  path: string,
+  body: Record<string, unknown>
 ): Promise<Uint8Array> {
-  const response = await postJson(
-    deps,
-    `/api/relics/${encodeURIComponent(relicId)}/read-resume`,
-    { version, credential_id: credentialId }
-  );
-  const seed = readField(response, 'seed');
-  const expires = readField(response, 'expires_at');
-  if (
-    typeof seed !== 'string' ||
-    typeof expires !== 'string' ||
-    !Number.isFinite(Date.parse(expires))
-  ) {
-    throw new PrivateRequestError('invalid_resume_response', 0);
-  }
-  try {
-    const decoded = decodeBase64url(seed);
-    if (decoded.length === 32) return decoded;
-  } catch {
-    // A malformed gate response is a service error, not a local cache miss.
+  const seed = readField(await postJson(deps, path, body), 'seed');
+  if (typeof seed === 'string') {
+    try {
+      const decoded = decodeBase64url(seed);
+      if (decoded.length === 32) return decoded;
+    } catch {
+      // A malformed gate response is a service error, not a local cache miss.
+    }
   }
   throw new PrivateRequestError('invalid_resume_response', 0);
 }
@@ -249,16 +212,46 @@ async function wrappingKey(
   ]);
 }
 
-/** Persist only after the passkey opened a verified version. */
-export async function rememberIdentity(
+async function unwrapKek(
+  record: ResumeRecord,
+  seed: Uint8Array,
+  additionalData: Uint8Array<ArrayBuffer>,
+  extractable: boolean
+): Promise<CryptoKey> {
+  return crypto.subtle.unwrapKey(
+    'raw',
+    record.ciphertext,
+    await wrappingKey(record.localKey, seed),
+    { name: 'AES-GCM', iv: new Uint8Array(record.nonce), additionalData },
+    'AES-GCM',
+    extractable,
+    ['decrypt']
+  );
+}
+
+async function identityFrom(
+  kek: CryptoKey,
+  identity: StateIdentity,
+  credentialId: string
+): Promise<UnlockedIdentity> {
+  const keys = await decryptIdentityBundle(
+    kek,
+    boundBundle(identity, credentialId),
+    identity.identity_id,
+    decodeBase64url(credentialId)
+  );
+  return unlockedFrom(keys, identity.identity_id, identity.email, credentialId);
+}
+
+async function saveRecord(
   deps: ViewerDeps,
-  relicId: string,
-  version: number,
-  identity: UnlockedIdentity
+  identityId: string,
+  credentialId: string,
+  kek: CryptoKey
 ): Promise<void> {
-  const kek = takeResumeKek(identity);
-  if (kek === undefined || typeof globalThis.indexedDB === 'undefined') return;
-  const seed = await gateSeed(deps, relicId, version, identity.credentialId);
+  const seed = await gateSeed(deps, IDENTITY_SEED_PATH, {
+    credential_id: credentialId,
+  });
   const localKey = await crypto.subtle.generateKey(
     { name: 'HMAC', hash: 'SHA-256', length: 256 },
     false,
@@ -272,18 +265,13 @@ export async function rememberIdentity(
     {
       name: 'AES-GCM',
       iv: nonce,
-      additionalData: context(
-        deps,
-        relicId,
-        identity.identityId,
-        identity.credentialId
-      ),
+      additionalData: context(deps, identityId, credentialId),
     }
   );
   const record: ResumeRecord = {
-    relicId: recordKey(relicId, identity.identityId),
-    identityId: identity.identityId,
-    credentialId: identity.credentialId,
+    relicId: recordKey(identityId),
+    identityId,
+    credentialId,
     localKey,
     nonce,
     ciphertext,
@@ -291,75 +279,121 @@ export async function rememberIdentity(
   };
   await recordOperation('readwrite', (store) => {
     store.put(record);
-    const legacy = store.get(relicId);
-    legacy.onsuccess = () => {
-      if (readField(legacy.result, 'identityId') === identity.identityId) {
-        store.delete(relicId);
+    // This identity's per-relik records are now dead weight.
+    const all = store.getAll();
+    all.onsuccess = () => {
+      for (const saved of all.result as unknown[]) {
+        const key = readField(saved, 'relicId');
+        if (
+          typeof key === 'string' &&
+          key !== record.relicId &&
+          readField(saved, 'identityId') === identityId
+        ) {
+          store.delete(key);
+        }
       }
     };
   });
 }
 
-/** A cached identity is usable only after this version's live access check. */
+/** Persist only after a passkey unlock. */
+export async function rememberIdentity(
+  deps: ViewerDeps,
+  identity: UnlockedIdentity
+): Promise<void> {
+  const kek = takeResumeKek(identity);
+  if (kek === undefined || typeof globalThis.indexedDB === 'undefined') return;
+  await saveRecord(deps, identity.identityId, identity.credentialId, kek);
+}
+
+/** Open a per-relik record, then save it as the identity's one record. */
+async function moveEarlier(
+  deps: ViewerDeps,
+  identity: StateIdentity,
+  { relicId, version }: EarlierUnlock
+): Promise<UnlockedIdentity | undefined> {
+  for (const key of [
+    JSON.stringify([relicId, identity.identity_id]),
+    relicId,
+  ]) {
+    const value = await readRecord(key);
+    if (readField(value, 'identityId') !== identity.identity_id) continue;
+    const forget = () =>
+      recordOperation('readwrite', (store) => {
+        store.delete(key);
+      });
+    if (!validRecord(value, key, identity)) {
+      await forget();
+      return undefined;
+    }
+    // The old seed still needs this version's live access check.
+    const seed = await gateSeed(
+      deps,
+      `/api/relics/${encodeURIComponent(relicId)}/read-resume`,
+      { version, credential_id: value.credentialId }
+    );
+    let kek: CryptoKey;
+    let unlocked: UnlockedIdentity;
+    try {
+      kek = await unwrapKek(
+        value,
+        seed,
+        context(deps, identity.identity_id, value.credentialId, relicId),
+        true
+      );
+      unlocked = await identityFrom(kek, identity, value.credentialId);
+    } catch {
+      await forget();
+      return undefined;
+    }
+    // A failed move keeps the old record, which still opens this relik.
+    await saveRecord(deps, identity.identity_id, value.credentialId, kek).catch(
+      () => {}
+    );
+    return unlocked;
+  }
+  return undefined;
+}
+
+/**
+ * The remembered unlock, gated on a live session and a passkey still bound to
+ * this identity. Every relik it opens is still checked by its own key fetch.
+ */
 export async function resumeIdentity(
   deps: ViewerDeps,
-  relicId: string,
-  version: number,
-  state: IdentityStateJSON
+  state: IdentityStateJSON,
+  earlier?: EarlierUnlock
 ): Promise<UnlockedIdentity | undefined> {
   const identity = state.identity;
   if (identity === null) return undefined;
-  const value = await readRecord(relicId, identity.identity_id);
-  if (value === undefined) return undefined;
+  const key = recordKey(identity.identity_id);
+  const value = await readRecord(key);
+  if (value === undefined) {
+    return earlier === undefined
+      ? undefined
+      : moveEarlier(deps, identity, earlier);
+  }
   if (
-    !validRecord(
-      value,
-      recordKey(relicId, identity.identity_id),
-      identity.identity_id
-    ) ||
-    typeof value.revision !== 'string' ||
-    !identity.credentials.some(
-      (item) => item.credential_id === value.credentialId
-    )
+    !validRecord(value, key, identity) ||
+    typeof value.revision !== 'string'
   ) {
-    await forgetIfUnchanged(relicId, identity.identity_id, value);
+    await forgetIfUnchanged(identity.identity_id, value);
     return undefined;
   }
   // Do not turn a network error or server refusal into an offline unlock.
-  const seed = await gateSeed(deps, relicId, version, value.credentialId);
+  const seed = await gateSeed(deps, IDENTITY_SEED_PATH, {
+    credential_id: value.credentialId,
+  });
   try {
-    const kek = await crypto.subtle.unwrapKey(
-      'raw',
-      value.ciphertext,
-      await wrappingKey(value.localKey, seed),
-      {
-        name: 'AES-GCM',
-        iv: new Uint8Array(value.nonce),
-        additionalData: context(
-          deps,
-          relicId,
-          identity.identity_id,
-          value.credentialId
-        ),
-      },
-      'AES-GCM',
-      false,
-      ['decrypt']
+    const kek = await unwrapKek(
+      value,
+      seed,
+      context(deps, identity.identity_id, value.credentialId),
+      false
     );
-    const keys = await decryptIdentityBundle(
-      kek,
-      boundBundle(identity, value.credentialId),
-      identity.identity_id,
-      decodeBase64url(value.credentialId)
-    );
-    return await unlockedFrom(
-      keys,
-      identity.identity_id,
-      identity.email,
-      value.credentialId
-    );
+    return await identityFrom(kek, identity, value.credentialId);
   } catch {
-    await forgetIfUnchanged(relicId, identity.identity_id, value);
+    await forgetIfUnchanged(identity.identity_id, value);
     return undefined;
   }
 }
