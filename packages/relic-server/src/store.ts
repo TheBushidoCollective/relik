@@ -1192,6 +1192,16 @@ export interface RelicStore {
     requestId: string,
     row: SignatureRow
   ): Promise<boolean>;
+  /**
+   * Overwrites the row for `row.signerIndex` only while what is stored is
+   * still `replacing`. False when it is not.
+   */
+  replaceSignature(
+    id: string,
+    requestId: string,
+    row: SignatureRow,
+    replacing: SignatureRow
+  ): Promise<boolean>;
   listSignatures(
     id: string,
     requestId: string
@@ -1683,6 +1693,19 @@ export class MemoryStore implements RelicStore {
     this.requireLiveSigningRelic(id);
     const key = this.signingKey(id, requestId, row.signerIndex);
     if (this.signatures.has(key)) return false;
+    this.signatures.set(key, structuredClone(row));
+    return true;
+  }
+  async replaceSignature(
+    id: string,
+    requestId: string,
+    row: SignatureRow,
+    replacing: SignatureRow
+  ): Promise<boolean> {
+    this.requireLiveSigningRelic(id);
+    const key = this.signingKey(id, requestId, row.signerIndex);
+    const stored = this.signatures.get(key);
+    if (JSON.stringify(stored) !== JSON.stringify(replacing)) return false;
     this.signatures.set(key, structuredClone(row));
     return true;
   }

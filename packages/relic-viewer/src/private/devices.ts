@@ -327,7 +327,7 @@ async function deviceRow(
     },
     'Revoke'
   );
-  button.addEventListener('click', () => {
+  const start = (button: HTMLButtonElement): void => {
     const goes = goesWith(
       { deviceId: device.device_id, cascade: device.removal_cascade },
       page.browsers,
@@ -358,7 +358,25 @@ async function deviceRow(
         confirmed: true,
       });
     });
-  });
+  };
+  button.addEventListener('click', () => start(button));
+  // A removal that stopped partway still lists what is left under this machine.
+  const left = device.removal_cascade;
+  let finish: HTMLButtonElement | null = null;
+  if (revoked && left && left.browser_ids.length + left.device_ids.length > 0) {
+    const retry = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn is-small is-danger',
+        'data-action': 'finish-removal',
+        'aria-label': `Finish removing ${device.label}`,
+      },
+      'Finish removing'
+    );
+    retry.addEventListener('click', () => start(retry));
+    finish = retry;
+  }
   // A retired machine whose links still work: kept on purpose, or a turn-off
   // that did not finish.
   let again: HTMLButtonElement | null = null;
@@ -394,7 +412,7 @@ async function deviceRow(
   let meta: (Node | string | null)[];
   if (revoked) {
     meta = [
-      `Revoked ${formatUtcDay(device.revoked_at ?? 0)}.${links.length > 0 ? linkLine : ''}`,
+      `Revoked ${formatUtcDay(device.revoked_at ?? 0)}.${finish ? ' Its removal did not finish.' : ''}${links.length > 0 ? linkLine : ''}`,
     ];
   } else {
     const approver = page.browsers.find(
@@ -422,6 +440,7 @@ async function deviceRow(
     end = h(
       'span',
       { class: 'row-end' },
+      finish,
       again,
       h('span', { class: 'row-kind' }, 'Revoked')
     );
@@ -822,7 +841,10 @@ function askRevoke(
   askSheet(
     dialog,
     {
-      title: `Revoke ${device.label}?`,
+      title:
+        device.revoked_at === null
+          ? `Revoke ${device.label}?`
+          : `Finish removing ${device.label}?`,
       body: [
         h(
           'p',
@@ -874,7 +896,10 @@ function askRevoke(
         ...goesLists(removal.goes),
         count === 0 ? null : fine,
       ],
-      button: signedLabel(ctx.deps, 'Revoke'),
+      button: signedLabel(
+        ctx.deps,
+        device.revoked_at === null ? 'Revoke' : 'Finish removing'
+      ),
       action: 'confirm-device',
     },
     () => revoke(check.checked)

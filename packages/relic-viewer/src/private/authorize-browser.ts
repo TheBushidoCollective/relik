@@ -765,6 +765,7 @@ async function showStanding(page: Page): Promise<boolean> {
   if (session.kind === 'none') return false;
   if (session.kind === 'signed_in') showAuthorized(page, session.email);
   else if (session.kind === 'removed') showRemoved(page);
+  else if (session.kind === 'unavailable') showOff(page);
   else {
     const record = await browserKeyStoreOf(page.deps).read();
     showOtherAccount(page, session.email, record?.email ?? '');

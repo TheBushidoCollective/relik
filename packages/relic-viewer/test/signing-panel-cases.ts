@@ -11,8 +11,88 @@ import {
   signingRequestSha256,
   type SigningRequestJSON,
 } from '@relic/format/signing';
+import {
+  buildCertificate,
+  CONTENT,
+  ORIGIN,
+} from '../../relic-format/test/support/signing-builder.ts';
+import type { RelicContent } from '../src/content.ts';
+import { openSigningCertificate } from '../src/signing/certificate.ts';
 import { openSignerPanel } from '../src/signing/panel.ts';
+import { openSigningStatus } from '../src/signing/status.ts';
 import type { ViewerDeps } from '../src/viewer.ts';
+
+/** What the pages say about a signature an authorized browser made. */
+async function evidenceViewCases(): Promise<void> {
+  for (const access of ['public', 'private'] as const) {
+    const built = await buildCertificate({
+      access,
+      signers: 1,
+      browserSigners: [0],
+    });
+    const view = await openSigningCertificate({
+      deps: {
+        serviceOrigin: ORIGIN,
+        fetch: async () => Response.json(built.cert),
+      } as unknown as ViewerDeps,
+      relicId: built.cert['relic_id'] as string,
+      requestId: 'request',
+      signingKey: built.signingKey,
+      content: {
+        size: CONTENT.length,
+        read: async (start: number, end: number) => CONTENT.slice(start, end),
+      } as unknown as RelicContent,
+      trustedOwnerIdentityId: built.owner.identityId,
+    });
+    const text = view.textContent ?? '';
+    const verified = text.includes('Verified in this browser');
+    const unchecked =
+      text.includes('address of a browser signer has not been') &&
+      text.includes('authorized browser, address not verified');
+    if (access === 'public' ? verified || !unchecked : !verified || unchecked)
+      throw new Error(`Wrong ${access} certificate view: ${text}`);
+    view.remove();
+  }
+
+  const panel = openSigningStatus({
+    deps: {} as ViewerDeps,
+    relicId: 'relic',
+    request: {
+      version: 1,
+      status: 'complete',
+      owner: { identity: { email: 'owner@example.com' } },
+      signers: [true, false].map((browser, index) => ({
+        index,
+        email: `signer${index}@example.com`,
+        status: 'signed',
+        served_at: null,
+        opened_at: null,
+        signature: {
+          statement: { at: Date.UTC(2026, 11, 31, 14, 5) },
+          ...(browser ? { browser: {} } : {}),
+        },
+      })),
+    } as unknown as SigningRequestJSON,
+    private: true,
+    owner: true,
+    verifiedSignatures: new Set([0, 1]),
+    placement: 'here',
+    layoutMember: null,
+    onCertificate: () => {},
+    onChanged: () => {},
+  });
+  const signed = [...panel.querySelectorAll('.receipt-row')].map(
+    (row) => row.lastElementChild?.textContent
+  );
+  if (
+    signed[0] !== '14:05 UTC, authorized browser' ||
+    signed[1] !== '14:05 UTC, passkey'
+  )
+    throw new Error(`Wrong Signed cells: ${JSON.stringify(signed)}`);
+  if (panel.textContent?.includes('only that passkey'))
+    throw new Error('The legend still says only a passkey opens the version');
+  panel.remove();
+}
 
 export async function signerCases(): Promise<void> {
   const relicId = '7k2m9qxah3tb0p4dvw8cr1nezf';
@@ -469,6 +549,7 @@ export async function signerCases(): Promise<void> {
     throw new Error('A changed position submitted a signature');
   pendingPanel.remove();
   await authorizedBrowserCase(deps, relicId, request, statement);
+  await evidenceViewCases();
 }
 
 /** In the signer's authorized browser the sentence, the approval and the post are the browser's. */

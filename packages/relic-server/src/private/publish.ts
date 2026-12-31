@@ -21,7 +21,7 @@ import { normalizeEmail } from '@relic/format';
 import type { IdentityRecord, PasskeyRecord } from '../store.ts';
 import { DAY_MS, type PrivateEnv } from './context.ts';
 import { verifyAttestation } from './attest.ts';
-import { identityHolds } from './browsers.ts';
+import { identityHolds, isRemoved } from './browsers.ts';
 import { currentIdentity, identitySigner } from './identity.ts';
 
 /** Refuses every field the regulated profile forbids (plan 4.13). */
@@ -137,7 +137,7 @@ export async function checkPrivatePublish(
 
   const device = await env.store.getDevice(auth['device_id']);
   if (device === undefined) throw new ProblemError('device_not_found');
-  if (device.revokedAt !== undefined) throw new ProblemError('device_revoked');
+  if (await isRemoved(env, device)) throw new ProblemError('device_revoked');
   if (device.notAfter <= env.now) {
     throw new ProblemError('device_revoked', { device_check: 'expired' });
   }

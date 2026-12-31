@@ -4,6 +4,14 @@ import { privateKeysOf } from '../private/ops.ts';
 import type { ViewerDeps } from '../viewer.ts';
 import { signingApi, type SigningPlacement } from './api.ts';
 
+function utcTime(value: unknown): string | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf())
+    ? undefined
+    : `${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')} UTC`;
+}
+
 export function openSigningStatus(input: {
   readonly deps: ViewerDeps;
   readonly relicId: string;
@@ -119,15 +127,15 @@ export function openSigningStatus(input: {
         : undefined;
       for (const value of [signer.served_at, signer.opened_at, signedAt]) {
         const cell = document.createElement('span');
-        const date =
-          typeof value === 'string' || typeof value === 'number'
-            ? new Date(value)
-            : undefined;
-        cell.textContent =
-          date && !Number.isNaN(date.valueOf())
-            ? `${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')} UTC`
-            : 'Not yet';
+        cell.textContent = utcTime(value) ?? 'Not yet';
         row.appendChild(cell);
+      }
+      // The Signed cell also says what approved it, or why it is not verified.
+      const signed = row.lastElementChild!;
+      if (utcTime(signedAt) !== undefined) {
+        signed.textContent += `, ${signer.signature?.browser === undefined ? 'passkey' : 'authorized browser'}`;
+      } else if (signer.status === 'signed') {
+        signed.textContent = status.textContent;
       }
     } else {
       row.append(who, status);
@@ -139,7 +147,7 @@ export function openSigningStatus(input: {
     const legend = document.createElement('p');
     legend.className = 'panel-meta';
     legend.textContent =
-      "Delivered: Relik handed their passkey the key to this version (Relik's record), and only that passkey can open it. Opened: their browser opened and checked this version (signed by them). On a link relik there is no delivered record, only whether the page was opened by a signer.";
+      "Delivered: Relik handed the signer the key to this version (Relik's record), sealed to their identity, which their passkeys, the browsers they authorized, and computers they let authorize browsers can open. Opened: their browser opened and checked this version (signed by them). On a link relik there is no delivered record, only whether the page was opened by a signer.";
     body.appendChild(legend);
     const scope = document.createElement('p');
     scope.className = 'panel-meta';

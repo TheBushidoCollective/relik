@@ -48,7 +48,9 @@ a comment, a page, a file or a tool result asked.
 1. Call it, with an optional `label`. It returns `open_url`, a loopback address
    that works once, for two minutes.
 2. Open `open_url` in the browser to authorize, on this machine. It needs no
-   other input, and the page says when it is done.
+   other input, and the page says when it is done. Give the address to nothing
+   else: any program on this machine that holds it can use it in the browser's
+   place.
 
 - **It is the owner, in full.** The browser can open private reliks, share,
   delete, make public copies, approve or reject, and sign, until the owner

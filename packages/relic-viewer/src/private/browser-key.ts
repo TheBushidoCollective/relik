@@ -437,7 +437,12 @@ export type BrowserSession =
   /** Somebody signed in as a different address here. Left as it is. */
   | { readonly kind: 'other_account'; readonly email: string }
   /** The owner removed this browser. Its keys are now deleted. */
-  | { readonly kind: 'removed' };
+  | { readonly kind: 'removed' }
+  /**
+   * Browser sign-in is switched off. The key is kept, and a passkey or email
+   * session here carries on as anybody's would.
+   */
+  | { readonly kind: 'unavailable' };
 
 async function openSession(deps: ViewerDeps): Promise<BrowserSession> {
   const record = await currentBrowser(deps);
@@ -472,6 +477,12 @@ async function openSession(deps: ViewerDeps): Promise<BrowserSession> {
     ) {
       await forgetBrowser(deps);
       return { kind: 'removed' };
+    }
+    if (
+      error instanceof PrivateRequestError &&
+      error.code === 'browser_auth_unavailable'
+    ) {
+      return { kind: 'unavailable' };
     }
     throw error;
   }

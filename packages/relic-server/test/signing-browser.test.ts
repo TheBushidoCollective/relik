@@ -106,6 +106,15 @@ async function fixture(access: 'public' | 'private') {
         ],
       })
     );
+    return authorize(email, keys, kemKeyId);
+  }
+
+  /** One more authorized browser for an identity, signed in. */
+  async function authorize(
+    email: string,
+    keys: IdentityKeys,
+    kemKeyId: string
+  ): Promise<Person> {
     const browser = await generateIdentityKeys();
     const browserId = await browserIdOf(
       browser.kemPublicKey,
@@ -288,12 +297,13 @@ async function fixture(access: 'public' | 'private') {
 
   async function sign(
     signing: SigningRequestStatement,
-    consent: SignatureStatement['consent']
+    consent: SignatureStatement['consent'],
+    by: Person = signer
   ) {
     const options = await post(
       `${root}/signing/options`,
       { request_id: signing.request_id, ...shared },
-      signer.cookie
+      by.cookie
     );
     expect(options.body['public_key']).toBeNull();
     expect(options.body['consent']).toEqual({
@@ -311,8 +321,8 @@ async function fixture(access: 'public' | 'private') {
       relic_id: RELIC_ID,
       request_id: signing.request_id,
       request_sha256: signingRequestSha256(signing),
-      signer_email: signer.email,
-      signer_identity_id: access === 'private' ? signer.keys.identityId : null,
+      signer_email: by.email,
+      signer_identity_id: access === 'private' ? by.keys.identityId : null,
       signer_index: 0,
       version: 1,
     };
@@ -321,7 +331,7 @@ async function fixture(access: 'public' | 'private') {
       ...shared,
       mark_ciphertext: mark,
       attestation: await approve(
-        signer,
+        by,
         'sign',
         options.body['nonce'] as string,
         'signature',
@@ -329,10 +339,10 @@ async function fixture(access: 'public' | 'private') {
         access === 'private'
       ),
     };
-    return post(`${root}/signing/signatures`, body, signer.cookie);
+    return post(`${root}/signing/signatures`, body, by.cookie);
   }
 
-  return { owner, signer, shared, post, request, sign };
+  return { store, owner, signer, shared, post, authorize, request, sign };
 }
 
 for (const access of ['public', 'private'] as const) {
@@ -352,7 +362,9 @@ for (const access of ['public', 'private'] as const) {
       trustedOwnerIdentityId: f.owner.keys.identityId,
     });
     expect(report.checks.filter((check) => !check.ok)).toEqual([]);
-    expect(report.valid).toBe(true);
+    // A link relik pins no signer identity for the verifier to check.
+    expect(report.internal_consistency).toBe(true);
+    expect(report.valid).toBe(access === 'private');
     expect(report.request_evidence).toBe('authorized_browser');
     expect(report.signers[0]).toMatchObject({
       evidence: 'authorized_browser',
@@ -361,6 +373,38 @@ for (const access of ['public', 'private'] as const) {
     });
   });
 }
+
+test('a signature saved but never admitted does not block signing again from another browser', async () => {
+  const f = await fixture('private');
+  const signing = await f.request();
+  const admit = f.store.updateSigningRequest.bind(f.store);
+  f.store.updateSigningRequest = async () => {
+    throw new Error('storage unavailable');
+  };
+  // The 500 page is not JSON, so the helper rejects.
+  await expect(f.sign(signing, SIGN_CONSENT_BROWSER_ID)).rejects.toThrow();
+  f.store.updateSigningRequest = admit;
+  expect(
+    await f.store.listSignatures(RELIC_ID, signing.request_id)
+  ).toHaveLength(1);
+  await f.store.updateBrowser(f.signer.browserId, (row) => ({
+    ...row,
+    revokedAt: NOW,
+  }));
+
+  const again = await f.authorize(
+    f.signer.email,
+    f.signer.keys,
+    f.signer.kemKeyId
+  );
+  expect((await f.sign(signing, SIGN_CONSENT_BROWSER_ID, again)).status).toBe(
+    201
+  );
+  const saved = await f.store.listSignatures(RELIC_ID, signing.request_id);
+  expect(
+    saved.map((row) => row.attestation.browser?.assertion.browser_id)
+  ).toEqual([again.browserId]);
+});
 
 test('an authorized browser cannot sign under the passkey sentence', async () => {
   const f = await fixture('public');

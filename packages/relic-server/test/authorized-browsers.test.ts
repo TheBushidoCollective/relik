@@ -70,10 +70,40 @@ const sha = (value: string | Uint8Array) =>
   createHash('sha256').update(value).digest('hex');
 const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
 
-/** A store whose next browser or device write runs a hook after it lands. */
+/** A store whose next browser or device write runs a hook around it, once. */
 class HookStore extends MemoryStore {
   afterPutBrowser: (() => Promise<void>) | undefined;
   afterPutDevice: (() => Promise<void>) | undefined;
+  beforeUpdateBrowser: (() => Promise<void>) | undefined;
+  afterUpdateBrowser: (() => Promise<void>) | undefined;
+  beforeUpdateDevice: (() => Promise<void>) | undefined;
+  afterUpdateDevice: (() => Promise<void>) | undefined;
+
+  override async updateBrowser(
+    ...args: Parameters<MemoryStore['updateBrowser']>
+  ): ReturnType<MemoryStore['updateBrowser']> {
+    const before = this.beforeUpdateBrowser;
+    this.beforeUpdateBrowser = undefined;
+    await before?.();
+    const stored = await super.updateBrowser(...args);
+    const after = this.afterUpdateBrowser;
+    this.afterUpdateBrowser = undefined;
+    await after?.();
+    return stored;
+  }
+
+  override async updateDevice(
+    ...args: Parameters<MemoryStore['updateDevice']>
+  ): ReturnType<MemoryStore['updateDevice']> {
+    const before = this.beforeUpdateDevice;
+    this.beforeUpdateDevice = undefined;
+    await before?.();
+    const stored = await super.updateDevice(...args);
+    const after = this.afterUpdateDevice;
+    this.afterUpdateDevice = undefined;
+    await after?.();
+    return stored;
+  }
 
   override async putBrowser(record: BrowserRecord): Promise<boolean> {
     const stored = await super.putBrowser(record);
@@ -1012,12 +1042,22 @@ describe("a browser's signature stands where a passkey's would", () => {
     ).toEqual(refused(400, 'invalid_browser', 'nonce'));
     const listed = await send(
       `${root}/decisions/list`,
-      { share_proof: own.shareProof },
+      { share_proof: own.shareProof, evidence: 2 },
       browser.cookie
     );
     expect(listed.body['decisions']).toMatchObject([
       { confirmed_by: 'authorized_browser' },
     ]);
+    // A client that cannot say it was a browser is told to upgrade, not given
+    // the verdict as a passkey's.
+    const legacy = await send(
+      `${root}/decisions/list`,
+      { share_proof: own.shareProof },
+      browser.cookie
+    );
+    expect(outcome(legacy)).toEqual(refused(409, 'client_outdated'));
+    expect(legacy.body['detail']).toContain('authorized browser');
+    expect(legacy.body['decisions']).toBeUndefined();
 
     const requestSigning = async () => {
       const layout = b64(randomBytes(64));
@@ -1721,6 +1761,134 @@ describe('removal', () => {
     expect((await store.getDevice(unrelated.id))?.revokedAt).toBeUndefined();
   });
 
+  test('one that stops after marking its root still refuses all that came from it, and a retry finishes', async () => {
+    const owner = await register('owner@example.com');
+    const bad = await authorize(owner, 'bad');
+    const child = await authorize(owner, 'child', bad);
+    const own = (await certifyDevice(owner, bad)).machine;
+    expect(outcome(await setAuthority(owner, own.id, true))).toEqual(ok());
+    const viaOwn = await authorizeByMachine(owner, own, 'via-own');
+    const kept = (await certifyDevice(owner)).machine;
+    expect(outcome(await setAuthority(owner, kept.id, true, bad))).toEqual(
+      ok()
+    );
+
+    store.afterUpdateBrowser = async () => {
+      throw new Error('the instance stopped');
+    };
+    const stopped = await removeBrowser(owner, bad.id).then(
+      (answer) => answer.status,
+      () => 500
+    );
+    expect(stopped).toBe(500);
+    expect((await store.getBrowser(bad.id))?.revokedAt).toBe(now);
+    expect((await store.getBrowser(child.id))?.revokedAt).toBeUndefined();
+
+    for (const gone of [child, viaOwn]) {
+      expect(
+        (await send('/api/auth/session', undefined, gone.cookie)).body['email']
+      ).toBeNull();
+      expect((await signIn(gone)).body['code']).toBe('browser_revoked');
+    }
+    const enrolled = await enroll(owner, 'late');
+    for (const refusal of [
+      await context(own),
+      await openAuthority(own),
+      await machineApproves(own, enrolled),
+    ]) {
+      expect(outcome(refusal)).toEqual(refused(403, 'device_revoked'));
+    }
+    expect((await context(kept)).body['browser_authority']).toBe(false);
+    for (const refusal of [
+      await openAuthority(kept),
+      await machineApproves(kept, enrolled),
+    ]) {
+      expect(outcome(refusal)).toEqual(
+        refused(403, 'browser_authority_required')
+      );
+    }
+    expect((await deviceRowOf(owner, own.id)).authorizes_browsers).toBe(false);
+    expect((await deviceRowOf(owner, kept.id)).authorizes_browsers).toBe(false);
+
+    // The removed row still says what is left, and removing it again finishes.
+    const row = await browserRow(owner, bad.id);
+    expect(row?.removal_cascade.browser_ids).toContain(child.id);
+    expect(row?.removal_cascade.device_ids).toEqual([own.id]);
+    expect(outcome(await removeBrowser(owner, bad.id))).toEqual(ok());
+    expect((await store.getBrowser(child.id))?.revokedAt).toBe(now);
+    expect((await store.getBrowser(viaOwn.id))?.revokedAt).toBe(now);
+    expect((await store.getDevice(own.id))?.revocation).toBeDefined();
+    expect((await store.getDevice(kept.id))?.browserAuthority).toBeUndefined();
+  });
+
+  test('a machine approved while it ran is not marked revoked until the owner signs for it', async () => {
+    const owner = await register('owner@example.com');
+    const bad = await authorize(owner, 'bad');
+    let late: Machine | undefined;
+    // After the removal checked its revocations, before it marks the browser.
+    store.beforeUpdateBrowser = async () => {
+      const made = await certifyDevice(owner, bad);
+      expect(outcome(made.approved)).toEqual(ok());
+      late = made.machine;
+    };
+    const first = await removeBrowser(owner, bad.id, []);
+    const machine = late as Machine;
+    expect(first).toMatchObject({
+      status: 409,
+      body: {
+        code: 'device_revocations_required',
+        device_ids: [machine.id],
+      },
+    });
+    expect((await store.getDevice(machine.id))?.revokedAt).toBeUndefined();
+    expect(outcome(await context(machine))).toEqual(
+      refused(403, 'device_revoked')
+    );
+
+    expect(outcome(await removeBrowser(owner, bad.id))).toEqual(ok());
+    expect(await store.getDevice(machine.id)).toMatchObject({
+      revokedAt: now,
+      revocation: expect.anything(),
+    });
+  });
+
+  test('it clears only the grant it saw', async () => {
+    const owner = await register('owner@example.com');
+    const bad = await authorize(owner, 'bad');
+    const { machine } = await certifyDevice(owner);
+    expect(outcome(await setAuthority(owner, machine.id, true, bad))).toEqual(
+      ok()
+    );
+    // The passkey grants again between the cascade's read and its write.
+    store.beforeUpdateDevice = async () => {
+      expect(outcome(await setAuthority(owner, machine.id, true))).toEqual(
+        ok()
+      );
+    };
+    expect(outcome(await removeBrowser(owner, bad.id))).toEqual(ok());
+    expect((await store.getDevice(machine.id))?.browserAuthority).toBeDefined();
+    expect(outcome(await openAuthority(machine))).toEqual(ok());
+  });
+
+  test('a grant rolled back leaves a newer one', async () => {
+    const owner = await register('owner@example.com');
+    const bad = await authorize(owner, 'bad');
+    const { machine } = await certifyDevice(owner);
+    store.afterUpdateDevice = async () => {
+      await store.updateBrowser(bad.id, (current) => ({
+        ...current,
+        revokedAt: now,
+      }));
+      expect(outcome(await setAuthority(owner, machine.id, true))).toEqual(
+        ok()
+      );
+    };
+    expect(outcome(await setAuthority(owner, machine.id, true, bad))).toEqual(
+      refused(400, 'invalid_browser', 'approver')
+    );
+    expect(outcome(await openAuthority(machine))).toEqual(ok());
+  });
+
   test('replacing the identity removes the old browsers', async () => {
     const owner = await register('owner@example.com');
     const browser = await authorize(owner, 'Tern');
@@ -1828,7 +1996,12 @@ describe('refusals', () => {
     expect(outcome(approved)).toEqual(
       refused(400, 'invalid_browser', 'approver')
     );
-    expect((await store.getDevice(machine.id))?.revokedAt).toBe(now);
+    // Refused without being marked: only the owner's signature dates that.
+    expect((await store.getDevice(machine.id))?.revokedAt).toBeUndefined();
+    expect(outcome(await context(machine))).toEqual(
+      refused(403, 'device_revoked')
+    );
+    expect(outcome(await revokeMachine(owner, machine.id))).toEqual(ok());
   });
 
   test('a machine revoked while approving takes the new browser with it', async () => {
@@ -1846,6 +2019,83 @@ describe('refusals', () => {
       refused(400, 'invalid_browser', 'approver')
     );
     expect((await store.getBrowser(enrolled.browser.id))?.revokedAt).toBe(now);
+  });
+
+  test('a body over the limit on a browser route, declared or streamed', async () => {
+    const owner = await register('owner@example.com');
+    const browser = await authorize(owner, 'Tern');
+    const { machine } = await certifyDevice(owner);
+    expect(outcome(await setAuthority(owner, machine.id, true))).toEqual(ok());
+    const pad = 'a'.repeat(70_000);
+    const options = await send('/api/auth/browser/options', {
+      browser_id: browser.id,
+    });
+    const enrolled = await enroll(owner, 'late');
+
+    expect(
+      outcome(
+        await send('/api/auth/browser/options', {
+          browser_id: browser.id,
+          pad,
+        })
+      )
+    ).toEqual(refused(400, 'invalid_browser'));
+    expect(
+      outcome(
+        await send('/api/auth/browser', {
+          assertion: await assertion(
+            browser,
+            'sign_in',
+            options.body['challenge'] as string
+          ),
+          pad,
+        })
+      )
+    ).toEqual(refused(400, 'invalid_browser'));
+    expect(
+      outcome(
+        await send(
+          `/api/browsers/enrollments/${enrolled.enrollmentId}/approve`,
+          {
+            sealed_bundle: enrolled.browser.sealed,
+            attestation: await passkeyBundle(owner, 'browser_approve', [
+              await certItem(enrolled.browser),
+            ]),
+            pad,
+          },
+          owner.cookie
+        )
+      )
+    ).toEqual(refused(400, 'invalid_browser'));
+    expect(
+      outcome(
+        await asMachine(
+          machine,
+          `/api/devices/${machine.id}/browser-authority/open`,
+          { pad }
+        )
+      )
+    ).toEqual(refused(400, 'invalid_device'));
+
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ browser_id: browser.id, pad })
+    );
+    const streamed = await app.fetch(
+      new Request(`${ORIGIN}/api/auth/browser/options`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-forwarded-for': '198.51.100.30, 130.211.0.1',
+        },
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }),
+      })
+    );
+    expect(streamed.status).toBe(400);
   });
 
   test('a replayed assertion and a replayed bundle', async () => {

@@ -122,6 +122,8 @@ export async function listDecisions(
             ? {}
             : { share_proof: await decisionShareProof(key) }),
           version,
+          // This page names what approved each decision, a browser included.
+          evidence: 2,
         }),
       }
     );

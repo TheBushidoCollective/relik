@@ -51,8 +51,10 @@ import {
 } from './context.ts';
 import { verifyAttestation } from './attest.ts';
 import {
+  authorityStands,
   authorizerWords,
   browsersAllowed,
+  isRemoved,
   liveBrowser,
   removalCascade,
   removeCascade,
@@ -284,35 +286,37 @@ export async function approveDevice(
   if (stored !== 'created') {
     invalidDevice(stored === 'exists' ? 'exists' : 'kem_key');
   }
+  await env.store.updateIdentity(owner.identityId, (current) => ({
+    ...current,
+    recipientsEpoch: current.recipientsEpoch + 1,
+  }));
   // A removal that listed the machines before this write has marked the
-  // approving browser by now, and the new machine goes with it.
+  // approving browser by now. `isRemoved` refuses the machine from here on;
+  // it is not marked revoked, which would need the owner's signature, and the
+  // removal's cascade lists it until they give one.
   if (
     verified.browserId !== undefined &&
     (await liveBrowser(env, verified.browserId)) === undefined
   ) {
-    await fenceDevice(env, owner, record.deviceId);
     throw new ProblemError('invalid_browser', { browser_check: 'approver' });
   }
   await env.store.updateDeviceEnrollment(enrollment.enrollmentId, (r) => ({
     ...r,
     status: 'approved',
   }));
-  await env.store.updateIdentity(owner.identityId, (current) => ({
-    ...current,
-    recipientsEpoch: current.recipientsEpoch + 1,
-  }));
   return deviceJson(record);
 }
 
-function deviceRow(
+async function deviceRow(
+  env: PrivateEnv,
   record: DeviceRecord,
   browsers: readonly BrowserRecord[],
   devices: readonly DeviceRecord[]
-): DeviceListRowJSON {
+): Promise<DeviceListRowJSON> {
   return {
     ...deviceJson(record),
     authorizes_browsers:
-      record.revokedAt === undefined && record.browserAuthority !== undefined,
+      !(await isRemoved(env, record)) && (await authorityStands(env, record)),
     approved_by_browser: record.cert.browser?.assertion.browser_id ?? null,
     authority_granted_by_browser:
       record.browserAuthority?.attestation.browser?.assertion.browser_id ??
@@ -336,18 +340,34 @@ export async function listOwnerDevices(
   if (owner === undefined) return [];
   const devices = await env.store.listDevicesForOwner(owner.identityId);
   const browsers = await env.store.listBrowsersForOwner(owner.identityId);
-  return devices.map((record) => deviceRow(record, browsers, devices));
+  return Promise.all(
+    devices.map((record) => deviceRow(env, record, browsers, devices))
+  );
+}
+
+/** Ends the one grant made under `nonce`. A grant made since stands. */
+export async function clearAuthority(
+  env: PrivateEnv,
+  deviceId: string,
+  nonce: string
+): Promise<void> {
+  await env.store.updateDevice(deviceId, (current) => {
+    if (current.browserAuthority?.attestation.nonce !== nonce) return current;
+    const { browserAuthority: _cleared, ...rest } = current;
+    return rest;
+  });
 }
 
 /**
  * Marks a device revoked, ends its browser authority and takes its wraps
- * away. It keeps the first signed revocation it is given. Safe to repeat.
+ * away, under the owner's signed revocation: a machine is never marked without
+ * one. It keeps the first it is given. Safe to repeat.
  */
 export async function fenceDevice(
   env: PrivateEnv,
   owner: IdentityRecord,
   deviceId: string,
-  revocation?: StoredAttestation
+  revocation: StoredAttestation
 ): Promise<DeviceRecord> {
   // The fence goes up before any wrap is swept: the device is marked revoked,
   // then the owner's epoch moves. A seal that re-reads the epoch after the move
@@ -358,9 +378,7 @@ export async function fenceDevice(
     return {
       ...rest,
       revokedAt: current.revokedAt ?? env.now,
-      ...(current.revocation === undefined && revocation !== undefined
-        ? { revocation }
-        : {}),
+      revocation: current.revocation ?? revocation,
     };
   });
   if (device === undefined) throw new ProblemError('device_not_found');
@@ -466,7 +484,7 @@ export async function setBrowserAuthority(
     if (!browsersAllowed(env.config, owner.email)) {
       throw new ProblemError('browser_auth_unavailable');
     }
-    if (device.revokedAt !== undefined || device.notAfter <= env.now) {
+    if ((await isRemoved(env, device)) || device.notAfter <= env.now) {
       throw new ProblemError('device_revoked');
     }
   }
@@ -505,7 +523,7 @@ export async function setBrowserAuthority(
   const answer = async () => {
     const devices = await env.store.listDevicesForOwner(owner.identityId);
     const browsers = await env.store.listBrowsersForOwner(owner.identityId);
-    return deviceRow(updated, browsers, devices);
+    return deviceRow(env, updated, browsers, devices);
   };
   if (sealed === null) return answer();
 
@@ -515,10 +533,7 @@ export async function setBrowserAuthority(
     verified.browserId !== undefined &&
     (await liveBrowser(env, verified.browserId)) === undefined
   ) {
-    await env.store.updateDevice(device.deviceId, (current) => {
-      const { browserAuthority: _cleared, ...rest } = current;
-      return rest;
-    });
+    await clearAuthority(env, device.deviceId, verified.attestation.nonce);
     throw new ProblemError('invalid_browser', { browser_check: 'approver' });
   }
   await sendAccessNotice(
@@ -561,7 +576,8 @@ export async function openBrowserAuthority(
   if (
     authority === undefined ||
     owner === undefined ||
-    owner.retiredAt !== undefined
+    owner.retiredAt !== undefined ||
+    !(await authorityStands(env, device))
   ) {
     throw new ProblemError('browser_authority_required');
   }
@@ -596,7 +612,7 @@ async function currentDevice(
   ) {
     invalidDevice('auth');
   }
-  if (device.revokedAt !== undefined) throw new ProblemError('device_revoked');
+  if (await isRemoved(env, device)) throw new ProblemError('device_revoked');
   if (device.notAfter <= env.now) {
     throw new ProblemError('device_revoked', { device_check: 'expired' });
   }
@@ -748,6 +764,6 @@ export async function deviceContext(
     recovery_statement: recoveryStatementJson(owner),
     owner_epoch: owner.recipientsEpoch,
     sharing: sharingJson(env.config, owner.email),
-    browser_authority: device.browserAuthority !== undefined,
+    browser_authority: await authorityStands(env, device),
   };
 }

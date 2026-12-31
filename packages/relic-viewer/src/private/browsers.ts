@@ -206,9 +206,12 @@ export function deviceRevocations(
   }));
 }
 
-/** The service's list of machines moved on after this page read it. */
+/**
+ * The service's list of machines moved on after this page read it. It can say
+ * so before anything is removed, or after the first thing is.
+ */
 export const CASCADE_CHANGED =
-  'What goes with it has changed, so nothing was removed. Check the list and try again.';
+  'What goes with it has changed, so the removal is not finished. Check the list and try again.';
 
 export function cascadeChanged(error: unknown): boolean {
   return (
@@ -445,6 +448,25 @@ async function browserRow(
     const parent = page.browsers.find(
       (browser) => browser.browser_id === row.revoked_with
     );
+    // A removal that stopped partway still lists what is left under it.
+    const { browser_ids, device_ids } = row.removal_cascade;
+    let finish: HTMLButtonElement | null = null;
+    if (browser_ids.length + device_ids.length > 0) {
+      const retry = h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn is-small is-danger',
+          'data-action': 'finish-removal',
+          'aria-label': `Finish removing ${label}`,
+        },
+        'Finish removing'
+      );
+      retry.addEventListener('click', () => {
+        askRemove(ctx, row, page, retry);
+      });
+      finish = retry;
+    }
     return h(
       'li',
       { 'data-browser': row.browser_id },
@@ -455,10 +477,15 @@ async function browserRow(
         h(
           'span',
           { class: 'row-meta' },
-          `Removed ${formatUtcDay(row.revoked_at)}${parent ? `, with ${nameOfBrowser(parent)}` : ''}.`
+          `Removed ${formatUtcDay(row.revoked_at)}${parent ? `, with ${nameOfBrowser(parent)}` : ''}.${finish ? ' Its removal did not finish.' : ''}`
         )
       ),
-      h('span', { class: 'row-kind' }, 'Removed')
+      h(
+        'span',
+        { class: 'row-end' },
+        finish,
+        h('span', { class: 'row-kind' }, 'Removed')
+      )
     );
   }
   // The same eight characters the browser showed while it asked.
@@ -533,8 +560,10 @@ function askRemove(
       ? lets.find((device) => device.device_id === by.device_id)
       : undefined;
   const others = goes.removed.length + goes.revoked.length;
+  const unfinished = row.revoked_at !== null;
   let confirmLabel = 'Remove';
-  if (mine) confirmLabel = 'Remove this browser';
+  if (unfinished) confirmLabel = 'Finish removing';
+  else if (mine) confirmLabel = 'Remove this browser';
   else if (others === 1 && goes.removed.length === 1) {
     confirmLabel = 'Remove both browsers';
   } else if (others > 0) confirmLabel = `Remove all ${others + 1}`;
@@ -542,7 +571,11 @@ function askRemove(
   askSheet(
     page.dialog,
     {
-      title: mine ? 'Remove this browser?' : `Remove ${label}?`,
+      title: unfinished
+        ? `Finish removing ${label}?`
+        : mine
+          ? 'Remove this browser?'
+          : `Remove ${label}?`,
       body: [
         h(
           'p',

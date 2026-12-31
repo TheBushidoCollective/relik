@@ -338,6 +338,12 @@ function coverJson(row: RelicRow) {
       };
 }
 
+/**
+ * The most an authorized-browser request may send. A removal that carries a
+ * hundred machine revocations fits.
+ */
+const BROWSER_BODY_MAX_BYTES = 65_536;
+
 export function createApp(options: AppOptions = {}): RelicApp {
   const config: RelicConfig = { ...DEFAULT_CONFIG, ...options.config };
   assertConfig(config);
@@ -1463,20 +1469,28 @@ export function createApp(options: AppOptions = {}): RelicApp {
     );
   }
 
-  /** A JSON object body, under the route's own malformed-request code. */
+  /**
+   * A JSON object body, under the route's own malformed-request code. With
+   * `maxBytes`, a larger body is refused before it is buffered whole.
+   */
   async function privateBody(
     request: Request,
-    code: ProblemCode
+    code: ProblemCode,
+    maxBytes?: number
   ): Promise<Record<string, unknown>> {
     const type = request.headers.get('content-type') ?? '';
     if (!type.toLowerCase().startsWith('application/json')) {
       throw new ProblemError(code);
     }
     let parsed: unknown;
-    try {
-      parsed = await request.json();
-    } catch {
-      throw new ProblemError(code);
+    if (maxBytes === undefined) {
+      try {
+        parsed = await request.json();
+      } catch {
+        throw new ProblemError(code);
+      }
+    } else {
+      parsed = await readBoundedJson(request, code, maxBytes);
     }
     if (
       typeof parsed !== 'object' ||
@@ -1847,7 +1861,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const session = await sessionOf(request, now);
           if (session === undefined) return refuse('sign_in_required');
           const email = normalizeEmail(session.email);
-          const body = await privateBody(request, 'invalid_browser');
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
           env.limit('identity-write', email, config.privateRateLimit);
           return Response.json({
             device: await setBrowserAuthority(env, {
@@ -1864,7 +1882,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
           fifth === undefined &&
           post
         ) {
-          const body = await privateBody(request, 'invalid_device');
+          const body = await privateBody(
+            request,
+            'invalid_device',
+            BROWSER_BODY_MAX_BYTES
+          );
           return Response.json(
             await openBrowserAuthority(env, {
               deviceId: second ?? '',
@@ -1882,7 +1904,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
       return guarded(async () => {
         if (second === 'enrollments' && third === undefined && post) {
           env.limit('browser-enroll', ip, config.deviceEnrollmentRateLimit);
-          const body = await privateBody(request, 'invalid_browser');
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
           return Response.json(await enrollBrowser(env, body), { status: 201 });
         }
         if (
@@ -1899,7 +1925,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
           fifth === undefined &&
           post
         ) {
-          const body = await privateBody(request, 'invalid_browser');
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
           const enrollmentId = third ?? '';
           // A machine approves with its own signature, a person with a session.
           if (body['device_auth'] !== undefined) {
@@ -1935,7 +1965,11 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const session = await sessionOf(request, now);
           if (session === undefined) return refuse('sign_in_required');
           const email = normalizeEmail(session.email);
-          const body = await privateBody(request, 'invalid_statement');
+          const body = await privateBody(
+            request,
+            'invalid_statement',
+            BROWSER_BODY_MAX_BYTES
+          );
           return Response.json(
             await revokeBrowser(env, {
               email,
@@ -1957,14 +1991,22 @@ export function createApp(options: AppOptions = {}): RelicApp {
             ip,
             config.passkeySignInOptionsRateLimit
           );
-          const body = await privateBody(request, 'invalid_browser');
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
           return Response.json(await browserSignInOptions(env, body), {
             headers: { 'cache-control': 'no-store' },
           });
         }
         if (third === undefined && post) {
           env.limit('browser-sign-in', ip, config.passkeySignInRateLimit);
-          const body = await privateBody(request, 'invalid_browser');
+          const body = await privateBody(
+            request,
+            'invalid_browser',
+            BROWSER_BODY_MAX_BYTES
+          );
           const signedIn = await browserSignIn(env, body);
           const cookie = await mintReaderSession(
             signedIn.email,
@@ -7627,6 +7669,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
         a.id.localeCompare(b.id)
     );
 
+    // A caller that does not send `evidence: 2` predates authorized browsers:
+    // its strict schema has no `confirmed_by`, and it reports every row as
+    // passkey-confirmed. It gets passkey rows as before, and is refused when
+    // any row in scope is not one.
+    const namesEvidence = body['evidence'] === 2;
+    if (!namesEvidence && filtered.some((d) => d.browserId !== undefined)) {
+      return refuse('client_outdated', {
+        relic_id: relicId,
+        detail: DECISION_CLIENT_OUTDATED_DETAIL,
+      });
+    }
+
     return json({
       relic_id: relicId,
       current_version: row.version,
@@ -7637,8 +7691,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
         author: d.author,
         created_at: new Date(d.createdAt).toISOString(),
         version_digest: d.versionDigest,
-        confirmed_by:
-          d.browserId === undefined ? 'passkey' : 'authorized_browser',
+        ...(namesEvidence
+          ? {
+              confirmed_by:
+                d.browserId === undefined ? 'passkey' : 'authorized_browser',
+            }
+          : {}),
       })),
     });
   }
@@ -8759,6 +8817,11 @@ const CLIENT_OUTDATED_DETAIL =
   'This relik has share links, and this publishing client would leave them ' +
   'out. Nothing was uploaded. Update the Relik plugin, or use relic-mcp ' +
   '0.28.0 or later, restart your agent and publish again.';
+
+const DECISION_CLIENT_OUTDATED_DETAIL =
+  'A decision here was confirmed in an authorized browser, not with a ' +
+  'passkey, and this client cannot say which. Nothing is listed. Update the ' +
+  'Relik plugin or relic-mcp, restart your agent and read the decisions again.';
 
 const LINK_PUBLISH_CLOSED_DETAIL =
   'New reliks are private now. Nothing was uploaded. Update the Relik plugin, ' +

@@ -735,6 +735,8 @@ describe('listing and counting', () => {
     expect(calls[0]?.body).toEqual({
       share_proof: encodeKey(await deriveShareProof(KEY_BYTES)),
       version: 3,
+      // Without this the service refuses a list holding a browser's decision.
+      evidence: 2,
     });
     expect(JSON.stringify(calls[0]?.body)).not.toContain(encodeKey(KEY_BYTES));
   });

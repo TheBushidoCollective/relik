@@ -167,7 +167,7 @@ None of these is a bearer secret. The QR carries the new browser's key fingerpri
 
 The loopback listener:
 - Binds 127.0.0.1 on a random port, lives 2 minutes, and allows one flow at a time. A new call cancels the old one.
-- Requires an exact `Host`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`. A missing header is refused.
+- Requires an exact `Host`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`. A missing header is refused. This stops a web page's script and a rebound host name. It does not stop a program on the Mac, which can send any header and complete the flow with its own enrollment (`decisions.md`, 2026-12-31).
 - `GET /<random>` works once. It sets an HttpOnly Lax cookie and redirects to `/authorize-browser#m=...`.
 - The page enrolls as in the QR flow, then navigates to `/approve?s=<state>&e=<enrollmentId>.<fingerprint>`.
 - `/approve` works once and needs the cookie and state. It fetches the enrollment and checks the fingerprint. It opens the bundle in memory, checks it against the pinned owner, signs `browser_cert`, approves with a device-signed request, and redirects to `#d=`.
@@ -202,6 +202,7 @@ Affected path: `/authorize-browser` → approve → key sign-in → open a priva
 | Attacker has | Gets |
 |---|---|
 | Only text the agent reads, aimed at the MCP | An address reachable only from this Mac. No tool input names another browser. |
+| An agent that can run commands on the Mac, or a process there with the unspent address | It can answer the listener itself and have its own enrollment authorized. Such a process can already sign with the machine key. |
 | The tool transcript | A spent or expired loopback address |
 | The enrollment ID or QR link | Nothing without the owner approving |
 | A tricked approval (QR phishing) | Full owner powers until removed |
@@ -282,6 +283,7 @@ Order: M and S0 first. S1, S2, S5 and S6 follow S0 in parallel. S3 and S4 follow
   - A certificate with any browser evidence uses `relic/signing-certificate/v2`, with `webauthn: null` and a `browser` proof (nonce, assertion, cert, public keys, identity).
   - Passkey-only certificates stay v1, byte for byte.
 - **Acceptance:** a browser-signed document yields a certificate that verifies offline and names the evidence as an authorized browser. An installed older client reports it invalid, never passkey-verified.
+- **Link reliks:** nothing in the file ties a browser signer's address to the identity that certified it, so such a certificate is internally consistent and never `valid` (`format.md` 3.23).
 
 ### S7. Path, docs, rollout
 - **Files:** `packages/relic-mcp/test/authorized-browser-path.ts`, `verify.yml` (beside line 270, `shell: stoop sh {0}`), `PATH.md`, the docs in section 5, policy text, `deploy.yml`, `deploy/terraform/**`.

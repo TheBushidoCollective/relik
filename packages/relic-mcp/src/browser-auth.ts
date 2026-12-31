@@ -8,9 +8,11 @@
  * browser, signs its certificate and approves it, using the authority the owner
  * granted this machine, with a passkey tap or from a browser they authorized.
  *
- * The tool takes no link, code, browser or enrollment, so nothing a comment, a
- * page or a file says can point the approval at another browser: only a browser
- * that can reach this machine's loopback interface can take part.
+ * The tool takes no link, code, browser or enrollment, so no tool input can
+ * point the approval at another browser. The address it returns is the
+ * capability: whatever on this machine can open it, a program that can run
+ * commands included, can finish the flow with its own enrollment. That is
+ * accepted, since such a program can already use the machine key.
  *
  * The opened identity stays in memory. It is never written to disk, logged or
  * returned.
@@ -163,8 +165,9 @@ async function listen(
   async function answer(
     request: IncomingMessage
   ): Promise<Redirect | undefined> {
-    // A navigation a browser made to this exact address, and nothing else: not
-    // a script's request, not a rebound host name, not a plain HTTP client.
+    // A top-level navigation to this exact address. This stops a web page's
+    // script and a rebound host name. It does not stop a program on this
+    // machine, which can send any header.
     if (
       request.method !== 'GET' ||
       request.headers.host !== `127.0.0.1:${port}` ||

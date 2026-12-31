@@ -51,7 +51,7 @@ import {
   signedStatementJson,
   type PrivateEnv,
 } from './context.ts';
-import { fenceDevice, verifyDeviceRequest } from './devices.ts';
+import { clearAuthority, fenceDevice, verifyDeviceRequest } from './devices.ts';
 import { currentIdentity, identitySigner, isBundle } from './identity.ts';
 
 /** How many live browsers one owner may hold. */
@@ -92,7 +92,7 @@ export async function identityHolds(
   const record = await env.store.getBrowser(evidence.browserId);
   return (
     record !== undefined &&
-    record.revokedAt === undefined &&
+    !(await isRemoved(env, record)) &&
     record.ownerIdentityId === identity.identityId &&
     browsersAllowed(env.config, identity.email)
   );
@@ -107,7 +107,7 @@ export async function liveBrowser(
   browserId: string
 ): Promise<{ record: BrowserRecord; owner: IdentityRecord } | undefined> {
   const record = await env.store.getBrowser(browserId);
-  if (record === undefined || record.revokedAt !== undefined) return undefined;
+  if (record === undefined || (await isRemoved(env, record))) return undefined;
   const owner = await env.store.getIdentity(record.ownerIdentityId);
   if (
     owner === undefined ||
@@ -117,6 +117,56 @@ export async function liveBrowser(
     return undefined;
   }
   return { record, owner };
+}
+
+/** What a browser or machine came from: the links `reachOf` follows, upward. */
+function cameFrom(
+  record: BrowserRecord | DeviceRecord
+): { readonly browserId?: string; readonly deviceId?: string }[] {
+  if ('browserId' in record) {
+    const by = record.authorizedBy;
+    return [
+      ...(by.kind === 'passkey' ? [] : [by]),
+      ...(record.authorityGrantedBy === undefined
+        ? []
+        : [{ browserId: record.authorityGrantedBy }]),
+    ];
+  }
+  const approver = record.cert.browser?.assertion.browser_id;
+  return approver === undefined ? [] : [{ browserId: approver }];
+}
+
+/**
+ * Whether this browser or machine, or anything it came from, has been removed.
+ * A removal marks its root first and the rest after, and may stop partway, so
+ * every use walks back up the chain rather than trusting the record's own mark.
+ */
+export async function isRemoved(
+  env: PrivateEnv,
+  record: BrowserRecord | DeviceRecord
+): Promise<boolean> {
+  if (record.revokedAt !== undefined) return true;
+  for (const from of cameFrom(record)) {
+    const parent =
+      from.browserId === undefined
+        ? await env.store.getDevice(from.deviceId ?? '')
+        : await env.store.getBrowser(from.browserId);
+    if (parent === undefined || (await isRemoved(env, parent))) return true;
+  }
+  return false;
+}
+
+/** A machine's browser authority falls with the browser that gave it. */
+export async function authorityStands(
+  env: PrivateEnv,
+  device: DeviceRecord
+): Promise<boolean> {
+  if (device.browserAuthority === undefined) return false;
+  const granter =
+    device.browserAuthority.attestation.browser?.assertion.browser_id;
+  if (granter === undefined) return true;
+  const record = await env.store.getBrowser(granter);
+  return record !== undefined && !(await isRemoved(env, record));
 }
 
 function invalidBrowser(check: string): never {
@@ -192,7 +242,7 @@ export async function verifyBrowserAssertion(
     assertion.signature
   );
   if (!signed) invalidBrowser('signature');
-  if (record.revokedAt !== undefined) {
+  if (await isRemoved(env, record)) {
     throw new ProblemError('browser_revoked');
   }
 
@@ -529,7 +579,7 @@ export async function approveBrowserByDevice(
     body: input.body,
     auth: input.body['device_auth'],
   });
-  if (device.browserAuthority === undefined) {
+  if (!(await authorityStands(env, device))) {
     throw new ProblemError('browser_authority_required');
   }
   const owner = await env.store.getIdentity(device.ownerIdentityId);
@@ -543,7 +593,7 @@ export async function approveBrowserByDevice(
   const sealed = input.body['sealed_bundle'];
   if (!isBundle(sealed)) invalidBrowser('sealed_bundle');
   const grantedBy =
-    device.browserAuthority.attestation.browser?.assertion.browser_id;
+    device.browserAuthority?.attestation.browser?.assertion.browser_id;
 
   const cert = input.body['cert'] as Record<string, unknown> | undefined;
   if (
@@ -586,7 +636,7 @@ export async function approveBrowserByDevice(
       const now = await env.store.getDevice(device.deviceId);
       return (
         now !== undefined &&
-        now.revokedAt === undefined &&
+        !(await isRemoved(env, now)) &&
         now.browserAuthority !== undefined &&
         (grantedBy === undefined ||
           (await liveBrowser(env, grantedBy)) !== undefined)
@@ -802,6 +852,10 @@ export async function requireDeviceRevocations(
  * `from`, and passes the attestation that signed the machines' revocations.
  * Every round lists after the round before has marked, so an approval that
  * read its approver alive is already listed. Safe to repeat.
+ *
+ * A machine that attestation does not name, approved while this removal ran,
+ * is never marked revoked: `isRemoved` already refuses it, and the removal
+ * answers `device_revocations_required` so the owner can sign for it.
  */
 export async function removeCascade(
   env: PrivateEnv,
@@ -816,6 +870,7 @@ export async function removeCascade(
   );
   const removed = new Set<string>();
   const fenced = new Set<string>();
+  const unsigned = new Set<string>();
   for (let grew = true; grew; ) {
     grew = false;
     const { browsers, devices } = await ownerRecords(env, owner.identityId);
@@ -830,27 +885,33 @@ export async function removeCascade(
       removed.add(browserId);
       grew = true;
     }
-    for (const { deviceId, browserAuthority } of devices) {
+    for (const device of devices) {
+      const { deviceId, browserAuthority } = device;
       if (deviceId === from.deviceId || fenced.has(deviceId)) continue;
       const granter =
         browserAuthority?.attestation.browser?.assertion.browser_id;
       if (reach.devices.has(deviceId)) {
-        // A machine approved while this removal ran has no signed revocation.
-        await fenceDevice(
-          env,
-          owner,
-          deviceId,
-          signed.has(deviceId) ? revocation : undefined
-        );
+        const dated = signed.has(deviceId) ? revocation : device.revocation;
+        if (dated === undefined) {
+          unsigned.add(deviceId);
+          continue;
+        }
+        await fenceDevice(env, owner, deviceId, dated);
         fenced.add(deviceId);
         grew = true;
-      } else if (granter !== undefined && reach.browsers.has(granter)) {
-        await env.store.updateDevice(deviceId, (current) => {
-          const { browserAuthority: _cleared, ...rest } = current;
-          return rest;
-        });
+      } else if (
+        browserAuthority !== undefined &&
+        granter !== undefined &&
+        reach.browsers.has(granter)
+      ) {
+        await clearAuthority(env, deviceId, browserAuthority.attestation.nonce);
       }
     }
+  }
+  if (unsigned.size > 0) {
+    throw new ProblemError('device_revocations_required', {
+      device_ids: [...unsigned],
+    });
   }
 }
 

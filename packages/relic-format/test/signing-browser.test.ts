@@ -59,7 +59,9 @@ describe('a certificate with authorized-browser approvals', () => {
       const report = await verify(built);
       expect(built.cert['format']).toBe(SIGNING_CERTIFICATE_BROWSER_FORMAT);
       expect(report.checks.filter((check) => !check.ok)).toEqual([]);
-      expect(report.valid).toBe(true);
+      // Only a private request pins the identity that certified the browser.
+      expect(report.internal_consistency).toBe(true);
+      expect(report.valid).toBe(access === 'private');
       expect(report.request_evidence).toBe('passkey');
       expect(report.signers.map((signer) => signer.evidence)).toEqual([
         'passkey',
@@ -78,6 +80,33 @@ describe('a certificate with authorized-browser approvals', () => {
       ).toBe(true);
     });
   }
+
+  test('anyone can put their own browser under a link relik address, so it never verifies', async () => {
+    const built = await buildCertificate({
+      access: 'public',
+      signers: 1,
+      browserSigners: [0],
+    });
+    const cert = clone(built.cert) as unknown as Cert;
+    const record = cert.signatures[0]!;
+    const statement = parseStatement('signature', record.statement);
+    // The genuine owner request stays; the identity and its email are new.
+    record.browser = (await browserProof({
+      identity: await generateIdentityKeys(),
+      email: statement.signer_email,
+      purpose: 'sign',
+      statements: [statementBytes('signature', statement)],
+      origin: ORIGIN,
+    })) as never;
+
+    const report = await verify(built, cert);
+
+    expect(report.internal_consistency).toBe(true);
+    expect(report.trust.signers).toEqual([
+      { index: 0, status: 'unchecked', method: 'trust_on_first_use' },
+    ]);
+    expect(report.valid).toBe(false);
+  });
 
   test('a request approved in a browser makes the certificate v2 by itself', async () => {
     const built = await buildCertificate({

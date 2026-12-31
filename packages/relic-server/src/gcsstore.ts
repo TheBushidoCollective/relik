@@ -781,6 +781,27 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         row
       );
     },
+    async replaceSignature(id, requestId, row, replacing) {
+      const name = key(
+        'signing',
+        id,
+        requestId,
+        `signature-${row.signerIndex}.json`
+      );
+      const relic = await liveSigningRow(id);
+      const current = await get<SignatureRow>(name);
+      if (JSON.stringify(current?.value) !== JSON.stringify(replacing)) {
+        return false;
+      }
+      const written = await put(
+        name,
+        row,
+        current?.generation,
+        signingCustomTime(relic)
+      );
+      if (written) await finishSigningWrite(id, name);
+      return written;
+    },
     async listSignatures(id, requestId) {
       const names = (
         await listObjectNames(`${key('signing', id, requestId)}/`)

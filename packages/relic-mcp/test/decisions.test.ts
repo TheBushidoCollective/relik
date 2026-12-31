@@ -343,6 +343,8 @@ describe('wire protocol and mint safety', () => {
     const proofStr = String(postedDecisionsListBody?.['share_proof'] ?? '');
     expect(proofStr.length).toBe(43);
     expect(postedDecisionsListBody?.['version']).toBe(1);
+    // Without this the service lists only passkey decisions, unlabelled.
+    expect(postedDecisionsListBody?.['evidence']).toBe(2);
 
     // Verify structuredContent matches DecisionList shape
     expect(res?.result).toBeDefined();

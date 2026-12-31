@@ -647,6 +647,11 @@ export interface CertificateReport {
       readonly method: 'identity_id' | 'trust_on_first_use';
     }[];
   };
+  /**
+   * Consistent, the owner trusted, and no signer contradicted. Never true when
+   * an authorized browser signed a link relik: nothing there ties its address
+   * to the identity that certified it.
+   */
   readonly valid: boolean;
   readonly checks: readonly CertificateCheck[];
   readonly relic_id: string | null;
@@ -2042,10 +2047,18 @@ async function finishReport(
   });
   const internalConsistency =
     checks.every((check) => check.ok) && checks.length > 0;
+  // A browser proof carries its own identity and address. Only an identity the
+  // owner signed into the request says they belong together.
+  const unpinnedBrowser = signers.some(
+    (signer) =>
+      signer.evidence === 'authorized_browser' &&
+      signerTrust[signer.index]?.method === 'trust_on_first_use'
+  );
   return {
     valid:
       internalConsistency &&
       ownerTrust === 'matches' &&
+      !unpinnedBrowser &&
       signerTrust.every((s) => s.status !== 'mismatch'),
     internal_consistency: internalConsistency,
     trust: { owner: ownerTrust, signers: signerTrust },

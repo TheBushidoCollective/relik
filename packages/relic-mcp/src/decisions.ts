@@ -72,6 +72,9 @@ export async function readDecisions(
             await deriveShareProof(decodeKey(local.state.key))
           ),
         };
+  // Says this client reads `confirmed_by`. Without it the service lists only
+  // passkey decisions, without that field.
+  body['evidence'] = 2;
   if (options?.version !== undefined) {
     body['version'] = options.version;
   }

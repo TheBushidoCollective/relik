@@ -52,13 +52,29 @@ export async function openSigningCertificate(input: {
     cert.title === null
       ? `Version ${cert.version}`
       : `${cert.title} (service title)`;
+  // Browser signers whose address nothing in the certificate can back.
+  const unpinned = new Set(
+    report.signers
+      .filter(
+        (signer) =>
+          signer.evidence === 'authorized_browser' &&
+          report.trust.signers[signer.index]?.method === 'trust_on_first_use'
+      )
+      .map((signer) => signer.index)
+  );
+  const addressUnchecked =
+    report.internal_consistency &&
+    report.trust.owner === 'matches' &&
+    unpinned.size > 0;
   const result = document.createElement('p');
   result.className = 'certificate-result';
   result.textContent = report.valid
     ? 'Verified in this browser'
     : report.internal_consistency && report.trust.owner === 'unchecked'
       ? 'Signatures are internally consistent. The owner identity has not been independently checked.'
-      : 'Certificate verification failed.';
+      : addressUnchecked
+        ? 'Signatures are internally consistent. The address of a browser signer has not been independently checked.'
+        : 'Certificate verification failed.';
   heading.append(caption, fileTitle, result);
   body.appendChild(heading);
   const facts = document.createElement('section');
@@ -86,11 +102,13 @@ export async function openSigningCertificate(input: {
   // A v2 certificate has at least one approval by an authorized browser.
   const byBrowser = report.request_evidence !== undefined;
   const provesText = document.createElement('p');
-  provesText.textContent = !report.valid
-    ? 'The signatures and request must be checked against a trusted owner identity before this certificate establishes who requested them.'
-    : byBrowser
-      ? 'Proves: each listed passkey or authorized browser approved this exact version after its signer agreed to sign electronically, and the request came from the owner shown.'
-      : 'Proves: each listed passkey approved this exact version after agreeing to sign electronically, and the request came from the owner shown.';
+  provesText.textContent = addressUnchecked
+    ? 'Proves: each signature is intact and the request came from the owner shown. It does not prove a browser signer is the address shown: on a link relik, whoever made this file could have supplied that browser.'
+    : !report.valid
+      ? 'The signatures and request must be checked against a trusted owner identity before this certificate establishes who requested them.'
+      : byBrowser
+        ? 'Proves: each listed passkey or authorized browser approved this exact version after its signer agreed to sign electronically, and the request came from the owner shown.'
+        : 'Proves: each listed passkey approved this exact version after agreeing to sign electronically, and the request came from the owner shown.';
   proves.append(provesTitle, provesText);
   const limitations = document.createElement('div');
   const limitationsTitle = document.createElement('h3');
@@ -122,9 +140,11 @@ export async function openSigningCertificate(input: {
     const approval =
       signer.evidence === undefined
         ? ''
-        : signer.evidence === 'authorized_browser'
-          ? ' · authorized browser'
-          : ' · passkey';
+        : signer.evidence !== 'authorized_browser'
+          ? ' · passkey'
+          : unpinned.has(signer.index)
+            ? ' · authorized browser, address not verified'
+            : ' · authorized browser';
     row.textContent = `${signer.email} · ${signer.name ?? 'Name unavailable'} · signed ${signer.signed_at === null ? 'unknown' : new Date(signer.signed_at).toISOString()} · recorded ${signer.recorded_at ?? 'unknown'} (service record)${approval}`;
     signatures.appendChild(row);
   }

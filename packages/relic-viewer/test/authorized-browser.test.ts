@@ -94,6 +94,7 @@ async function service(deps: { store: BrowserKeyStore }) {
       | undefined,
     requests: [] as string[],
     proofValid: false,
+    off: false,
   };
   const verify = async (assertion: {
     statement: Record<string, unknown>;
@@ -155,6 +156,12 @@ async function service(deps: { store: BrowserKeyStore }) {
           ? {}
           : { identity_id: me.identityId }),
       });
+    }
+    if (path === '/api/auth/browser' && state.off) {
+      return Response.json(
+        { code: 'browser_auth_unavailable' },
+        { status: 403 }
+      );
     }
     if (path === '/api/auth/browser') {
       if (
@@ -571,10 +578,8 @@ describe('in an authorized browser', () => {
   });
 });
 
-test('a passkey tap can hand the identity to a new browser', async () => {
-  const { deps, server } = await setup();
-  const browser = await generateBrowserKey('Tern');
-  server.state.session = { email: EMAIL, browser_id: null };
+/** The same page with a passkey that answers. */
+function withPasskey(deps: ViewerDeps): ViewerDeps {
   const credential = {
     id: encodeBase64url(RAW_ID),
     rawId: RAW_ID.buffer,
@@ -589,33 +594,68 @@ test('a passkey tap can hand the identity to a new browser', async () => {
       prf: { results: { first: PRF.slice().buffer } },
     }),
   };
-  const tapped = await attest(
-    {
-      ...deps,
-      credentials: {
-        get: async () => credential as unknown as Credential,
-        create: async () => null,
-      },
-    } as ViewerDeps,
-    {
-      purpose: 'browser_approve',
-      handOffTo: {
-        kind: 'browser',
-        id: browser.browserId,
-        kemPublicKey: browser.kemPublicKey,
-      },
+  return {
+    ...deps,
+    credentials: {
+      get: async () => credential as unknown as Credential,
+      create: async () => null,
+    },
+  } as ViewerDeps;
+}
+
+test.each(['browser_revoke', 'device_authority'] as const)(
+  'with browser sign-in off, a passkey session in an authorized browser still does %s',
+  async (purpose) => {
+    const { deps, server, store } = await authorized();
+    server.state.off = true;
+    server.state.session = { email: EMAIL, browser_id: null };
+
+    const tapped = await attest(withPasskey(deps), {
+      purpose,
+      confirmed: true,
       build: (identityId) => [
         {
           kind: 'browser_revocation',
           statement: {
             at: 1,
-            browser_id: browser.browserId,
+            browser_id: 'f'.repeat(64),
             owner_identity_id: identityId,
           },
         },
       ],
-    }
-  );
+    });
+
+    expect(tapped.bundle.credential).toBeDefined();
+    expect(tapped.bundle.browser).toBeUndefined();
+    expect(server.state.session).toEqual({ email: EMAIL, browser_id: null });
+    // The key stays for when the feature comes back.
+    expect(store.record?.state).toBe('active');
+    expect(await ensureBrowserSession(deps)).toEqual({ kind: 'unavailable' });
+  }
+);
+
+test('a passkey tap can hand the identity to a new browser', async () => {
+  const { deps, server } = await setup();
+  const browser = await generateBrowserKey('Tern');
+  server.state.session = { email: EMAIL, browser_id: null };
+  const tapped = await attest(withPasskey(deps), {
+    purpose: 'browser_approve',
+    handOffTo: {
+      kind: 'browser',
+      id: browser.browserId,
+      kemPublicKey: browser.kemPublicKey,
+    },
+    build: (identityId) => [
+      {
+        kind: 'browser_revocation',
+        statement: {
+          at: 1,
+          browser_id: browser.browserId,
+          owner_identity_id: identityId,
+        },
+      },
+    ],
+  });
   expect(tapped.bundle.credential).toBeDefined();
   expect(tapped.sealed).toBeString();
 });

@@ -280,7 +280,7 @@ Decisions exist. The endpoints are `POST /api/relics/{id}/decisions/options`, `P
 
 **Rate limits.** `limiter.check('decision ' + ip, config.decisionRateLimit, now)` with `{limit: 30, windowSeconds: 3600}`: `429 decision_rate_limited`. For the list endpoint: `limiter.check('decision-read ' + ip, config.decisionReadRateLimit, now)` with `{limit: 600, windowSeconds: 3600}`: `429 decision_rate_limited`.
 
-**The list endpoint.** `POST /api/relics/{id}/decisions/list` takes `{ share_proof, version?: number | "*" }`. It is unauthenticated (no session cookie required), not gated by the kill switch, allowed on expired reliks, and never touches `mintsUsed`.
+**The list endpoint.** `POST /api/relics/{id}/decisions/list` takes `{ share_proof, version?: number | "*", evidence?: 2 }`. It is unauthenticated (no session cookie required), not gated by the kill switch, allowed on expired reliks, and never touches `mintsUsed`. A list holding an authorized browser's decision is refused `409 client_outdated` to a caller that does not send `evidence: 2` (section 9).
 
 **Private reliks.** The key-proof rule above is for link reliks. On a private relik, the access check replaces `share_proof` on the options, record and list routes. The list also accepts the publish token. The options and record routes still refuse a publish token, so a decision on a private version is always a reader's. Section 10 has the rules.
 
@@ -699,10 +699,11 @@ Routing is declared in `apiRoute` (`app.ts`):
    - Returns `201` with `{ relic_id, id, version, verdict, author, created_at, version_digest }`.
 
 3. **`POST /api/relics/{id}/decisions/list`**:
-   - Request: `{ "share_proof": "<43>", "version": 3 | "*" }`
+   - Request: `{ "share_proof": "<43>", "version": 3 | "*", "evidence": 2 }`
    - Unauthenticated (no session cookie needed), allowed on expired reliks, not gated by the kill switch, never touches `mintsUsed`.
    - Validates share proof.
    - Returns `200` with `{ relic_id, current_version, decisions: [...] }`.
+   - `evidence: 2` says the caller reports what approved each decision. With it, each decision carries `confirmed_by`. Without it, `confirmed_by` is left out, and a list whose scope holds an authorized browser's decision is refused `409 client_outdated`, so an older client never reports one as passkey-confirmed.
 
 4. **`POST /api/auth/passkeys/options`** (session cookie required):
    - Request: `{}` or `{ "credential": AuthenticationResponseJSON }` (for enroll assertion).
@@ -1394,6 +1395,8 @@ An authorized browser is one an owner has approved to act as them until removed,
 - Every session read goes through one reader. A browser's session ends on its next request once the browser is removed, its owner's identity is replaced, or the gate is off for that owner.
 - A browser may take every owner action, record decisions, sign documents, approve other browsers and allow machines. It may not register or bind an identity, or add a passkey.
 - Removing a browser deletes its sealed bundle, removes the browsers it authorized (directly, or through a machine it allowed or approved), revokes the machines it approved and withdraws the authority it granted. Revoking a machine removes the browsers it authorized, by the same rule. Replacing an identity removes its browsers.
+- A removal marks its root first and may stop partway. Every use of a browser or machine walks back up what it came from, so anything under a removed one is already refused. Sending the same removal again finishes it; the list still names what is left in `removal_cascade`.
+- A machine approved while a removal runs has no signed revocation, so it is never marked revoked unsigned. It is refused, and the removal answers `409 device_revocations_required` naming it, to be signed and sent again.
 - The owner is emailed each time a browser is authorized and each time a machine is allowed to authorize browsers, naming what allowed it, with a link to the dashboard. A failed send is logged and blocks nothing. The mail has no stop link.
 
 **What a removal cannot do.** It does not recall a file already opened or a download URL already issued, and it cannot take back identity keys copied out of a page or a machine before it. The service refuses owner actions signed with such a copy alone.

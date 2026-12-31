@@ -113,8 +113,9 @@ until the replacement is confirmed.
 `relic_authorize_browser` lets a browser on this machine act as the owner, for a
 browser that cannot use a passkey. It returns a loopback address that works
 once, for two minutes; opening it in that browser is the whole flow. It takes no
-link, code or browser id, so only a browser that can reach this machine's
-loopback interface can take part.
+link, code or browser id, so nothing off this machine can take part. The address
+is a credential: any program on this machine that holds it can complete it in a
+browser's place.
 
 The owner allows each machine once on the dashboard, with a passkey tap or from
 a browser already authorized. Until then the tool returns

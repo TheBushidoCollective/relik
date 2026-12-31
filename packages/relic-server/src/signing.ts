@@ -34,6 +34,7 @@ import { settingsView } from './settings.ts';
 import type {
   RelicRow,
   SessionRow,
+  SignatureRow,
   SigningRequestRow,
   StoredAttestation,
 } from './store.ts';
@@ -43,7 +44,7 @@ import {
   verifyStoredAttestation,
 } from './private/attest.ts';
 import { currentIdentity, identitySigner } from './private/identity.ts';
-import { evidenceOf, identityHolds } from './private/browsers.ts';
+import { evidenceOf, identityHolds, isRemoved } from './private/browsers.ts';
 import {
   ownerRecord,
   publishTokenOk,
@@ -336,7 +337,7 @@ export async function createSigningRequest(
     if (statement.at < device.certifiedAt)
       throw new ProblemError('invalid_device');
     if (
-      device.revokedAt !== undefined ||
+      (await isRemoved(env, device)) ||
       device.notAfter < env.now ||
       device.notAfter < statement.at
     )
@@ -734,7 +735,7 @@ export async function cancelSigningRequest(
     if (statement.at < device.certifiedAt)
       throw new ProblemError('invalid_device');
     if (
-      device.revokedAt !== undefined ||
+      (await isRemoved(env, device)) ||
       device.notAfter < env.now ||
       device.notAfter < statement.at
     )
@@ -1224,28 +1225,25 @@ export async function recordSignature(
     throw new ProblemError('signing_content_mismatch');
   if (signedBy.includes(index)) throw new ProblemError('already_signed');
   let recordedAt = env.now;
-  if (
-    !(await env.store.putSignature(row.id, requestId, {
-      signerIndex: index,
-      email,
-      attestation: verified.attestation,
-      markCiphertext: mark,
-      recordedAt: env.now,
-      ...(statement.require_opened && receipt !== undefined
-        ? { openedReceipt: receipt }
-        : {}),
-    }))
-  ) {
-    const stored = (await env.store.listSignatures(row.id, requestId)).find(
-      (item) => item.signerIndex === index
-    );
-    if (stored === undefined) throw new ProblemError('already_signed');
+  const fresh = {
+    signerIndex: index,
+    email,
+    attestation: verified.attestation,
+    markCiphertext: mark,
+    recordedAt: env.now,
+    ...(statement.require_opened && receipt !== undefined
+      ? { openedReceipt: receipt }
+      : {}),
+  };
+  // Whether a row saved by an attempt that was never admitted can still be.
+  const stands = async (stored: SignatureRow): Promise<boolean> => {
     const old = parseStatement(
       'signature',
       stored.attestation.statements[0]?.statement
     );
     if (previousSignedAt !== undefined && old.at < previousSignedAt)
-      throw new ProblemError('invalid_signature', { signing_check: 'order' });
+      return false;
+    let holder = identity;
     let signerKey =
       identity === undefined ? undefined : identitySigner(identity);
     if (signerKey === undefined && stored.attestation.browser !== undefined) {
@@ -1257,40 +1255,46 @@ export async function recordSignature(
       );
       const owner = await env.store.getIdentity(certified.owner_identity_id);
       if (owner !== undefined) {
+        holder = owner;
         const key = identitySigner(owner);
         signerKey = (kind, statement) =>
           kind === 'browser_cert' ? key(kind, statement) : undefined;
       }
     }
-    if (
-      stored.email !== email ||
-      old.relic_id !== row.id ||
-      old.version !== statement.version ||
-      old.request_id !== requestId ||
-      old.request_sha256 !== signingRequestSha256(statement) ||
-      old.signer_index !== index ||
-      old.signer_email !== email ||
-      old.signer_identity_id !== (identity?.identityId ?? null) ||
-      old.ciphertext_sha256 !== versionDigest ||
-      old.content_mac !== statement.content_mac ||
-      old.opened_receipt_sha256 !== receiptHash ||
-      old.consent !== consentFor(evidenceOf(stored.attestation)) ||
-      old.mark_sha256 !== markCiphertextSha256(stored.markCiphertext) ||
-      stored.attestation.origin !== new URL(env.config.serviceOrigin).origin ||
-      (identity !== undefined &&
-        !(await identityHolds(
-          env,
-          identity,
-          evidenceOf(stored.attestation)
-        ))) ||
-      !(await verifyStoredAttestation(
+    return (
+      stored.email === email &&
+      old.relic_id === row.id &&
+      old.version === statement.version &&
+      old.request_id === requestId &&
+      old.request_sha256 === signingRequestSha256(statement) &&
+      old.signer_index === index &&
+      old.signer_email === email &&
+      old.signer_identity_id === (identity?.identityId ?? null) &&
+      old.ciphertext_sha256 === versionDigest &&
+      old.content_mac === statement.content_mac &&
+      old.opened_receipt_sha256 === receiptHash &&
+      old.consent === consentFor(evidenceOf(stored.attestation)) &&
+      old.mark_sha256 === markCiphertextSha256(stored.markCiphertext) &&
+      stored.attestation.origin === new URL(env.config.serviceOrigin).origin &&
+      (holder === undefined ||
+        (await identityHolds(env, holder, evidenceOf(stored.attestation)))) &&
+      (await verifyStoredAttestation(
         stored.attestation,
         signerKey ?? (() => undefined),
         identity === undefined
       ))
+    );
+  };
+  if (!(await env.store.putSignature(row.id, requestId, fresh))) {
+    const stored = (await env.store.listSignatures(row.id, requestId)).find(
+      (item) => item.signerIndex === index
+    );
+    if (stored === undefined) throw new ProblemError('already_signed');
+    if (await stands(stored)) recordedAt = stored.recordedAt;
+    else if (
+      !(await env.store.replaceSignature(row.id, requestId, fresh, stored))
     )
-      throw new ProblemError('invalid_signature', { signing_check: 'binding' });
-    recordedAt = stored.recordedAt;
+      throw new ProblemError('already_signed');
   }
   const updated = await env.store.updateSigningRequest(
     row.id,
@@ -1418,7 +1422,9 @@ export async function finishCompletion(
     expectedOrigin: origin,
     trustedOwnerIdentityId: (await ownerRecord(env, row)).identityId,
   });
-  if (!report.valid)
+  // Not `valid`: that also asks whether every signer could be checked offline,
+  // which no browser on a link relik can be. The service saw each one sign in.
+  if (!report.internal_consistency || report.trust.owner !== 'matches')
     throw new Error(
       `signing certificate failed verification: ${report.checks
         .filter((check) => !check.ok)

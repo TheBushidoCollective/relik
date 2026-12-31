@@ -55,6 +55,7 @@ import {
   privateRow,
   type PrivateEnv,
 } from './context.ts';
+import { isRemoved } from './browsers.ts';
 import { verifyDeviceRequest } from './devices.ts';
 import { currentIdentity, identitySigner, parseWrapItem } from './identity.ts';
 
@@ -333,7 +334,7 @@ async function ownerSigned<K extends 'link_grant' | 'link_revocation'>(
     ) {
       refuse('signer');
     }
-    if (device.revokedAt !== undefined) {
+    if (await isRemoved(env, device)) {
       throw new ProblemError('device_revoked');
     }
     if (device.notAfter <= env.now) {
