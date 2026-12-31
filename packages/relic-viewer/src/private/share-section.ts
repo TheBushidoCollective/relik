@@ -82,6 +82,12 @@ function listed(drafts: readonly ShareDraft[], email: string): boolean {
   return drafts.some((draft) => draft.row.email.toLowerCase() === wanted);
 }
 
+interface InviteCard {
+  readonly element: HTMLElement;
+  /** Have Relik email the invitation. The card says how it went. */
+  send(): Promise<boolean>;
+}
+
 function dayOption(days: number, selected: number): HTMLOptionElement {
   return h(
     'option',
@@ -101,7 +107,8 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
   let ownerId: string | undefined;
   let levels: { readonly edits: boolean } | undefined;
   let busy = false;
-  let links: InviteLink[] = [];
+  /** The last batch's invitations. Kept as made, so a repaint never sends again. */
+  let cards: readonly InviteCard[] = [];
 
   const versionsHost = h('div', { class: 'version-picks' });
   const addInput = h('input', {
@@ -126,6 +133,11 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
   });
   const rowsHost = h('ul', { class: 'row-list', 'data-share-rows': true });
   const summary = h('p', { class: 'share-sum', 'data-share-summary': true });
+  const mailNote = h(
+    'p',
+    { class: 'copy-note', 'data-invite-mail-note': true },
+    `Relik emails each invitation when you share. ${MAIL_NOTE}`
+  );
   const shareButton = h(
     'button',
     {
@@ -163,6 +175,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       'div',
       { class: 'share-foot' },
       summary,
+      mailNote,
       h('div', {}, shareButton),
       h(
         'p',
@@ -221,6 +234,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
   function paintSummary(): void {
     const grants = selectedGrants().length;
     const invites = selectedInvites().length;
+    mailNote.hidden = invites === 0;
     if (grants === 0 && invites === 0) {
       setChildren(summary, 'Add an address, or check a row, to share.');
     } else {
@@ -458,44 +472,47 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
 
   let currentVersion = 0;
 
-  /** One invitation to send: its link holds a key and is shown only here. */
-  function inviteCard(link: InviteLink): HTMLElement {
-    const feedback = h('span', { class: 'feedback', 'aria-live': 'polite' });
+  /** One invitation: how its email went, and its link, which is shown only here. */
+  function inviteCard(link: InviteLink): InviteCard {
+    const status = h('p', {
+      class: 'feedback',
+      role: 'status',
+      'data-invite-status': true,
+    });
     const say = (text: string, bad = false): void => {
-      feedback.classList.toggle('is-bad', bad);
-      setChildren(feedback, text);
+      status.classList.toggle('is-bad', bad);
+      setChildren(status, text);
     };
-    const send = h(
+    const retry = h(
       'button',
       {
         type: 'button',
         class: 'action primary',
         'data-action': 'invite-send',
-        'aria-label': `Send the invitation to ${link.email}`,
+        'aria-label': `Send the invitation to ${link.email} again`,
+        hidden: true,
       },
-      'Send'
+      'Send again'
     );
-    send.addEventListener('click', () => {
-      const restore = waiting(send, 'Sending');
-      void mailLink(
-        deps,
-        relicId,
-        { kind: 'invites', id: link.inviteId },
-        { secret: link.secret }
-      ).then(
-        () => {
-          restore();
-          // Sent once is usually enough, so sending again stops leading.
-          send.className = 'btn';
-          setChildren(send, 'Send again');
-          say(`Sent to ${link.email}.`);
-        },
-        (error: unknown) => {
-          restore();
-          say(problemMessage(error), true);
-        }
-      );
-    });
+    const send = async (): Promise<boolean> => {
+      say(`Sending to ${link.email}.`);
+      try {
+        await mailLink(
+          deps,
+          relicId,
+          { kind: 'invites', id: link.inviteId },
+          { secret: link.secret }
+        );
+        say(`Sent to ${link.email}.`);
+        retry.hidden = true;
+        return true;
+      } catch (error) {
+        say(problemMessage(error), true);
+        retry.hidden = false;
+        return false;
+      }
+    };
+    const copied = h('span', { class: 'feedback', 'aria-live': 'polite' });
     const copy = h(
       'button',
       {
@@ -507,27 +524,43 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       'Copy link'
     );
     copy.addEventListener('click', () => {
-      void copyText(link.url).then((copied) =>
-        say(copied ? 'Copied.' : 'Copy failed. Select the link and copy it.')
+      void copyText(link.url).then((ok) =>
+        setChildren(
+          copied,
+          ok ? 'Copied.' : 'Copy failed. Select the link and copy it.'
+        )
       );
     });
-    return h(
-      'div',
-      { class: 'link-card', 'data-invite-link': link.inviteId },
-      h('strong', {}, link.email),
-      h(
-        'span',
-        { class: 'row-meta' },
-        `Open until ${formatUtcDay(link.expiresAt)}. ${versionsSentence(link.versions)}.`
+    retry.addEventListener('click', () => {
+      const restore = waiting(retry, 'Sending');
+      void send().then((sent) => {
+        restore();
+        // The button that had the focus is gone.
+        if (sent) copy.focus();
+      });
+    });
+    say(`Sending to ${link.email}.`);
+    return {
+      send,
+      element: h(
+        'div',
+        { class: 'link-card', 'data-invite-link': link.inviteId },
+        h('strong', {}, link.email),
+        h(
+          'span',
+          { class: 'row-meta' },
+          `Open until ${formatUtcDay(link.expiresAt)}. ${versionsSentence(link.versions)}.`
+        ),
+        status,
+        h('p', { class: 'link-text', 'data-link-text': true }, link.url),
+        h('div', { class: 'link-actions' }, retry, copy, copied)
       ),
-      h('p', { class: 'link-text', 'data-link-text': true }, link.url),
-      h('div', { class: 'link-actions' }, send, copy, feedback)
-    );
+    };
   }
 
   function paintLinks(): void {
-    linksHost.hidden = links.length === 0;
-    if (links.length === 0) {
+    linksHost.hidden = cards.length === 0;
+    if (cards.length === 0) {
       setChildren(linksHost);
       return;
     }
@@ -537,23 +570,18 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       'Done'
     );
     done.addEventListener('click', () => {
-      links = [];
+      cards = [];
       paintLinks();
     });
     setChildren(
       linksHost,
-      h(
-        'h4',
-        {},
-        links.length === 1 ? 'Send the invitation' : 'Send the invitations'
-      ),
+      h('h4', {}, cards.length === 1 ? 'Invitation' : 'Invitations'),
       h(
         'p',
         { class: 'panel-lead' },
-        "Each link opens only for the address it names. It's shown once, so if you lose one, cancel that invitation and invite again."
+        "If an email doesn't arrive, copy the link and pass it on. It opens only for the address it names. It's shown once, so if you lose it, cancel the invitation and invite again."
       ),
-      ...links.map(inviteCard),
-      h('p', { class: 'copy-note' }, MAIL_NOTE),
+      ...cards.map((card) => card.element),
       h('div', {}, done)
     );
   }
@@ -612,6 +640,11 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
     }
   }
 
+  /** One at a time: a batch of twenty would trip the mail provider's own limit. */
+  async function sendAll(batch: readonly InviteCard[]): Promise<void> {
+    for (const card of batch) await card.send();
+  }
+
   async function share(): Promise<void> {
     const picked = [...versions].sort((a, b) => a - b);
     if (picked.length === 0) {
@@ -635,7 +668,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
         })),
         origin,
       });
-      links = made;
+      cards = made.map(inviteCard);
       const parts: string[] = [];
       if (grants.length > 0) {
         parts.push(
@@ -643,14 +676,13 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
         );
       }
       if (made.length > 0) {
-        parts.push(
-          `Invited ${made.length}. ${made.length === 1 ? 'Send the invitation' : 'Send each invitation'} below.`
-        );
+        parts.push(`Invited ${made.length}.`);
       }
       rows.length = 0;
       setChildren(addError, '');
       paintRows();
       paintLinks();
+      void sendAll(cards);
       options.onChanged(parts.join(' '));
     } catch (error) {
       if (error instanceof VerificationRefusedError) {

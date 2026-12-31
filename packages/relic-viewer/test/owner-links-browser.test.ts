@@ -153,6 +153,20 @@ describe.skipIf(shell === undefined)('owner sharing panel', () => {
     ]);
   }, 60_000);
 
+  test('inviting mails each invitation once, and retries only on request', async () => {
+    service.facts.mailed.length = 0;
+    await inBrowser('invite', PHONE);
+    const [first, second, retried, ...more] = service.facts.inviteSends;
+    expect(more).toEqual([]);
+    expect(retried).toBe(first);
+    expect(second).not.toBe(first);
+    expect(
+      service.facts.mailed.map(
+        ({ url }) => /invite=([0-9a-f]+)#k=/.exec(url)?.[1]
+      )
+    ).toEqual([second, first]);
+  }, 60_000);
+
   test('removing a person signs an editor block and the link opens v2', async () => {
     await inBrowser('removePerson', PHONE, { url });
     expect(service.facts.revocationKinds).toEqual([

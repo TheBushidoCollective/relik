@@ -477,7 +477,7 @@ describe('invitation creation (plan 3.3 B)', () => {
     // The seal's two wraps and the grant's one. Invitation wraps live in their rows.
     expect(await store.listWraps(RELIC_ID)).toHaveLength(3);
 
-    // Inviting mails nobody but the granted reader: the owner sends the link.
+    // This request has no link to mail: the page asks for that next, by invitation.
     expect(sent.map((m) => m.to)).toEqual([reader.email]);
     const events = await store.listAccessEvents(
       owner.identityId as string,

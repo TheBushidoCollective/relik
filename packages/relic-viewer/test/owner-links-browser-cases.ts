@@ -586,6 +586,57 @@ export async function send(input: { url: string }): Promise<void> {
   checkNoOverflow('send from the card');
 }
 
+/** Case I: inviting mails each invitation at once, and a failure can be retried. */
+export async function invite(): Promise<void> {
+  await openPanel();
+  await click('[data-action="add-people"]');
+  const field = await one<HTMLInputElement>('[data-share-input]');
+  field.value = 'ada@example.com, grace@example.com';
+  await click('[data-add-address]');
+  await until(
+    () => document.querySelectorAll('[data-share-invite]').length === 2,
+    'both addresses'
+  );
+  check(
+    text('[data-invite-mail-note]').startsWith(
+      'Relik emails each invitation when you share.'
+    ),
+    'the email is not announced before the tap'
+  );
+  await click('[data-action="share-passkey"]:enabled');
+  const statuses = (): string[] =>
+    [...document.querySelectorAll('[data-invite-status]')].map(
+      (node) => node.textContent ?? ''
+    );
+  const offered = (): boolean[] =>
+    [
+      ...document.querySelectorAll<HTMLElement>('[data-action="invite-send"]'),
+    ].map((node) => node.checkVisibility());
+  await until(
+    () => statuses()[1] === 'Sent to grace@example.com.',
+    'the second invitation sent'
+  );
+  check(
+    statuses()[0]!.includes('couldn\u2019t send that email'),
+    `the failure is not said: ${statuses()[0]}`
+  );
+  check(
+    offered().join() === 'true,false',
+    'Send again is not offered on the failure alone'
+  );
+  check(
+    document.querySelectorAll('[data-action="invite-copy"]').length === 2,
+    'a card has no Copy'
+  );
+  checkNoOverflow('invitations');
+  await click('[data-action="invite-send"]');
+  await until(
+    () => statuses()[0] === 'Sent to ada@example.com.',
+    'the retry to send'
+  );
+  check(!offered()[0], 'Send again stays after it worked');
+}
+
 /** Case G: with links closed, the same panel holds people and no link offer. */
 export async function closed(): Promise<void> {
   await openPanel();

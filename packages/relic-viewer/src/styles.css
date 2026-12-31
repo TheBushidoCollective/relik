@@ -7610,7 +7610,7 @@ fieldset.versions legend { padding: 0; margin: 0 0 0.45rem; font-size: 0.86rem; 
 }
 .link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .link-actions .btn { text-decoration: none; }
-[data-invite-links] .feedback { font-size: 0.8rem; color: var(--patina-ink); overflow-wrap: anywhere; min-width: 0; }
+[data-invite-links] .feedback { margin: 0; font-size: 0.8rem; color: var(--patina-ink); overflow-wrap: anywhere; min-width: 0; }
 [data-invite-links] .feedback.is-bad { color: var(--oxide); }
 [data-invite-links] > h4 { margin: 0; font-size: 0.95rem; font-weight: 600; }
 

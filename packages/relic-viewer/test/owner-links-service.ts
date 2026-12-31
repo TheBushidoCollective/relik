@@ -17,6 +17,7 @@ import {
   generateLinkSecret,
   type IdentityKeys,
   identityFingerprint,
+  inviteFragment,
   kemKeyIdOf,
   keyCommitment,
   linkVerifierOf,
@@ -87,6 +88,8 @@ export interface OwnerService {
     linkAttestations: string[];
     /** Links the owner had the service mail, as the service would send them. */
     mailed: { url: string; to: readonly string[] }[];
+    /** Every request to mail an invitation, by invitation, failed ones too. */
+    inviteSends: string[];
   };
 }
 
@@ -105,6 +108,7 @@ export async function createOwnerService(
     revocationKinds: [],
     linkAttestations: [],
     mailed: [],
+    inviteSends: [],
   };
   let sharing: { links: boolean; edits?: boolean } | undefined = {
     links: true,
@@ -565,6 +569,32 @@ export async function createOwnerService(
         revocation,
       };
       return json({ link: link.json });
+    }
+    if (path === `${base}/grants/lookup`) {
+      const { emails } = await body<{ emails: string[] }>();
+      return json({
+        results: emails.map((email) => ({
+          email,
+          party: null,
+          standing: null,
+          invites: [],
+        })),
+      });
+    }
+    if (path === `${base}/grants`) return json({});
+    const invited = new RegExp(`^${base}/invites/([0-9a-f]{64})/send$`).exec(
+      path
+    );
+    if (invited) {
+      const { secret } = await body<{ secret: string }>();
+      facts.inviteSends.push(invited[1]!);
+      // The first try fails, as a busy provider would.
+      if (facts.inviteSends.length === 1) return problem('mail_failed', 503);
+      facts.mailed.push({
+        url: `${url.origin}/${RELIC_ID}?invite=${invited[1]}#${inviteFragment(decodeBase64url(secret))}`,
+        to: [],
+      });
+      return json({ sent: ['invited'], failed: [] });
     }
     const send = new RegExp(`^${base}/links/([0-9a-f]{64})/send$`).exec(path);
     if (send) {

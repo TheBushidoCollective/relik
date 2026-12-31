@@ -931,25 +931,28 @@ async function run(owner: Actor, invitee: Actor): Promise<void> {
     'a refused send mailed someone'
   );
 
-  // Inviting shows one card per person, with Send first.
+  // Inviting mails the invitation in the same action.
   await click(owner.browser, '[data-action="add-people"]');
   await setField(owner.browser, '[data-share-input]', NEWCOMER);
   await click(owner.browser, '[data-add-address]');
   await owner.browser.waitForSelector('[data-share-invite]', 25000);
   await shots(owner.browser, 'access-add');
   await click(owner.browser, '[data-action="share-passkey"]');
-  await owner.browser.waitForSelector('[data-action="invite-send"]', 60000);
-  assert.equal(
-    mails.some((m) => m.to === NEWCOMER),
-    false
-  );
-  await shots(owner.browser, 'access-invite');
-  await click(owner.browser, '[data-action="invite-send"]');
   await mailbox.await(
     NEWCOMER,
     0,
     (m) => m.text.includes(`/${relicId}?invite=`) && m.text.includes('#k='),
     'the mailed invitation'
+  );
+  await see(
+    owner.browser,
+    'that the invitation was sent',
+    `document.querySelector('[data-invite-status]')?.textContent === 'Sent to ${NEWCOMER}.'`
+  );
+  assert.equal(
+    mails.filter((m) => m.to === NEWCOMER).length,
+    1,
+    'inviting mailed the address more than once'
   );
   await shots(owner.browser, 'access-invited');
   console.log(

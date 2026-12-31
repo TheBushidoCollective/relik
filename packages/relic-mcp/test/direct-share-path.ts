@@ -1580,23 +1580,14 @@ async function run(): Promise<void> {
     }
     const keyOne = fragmentKeyOf(linkOne.url);
     const keyTwo = fragmentKeyOf(linkTwo.url);
-    const keyInRequest = requestBodies.some(
-      (body) => body.includes(keyOne) || body.includes(keyTwo)
-    );
     const inviteSubject = `${env.owner} invited you to a relik`;
     const invitesMailed = () =>
       mailbox
         .all()
         .slice(mailB1)
         .filter((m) => m.subject === inviteSubject);
-    // Inviting alone mails nobody. Send mails each link to the address it names.
-    const mailedByInviting = invitesMailed().length;
-    const bodiesBeforeSend = requestBodies.length;
+    // Inviting mails each link to the address it names, with no other step.
     for (const link of [linkOne, linkTwo]) {
-      await click(
-        owner.browser,
-        `[data-invite-link="${link.inviteId}"] [data-action="invite-send"]`
-      );
       const mail = await mailbox.await(
         link.email,
         mailB1,
@@ -1606,12 +1597,13 @@ async function run(): Promise<void> {
       assert.ok(mail.text.includes(env.owner), 'the mail names no owner');
       assert.ok(mail.text.includes(link.url), 'the mail carries another link');
     }
-    const sentKeys = requestBodies
-      .slice(bodiesBeforeSend)
-      .filter((body) => body.includes(keyOne) || body.includes(keyTwo)).length;
+    // Each key leaves the page once, in the request that mails it.
+    const sentKeys = requestBodies.filter(
+      (body) => body.includes(keyOne) || body.includes(keyTwo)
+    ).length;
     emit(
       101,
-      `INVITE_STEP_1_CREATE batch=grant:1,invite:2 owner_sign_count_delta=${signB1} invite_rows=${openRows.length} wraps_open_under_invite_key=${opensUnderKey} d_in_any_request=${keyInRequest} mails_before_send=${mailedByInviting} sent_mails=${invitesMailed().length} requests_with_key_after_send=${sentKeys} links_shown=${shownB1.length}`
+      `INVITE_STEP_1_CREATE batch=grant:1,invite:2 owner_sign_count_delta=${signB1} invite_rows=${openRows.length} wraps_open_under_invite_key=${opensUnderKey} sent_mails=${invitesMailed().length} requests_with_key=${sentKeys} links_shown=${shownB1.length}`
     );
     assert.equal(signB1, 1, 'the batch used more than one passkey assertion');
     assert.equal(
@@ -1624,10 +1616,16 @@ async function run(): Promise<void> {
       true,
       'a wrap does not open under its invite key'
     );
-    assert.equal(keyInRequest, false, 'an invite key reached a request body');
-    assert.equal(mailedByInviting, 0, 'inviting mailed someone');
-    assert.equal(invitesMailed().length, 2, 'Send did not mail each invitee');
-    assert.equal(sentKeys, 2, 'an invite key went out in more than its Send');
+    assert.equal(
+      invitesMailed().length,
+      2,
+      'inviting did not mail each invitee once'
+    );
+    assert.equal(
+      sentKeys,
+      2,
+      'an invite key went out in more than the request that mails it'
+    );
     const recipientsBeforeClaim = await api(
       env,
       'POST',

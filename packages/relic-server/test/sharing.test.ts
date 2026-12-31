@@ -76,6 +76,8 @@ let storage: MemoryStorage;
 let mailed: { to: string; mail: OutboundMail }[];
 /** Addresses the mail provider refuses. */
 let refused: Set<string>;
+/** Seconds the service's clock runs ahead of `now`. */
+let ahead = 0;
 
 interface Person {
   readonly email: string;
@@ -88,6 +90,8 @@ interface Person {
 interface Auth {
   readonly cookie?: string | undefined;
   readonly proof?: string | undefined;
+  /** The page the request comes from, when not the service's own. */
+  readonly origin?: string;
 }
 
 async function send(
@@ -98,7 +102,7 @@ async function send(
 ): Promise<{ status: number; body: Body; text: string }> {
   const headers = new Headers({
     'x-forwarded-for': '198.51.100.30, 130.211.0.1',
-    origin: ORIGIN,
+    origin: auth.origin ?? ORIGIN,
   });
   if (body !== undefined) headers.set('content-type', 'application/json');
   if (auth.cookie !== undefined) headers.set('cookie', auth.cookie);
@@ -1091,23 +1095,47 @@ const complete = (who: Person, body: unknown, proof?: string) =>
 
 const backends: readonly {
   readonly name: string;
-  readonly make: () => RelicStore;
+  /** A store, and everything it holds as text. */
+  readonly make: () => { store: RelicStore; held: () => string };
 }[] = [
-  { name: 'MemoryStore', make: () => new MemoryStore() },
-  { name: 'gcsStore over the fake bucket', make: () => storeOn(fakeGcs(), 8) },
+  {
+    name: 'MemoryStore',
+    make: () => {
+      const made = new MemoryStore();
+      return {
+        store: made,
+        held: () => Bun.inspect(made, { depth: 20 }),
+      };
+    },
+  },
+  {
+    name: 'gcsStore over the fake bucket',
+    make: () => {
+      const gcs = fakeGcs();
+      return {
+        store: storeOn(gcs, 8),
+        held: () =>
+          [...gcs.objects]
+            .map(([name, object]) => `${name} ${object.body}`)
+            .join('\n'),
+      };
+    },
+  },
 ];
 
 for (const backend of backends) {
   describe(`sharing links on ${backend.name}`, () => {
     let owner: Person;
+    let held: () => string;
 
     beforeEach(async () => {
-      store = backend.make();
+      ({ store, held } = backend.make());
+      ahead = 0;
       storage = new MemoryStorage();
       app = createApp({
         store,
         storage,
-        now: () => now,
+        now: () => now + ahead * 1000,
         keyWrapper: memoryKeyWrapper(),
         mailer: {
           send: async () => {},
@@ -1190,6 +1218,9 @@ for (const backend of backends) {
       expect(await code({})).toBe('sign_in_required');
       expect(await code({ proof: link.proof })).toBe('sign_in_required');
       expect(await code(reader)).toBe('owner_required');
+      // Another site's page carries the cookie but not this origin.
+      const elsewhere = { ...owner, origin: 'https://evil.example' };
+      expect(await code(elsewhere)).toBe('invalid_statement');
       expect(
         (await mailLink(owner, link.id, link.secret, ['nobody'])).body['code']
       ).toBe('invalid_identity');
@@ -1229,17 +1260,24 @@ for (const backend of backends) {
         }
       );
       expect(mailed).toHaveLength(5);
+      ahead = 3601;
+      expect((await mailLink(owner, link.id, link.secret)).status).toBe(200);
     });
 
-    test('a refused address is named and no secret reaches the log or the store', async () => {
+    test('no link, invitation or secret reaches the log, the store or a refusal', async () => {
       const published = await publishSealed(owner);
       const link = await makeLink(owner, published, 'view');
-      const secret = encodeBase64url(link.secret);
+      const other = await makeLink(owner, published, 'view');
+      const invite = await openInvite(owner, 'ada@example.com');
+      const secrets = [link.secret, other.secret, invite.d].flatMap((bytes) => [
+        encodeBase64url(bytes),
+        hex(bytes),
+      ]);
       const before = await store.getLink(RELIC_ID, link.id);
-      const logged: string[] = [];
-      const spies = (['log', 'warn', 'error'] as const).map((level) =>
+      const said: string[] = [];
+      const spies = (['log', 'info', 'warn', 'error'] as const).map((level) =>
         spyOn(console, level).mockImplementation((...args: unknown[]) => {
-          logged.push(args.map(String).join(' '));
+          said.push(args.map((arg) => Bun.inspect(arg)).join(' '));
         })
       );
       try {
@@ -1259,12 +1297,24 @@ for (const backend of backends) {
           status: 503,
           body: { code: 'mail_failed' },
         });
-        expect(none.text + some.text).not.toContain(secret);
+        const wrong = await mailLink(owner, link.id, other.secret);
+        expect(wrong.status).toBe(400);
+        const invited = await mailInvite(owner, invite.id, invite.d);
+        expect(invited.status).toBe(200);
+        said.push(some.text, none.text, wrong.text, invited.text);
       } finally {
         for (const spy of spies) spy.mockRestore();
       }
-      expect(logged.length).toBeGreaterThan(0);
-      expect(logged.join('\n')).not.toContain(secret);
+      const log = said.join('\n');
+      const rows = held();
+      // Both searches reach real content before they are trusted to find none.
+      expect(log).toContain('link mail failed');
+      expect(rows).toContain(link.id);
+      expect(rows).toContain(invite.id);
+      for (const secret of secrets) {
+        expect(log).not.toContain(secret);
+        expect(rows).not.toContain(secret);
+      }
       expect(await store.getLink(RELIC_ID, link.id)).toEqual(before!);
     });
 
@@ -1280,6 +1330,13 @@ for (const backend of backends) {
       expect((await mailInvite(reader, invite.id, invite.d)).body['code']).toBe(
         'owner_required'
       );
+      expect((await mailInvite({}, invite.id, invite.d)).body['code']).toBe(
+        'sign_in_required'
+      );
+      const elsewhere = { ...owner, origin: 'https://evil.example' };
+      expect(
+        (await mailInvite(elsewhere, invite.id, invite.d)).body['code']
+      ).toBe('invalid_statement');
       expect(mailed).toEqual([]);
       expect((await mailInvite(owner, invite.id, invite.d)).body).toEqual({
         sent: ['ada@example.com'],
