@@ -12,6 +12,8 @@ import { privateKeysOf } from './ops.ts';
 import { listPublicCopies, type PublicCopyEntry } from './public-copy.ts';
 import {
   h,
+  passkeyFree,
+  passkeyLabel,
   privateApi,
   problemMessage,
   setChildren,
@@ -73,7 +75,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       'data-action': 'confirm-delete',
       disabled: true,
     },
-    'Delete with passkey'
+    passkeyLabel(ctx.deps, 'Delete')
   );
   const cancel = h(
     'button',
@@ -119,7 +121,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       h(
         'p',
         { class: 'sheet-fine' },
-        'The access log keeps a record of the deletion for as long as your retention setting says. One passkey tap.'
+        `The access log keeps a record of the deletion for as long as your retention setting says.${passkeyFree(ctx.deps) ? '' : ' One passkey tap.'}`
       ),
       h(
         'p',
@@ -172,7 +174,7 @@ export function createDeleteDialog(ctx: DeleteContext): DeleteDialog {
       count === 1
         ? ' Its link stops working at once. '
         : ' Their links stop working at once. ',
-      'One passkey tap covers what you chose and its public copies.'
+      `${passkeyFree(ctx.deps) ? 'This' : 'One passkey tap'} covers what you chose and its public copies.`
     );
   }
 

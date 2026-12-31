@@ -1063,7 +1063,7 @@ async function loadEnrollment(
       'data-action': 'approve-device',
       disabled: true,
     },
-    'Approve with passkey'
+    signedLabel(ctx.deps, 'Approve')
   );
   const outcome = h('p', {
     class: 'dash-outcome',

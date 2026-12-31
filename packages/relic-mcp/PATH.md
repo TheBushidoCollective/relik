@@ -656,6 +656,42 @@ DECISION_FRESH_LINK_SKIPPED live
 DECISION_LIVE_OK relic=<id> client=relic-mcp@<version>
 ```
 
+## Authorized browsers
+
+Run from the repository root after building the viewer and the client:
+
+```bash
+bun run --cwd packages/relic-viewer build
+bun run --cwd packages/relic-mcp build
+RELIC_CHROME_PATH=<owned headless shell> bun packages/relic-mcp/test/authorized-browser-path.ts
+```
+
+The path runs the real service in memory with the built viewer and the built `relic-mcp` over stdio. Browser A has a virtual passkey. Browsers B and C have `navigator.credentials` and `PublicKeyCredential` removed from every page. It exercises:
+
+1. B shows a QR link; A refuses the link with an altered fingerprint, then approves the real one with one tap, and the owner gets one mail.
+2. With cookies cleared, B signs itself back in and no sign-in code is mailed.
+3. With cookies cleared again, B opens a private relik with no input.
+4. B grants a reader, changes a setting, revokes the reader and deletes the relik.
+5. B stamps a private relik, and `relic_read_decisions` returns `confirmed_by: authorized_browser`.
+6. B approves a second machine and lets it authorize browsers. That machine makes a view link, then authorizes C through `relic_authorize_browser` with no input. Before that, its loopback address refuses a plain request, a wrong cookie, a mismatched fingerprint and a second use.
+7. A removes B. B, C and the second machine are refused at once, and the view link that machine signed still opens.
+
+Success ends with:
+
+```text
+AUTH_BROWSER_1_QR_APPROVED mail=1
+AUTH_BROWSER_2_SIGNED_IN_NO_EMAIL
+AUTH_BROWSER_3_PRIVATE_OPENED clicks=0
+AUTH_BROWSER_4_OWNER_ACTIONS grant settings revoke delete
+AUTH_BROWSER_5_STAMPED confirmed_by=authorized_browser
+AUTH_BROWSER_6_MACHINE_AUTHORIZED human_inputs=0
+AUTH_BROWSER_7_REMOVED next_request=refused cascade=1 machine_revoked=1 link_still_opens=1
+AUTH_BROWSER_NEG_OK swapped_fingerprint=refused passkey_add=needs_existing_passkey unauthorized_machine=browser_authority_required no_sec_fetch=403 wrong_cookie=x=browser wrong_fingerprint=x=fingerprint second_use=closed removed_reader_mint=403 revoked_machine_new_link=refused revoked_machine_authorize=refused
+AUTHORIZED_BROWSER_PATH_OK
+```
+
+It runs in Chrome only. It says nothing about Tern or any WebKit browser.
+
 ## Email code sign-in
 
 Run the full loopback proof from the repository root:

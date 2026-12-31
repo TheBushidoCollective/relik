@@ -29,6 +29,7 @@ import {
 } from './devices.ts';
 import {
   h,
+  passkeyLabel,
   PrivateApiError,
   privateApi,
   problemMessage,
@@ -626,7 +627,7 @@ function showNames(
   const button = h(
     'button',
     { type: 'button', class: 'btn is-small', 'data-action': 'show-titles' },
-    'Show titles with passkey'
+    passkeyLabel(ctx.deps, 'Show titles')
   );
   const wrapper = h('div', { class: 'show-titles' });
   button.addEventListener('click', () => {

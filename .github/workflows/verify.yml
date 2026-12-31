@@ -268,6 +268,9 @@ jobs:
       - name: Link sharing path
         shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/link-sharing-path.ts
+      - name: Authorized browser path
+        shell: stoop sh {0}
+        run: env -u DISPLAY -u WAYLAND_DISPLAY RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/authorized-browser-path.ts
       - name: Settings path
         shell: stoop sh {0}
         run: RELIC_CHROME_PATH="$(command -v google-chrome)" bun packages/relic-mcp/test/settings-path.ts
