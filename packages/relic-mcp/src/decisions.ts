@@ -5,8 +5,9 @@
  * Authorized by the share proof derived from the encryption key
  * stored in the local publish state file.
  *
- * Decisions are made in the viewer by a person confirmed with a passkey.
- * No tool records decisions; this module only reads them.
+ * Decisions are made in the viewer by a person confirmed with a passkey or in a
+ * browser they authorized, which `confirmed_by` names. No tool records
+ * decisions; this module only reads them.
  */
 
 import {
@@ -41,7 +42,10 @@ function isDecisionRecord(v: unknown): v is DecisionRecord {
     isDecisionVerdict(row['verdict']) &&
     typeof row['author'] === 'string' &&
     typeof row['created_at'] === 'string' &&
-    isVersionDigest(row['version_digest'])
+    isVersionDigest(row['version_digest']) &&
+    (row['confirmed_by'] === undefined ||
+      row['confirmed_by'] === 'passkey' ||
+      row['confirmed_by'] === 'authorized_browser')
   );
 }
 

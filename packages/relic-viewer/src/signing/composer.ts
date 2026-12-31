@@ -25,7 +25,7 @@ import {
   h,
   setChildren,
 } from '../private/fingerprint-input.ts';
-import { privateKeysOf } from '../private/ops.ts';
+import { browserOpsOf, privateKeysOf } from '../private/ops.ts';
 import { type GrantTarget, lookupShares } from '../private/direct-share.ts';
 import { verifiedPartyKeys } from '../private/rekey.ts';
 import type { ViewerDeps } from '../viewer.ts';
@@ -577,7 +577,9 @@ export function openSigningComposer(input: {
                 ])
           );
           send.dataset['confirmed'] = 'true';
-          send.textContent = 'Send with passkey';
+          send.textContent = browserOpsOf(input.deps).isAuthorized(input.deps)
+            ? 'Send'
+            : 'Send with passkey';
         })
         .catch(() => {
           send.disabled = false;
@@ -596,8 +598,9 @@ export function openSigningComposer(input: {
       return;
     }
     const { signers, grants } = resolved;
-    notice.textContent =
-      "Each signer confirms with a passkey on their own device. Relik records which passkey approved which version, and when. It doesn't verify anyone's identity.";
+    notice.textContent = browserOpsOf(input.deps).isAuthorized(input.deps)
+      ? "Each signer confirms on their own device, with a passkey or in a browser they authorized. Relik records which one approved which version, and when. It doesn't verify anyone's identity."
+      : "Each signer confirms with a passkey on their own device. Relik records which passkey approved which version, and when. It doesn't verify anyone's identity.";
     sending = true;
     send.disabled = true;
     for (const email of emails) email.disabled = true;

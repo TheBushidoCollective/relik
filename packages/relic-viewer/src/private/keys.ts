@@ -7,6 +7,9 @@
  * output becomes a KEK in one call, opens the identity bundle into
  * non-extractable keys, and is dropped. What reaches the service is public:
  * public keys, signatures, the encrypted bundle and the assertion itself.
+ *
+ * An authorized browser takes the same two calls with no passkey: its own key
+ * opens the identity sealed to it, and signs where the assertion would.
  */
 
 import type {
@@ -23,10 +26,14 @@ import {
   decryptIdentityBundle,
   deriveKek,
   encodeBase64url,
+  type Holder,
+  handOffIdentity,
   type HpkeRecipient,
   type IdentityKeys,
+  type IdentitySource,
   type IdentityStateJSON,
   kemKeyIdOf,
+  openHandedIdentity,
   PRF_SALT,
   parseStatement,
   type SignedStatementJSON,
@@ -44,6 +51,16 @@ import {
   requestOptionsFromJSON,
 } from '../passkey-common.ts';
 import type { ViewerDeps } from '../viewer.ts';
+import {
+  assertWithBrowser,
+  type BrowserKeyRecord,
+  browserHolder,
+  browserRecipient,
+  confirmInBrowser,
+  currentBrowser,
+  ensureBrowserSession,
+  isAuthorizedBrowser,
+} from './browser-key.ts';
 
 /** The authenticator returned no PRF output, so no key can be derived from it. */
 export class PrfUnavailableError extends Error {}
@@ -71,7 +88,10 @@ export interface UnlockedIdentity {
   readonly kemPublicKey: Uint8Array;
   readonly sigPublicKey: Uint8Array;
   readonly kemKeyId: Uint8Array;
+  /** The passkey that opened it, or empty in an authorized browser. */
   readonly credentialId: string;
+  /** Set when an authorized browser opened it with its own key. */
+  readonly browserId?: string | undefined;
   dh(peer: Uint8Array): Promise<Uint8Array>;
   sign(bytes: Uint8Array): Promise<Uint8Array>;
 }
@@ -95,6 +115,20 @@ export interface AttestRequest {
   readonly credentialId?: string;
   readonly reviewedOwner?: ReviewedPrivateOwner;
   build(identityId: string): readonly StatementDraft[];
+  /** Also seal the identity to this browser or machine, inside the same tap. */
+  readonly handOffTo?: Holder;
+  /**
+   * The person already pressed a button naming this action, so an authorized
+   * browser does not ask again.
+   */
+  readonly confirmed?: boolean;
+}
+
+export interface Attestation {
+  readonly identity: UnlockedIdentity;
+  readonly bundle: AttestationBundleJSON;
+  /** The identity sealed to `handOffTo`, when the request named one. */
+  readonly sealed?: string;
 }
 
 export interface PrfAssertion {
@@ -134,7 +168,8 @@ class Unlocked implements UnlockedIdentity {
     readonly sigPublicKey: Uint8Array,
     readonly kemKeyId: Uint8Array,
     readonly credentialId: string,
-    keys: IdentityKeys
+    keys: IdentityKeys,
+    readonly browserId?: string
   ) {
     keysByIdentity.set(this, keys);
   }
@@ -183,7 +218,8 @@ export async function unlockedFrom(
   keys: IdentityKeys,
   identityId: string,
   email: string,
-  credentialId: string
+  credentialId: string,
+  browserId?: string
 ): Promise<UnlockedIdentity> {
   return new Unlocked(
     identityId,
@@ -192,7 +228,8 @@ export async function unlockedFrom(
     keys.sigPublicKey,
     await kemKeyIdOf(keys.kemPublicKey),
     credentialId,
-    keys
+    keys,
+    browserId
   );
 }
 
@@ -548,9 +585,47 @@ export function boundBundle(
 }
 
 /**
+ * This browser's record, once the page's session is its own. Undefined where a
+ * passkey must be used instead: no browser key here, or somebody else signed
+ * in.
+ */
+async function browserSigner(
+  deps: ViewerDeps
+): Promise<BrowserKeyRecord | undefined> {
+  if (!isAuthorizedBrowser(deps)) return undefined;
+  const session = await ensureBrowserSession(deps);
+  if (session.kind === 'removed') {
+    throw new PrivateRequestError('browser_revoked', 401);
+  }
+  return session.kind === 'signed_in' ? currentBrowser(deps) : undefined;
+}
+
+/** The identity sealed to this browser, as a source to open or hand on. */
+function sealedToBrowser(
+  state: IdentityStateJSON,
+  record: BrowserKeyRecord
+): Extract<IdentitySource, { kind: 'holder' }> {
+  const browser = state.browser;
+  if (browser === undefined || browser === null) {
+    throw new PrivateRequestError('identity_bundle_missing', 0);
+  }
+  if (browser.browser_id !== record.browserId) {
+    throw new PrivateRequestError('identity_bundle_missing', 0);
+  }
+  return {
+    kind: 'holder',
+    holder: browserHolder(record),
+    recipient: browserRecipient(record),
+    sealed: browser.sealed_bundle,
+  };
+}
+
+/**
  * Unlock the identity with one tap on a bound passkey. No server call verifies
  * the assertion: the bundle opens only under the PRF output, so a wrong
  * authenticator fails to decrypt rather than gaining access.
+ *
+ * An authorized browser unlocks with no tap.
  */
 export async function unlock(
   deps: ViewerDeps,
@@ -560,6 +635,26 @@ export async function unlock(
 ): Promise<UnlockedIdentity> {
   const identity = state.identity;
   if (identity === null) throw new NoIdentityError('identity_required');
+  const record = await browserSigner(deps);
+  if (record !== undefined) {
+    // A state read before the session was this browser's carries no bundle.
+    const own =
+      state.browser?.browser_id === record.browserId
+        ? state
+        : await loadIdentityState(deps, signal);
+    const source = sealedToBrowser(own, record);
+    const keys = await openHandedIdentity({
+      ...source,
+      identityId: identity.identity_id,
+    });
+    return unlockedFrom(
+      keys,
+      identity.identity_id,
+      identity.email,
+      '',
+      record.browserId
+    );
+  }
   const assertion = await prfAssertion(deps, {
     challenge: randomBase64url(32),
     rpId: rpIdOf(deps),
@@ -589,6 +684,124 @@ export async function unlock(
   return unlocked;
 }
 
+/** What the confirmation in an authorized browser calls each action. */
+const ACTIONS: Readonly<
+  Record<AttestPurpose, { readonly title: string; readonly button: string }>
+> = {
+  identity_register: {
+    title: 'Set up a private-share key?',
+    button: 'Set up',
+  },
+  identity_bind: { title: 'Add a passkey to your key?', button: 'Add' },
+  identity_settings: { title: 'Change your settings?', button: 'Change' },
+  access_request: { title: 'Ask for access?', button: 'Ask' },
+  grant: { title: 'Share this relik?', button: 'Share' },
+  revoke: { title: 'Remove access?', button: 'Remove' },
+  delete: { title: 'Delete this?', button: 'Delete' },
+  device_approve: { title: 'Approve this device?', button: 'Approve' },
+  device_revoke: { title: 'Revoke this device?', button: 'Revoke' },
+  recovery_designate: {
+    title: 'Change your recovery contact?',
+    button: 'Change',
+  },
+  owner_publish: { title: 'Publish as you?', button: 'Publish' },
+  relic_settings: {
+    title: 'Change this relik\u2019s settings?',
+    button: 'Change',
+  },
+  public_copy: { title: 'Make a public copy?', button: 'Make public' },
+  public_copy_settings: {
+    title: 'Change this public copy?',
+    button: 'Change',
+  },
+  signing_request: { title: 'Ask for signatures?', button: 'Ask' },
+  signing_cancel: {
+    title: 'Cancel this signing request?',
+    button: 'Cancel the request',
+  },
+  sign: { title: 'Sign this document?', button: 'Sign' },
+  link_edit: { title: 'Make an edit link?', button: 'Make the link' },
+  access_level: { title: 'Change what people can do?', button: 'Change' },
+  browser_approve: { title: 'Authorize this browser?', button: 'Authorize' },
+  browser_revoke: { title: 'Remove this browser?', button: 'Remove' },
+  device_authority: {
+    title: 'Change what this computer may do?',
+    button: 'Change',
+  },
+};
+
+/** The same attestation, signed by an authorized browser's own key. */
+async function attestInBrowser(
+  deps: ViewerDeps,
+  record: BrowserKeyRecord,
+  request: AttestRequest,
+  state: IdentityStateJSON,
+  signal?: AbortSignal
+): Promise<Attestation> {
+  const identity = state.identity;
+  if (identity === null) throw new NoIdentityError('identity_required');
+  if (
+    request.confirmed !== true &&
+    !(await confirmInBrowser(ACTIONS[request.purpose], identity.email, signal))
+  ) {
+    throw new PrivateRequestError('ceremony_cancelled', 0);
+  }
+  signal?.throwIfAborted();
+  const source = sealedToBrowser(state, record);
+  const unlocked = await unlockedFrom(
+    await openHandedIdentity({ ...source, identityId: identity.identity_id }),
+    identity.identity_id,
+    identity.email,
+    '',
+    record.browserId
+  );
+  const issued = await postJson(
+    deps,
+    '/api/attest/nonce',
+    {
+      purpose: request.purpose,
+      ...(request.relicId === undefined ? {} : { relic_id: request.relicId }),
+    },
+    signal
+  );
+  const nonce = readField(issued, 'nonce');
+  if (
+    typeof nonce !== 'string' ||
+    readField(readField(issued, 'browser'), 'browser_id') !== record.browserId
+  ) {
+    throw new PrivateRequestError('invalid_nonce', 0);
+  }
+  const drafts = request.build(identity.identity_id);
+  const bytes = statementBytesOf(drafts);
+  const assertion = await assertWithBrowser(deps, record, {
+    purpose: request.purpose,
+    challenge: encodeBase64url(
+      await attestationChallenge(decodeBase64url(nonce), bytes)
+    ),
+    identityId: identity.identity_id,
+  });
+  const bundle: AttestationBundleJSON = {
+    nonce,
+    statements: await signStatements(
+      (message) => unlocked.sign(message),
+      drafts,
+      bytes
+    ),
+    browser: assertion,
+  };
+  return request.handOffTo === undefined
+    ? { identity: unlocked, bundle }
+    : {
+        identity: unlocked,
+        bundle,
+        sealed: await handOffIdentity({
+          source,
+          identityId: identity.identity_id,
+          to: request.handOffTo,
+        }),
+      };
+}
+
 /**
  * Attest a state-changing action, unlocking the identity inside the same
  * passkey tap. The nonce binds the statements, the assertion carries the
@@ -598,11 +811,15 @@ export async function attest(
   deps: ViewerDeps,
   request: AttestRequest,
   signal?: AbortSignal
-): Promise<{ identity: UnlockedIdentity; bundle: AttestationBundleJSON }> {
+): Promise<Attestation> {
+  const record = await browserSigner(deps);
   const state =
     request.reviewedOwner === undefined
       ? await loadIdentityState(deps, signal)
       : await loadReviewedIdentity(deps, request.reviewedOwner, signal);
+  if (record !== undefined) {
+    return attestInBrowser(deps, record, request, state, signal);
+  }
   const identity = state.identity;
   if (identity === null) throw new NoIdentityError('identity_required');
   const issued = await issueNonce(
@@ -629,11 +846,13 @@ export async function attest(
     ...(signal === undefined ? {} : { signal }),
   });
   const credentialId = encodeBase64url(assertion.rawId);
-  const keys = await openBundle(
-    assertion.prf,
-    assertion.rawId,
-    boundBundle(identity, credentialId),
-    identity.identity_id
+  const kek = await deriveKek(assertion.prf, assertion.rawId);
+  const held = boundBundle(identity, credentialId);
+  const keys = await decryptIdentityBundle(
+    kek,
+    held,
+    identity.identity_id,
+    assertion.rawId
   );
   const unlocked = await unlockedFrom(
     keys,
@@ -641,16 +860,29 @@ export async function attest(
     identity.email,
     credentialId
   );
-  return {
-    identity: unlocked,
-    bundle: {
-      nonce: issued.nonce,
-      statements: await signStatements(
-        (message) => unlocked.sign(message),
-        drafts,
-        bytes
-      ),
-      credential: assertion.response,
-    },
+  const bundle: AttestationBundleJSON = {
+    nonce: issued.nonce,
+    statements: await signStatements(
+      (message) => unlocked.sign(message),
+      drafts,
+      bytes
+    ),
+    credential: assertion.response,
   };
+  return request.handOffTo === undefined
+    ? { identity: unlocked, bundle }
+    : {
+        identity: unlocked,
+        bundle,
+        sealed: await handOffIdentity({
+          source: {
+            kind: 'passkey',
+            kek,
+            bundle: held,
+            rawCredentialId: assertion.rawId,
+          },
+          identityId: identity.identity_id,
+          to: request.handOffTo,
+        }),
+      };
 }

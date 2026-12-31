@@ -102,7 +102,9 @@ export function openSigningStatus(input: {
         ? input.withheldSignatures?.has(signer.index)
           ? 'Signed (receipt withheld)'
           : input.verifiedSignatures.has(signer.index)
-            ? 'Signed'
+            ? signer.signature?.browser === undefined
+              ? 'Signed'
+              : 'Signed, authorized browser'
             : 'Signature unverified'
         : signer.status === 'waiting'
           ? 'Waiting'

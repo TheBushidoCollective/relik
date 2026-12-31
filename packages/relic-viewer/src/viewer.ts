@@ -82,6 +82,7 @@ export type { VaultEntry };
 
 import type { CommentedRelic } from './relic-rows.ts';
 import type { CredentialsLike } from './passkey-common.ts';
+import type { BrowserKeyStore } from './private/browser-key.ts';
 import type { PrivateKeyOps } from './private/ops.ts';
 
 export const LARGE_OPEN_CONFIRM_BYTES = 100 * 1024 * 1024;
@@ -347,6 +348,8 @@ export interface ViewerDeps {
   readonly credentials?: CredentialsLike;
   /** The private-share key operations. The real modules when absent. */
   readonly privateKeys?: PrivateKeyOps;
+  /** An authorized browser's own keys. IndexedDB when absent. */
+  readonly browserKeys?: BrowserKeyStore;
 }
 
 /**

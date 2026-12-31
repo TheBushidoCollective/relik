@@ -195,6 +195,15 @@ export async function privateApi<T>(
 /** The sentence a refusal shows, by problem code. Unknown codes get a generic line. */
 export function problemMessage(error: unknown): string {
   if (error instanceof VerificationRefusedError) return error.message;
+  // Raised by the API and by the key operations alike.
+  switch (error instanceof Error && 'code' in error ? error.code : undefined) {
+    case 'browser_revoked':
+      return 'This browser was removed, so it can\u2019t act as you any more.';
+    case 'browser_auth_unavailable':
+      return 'Relik isn\u2019t authorizing browsers right now.';
+    case 'browser_limit_reached':
+      return 'You already have the most authorized browsers. Remove one first.';
+  }
   if (error instanceof PrivateApiError) {
     switch (error.code) {
       case 'grant_exists':

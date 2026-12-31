@@ -121,7 +121,7 @@ async function resolveStore(): Promise<RelicStore> {
   return new MemoryStore();
 }
 
-/** `RELIC_PUBLIC_COPIES` and `RELIC_SHARING_LINKS`: empty (off), a comma-separated address list, or `all`. */
+/** `RELIC_PUBLIC_COPIES`, `RELIC_SHARING_LINKS` and `RELIC_AUTHORIZED_BROWSERS`: empty (off), a comma-separated address list, or `all`. */
 function parseAddressGate(
   raw: string | undefined
 ): RelicConfig['publicCopies'] {
@@ -248,6 +248,9 @@ if (import.meta.main) {
     killSwitchEngaged: process.env['RELIC_KILL_SWITCH'] === 'true',
     publicCopies: parseAddressGate(process.env['RELIC_PUBLIC_COPIES']),
     sharingLinks: parseAddressGate(process.env['RELIC_SHARING_LINKS']),
+    authorizedBrowsers: parseAddressGate(
+      process.env['RELIC_AUTHORIZED_BROWSERS']
+    ),
     linkPublish:
       process.env['RELIC_LINK_PUBLISH'] === 'refused' ? 'refused' : 'allowed',
     publishIdentity: 'required',

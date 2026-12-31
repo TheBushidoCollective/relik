@@ -14,11 +14,18 @@ import {
   layoutCiphertextSha256,
   markCiphertextSha256,
   openReceiptSha256,
+  SIGN_CONSENT_BROWSER_ID,
+  SIGN_CONSENT_BROWSER_TEXT,
   SIGN_CONSENT_ID,
   SIGN_CONSENT_TEXT,
+  signatureEvidence,
+  SIGNING_CERTIFICATE_BROWSER_FORMAT,
+  SIGNING_CERTIFICATE_FORMAT,
   verifySigningCertificate,
   signingRequestSha256,
+  type SignatureEvidenceJSON,
   type SigningRequestJSON,
+  type SigningRequestPayload,
   type SigningStateJSON,
 } from '@relic/format/signing';
 import { ProblemError } from './problems.ts';
@@ -36,6 +43,7 @@ import {
   verifyStoredAttestation,
 } from './private/attest.ts';
 import { currentIdentity, identitySigner } from './private/identity.ts';
+import { evidenceOf, identityHolds } from './private/browsers.ts';
 import {
   ownerRecord,
   publishTokenOk,
@@ -50,17 +58,57 @@ import {
   type PrivateEnv,
 } from './private/context.ts';
 
-function proofJson(proof: StoredAttestation | undefined) {
-  return proof === undefined
-    ? null
-    : {
+/** An approval as the wire and the certificate carry it: a passkey's, or else a browser's. */
+async function evidenceJson(
+  env: PrivateEnv,
+  proof: StoredAttestation
+): Promise<SignatureEvidenceJSON> {
+  if (proof.browser === undefined) {
+    return {
+      webauthn: {
         nonce: proof.nonce,
         credential: proof.credential,
         credential_id: proof.credentialId,
         public_key_jwk: proof.credentialPublicKeyJwk,
         alg: proof.credentialAlg,
         passkey_registered_at: null,
-      };
+      },
+    };
+  }
+  const { assertion, cert, sigPublicKey } = proof.browser;
+  const certified = parseStatement('browser_cert', cert.statement);
+  const identity = await env.store.getIdentity(certified.owner_identity_id);
+  if (identity === undefined) throw new Error('browser identity missing');
+  return {
+    webauthn: null,
+    browser: {
+      nonce: proof.nonce,
+      assertion,
+      cert,
+      kem_public_key: certified.kem_public_key,
+      sig_public_key: sigPublicKey,
+      identity: identityPublicJson(identity),
+    },
+  };
+}
+
+/** The owner's approval of a request or a cancellation. Null on both fields for a machine's. */
+async function ownerEvidenceJson(
+  env: PrivateEnv,
+  proof: StoredAttestation | undefined
+): Promise<Pick<SigningRequestPayload, 'attestation' | 'browser'>> {
+  if (proof === undefined) return { attestation: null };
+  const evidence = await evidenceJson(env, proof);
+  return evidence.browser === undefined
+    ? { attestation: evidence.webauthn }
+    : { attestation: null, browser: evidence.browser };
+}
+
+/** The consent a signature must carry: each sentence names how it was approved. */
+function consentFor(evidence: { readonly browserId?: string | undefined }) {
+  return evidence.browserId === undefined
+    ? SIGN_CONSENT_ID
+    : SIGN_CONSENT_BROWSER_ID;
 }
 
 export async function signingRequestView(
@@ -98,7 +146,7 @@ export async function signingRequestView(
       statement: request.statement,
       signature: request.signature,
       signer_kind: request.signerKind,
-      attestation: proofJson(request.attestation),
+      ...(await ownerEvidenceJson(env, request.attestation)),
       layout_ciphertext: request.layoutCiphertext,
     },
     owner: {
@@ -166,7 +214,7 @@ export async function signingRequestView(
                   statement: signed.statement,
                   identity_signature: signed.identitySignature,
                   mark_ciphertext: signature.markCiphertext,
-                  webauthn: proofJson(signature.attestation)!,
+                  ...(await evidenceJson(env, signature.attestation)),
                   recorded_at: new Date(signature.recordedAt).toISOString(),
                   ...(!showReceipts &&
                   statement.require_opened &&
@@ -195,7 +243,7 @@ export async function signingRequestView(
             statement: request.cancellation.statement,
             signature: request.cancellation.signature,
             signer_kind: request.cancellation.signerKind,
-            attestation: proofJson(request.cancellation.attestation),
+            ...(await ownerEvidenceJson(env, request.cancellation.attestation)),
           },
   };
 }
@@ -338,11 +386,7 @@ export async function createSigningRequest(
       signerKey: identitySigner(identity),
       relicId: row.id,
     });
-    if (
-      !identity.credentials.some(
-        (c) => c.credentialId === verified.credentialId
-      )
-    )
+    if (!(await identityHolds(env, identity, verified)))
       throw new ProblemError('passkey_verification_failed', {
         passkey_check: 'credential',
       });
@@ -725,11 +769,7 @@ export async function cancelSigningRequest(
       signerKey: identitySigner(identity),
       relicId: row.id,
     });
-    if (
-      !identity.credentials.some(
-        (c) => c.credentialId === verified.credentialId
-      )
-    )
+    if (!(await identityHolds(env, identity, verified)))
       throw new ProblemError('passkey_verification_failed', {
         passkey_check: 'credential',
       });
@@ -1005,6 +1045,9 @@ export async function signingOptions(
     signingRequestId: requestId,
     relicId: row.id,
     passkeys: await env.store.getPasskeys(email),
+    ...(session.browserId === undefined
+      ? {}
+      : { browserId: session.browserId }),
     ...(identity === undefined
       ? {}
       : {
@@ -1023,7 +1066,13 @@ export async function signingOptions(
     signer_index: index,
     signer_identity_id: identity?.identityId ?? null,
     opened_receipt_sha256: openedReceiptSha256,
-    consent: { id: SIGN_CONSENT_ID, text: SIGN_CONSENT_TEXT },
+    consent: {
+      id: consentFor(session),
+      text:
+        session.browserId === undefined
+          ? SIGN_CONSENT_TEXT
+          : SIGN_CONSENT_BROWSER_TEXT,
+    },
   };
 }
 
@@ -1070,12 +1119,7 @@ export async function recordSignature(
     relicId: row.id,
     identityFree: row.access !== 'private',
   });
-  if (
-    identity !== undefined &&
-    !identity.credentials.some(
-      (credential) => credential.credentialId === verified.credentialId
-    )
-  )
+  if (identity !== undefined && !(await identityHolds(env, identity, verified)))
     throw new ProblemError('passkey_verification_failed', {
       passkey_check: 'credential',
     });
@@ -1165,7 +1209,7 @@ export async function recordSignature(
     signature.signer_email !== email ||
     signature.signer_identity_id !== (identity?.identityId ?? null) ||
     signature.opened_receipt_sha256 !== receiptHash ||
-    signature.consent !== SIGN_CONSENT_ID
+    signature.consent !== consentFor(verified)
   )
     throw new ProblemError('invalid_signature', { signing_check: 'binding' });
   const versionDigest = await digest(row, statement.version);
@@ -1202,8 +1246,22 @@ export async function recordSignature(
     );
     if (previousSignedAt !== undefined && old.at < previousSignedAt)
       throw new ProblemError('invalid_signature', { signing_check: 'order' });
-    const signerKey =
-      identity === undefined ? () => undefined : identitySigner(identity);
+    let signerKey =
+      identity === undefined ? undefined : identitySigner(identity);
+    if (signerKey === undefined && stored.attestation.browser !== undefined) {
+      // A public relik's signature carries no identity, but a browser's
+      // certificate is still checked under the identity that signed it.
+      const certified = parseStatement(
+        'browser_cert',
+        stored.attestation.browser.cert.statement
+      );
+      const owner = await env.store.getIdentity(certified.owner_identity_id);
+      if (owner !== undefined) {
+        const key = identitySigner(owner);
+        signerKey = (kind, statement) =>
+          kind === 'browser_cert' ? key(kind, statement) : undefined;
+      }
+    }
     if (
       stored.email !== email ||
       old.relic_id !== row.id ||
@@ -1216,16 +1274,18 @@ export async function recordSignature(
       old.ciphertext_sha256 !== versionDigest ||
       old.content_mac !== statement.content_mac ||
       old.opened_receipt_sha256 !== receiptHash ||
-      old.consent !== SIGN_CONSENT_ID ||
+      old.consent !== consentFor(evidenceOf(stored.attestation)) ||
       old.mark_sha256 !== markCiphertextSha256(stored.markCiphertext) ||
       stored.attestation.origin !== new URL(env.config.serviceOrigin).origin ||
       (identity !== undefined &&
-        !identity.credentials.some(
-          (item) => item.credentialId === stored.attestation.credentialId
-        )) ||
+        !(await identityHolds(
+          env,
+          identity,
+          evidenceOf(stored.attestation)
+        ))) ||
       !(await verifyStoredAttestation(
         stored.attestation,
-        signerKey,
+        signerKey ?? (() => undefined),
         identity === undefined
       ))
     )
@@ -1321,7 +1381,7 @@ export async function finishCompletion(
       identity_signature: signer.signature.identity_signature ?? '',
       signer_identity: signer.identity,
       mark_ciphertext: signer.signature.mark_ciphertext,
-      webauthn: signer.signature.webauthn,
+      ...signatureEvidence(signer.signature),
       recorded_at: signer.signature.recorded_at,
       receipts:
         row.access === 'private'
@@ -1336,7 +1396,12 @@ export async function finishCompletion(
   });
   const origin = new URL(env.config.serviceOrigin).origin;
   const certificate = {
-    format: 'relic/signing-certificate/v1',
+    // v1 stays byte for byte when no browser approved anything.
+    format:
+      view.request.browser !== undefined ||
+      signatures.some((signature) => signature.browser !== undefined)
+        ? SIGNING_CERTIFICATE_BROWSER_FORMAT
+        : SIGNING_CERTIFICATE_FORMAT,
     service: { origin, rp_id: new URL(origin).hostname },
     relic_id: row.id,
     access: row.access === 'private' ? 'private' : 'public',

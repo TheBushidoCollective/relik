@@ -472,16 +472,73 @@ const MONTHS = [
   'Dec',
 ] as const;
 
+function utcWhen(at: number): string {
+  const d = new Date(at);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} at ${hh}:${mm} UTC`;
+}
+
+/** A notice that something new may act as an address: paragraphs, then where to remove it. */
+function accessMail(
+  subject: string,
+  paragraphs: readonly string[],
+  dashboardUrl: string
+): OutboundMail {
+  const lead = 'If it was not you, remove it here:';
+  const text = [...paragraphs, `${lead} ${dashboardUrl}`].join('\n\n');
+  const html =
+    paragraphs.map((para) => `<p>${escapeHtml(para)}</p>`).join('') +
+    `<p>${lead} <a href="${escapeHtml(dashboardUrl)}">${escapeHtml(dashboardUrl)}</a></p>`;
+  return { subject, text, html, headers: undefined };
+}
+
+export function browserAuthorizedMail(p: {
+  readonly address: string;
+  readonly label: string;
+  readonly at: number;
+  /** How it was allowed, such as "a passkey". */
+  readonly allowedBy: string;
+  readonly dashboardUrl: string;
+}): OutboundMail {
+  return accessMail(
+    'A browser was authorized for your address on Relik',
+    [
+      `The browser "${p.label}" was authorized for ${p.address} on ${utcWhen(p.at)}.`,
+      'Until you remove it, it can do everything you can on Relik.',
+      `Allowed by: ${p.allowedBy}.`,
+      'If that was you, you can ignore this message.',
+    ],
+    p.dashboardUrl
+  );
+}
+
+export function machineAuthorityMail(p: {
+  readonly address: string;
+  readonly label: string;
+  readonly at: number;
+  readonly allowedBy: string;
+  readonly dashboardUrl: string;
+}): OutboundMail {
+  return accessMail(
+    'A machine can now authorize browsers for your address on Relik',
+    [
+      `The machine "${p.label}" may authorize browsers for ${p.address} from ${utcWhen(p.at)}.`,
+      'Until you take that away or revoke the machine, it can act as you on Relik.',
+      `Allowed by: ${p.allowedBy}.`,
+      'If that was you, you can ignore this message.',
+    ],
+    p.dashboardUrl
+  );
+}
+
 export function passkeyAddedMail(p: {
   readonly address: string;
   readonly at: number;
   readonly first: boolean;
   readonly passkeys: number;
 }): OutboundMail {
-  const d = new Date(p.at);
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const mm = String(d.getUTCMinutes()).padStart(2, '0');
-  const when = `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} at ${hh}:${mm} UTC`;
+  const when = utcWhen(p.at);
 
   const subject = 'A passkey was added for your address on Relik';
 

@@ -22,6 +22,7 @@ import {
   sealSignatureMark,
   sealSigningLayout,
   signingRequestSha256,
+  signatureEvidence,
   verifySigningCertificate,
   type SigningCertificate,
   type SigningLayout,
@@ -415,7 +416,7 @@ test('reads decrypted marks and writes a private certificate copy exclusively', 
       statement: entry.statement,
       identity_signature: entry.identity_signature,
       mark_ciphertext: entry.mark_ciphertext,
-      webauthn: entry.webauthn,
+      ...signatureEvidence(entry),
       recorded_at: entry.recorded_at,
       opened_receipt: null,
     },
@@ -493,7 +494,7 @@ function signingReadRequest(certificate: SigningCertificate) {
         statement: entry.statement,
         identity_signature: entry.identity_signature,
         mark_ciphertext: entry.mark_ciphertext,
-        webauthn: entry.webauthn,
+        ...signatureEvidence(entry),
         recorded_at: entry.recorded_at,
         opened_receipt: null,
       },
@@ -1066,6 +1067,7 @@ test('exports only internally consistent certificates from the independent respo
   expect(report.valid).toBe(false);
 
   const signature = fixture!.certificate.signatures[0]!;
+  if (signature.browser !== undefined) throw new Error('passkey fixture');
   const wrongSigningKey = await deriveSigningKey(new Uint8Array(16));
   const wrongKeyMark = await sealSignatureMark({
     signingKey: wrongSigningKey,
@@ -1142,6 +1144,7 @@ test('exports only internally consistent certificates from the independent respo
     ).cert
   );
   const first = multiple.signatures[0]!;
+  if (first.browser !== undefined) throw new Error('passkey fixture');
   const firstStatement = {
     ...parseStatement('signature', first.statement),
     mark_sha256: markCiphertextSha256(wrongKeyMark),

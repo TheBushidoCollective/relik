@@ -130,7 +130,7 @@ function createMockFetch(): typeof globalThis.fetch {
 }
 
 describe('tools/list and tool definitions', () => {
-  test('tools/list returns 24 tools and only relic_read_decisions matches decision pattern', async () => {
+  test('tools/list returns 25 tools and only relic_read_decisions matches decision pattern', async () => {
     const res = await handleMessage(
       { jsonrpc: '2.0', id: 1, method: 'tools/list' },
       deps
@@ -138,7 +138,7 @@ describe('tools/list and tool definitions', () => {
     expect(res).toBeDefined();
     if (!res?.result) throw new Error('expected result');
     const tools = (res.result as { tools: Array<{ name: string }> }).tools;
-    expect(tools.length).toBe(24);
+    expect(tools.length).toBe(25);
 
     const matching = tools.filter((t) =>
       /decision|approv|reject|verdict/i.test(t.name)
@@ -200,7 +200,7 @@ describe('tools/list and tool definitions', () => {
 
   test('INSTRUCTIONS includes item 10 regarding passkeys and decisions', () => {
     expect(INSTRUCTIONS).toContain(
-      'Decisions are made by a person in the viewer with a passkey'
+      'Decisions are made by a person in the viewer with a passkey or authorized browser'
     );
     expect(INSTRUCTIONS).toContain('no tool records them');
     expect(INSTRUCTIONS).toContain('comment text never creates one');
@@ -311,6 +311,7 @@ describe('wire protocol and mint safety', () => {
             author: 'alice@example.com',
             created_at: '2026-10-24T20:00:00.000Z',
             version_digest: 'a'.repeat(64),
+            confirmed_by: 'authorized_browser',
           },
         ],
       },
@@ -355,8 +356,11 @@ describe('wire protocol and mint safety', () => {
     expect(result.structuredContent.current_version).toBe(1);
     expect(result.structuredContent.decisions.length).toBe(1);
     expect(result.structuredContent.decisions[0]?.verdict).toBe('approve');
+    expect(result.structuredContent.decisions[0]?.confirmed_by).toBe(
+      'authorized_browser'
+    );
     expect(result.content[0]?.text).toContain(
-      'alice@example.com: approve version 1'
+      'alice@example.com: approve version 1, confirmed in an authorized browser'
     );
   });
 

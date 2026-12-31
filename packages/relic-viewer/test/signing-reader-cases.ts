@@ -471,6 +471,8 @@ export async function signingReaderCases(): Promise<void> {
     mark: { v: 1, name: 'Signer 1', strokes: null },
   });
   const originalSignature = request.signers[1]!.signature!;
+  if (originalSignature.browser !== undefined)
+    throw new Error('passkey fixture');
   const wrongMarkStatement = {
     ...parseStatement('signature', originalSignature.statement),
     mark_sha256: markCiphertextSha256(wrongKeyMark),

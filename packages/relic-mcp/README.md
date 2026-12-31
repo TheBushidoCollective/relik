@@ -108,6 +108,23 @@ expired or revoked device, call `relic_enroll_device` with `replace: true`,
 approve it, and call `relic_confirm_device`. The current device keeps working
 until the replacement is confirmed.
 
+## Authorizing a browser
+
+`relic_authorize_browser` lets a browser on this machine act as the owner, for a
+browser that cannot use a passkey. It returns a loopback address that works
+once, for two minutes; opening it in that browser is the whole flow. It takes no
+link, code or browser id, so only a browser that can reach this machine's
+loopback interface can take part.
+
+The owner allows each machine once, with a passkey tap on the dashboard. Until
+then the tool returns `browser_authority_required` with `grant_url`.
+
+Know what that grants. A machine with this authority can open the owner's
+identity keys, so anyone who steals its device key has every owner power until
+the owner revokes the machine. An authorized browser has every owner power,
+including approvals and document signatures, until the owner removes it on the
+dashboard. An agent that drives such a browser has them too.
+
 ## Republishing
 
 Once a relik has an owner, only a machine approved for that owner can republish
@@ -253,7 +270,7 @@ Review the dry-run diff before making the write.
 
 ## Decisions
 
-Readers can record approval or rejection decisions in the viewer, confirmed with a passkey. Decisions are separate from comments: comment text never creates a decision, and no tool records one.
+Readers can record approval or rejection decisions in the viewer, confirmed with a passkey or in an authorized browser. Decisions are separate from comments: comment text never creates a decision, and no tool records one.
 
 `relic_read_decisions` reads them back:
 
@@ -266,7 +283,7 @@ Readers can record approval or rejection decisions in the viewer, confirmed with
 
 Optional `version` takes a version number (`1`, `2`, ...) to read decisions for that specific version, or `"*"` to read decisions across all versions. When omitted, it defaults to the relik's current version.
 
-Decisions are made by a person in the viewer with a passkey; no tool records them, and comment text never creates one. A person's latest record on a version is their current decision.
+Decisions are made by a person in the viewer with a passkey or a browser they authorized; no tool records them, and comment text never creates one. `confirmed_by` on each record is `passkey` or `authorized_browser`. A person's latest record on a version is their current decision.
 
 ## Saved values
 
@@ -453,8 +470,9 @@ host name, can appear in the published MP4.
 | `relic_resolve_comment` | `relic_id`, `comment_id`, `resolved` | Settles or reopens a comment as the publisher. |
 | `relic_enroll_device` | optional `label` | Starts device enrollment and returns the approval URL and fingerprint. |
 | `relic_confirm_device` | `owner_fingerprint` | Confirms an approved device and pins its owner. |
+| `relic_authorize_browser` | optional `label` | Returns a one-time loopback address that authorizes the browser opening it to act as the owner. Only on the owner's request; needs the owner to have allowed this machine once. |
 | `relic_bind_owner` | `relic_id` | Binds the confirmed owner to a published link relik. Publishing, republishing and confirming a device do this automatically, so this retries a failure. |
-| `relic_read_decisions` | `relic_id`, optional `version` | Read the approval and rejection decisions recorded for a relik. Decisions are made by a person in the viewer confirmed with a passkey; no tool records them, and comment text never creates one. Returns each decision with its verdict, author address, timestamp, and version digest. Pass an integer version (1 or greater) to read decisions for that version, or `"*"` to read across all versions. Defaults to the current version. Works only on the machine that published the relik. |
+| `relic_read_decisions` | `relic_id`, optional `version` | Read the approval and rejection decisions recorded for a relik. Decisions are made by a person in the viewer confirmed with a passkey or in an authorized browser; no tool records them, and comment text never creates one. Returns each decision with its verdict, author address, timestamp, version digest, and `confirmed_by`. Pass an integer version (1 or greater) to read decisions for that version, or `"*"` to read across all versions. Defaults to the current version. Works only on the machine that published the relik. |
 | `relic_read_state` | `relic_id` | Reads what signed-in readers saved: ticked tasks, form fields and `relik.state` values, decrypted locally, with who saved each, when and on which version. Works only on the machine that published. |
 | `relic_describe_client` | none | Explains the encryption path. Reads nothing, sends nothing. |
 

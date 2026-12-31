@@ -43,6 +43,7 @@ import type {
 } from '../store.ts';
 import { logAccess, publishTokenOk } from './access.ts';
 import { verifyAttestation, type VerifiedAttestation } from './attest.ts';
+import { identityHolds } from './browsers.ts';
 import {
   DAY_MS,
   iso,
@@ -496,16 +497,13 @@ function parseCreate(body: Record<string, unknown>, config: RelicConfig) {
   };
 }
 
-/** A fresh assertion from a passkey bound to the owner's identity. */
-function requireBoundCredential(
+/** A fresh assertion from a passkey bound to the owner's identity, or its authorized browser. */
+async function requireBoundCredential(
+  env: PrivateEnv,
   owner: IdentityRecord,
   verified: VerifiedAttestation
-): Record<string, unknown> {
-  if (
-    !owner.credentials.some(
-      (credential) => credential.credentialId === verified.credentialId
-    )
-  ) {
+): Promise<Record<string, unknown>> {
+  if (!(await identityHolds(env, owner, verified))) {
     throw new ProblemError('passkey_verification_failed', {
       passkey_check: 'credential',
     });
@@ -600,7 +598,7 @@ export async function createCopy(
     signerKey: identitySigner(owner),
     relicId: origin.id,
   });
-  const statement = requireBoundCredential(owner, verified);
+  const statement = await requireBoundCredential(env, owner, verified);
   const signed = {
     copy_id: request.copyId,
     version,
@@ -891,7 +889,8 @@ export async function setCopySettings(
     signerKey: identitySigner(owner),
     relicId: row.id,
   });
-  const indexed = requireBoundCredential(owner, verified)['indexed'] === true;
+  const indexed =
+    (await requireBoundCredential(env, owner, verified))['indexed'] === true;
   const updated = await env.store.updateRelic(row.id, (cur) => {
     if (
       cur.publicCopy === undefined ||

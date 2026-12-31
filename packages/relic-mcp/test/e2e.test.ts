@@ -976,6 +976,7 @@ describe('the MCP surface', () => {
       'relic_confirm_device',
       'relic_bind_owner',
       'relic_apply_suggestions',
+      'relic_authorize_browser',
     ]);
     for (const tool of tools) {
       expect(tool.name.startsWith('relic')).toBe(true);

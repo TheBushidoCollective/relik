@@ -36,6 +36,8 @@ import {
   type CommentedRelic,
   type CommentPatch,
   type CommentRow,
+  type BrowserEnrollmentRow,
+  type BrowserRecord,
   type DecisionRow,
   type DedupEntry,
   type DeviceEnrollmentRow,
@@ -2429,6 +2431,93 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
         .sort(
           (a, b) =>
             a.certifiedAt - b.certifiedAt || (a.deviceId < b.deviceId ? -1 : 1)
+        );
+    },
+
+    async putBrowserEnrollment(row: BrowserEnrollmentRow): Promise<boolean> {
+      return put(
+        key('challenge', 'browser-enrollment', `${row.enrollmentId}.json`),
+        row,
+        '0'
+      );
+    },
+
+    async getBrowserEnrollment(
+      enrollmentId: string
+    ): Promise<BrowserEnrollmentRow | undefined> {
+      const found = await get<BrowserEnrollmentRow>(
+        key('challenge', 'browser-enrollment', `${enrollmentId}.json`)
+      );
+      return found?.value;
+    },
+
+    async updateBrowserEnrollment(
+      enrollmentId: string,
+      change: (r: BrowserEnrollmentRow) => BrowserEnrollmentRow
+    ): Promise<BrowserEnrollmentRow | undefined> {
+      return mutateDoc(
+        key('challenge', 'browser-enrollment', `${enrollmentId}.json`),
+        change,
+        undefined,
+        'browser enrollment'
+      );
+    },
+
+    /**
+     * The record goes first, then its owner index. A failed index write
+     * removes the record: no browser exists without the index that listing and
+     * cascading removal read.
+     */
+    async putBrowser(record: BrowserRecord): Promise<boolean> {
+      const name = key('browser', `${record.browserId}.json`);
+      if (!(await put(name, record, '0'))) return false;
+      try {
+        await put(
+          key(
+            'browser-owner',
+            record.ownerIdentityId,
+            `${record.browserId}.json`
+          ),
+          { browserId: record.browserId, at: record.authorizedAt }
+        );
+      } catch (error) {
+        await remove(name);
+        throw error;
+      }
+      return true;
+    },
+
+    async getBrowser(browserId: string): Promise<BrowserRecord | undefined> {
+      return (await get<BrowserRecord>(key('browser', `${browserId}.json`)))
+        ?.value;
+    },
+
+    async updateBrowser(
+      browserId: string,
+      change: (r: BrowserRecord) => BrowserRecord
+    ): Promise<BrowserRecord | undefined> {
+      return mutateDoc(
+        key('browser', `${browserId}.json`),
+        change,
+        undefined,
+        'browser'
+      );
+    },
+
+    async listBrowsersForOwner(
+      ownerIdentityId: string
+    ): Promise<readonly BrowserRecord[]> {
+      const prefixUnder = `${key('browser-owner', ownerIdentityId)}/`;
+      const entries = await list<{ browserId: string }>(prefixUnder);
+      const records = await mapConcurrent(entries, 16, async (entry) =>
+        get<BrowserRecord>(key('browser', `${entry.browserId}.json`))
+      );
+      return records
+        .flatMap((found) => (found === undefined ? [] : [found.value]))
+        .sort(
+          (a, b) =>
+            a.authorizedAt - b.authorizedAt ||
+            (a.browserId < b.browserId ? -1 : 1)
         );
     },
 

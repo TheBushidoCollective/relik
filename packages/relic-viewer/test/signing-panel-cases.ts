@@ -1,9 +1,11 @@
 import {
   encodeBase64url,
+  SIGN_CONSENT_BROWSER_ID,
   SIGN_CONSENT_ID,
   type SigningRequestStatement,
 } from '@relic/format/private';
 import {
+  SIGN_CONSENT_BROWSER_TEXT,
   SIGN_CONSENT_TEXT,
   openSignatureMark,
   signingRequestSha256,
@@ -466,4 +468,120 @@ export async function signerCases(): Promise<void> {
   if (submitted !== 0)
     throw new Error('A changed position submitted a signature');
   pendingPanel.remove();
+  await authorizedBrowserCase(deps, relicId, request, statement);
+}
+
+/** In the signer's authorized browser the sentence, the approval and the post are the browser's. */
+async function authorizedBrowserCase(
+  passkeyDeps: ViewerDeps,
+  relicId: string,
+  request: SigningRequestJSON,
+  statement: SigningRequestStatement
+): Promise<void> {
+  let posted: Record<string, unknown> | undefined;
+  let signedChallenge = '';
+  let passkeyCalls = 0;
+  const deps = {
+    ...passkeyDeps,
+    credentials: {
+      get: () => {
+        passkeyCalls++;
+        return Promise.resolve(null);
+      },
+    },
+    privateKeys: {
+      browser: {
+        isAuthorized: () => true,
+        ensureSession: async () => ({
+          kind: 'signed_in',
+          email: 'ana@example.test',
+          browserId: 'f'.repeat(64),
+          identityId: '1'.repeat(64),
+        }),
+        signAssertion: async (_: ViewerDeps, input: { challenge: string }) => {
+          signedChallenge = input.challenge;
+          return { browser_id: 'f'.repeat(64) };
+        },
+      },
+    },
+    fetch: async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/signing/signatures')) {
+        posted = JSON.parse(init?.body as string) as Record<string, unknown>;
+        return Response.json({});
+      }
+      return Response.json({
+        nonce: encodeBase64url(new Uint8Array(32)),
+        expires_at: new Date(Date.now() + 300000).toISOString(),
+        public_key: null,
+        browser: { browser_id: 'f'.repeat(64) },
+        request_id: statement.request_id,
+        version: 1,
+        version_digest: statement.ciphertext_sha256,
+        content_mac: statement.content_mac,
+        request_sha256: signingRequestSha256(statement),
+        signer_index: 0,
+        signer_identity_id: null,
+        opened_receipt_sha256: null,
+        consent: {
+          id: SIGN_CONSENT_BROWSER_ID,
+          text: SIGN_CONSENT_BROWSER_TEXT,
+        },
+      });
+    },
+  } as unknown as ViewerDeps;
+  const done = Promise.withResolvers<void>();
+  const panel = openSignerPanel({
+    deps,
+    relicId,
+    request,
+    signerIndex: 0,
+    signingKey: new Uint8Array(32),
+    onSigned: () => done.resolve(),
+  });
+  const name = panel.querySelector<HTMLInputElement>(
+    'input[autocomplete="name"]'
+  )!;
+  const consent = panel.querySelector<HTMLInputElement>(
+    'input[type="checkbox"]'
+  )!;
+  const sign = panel.querySelector<HTMLButtonElement>('button.btn.primary')!;
+  const ready = Promise.withResolvers<void>();
+  const observer = new MutationObserver(() => {
+    if (!consent.disabled) ready.resolve();
+  });
+  observer.observe(consent, { attributes: true });
+  await ready.promise;
+  observer.disconnect();
+  const words = panel
+    .querySelector('.consent')!
+    .textContent!.replace('electronically.My', 'electronically. My');
+  if (!words.includes(SIGN_CONSENT_BROWSER_TEXT) || words.includes('passkey'))
+    throw new Error(`Wrong consent in an authorized browser: ${words}`);
+  const enabled = Promise.withResolvers<void>();
+  const watching = new MutationObserver(() => {
+    if (!sign.disabled) enabled.resolve();
+  });
+  watching.observe(sign, { attributes: true });
+  name.value = 'Ana Ruiz';
+  name.dispatchEvent(new Event('input'));
+  consent.checked = true;
+  consent.dispatchEvent(new Event('change'));
+  await enabled.promise;
+  watching.disconnect();
+  sign.click();
+  await done.promise;
+  const attestation = posted?.['attestation'] as {
+    statements: { statement: { consent: string } }[];
+    browser?: unknown;
+    credential?: unknown;
+  };
+  if (
+    passkeyCalls !== 0 ||
+    signedChallenge === '' ||
+    attestation.browser === undefined ||
+    attestation.credential !== undefined ||
+    attestation.statements[0]?.statement.consent !== SIGN_CONSENT_BROWSER_ID
+  )
+    throw new Error(`Wrong browser approval: ${JSON.stringify(posted)}`);
+  panel.remove();
 }

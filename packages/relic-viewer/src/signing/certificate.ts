@@ -46,7 +46,7 @@ export async function openSigningCertificate(input: {
   const heading = document.createElement('section');
   heading.className = 'certificate-heading';
   const caption = document.createElement('small');
-  caption.textContent = `RELIC/SIGNING-CERTIFICATE/V1 · ${cert.access.toUpperCase()}`;
+  caption.textContent = `${cert.format.toUpperCase()} · ${cert.access.toUpperCase()}`;
   const fileTitle = document.createElement('h2');
   fileTitle.textContent =
     cert.title === null
@@ -83,17 +83,22 @@ export async function openSigningCertificate(input: {
   const proves = document.createElement('div');
   const provesTitle = document.createElement('h3');
   provesTitle.textContent = 'What this proves';
+  // A v2 certificate has at least one approval by an authorized browser.
+  const byBrowser = report.request_evidence !== undefined;
   const provesText = document.createElement('p');
-  provesText.textContent = report.valid
-    ? 'Proves: each listed passkey approved this exact version after agreeing to sign electronically, and the request came from the owner shown.'
-    : 'The signatures and request must be checked against a trusted owner identity before this certificate establishes who requested them.';
+  provesText.textContent = !report.valid
+    ? 'The signatures and request must be checked against a trusted owner identity before this certificate establishes who requested them.'
+    : byBrowser
+      ? 'Proves: each listed passkey or authorized browser approved this exact version after its signer agreed to sign electronically, and the request came from the owner shown.'
+      : 'Proves: each listed passkey approved this exact version after agreeing to sign electronically, and the request came from the owner shown.';
   proves.append(provesTitle, provesText);
   const limitations = document.createElement('div');
   const limitationsTitle = document.createElement('h3');
   limitationsTitle.textContent = "What this doesn't prove";
   const limitationsText = document.createElement('p');
-  limitationsText.textContent =
-    "Doesn't prove: who held the passkey, that the person is who the address suggests, or that the signature is legally binding. On a link relik a passkey is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes.";
+  limitationsText.textContent = byBrowser
+    ? "Doesn't prove: who held the passkey or used the authorized browser, that the person is who the address suggests, or that the signature is legally binding. Anything able to drive an authorized browser can approve with it. On a link relik a passkey or browser is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes."
+    : "Doesn't prove: who held the passkey, that the person is who the address suggests, or that the signature is legally binding. On a link relik a passkey is trusted from its first use with that address. Times come from each signer's device, checked by Relik to within 5 minutes.";
   limitations.append(limitationsTitle, limitationsText);
   explanation.append(proves, limitations);
   body.appendChild(explanation);
@@ -103,7 +108,7 @@ export async function openSigningCertificate(input: {
   ownerHeading.textContent = 'Requested by';
   const ownerText = document.createElement('p');
   ownerText.textContent = report.owner
-    ? `${report.owner.email} (claimed) · ${report.owner.fingerprint}`
+    ? `${report.owner.email} (claimed) · ${report.owner.fingerprint}${report.request_evidence === 'authorized_browser' ? ' · approved in an authorized browser' : ''}`
     : 'Owner could not be verified';
   owner.append(ownerHeading, ownerText);
   body.appendChild(owner);
@@ -114,7 +119,13 @@ export async function openSigningCertificate(input: {
   signatures.appendChild(signaturesHeading);
   for (const signer of report.signers) {
     const row = document.createElement('p');
-    row.textContent = `${signer.email} · ${signer.name ?? 'Name unavailable'} · signed ${signer.signed_at === null ? 'unknown' : new Date(signer.signed_at).toISOString()} · recorded ${signer.recorded_at ?? 'unknown'} (service record)`;
+    const approval =
+      signer.evidence === undefined
+        ? ''
+        : signer.evidence === 'authorized_browser'
+          ? ' · authorized browser'
+          : ' · passkey';
+    row.textContent = `${signer.email} · ${signer.name ?? 'Name unavailable'} · signed ${signer.signed_at === null ? 'unknown' : new Date(signer.signed_at).toISOString()} · recorded ${signer.recorded_at ?? 'unknown'} (service record)${approval}`;
     signatures.appendChild(row);
   }
   body.appendChild(signatures);

@@ -38,6 +38,7 @@ import {
   type SignedStatementJSON,
 } from './context.ts';
 import { verifyAttestation, type VerifiedAttestation } from './attest.ts';
+import { browsersAllowed, removeAllBrowsers } from './browsers.ts';
 import { servedCopy } from './public-copy.ts';
 import {
   readableVersions,
@@ -89,7 +90,7 @@ export function freshLinkSession(
   );
 }
 
-function isBundle(value: unknown): value is string {
+export function isBundle(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     value.length > 0 &&
@@ -98,11 +99,16 @@ function isBundle(value: unknown): value is string {
   );
 }
 
-/** Wire state for the signed-in address, with its passkeys and bindings. */
+/**
+ * Wire state for the signed-in address, with its passkeys and bindings. The
+ * sealed identity of an authorized browser goes only to that browser's own
+ * session (`browserId`).
+ */
 export async function identityState(
   env: PrivateEnv,
   email: string,
-  passkeys: PasskeyRecord | undefined
+  passkeys: PasskeyRecord | undefined,
+  browserId?: string
 ): Promise<IdentityStateJSON> {
   const record = await currentIdentity(env, email);
   const bound = new Set((record?.credentials ?? []).map((c) => c.credentialId));
@@ -110,14 +116,32 @@ export async function identityState(
     credential_id: c.credentialId,
     bound: bound.has(c.credentialId),
   }));
+  const browserAuth = browsersAllowed(env.config, email);
   if (record === undefined) {
-    return { identity: null, passkeys: credentials };
+    return {
+      identity: null,
+      passkeys: credentials,
+      browser_auth: browserAuth,
+      browser: null,
+    };
   }
   const recovery =
     record.recovery === undefined
       ? null
       : await recoveryJson(env, record.recovery);
+  const own =
+    browserId === undefined ? undefined : await env.store.getBrowser(browserId);
   return {
+    browser_auth: browserAuth,
+    browser:
+      own?.sealedBundle === undefined ||
+      own.ownerIdentityId !== record.identityId
+        ? null
+        : {
+            browser_id: own.browserId,
+            sealed_bundle: own.sealedBundle,
+            cert: own.cert,
+          },
     identity: {
       ...identityPublicJson(record),
       credentials: record.credentials.map((c) => ({
@@ -224,6 +248,12 @@ export async function registerIdentity(
     });
   }
 
+  // Registration is a passkey ceremony: the verifier refuses a browser here.
+  const credentialId = verified.credentialId;
+  if (credentialId === undefined) {
+    throw new ProblemError('invalid_statement', { statement_check: 'purpose' });
+  }
+
   const record: IdentityRecord = {
     identityId,
     email: address,
@@ -235,7 +265,7 @@ export async function registerIdentity(
     registration: verified.attestation,
     credentials: [
       {
-        credentialId: verified.credentialId,
+        credentialId,
         encryptedBundle: input.bundle,
         boundAt: env.now,
         attestation: verified.attestation,
@@ -261,6 +291,7 @@ export async function registerIdentity(
     if (outcome !== 'replaced') {
       throw new ProblemError('identity_exists');
     }
+    await removeOldBrowsers(env, existing.identityId);
     await notifyReplacement(env, address);
   }
   await claimAddressOwned(env, record);
@@ -327,6 +358,21 @@ export async function claimAddressOwned(
   }
 }
 
+/**
+ * A replaced identity's browsers are removed with it. They are already refused
+ * because their owner is retired, so a failure here is logged and not fatal.
+ */
+async function removeOldBrowsers(
+  env: PrivateEnv,
+  identityId: string
+): Promise<void> {
+  try {
+    await removeAllBrowsers(env, identityId);
+  } catch (error) {
+    console.error('relic: removing replaced browsers failed:', error);
+  }
+}
+
 async function notifyReplacement(
   env: PrivateEnv,
   address: string
@@ -370,13 +416,15 @@ export async function bindCredential(
       statement_check: 'identity_id',
     });
   }
+  const credentialId = verified.credentialId;
   if (
-    record.credentials.some((c) => c.credentialId === verified.credentialId)
+    credentialId === undefined ||
+    record.credentials.some((c) => c.credentialId === credentialId)
   ) {
     throw new ProblemError('identity_exists', { identity_check: 'bound' });
   }
   const binding: IdentityCredentialBinding = {
-    credentialId: verified.credentialId,
+    credentialId,
     encryptedBundle: input.bundle,
     boundAt: env.now,
     attestation: verified.attestation,

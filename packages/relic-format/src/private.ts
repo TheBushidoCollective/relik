@@ -49,6 +49,8 @@ const ATTEST_LABEL = utf8('relic-attest/v1');
 const STATEMENT_PREFIX = 'relic-statement/v1';
 /** The consent a signer agrees to, bound into every signature statement. */
 export const SIGN_CONSENT_ID = 'relic/sign-consent/v1';
+/** The consent of a signer whose approval is an authorized browser's, not a passkey's. */
+export const SIGN_CONSENT_BROWSER_ID = 'relic/sign-consent/v2';
 
 /** The statement kinds, one per signed or device-signed message (section 4.3). */
 export type StatementKind =
@@ -307,12 +309,13 @@ export interface SigningCancelStatement {
 /**
  * One signer's signature on one exact version. A public signature carries no
  * identity (`signer_identity_id` and `opened_receipt_sha256` are null); the
- * passkey assertion is its only proof.
+ * passkey assertion, or the authorized browser's, is its only proof. `consent`
+ * is v2 exactly when that proof is a browser's.
  */
 export interface SignatureStatement {
   readonly at: number;
   readonly ciphertext_sha256: string;
-  readonly consent: typeof SIGN_CONSENT_ID;
+  readonly consent: typeof SIGN_CONSENT_ID | typeof SIGN_CONSENT_BROWSER_ID;
   readonly content_mac: string;
   readonly mark_sha256: string;
   readonly opened_receipt_sha256: string | null;
@@ -1863,7 +1866,10 @@ const SPECS: { readonly [K in StatementKind]: Readonly<Record<string, Rule>> } =
     signature: {
       at: AT,
       ciphertext_sha256: HEX_ID,
-      consent: literal(SIGN_CONSENT_ID),
+      consent: either(
+        literal(SIGN_CONSENT_ID),
+        literal(SIGN_CONSENT_BROWSER_ID)
+      ),
       content_mac: HEX_ID,
       mark_sha256: HEX_ID,
       opened_receipt_sha256: nullable(HEX_ID),

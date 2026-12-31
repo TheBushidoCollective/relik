@@ -139,6 +139,7 @@ import {
 } from './scroll-landmark.ts';
 import { syncFrameScrollers, syncScrollers } from './scroll-sync.ts';
 import { localStorageKeyVault } from './vault.ts';
+import { browserMarker } from './private/browser-marker.ts';
 import { DOCUMENT_RENDER_LIMIT_BYTES } from './content.ts';
 import { mountTextWindow, textWindowFor } from './text-window-bridge.ts';
 import {
@@ -13994,6 +13995,30 @@ export async function boot(
   const viewMarker = root?.dataset['view'];
   const relicId = root?.dataset['relicId'] ?? '';
   const usercontentOrigin = root?.dataset['usercontentOrigin'] ?? '';
+
+  // First, because this page strips its fragment before doing anything else.
+  // Imported lazily, as the private reader is, so the shell carries no key code.
+  if (viewMarker === 'authorize-browser') {
+    const { mountAuthorizeBrowser } = await import(
+      './private/authorize-browser.ts'
+    );
+    await mountAuthorizeBrowser(deps);
+    return;
+  }
+
+  // An authorized browser is signed in before any page asks who is reading.
+  // Everybody else pays one storage read and loads nothing.
+  if (
+    viewMarker !== 'document' &&
+    (deps.browserKeys?.marker() ?? browserMarker()) === 'active'
+  ) {
+    const { announceRemoved, ensureBrowserSession } = await import(
+      './private/browser-key.ts'
+    );
+    // Offline or switched off: the page opens signed out, as for anybody.
+    const session = await ensureBrowserSession(deps).catch(() => undefined);
+    if (session?.kind === 'removed') announceRemoved();
+  }
 
   if (root?.dataset['relicAccess'] === 'private') {
     // A dynamic import is the code-split point: the private reader is a lazy

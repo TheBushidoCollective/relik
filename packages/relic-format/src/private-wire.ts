@@ -273,6 +273,8 @@ export interface BrowserSignInOptionsRequestJSON {
 export interface BrowserSignInOptionsJSON {
   readonly challenge: string;
   readonly expires_at: string;
+  /** The browser's owner identity, only for a live browser with the gate on. */
+  readonly identity_id?: string;
 }
 
 /** `POST /api/auth/browser` */

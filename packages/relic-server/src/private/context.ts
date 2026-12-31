@@ -52,6 +52,11 @@ export interface PrivateEnv {
   readonly config: RelicConfig;
   /** The request's clock. Every expiry and freshness check reads this. */
   readonly now: number;
+  /**
+   * The authorized browser the request's session belongs to. Browser evidence
+   * is accepted only in that browser's own session; absent, it is refused.
+   */
+  readonly sessionBrowserId?: (() => Promise<string | undefined>) | undefined;
   /** The time right now, for work that outlasts the check that let it start. */
   readonly clock: () => number;
   /** One message to one address. The caller decides whether a failure matters. */

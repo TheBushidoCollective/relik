@@ -21,6 +21,7 @@ import { normalizeEmail } from '@relic/format';
 import type { IdentityRecord, PasskeyRecord } from '../store.ts';
 import { DAY_MS, type PrivateEnv } from './context.ts';
 import { verifyAttestation } from './attest.ts';
+import { identityHolds } from './browsers.ts';
 import { currentIdentity, identitySigner } from './identity.ts';
 
 /** Refuses every field the regulated profile forbids (plan 4.13). */
@@ -240,9 +241,7 @@ export async function checkOwnerPublish(
     statement['owner_identity_id'] !== owner.identityId ||
     statement['challenge_nonce'] !== input.body['challenge_nonce'] ||
     statement['body_sha256'] !== bodyHash ||
-    !owner.credentials.some(
-      (binding) => binding.credentialId === verified.credentialId
-    )
+    !(await identityHolds(env, owner, verified))
   ) {
     throw new ProblemError('invalid_statement', {
       statement_check: 'owner_publish',
@@ -253,9 +252,7 @@ export async function checkOwnerPublish(
     current === undefined ||
     current.identityId !== owner.identityId ||
     current.retiredAt !== undefined ||
-    !current.credentials.some(
-      (binding) => binding.credentialId === verified.credentialId
-    )
+    !(await identityHolds(env, current, verified))
   ) {
     throw new ProblemError('identity_required');
   }
