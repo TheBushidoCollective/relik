@@ -105,11 +105,7 @@ import {
 } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
 import { openUploadPanel } from './edit-panel.ts';
-import {
-  forgetRemembered,
-  rememberIdentity,
-  resumeIdentity,
-} from './resume-store.ts';
+import { rememberIdentity, resumeIdentity } from './resume-store.ts';
 
 export interface PrivateReaderMount {
   readonly relicId: string;
@@ -207,7 +203,7 @@ const STAGES_HTML = `
     <p class="card-note"><button type="button" class="btn" data-read-only hidden>Just read it</button></p>
     <details class="disclosure">
       <summary>What Relik records about private reliks</summary>
-      <blockquote>Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your identity key is stored encrypted. This browser can remember an unlock while your account has access. <a href="/policy" target="_blank" rel="noopener">Read the full statement.</a></blockquote>
+      <blockquote>Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your identity key is stored encrypted. After one unlock, this browser can open your other private reliks without another tap while you're signed in and have access. <a href="/policy" target="_blank" rel="noopener">Read the full statement.</a></blockquote>
     </details>
     ${LINK_ENTRY_HTML}
   </div>
@@ -397,7 +393,7 @@ const STAGES_HTML = `
     <h1 class="card-title" tabindex="-1">You have access</h1>
     <p class="card-meta" data-signed-in data-expiry></p>
     <p>Your passkey unlocks your key in this browser. The relik is decrypted here; the key never leaves.</p>
-    <p>This browser can remember the unlock while you're signed in and still have access. Clearing site data removes it. Actions like granting access still need your passkey.</p>
+    <p>One unlock lets this browser open every private relik you have access to, while you're signed in. Clearing site data removes it. Actions like granting access still need your passkey.</p>
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-unlock">Unlock with passkey</button>
     </div>
@@ -596,6 +592,10 @@ class PrivateReader {
   private email: string | undefined;
   private identityState: IdentityStateJSON | undefined;
   private access: AccessView | undefined;
+  /**
+   * The key a passkey tap on this page opened, which may sign what the person
+   * does next. A remembered unlock reads only, so it is never kept here.
+   */
   private identity: UnlockedIdentity | undefined;
   private readonly keyPromises = new Map<number, Promise<Uint8Array>>();
   private pendingVersion = 0;
@@ -747,14 +747,6 @@ class PrivateReader {
       url.searchParams.delete('invite');
       url.hash = '';
       window.history.replaceState(window.history.state, '', url.toString());
-    }
-  }
-
-  /** Forget only the identity established for this session. */
-  private forgetCurrent(): void {
-    const identityId = this.identityState?.identity?.identity_id;
-    if (identityId !== undefined) {
-      void forgetRemembered(this.mount.relicId, identityId).catch(() => {});
     }
   }
 
@@ -939,25 +931,26 @@ class PrivateReader {
         this.show('signin');
         return;
       }
-      if (
-        error instanceof PrivateRequestError &&
-        (error.code === 'private_access_denied' ||
-          error.code === 'relic_removed' ||
-          error.code === 'relic_not_found' ||
-          error.code === 'relic_expired')
-      ) {
-        this.forgetCurrent();
-      }
       this.failure(error);
       return;
     }
     const access = this.access;
+    if (access.role === 'requested') {
+      // A remembered unlock shows the fingerprint without another tap.
+      const identity = await resumeIdentity(
+        this.mount.deps,
+        this.identityState
+      ).catch(() => undefined);
+      if (identity !== undefined) {
+        this.showRequested(identity.identityId);
+        return;
+      }
+    }
     if (
       access.role === 'revoked' ||
       access.role === 'declined' ||
       access.role === 'none'
     ) {
-      this.forgetCurrent();
       this.routeAccess(access);
       return;
     }
@@ -994,17 +987,14 @@ class PrivateReader {
     }
     this.show('resuming');
     try {
-      const identity = await resumeIdentity(
-        this.mount.deps,
-        this.mount.relicId,
+      const identity = await resumeIdentity(this.mount.deps, state, {
+        relicId: this.mount.relicId,
         version,
-        state
-      );
+      });
       if (identity === undefined) {
         onMissing();
         return;
       }
-      this.identity = identity;
       await this.openSealed(identity);
     } catch (error) {
       if (isUnauthenticated(error)) {
@@ -1031,7 +1021,6 @@ class PrivateReader {
             refreshed.role === 'declined' ||
             refreshed.role === 'none'
           ) {
-            this.forgetCurrent();
             this.routeAccess(refreshed);
             return;
           }
@@ -1056,13 +1045,6 @@ class PrivateReader {
           this.failure(refreshError);
           return;
         }
-      }
-      if (
-        code === 'relic_removed' ||
-        code === 'relic_not_found' ||
-        code === 'relic_expired'
-      ) {
-        this.forgetCurrent();
       }
       this.failure(error);
     }
@@ -1923,10 +1905,13 @@ class PrivateReader {
     try {
       const identity = await privateKeysOf(this.mount.deps).unlock(
         this.mount.deps,
-        this.identityState
+        this.identityState,
+        undefined,
+        true
       );
       this.identity = identity;
       this.showRequested(identity.identityId);
+      await rememberIdentity(this.mount.deps, identity).catch(() => {});
     } catch (error) {
       this.failure(error);
     }
@@ -1976,12 +1961,7 @@ class PrivateReader {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        rememberIdentity(
-          this.mount.deps,
-          this.mount.relicId,
-          target,
-          identity
-        ).catch(() => {}),
+        rememberIdentity(this.mount.deps, identity).catch(() => {}),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, 5000);
         }),

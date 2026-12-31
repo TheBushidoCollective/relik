@@ -56,10 +56,12 @@ import {
   mountPrivateReader,
 } from '../src/private/reader.ts';
 import { loadIdentityState, unlock } from '../src/private/keys.ts';
+import { rememberIdentity } from '../src/private/resume-store.ts';
 import { openSettingsPanel } from '../src/private/settings-panel.ts';
 import { requestAccess } from '../src/private/request.ts';
 import type { CredentialsLike } from '../src/passkey-common.ts';
 import type { DeadView, ReadyView, ViewerDeps } from '../src/viewer.ts';
+import { MemoryIndexedDB } from './memory-indexeddb.ts';
 
 const ORIGIN = 'https://relik.test';
 const FILES = 'https://files.test';
@@ -1055,6 +1057,7 @@ function installDocument(): El {
       createTextNode: (text: string) => new TextNode(text),
       body,
       getElementById: (id: string) => body.querySelector(`#${id}`),
+      querySelector: (selector: string) => body.querySelector(selector),
     },
   });
   return body;
@@ -3310,4 +3313,57 @@ describe('the invitee reads an address-bound invitation', () => {
       expect(stateOf(root)).toBe(stage);
     });
   }
+});
+
+describe('a remembered unlock is for reading only', () => {
+  test('uploading a version after a resumed open asks for a passkey tap', async () => {
+    const relicId = freshRelicId();
+    const world = await sealedWorld(relicId);
+    const access = accessBody(relicId, 'grantee', '', 1);
+    world.routes[`GET /api/relics/${relicId}/access`] = () =>
+      json({
+        ...access,
+        sharing: { edits: true },
+        me: { ...access.me, level: 'edit' },
+      });
+    const seed = encodeBase64url(randomBytes(32));
+    world.routes['POST /api/identity/read-resume'] = () => json({ seed });
+    const { fetch, seen } = service(world.routes);
+    let taps = 0;
+    const deps = depsFor(
+      fetch,
+      authenticator(() => {
+        taps += 1;
+        return assertion(world.readerPasskey.rawId, world.readerPasskey.prf);
+      })
+    );
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true,
+      value: new MemoryIndexedDB(),
+    });
+    try {
+      const state = await loadIdentityState(deps);
+      await rememberIdentity(deps, await unlock(deps, state, undefined, true));
+      taps = 0;
+
+      const { root, views } = await mountReader(deps, relicId);
+      await until(() => views.length === 1, 'the resumed open');
+      expect(taps).toBe(0);
+
+      press(root, '[data-action="upload-version"]');
+      await until(() => taps === 1, 'the passkey tap for the upload');
+      await until(
+        () => root.querySelector('#upload-panel') !== null,
+        'the upload panel'
+      );
+      expect(taps).toBe(1);
+      expect(seen.map((entry) => entry.route)).not.toContain(
+        `POST /api/relics/${relicId}/edits`
+      );
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'indexedDB', original);
+      else Reflect.deleteProperty(globalThis, 'indexedDB');
+    }
+  });
 });
