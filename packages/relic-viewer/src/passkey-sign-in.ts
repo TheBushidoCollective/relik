@@ -81,6 +81,18 @@ function setOutcome(
   );
 }
 
+/**
+ * For preparation nobody asked for: its failure is said only while the slot is
+ * empty, so it cannot replace the box for an emailed code.
+ */
+function noteIfEmpty(
+  outcome: HTMLElement,
+  text: string,
+  kind: 'note' | 'warning' = 'note'
+): void {
+  if (outcome.childElementCount === 0) setOutcome(outcome, text, kind);
+}
+
 /* ---------- Sign-in interfaces & mount ---------- */
 
 export interface PasskeySignInMount {
@@ -217,7 +229,7 @@ class PasskeySignInController {
         if (res.status === 429) {
           for (const m of this.mounts) {
             m.host.setAttribute('data-state', 'rate-limited');
-            setOutcome(m.outcome, COPY_RATE_LIMITED, 'warning');
+            noteIfEmpty(m.outcome, COPY_RATE_LIMITED, 'warning');
           }
           return;
         }
@@ -225,7 +237,7 @@ class PasskeySignInController {
         if (!res.ok) {
           for (const m of this.mounts) {
             m.host.setAttribute('data-state', 'failed');
-            setOutcome(m.outcome, COPY_UNREACHABLE, 'note');
+            noteIfEmpty(m.outcome, COPY_UNREACHABLE);
           }
           return;
         }
@@ -239,7 +251,7 @@ class PasskeySignInController {
         if (!parsed) {
           for (const m of this.mounts) {
             m.host.setAttribute('data-state', 'failed');
-            setOutcome(m.outcome, COPY_UNREACHABLE, 'note');
+            noteIfEmpty(m.outcome, COPY_UNREACHABLE);
           }
           return;
         }

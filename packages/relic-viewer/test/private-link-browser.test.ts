@@ -229,6 +229,8 @@ const worlds = new Map<string, LinkWorld>();
 let origin = '';
 let server: { stop(force: boolean): void } | undefined;
 let browser: RunningChrome | undefined;
+/** While set, passkey sign-in options are not answered until it resolves. */
+let passkeyOptionsHeld: Promise<void> | undefined;
 
 function json(
   value: unknown,
@@ -347,7 +349,11 @@ beforeAll(async () => {
         return new Response(asset, {
           headers: { 'content-type': 'text/javascript' },
         });
-      if (path.startsWith('/api/')) return answer(request, path);
+      if (path.startsWith('/api/')) {
+        if (path.endsWith('/passkeys/sign-in/options'))
+          await passkeyOptionsHeld;
+        return answer(request, path);
+      }
       const ciphertext = worlds.get(path.slice('/ct/'.length))?.ciphertext;
       if (path.startsWith('/ct/') && ciphertext)
         return new Response(new Uint8Array(ciphertext));
@@ -589,6 +595,34 @@ test('an expired link and a fragment that is not a link each say so', async () =
   await page.until(card);
   expect(await page.evaluate<string>(title)).toBe('This link expired');
   world.expired = false;
+}, 60_000);
+
+test('passkey autofill that fails late leaves the emailed code box alone', async () => {
+  const world = worlds.get(commentRelic)!;
+  const page = await openPage();
+  const held = Promise.withResolvers<void>();
+  passkeyOptionsHeld = held.promise;
+  try {
+    await page.signOut();
+    await page.goto(linkUrl(origin, commentRelic, world.secret));
+    await page.until(rendered);
+    const email = '#comment-thread input[type="email"]';
+    await page.until(`document.querySelector('${email}')`);
+    await page.submit(email, COMMENTER);
+    const code = '#comment-thread input[autocomplete="one-time-code"]';
+    await page.until(`document.querySelector('${code}')`);
+    // This service has no passkey route, so preparing autofill fails.
+    held.resolve();
+    await page.until(
+      `document.querySelector('#comment-thread [data-passkey-sign-in-host][data-state="failed"]')`
+    );
+    expect(
+      await page.evaluate<boolean>(`!!document.querySelector('${code}')`)
+    ).toBe(true);
+  } finally {
+    held.resolve();
+    passkeyOptionsHeld = undefined;
+  }
 }, 60_000);
 
 test('the keyless page opens by the 12 words, and says when they are wrong', async () => {
