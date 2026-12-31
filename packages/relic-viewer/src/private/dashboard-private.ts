@@ -41,6 +41,7 @@ import { bindPasskey } from './identity.ts';
 import { plural, sharingOf, unlockOwner } from './links-section.ts';
 import { browserOpsOf, privateKeysOf } from './ops.ts';
 import { recoverySection, repairCoverage } from './recovery.ts';
+import { rememberIdentity, resumeIdentity } from './resume-store.ts';
 
 export interface PrivateDashboardContext {
   readonly deps: ViewerDeps;
@@ -417,12 +418,18 @@ async function revealFingerprint(
   fingerprint: HTMLElement,
   outcome: HTMLElement
 ): Promise<void> {
-  const restore = waiting(
-    button,
-    browserOpsOf(deps).isAuthorized(deps) ? 'Working' : 'First tap'
-  );
+  let restore = waiting(button, 'Opening');
   try {
-    const identity = await privateKeysOf(deps).unlock(deps, state);
+    let identity = await resumeIdentity(deps, state).catch(() => undefined);
+    if (identity === undefined) {
+      restore();
+      restore = waiting(
+        button,
+        browserOpsOf(deps).isAuthorized(deps) ? 'Working' : 'First tap'
+      );
+      identity = await privateKeysOf(deps).unlock(deps, state, undefined, true);
+      void rememberIdentity(deps, identity).catch(() => {});
+    }
     const value = await identityFingerprint(
       identity.identityId,
       identity.email

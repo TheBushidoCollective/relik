@@ -732,6 +732,159 @@ describe("a private relik: publish, seal and the owner's own read", () => {
     expect((await app.fetch(request(owner.cookie))).status).toBe(410);
   });
 
+  test('the identity seed is one per passkey and needs a live session', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    const request = (
+      cookie: string | undefined,
+      credentialId = owner.auth.credentialId,
+      origin = ORIGIN
+    ) =>
+      req('/api/identity/read-resume', {
+        ...post({ credential_id: credentialId }, cookie),
+        headers: { 'content-type': 'application/json', origin },
+      });
+    const first = await app.fetch(request(owner.cookie));
+    expect(first.status).toBe(200);
+    expect(first.headers.get('cache-control')).toBe('no-store');
+    const { seed } = (await first.json()) as { seed: string };
+    expect(decodeBase64url(seed)).toHaveLength(32);
+
+    // A later session gets the same seed, so the saved unlock keeps working.
+    const token = encodeBase64url(randomBytes(32));
+    await store.putSession({
+      tokenHash: hex(
+        new Uint8Array(createHash('sha256').update(token).digest())
+      ),
+      email: owner.email,
+      createdAt: now,
+      expiresAt: now + DAY,
+      via: 'code',
+    });
+    const renewed = await app.fetch(request(`relic_session=${token}`));
+    expect(await renewed.json()).toEqual({ seed });
+    now += 2 * DAY;
+    expect((await app.fetch(request(`relic_session=${token}`))).status).toBe(
+      401
+    );
+    expect((await app.fetch(request(undefined))).status).toBe(401);
+
+    expect(
+      (
+        await app.fetch(
+          request(owner.cookie, owner.auth.credentialId, 'https://evil.example')
+        )
+      ).status
+    ).toBe(400);
+    const refusal = async (response: Response) => [
+      response.status,
+      ((await response.json()) as { code: string }).code,
+    ];
+    // A passkey the identity does not hold is its own refusal: the browser
+    // drops the unlock that passkey made and asks for a tap.
+    const stale = [409, 'passkey_not_bound'];
+    expect(
+      await refusal(await app.fetch(request(owner.cookie, 'unknown')))
+    ).toEqual(stale);
+    const other = await person('other@example.com');
+    await registerIdentity(other);
+    expect(await refusal(await app.fetch(request(other.cookie)))).toEqual(
+      stale
+    );
+    const theirs = await app.fetch(
+      request(other.cookie, other.auth.credentialId)
+    );
+    expect(((await theirs.json()) as { seed: string }).seed).not.toBe(seed);
+
+    await store.updatePasskeys(owner.email, (record) => ({
+      ...record,
+      credentials: [],
+    }));
+    expect(await refusal(await app.fetch(request(owner.cookie)))).toEqual(
+      stale
+    );
+  });
+
+  test('the identity seed is rate limited before the session and before any key read', async () => {
+    const budget = (limit: number) => ({ limit, windowSeconds: 3600 });
+    const limited = async (account: number, ip: number) => {
+      store = new MemoryStore();
+      app = createApp({
+        store,
+        storage,
+        now: () => now,
+        config: {
+          resumeRateLimit: budget(account),
+          resumeIpRateLimit: budget(ip),
+        },
+      });
+      const owner = await person('owner@example.com');
+      await registerIdentity(owner);
+      return () =>
+        app.fetch(
+          req('/api/identity/read-resume', {
+            ...post({ credential_id: owner.auth.credentialId }, owner.cookie),
+            headers: {
+              'content-type': 'application/json',
+              origin: ORIGIN,
+              cookie: owner.cookie,
+            },
+          })
+        );
+    };
+
+    for (const [account, ip, sessionRead] of [
+      [1, 100, true],
+      [100, 1, false],
+    ] as const) {
+      const resume = await limited(account, ip);
+      expect((await resume()).status).toBe(200);
+      const sessions = spyOn(store, 'getSession');
+      const passkeys = spyOn(store, 'getPasskeys');
+      const keys = spyOn(store, 'unsubscribeKey');
+      const refused = await resume();
+      expect(refused.status).toBe(429);
+      expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+      expect(sessions.mock.calls.length > 0).toBe(sessionRead);
+      expect(passkeys).not.toHaveBeenCalled();
+      expect(keys).not.toHaveBeenCalled();
+    }
+  });
+
+  test('the identity seed stops reading an oversized body', async () => {
+    const owner = await person('owner@example.com');
+    await registerIdentity(owner);
+    let pulled = 0;
+    const chunk = new TextEncoder().encode('x'.repeat(1024));
+    const head = new TextEncoder().encode(
+      `{"credential_id":"${owner.auth.credentialId}","ignored":"`
+    );
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled === 1) controller.enqueue(head);
+        else if (pulled <= 1024) controller.enqueue(chunk);
+        else {
+          controller.enqueue(new TextEncoder().encode('"}'));
+          controller.close();
+        }
+      },
+    });
+    const response = await app.fetch(
+      req('/api/identity/read-resume', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: ORIGIN,
+          cookie: owner.cookie,
+        },
+        body,
+      })
+    );
+    expect(response.status).toBe(400);
+    expect(pulled).toBeLessThan(20);
+  });
+
   test('a pending upload sealed after shortening keeps its original erasure time', async () => {
     class StrictStorage extends MemoryStorage {
       override async setCustomTime(id: string, time: number): Promise<void> {
@@ -1076,6 +1229,14 @@ describe('grant, offline re-verification, revocation and key refusal', () => {
     );
     expect(deniedMint.status).toBe(403);
     expect((await resume()).status).toBe(403);
+    // The identity seed is not tied to a relik. The refusals above keep it shut.
+    const identityResume = await app.fetch(
+      req('/api/identity/read-resume', {
+        ...post({ credential_id: reader.auth.credentialId }, reader.cookie),
+        headers: { 'content-type': 'application/json', origin: ORIGIN },
+      })
+    );
+    expect(identityResume.status).toBe(200);
 
     // The owner's upload grant for the open version re-issues after expiry.
     const reissued = await send(

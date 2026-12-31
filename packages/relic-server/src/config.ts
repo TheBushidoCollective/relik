@@ -234,6 +234,9 @@ export interface RelicConfig {
   /** Recipients one grant batch may carry at once (plan 3.5). */
   readonly privateShareMaxPerCall: number;
   readonly privateRateLimit: RateLimitConfig;
+  /** Remembered-unlock seeds, per account and per client IP. */
+  readonly resumeRateLimit: RateLimitConfig;
+  readonly resumeIpRateLimit: RateLimitConfig;
   readonly deviceEnrollmentRateLimit: RateLimitConfig;
   readonly identityLookupRateLimit: RateLimitConfig;
   /** Lookups per client IP, counting addresses (plan 3.5). */
@@ -396,6 +399,8 @@ export const DEFAULT_CONFIG: RelicConfig = {
   privateBackfillMaxWraps: 2000,
   privateShareMaxPerCall: 20,
   privateRateLimit: { limit: 60, windowSeconds: 3600 },
+  resumeRateLimit: { limit: 600, windowSeconds: 3600 },
+  resumeIpRateLimit: { limit: 1200, windowSeconds: 3600 },
   deviceEnrollmentRateLimit: { limit: 10, windowSeconds: 3600 },
   identityLookupRateLimit: { limit: 30, windowSeconds: 3600 },
   identityLookupIpRateLimit: { limit: 120, windowSeconds: 3600 },
@@ -439,6 +444,8 @@ export function assertConfig(config: RelicConfig): void {
     ['stateListRateLimit', config.stateListRateLimit],
     ['stateWriteRateLimit', config.stateWriteRateLimit],
     ['stateWriteIpRateLimit', config.stateWriteIpRateLimit],
+    ['resumeRateLimit', config.resumeRateLimit],
+    ['resumeIpRateLimit', config.resumeIpRateLimit],
   ] as const) {
     if (
       !Number.isSafeInteger(budget?.limit) ||

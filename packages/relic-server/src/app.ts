@@ -253,7 +253,7 @@ import {
   type PrivateEnv,
   resolveCopy,
 } from './private/context.ts';
-import { readResumeSeed } from './private/resume.ts';
+import { readIdentityResumeSeed, readResumeSeed } from './private/resume.ts';
 import type { AttestPurpose } from '@relic/format/private';
 import type { IdentityRecord } from './store.ts';
 import type { ProblemCode } from './problems.ts';
@@ -1687,9 +1687,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
         second === 'recovery' ||
         second === 'backfill' ||
         second === 'relics' ||
-        second === 'access-log';
+        second === 'access-log' ||
+        (second === 'read-resume' && third === undefined && post);
       if (!matched) return undefined;
       return guarded(async () => {
+        // The browser asks for a seed on every private open, so it has its own
+        // budgets: per IP before the session is read, per account below.
+        if (second === 'read-resume') {
+          env.limit(
+            'resume-ip',
+            clientIp(request, config),
+            config.resumeIpRateLimit
+          );
+        }
         const session = await sessionOf(request, now);
         if (session === undefined) return refuse('sign_in_required');
         const email = normalizeEmail(session.email);
@@ -1769,6 +1779,19 @@ export function createApp(options: AppOptions = {}): RelicApp {
           return Response.json(
             await backfillWraps(env, { email, wraps: body['wraps'] })
           );
+        }
+        if (second === 'read-resume') {
+          requireOwnerOrigin(request);
+          env.limit('resume', email, config.resumeRateLimit);
+          // Room for one credential ID and nothing else worth buffering.
+          const body = await readBoundedJson(
+            request,
+            'invalid_statement',
+            4096
+          );
+          return Response.json(await readIdentityResumeSeed(env, email, body), {
+            headers: { 'cache-control': 'no-store' },
+          });
         }
         if (second === 'relics' && get) {
           const identity = await currentIdentity(env, email);
@@ -10218,7 +10241,7 @@ ${config.downloadCap} times before the link stops working. A public relik has no
 open limit, and it lives no longer than its original: it expires when the
 original does and follows changes to the original's lifetime.
 
-> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey, and a further copy for each browser or machine they authorized. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
+> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey, and a further copy for each browser or machine they authorized. After a successful unlock, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. One unlock covers every private relik that person can read in that browser: a later open needs a valid sign-in and current access to that relik, but not another passkey tap, and neither does showing their own fingerprint. Granting and revoking access still ask for the passkey. Clearing this site's data removes the remembered unlock, and removing the passkey or replacing the private-share key ends it. Someone who can use your signed-in browser can open every private relik you can read. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
 > **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that reaches us only if the owner has us email the link. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
 

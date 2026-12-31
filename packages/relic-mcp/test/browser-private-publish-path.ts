@@ -251,10 +251,9 @@ try {
     browser.sessionId
   );
   await wait(
-    `Boolean(document.querySelector('[data-private-state="unlock"]'))`
+    // The unlock above covers this relik too: no second tap.
+    `document.body.innerText.includes('Private folder payload')`
   );
-  await click('[data-action="private-unlock"]');
-  await wait(`document.body.innerText.includes('Private folder payload')`);
   // A different signed-in account without an owner grant must not receive a wrap.
   const request = await fetch(`${origin}/api/auth/request`, {
     method: 'POST',

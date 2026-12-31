@@ -111,6 +111,7 @@ export type ProblemCode =
   // refusal the routes in 4.7 name; none reveals whether a key, grant or
   // address exists beyond what the caller was already told.
   | 'private_access_denied'
+  | 'passkey_not_bound'
   | 'private_policy_violation'
   | 'identity_required'
   | 'identity_changed'
@@ -243,6 +244,7 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_sign_in_code: 400,
   sign_in_code_failed: 401,
   private_access_denied: 403,
+  passkey_not_bound: 409,
   private_policy_violation: 400,
   identity_required: 409,
   identity_changed: 409,
@@ -376,6 +378,7 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   invalid_sign_in_code: 'Invalid sign-in code payload',
   sign_in_code_failed: 'Sign-in code did not work',
   private_access_denied: 'You do not have access to this relik',
+  passkey_not_bound: 'That passkey no longer holds your private-share key',
   private_policy_violation: 'Private reliks do not allow that',
   identity_required: 'Set up a private-share key first',
   identity_changed: 'The private-share identity changed',

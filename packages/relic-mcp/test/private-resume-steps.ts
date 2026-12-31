@@ -25,7 +25,6 @@ import {
 
 /** Runs inside an owned proof browser, against its own origin's IndexedDB. */
 async function cacheOperation(args: {
-  relicId: string;
   identityId: string;
   action: 'inspect' | 'corrupt' | 'delete';
 }): Promise<boolean> {
@@ -42,7 +41,7 @@ async function cacheOperation(args: {
       args.action === 'inspect' ? 'readonly' : 'readwrite'
     );
     const store = tx.objectStore('records');
-    const key = JSON.stringify([args.relicId, args.identityId]);
+    const key = JSON.stringify([args.identityId]);
     const request = store.get(key);
     let valid = false;
     request.onsuccess = () => {
@@ -76,13 +75,14 @@ async function cacheOperation(args: {
   return done.promise;
 }
 
+const SEED_PATH = '/api/identity/read-resume';
+
 /** Change loopback state immediately before a reader's next authorization. */
 async function interceptResume(
   actor: Actor,
   origin: string,
-  relicId: string,
-  change: () => Promise<void>,
-  endpoint: 'read-resume' | 'mint' = 'read-resume'
+  path: string,
+  change: () => Promise<void>
 ): Promise<() => Promise<void>> {
   let matched = false;
   let changeError: unknown;
@@ -125,7 +125,7 @@ async function interceptResume(
     {
       patterns: [
         {
-          urlPattern: `${origin}/api/relics/${relicId}/${endpoint}`,
+          urlPattern: `${origin}${path}`,
           requestStage: 'Request',
         },
       ],
@@ -136,7 +136,7 @@ async function interceptResume(
     off();
     await actor.browser.cdp.send('Fetch.disable', {}, actor.browser.sessionId);
     if (changeError !== undefined) throw changeError;
-    assert.equal(matched, true, `the ${endpoint} request was not intercepted`);
+    assert.equal(matched, true, `the ${path} request was not intercepted`);
   };
 }
 
@@ -149,19 +149,15 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
   let other: Actor | undefined;
   try {
     let delayedSaveScript = '';
-    const first = await stepsOneToThree(
-      env,
-      owner,
-      docPath,
-      async (relicId) => {
-        const script = (await owner.browser.cdp.send(
-          'Page.addScriptToEvaluateOnNewDocument',
-          {
-            source: `(() => {
+    const first = await stepsOneToThree(env, owner, docPath, async () => {
+      const script = (await owner.browser.cdp.send(
+        'Page.addScriptToEvaluateOnNewDocument',
+        {
+          source: `(() => {
             window.__resumeDelayCount = 0;
             const original = window.fetch;
             window.fetch = function(input, ...rest) {
-              if (String(input).includes(${JSON.stringify(`/api/relics/${relicId}/read-resume`)})) {
+              if (String(input).includes(${JSON.stringify(SEED_PATH)})) {
                 window.__resumeDelayCount++;
                 return new Promise(resolve => setTimeout(resolve, 600))
                   .then(() => original.call(this, input, ...rest));
@@ -169,12 +165,11 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
               return original.call(this, input, ...rest);
             };
           })()`,
-          },
-          owner.browser.sessionId
-        )) as { identifier: string };
-        delayedSaveScript = script.identifier;
-      }
-    );
+        },
+        owner.browser.sessionId
+      )) as { identifier: string };
+      delayedSaveScript = script.identifier;
+    });
     await owner.browser.cdp.send(
       'Page.removeScriptToEvaluateOnNewDocument',
       { identifier: delayedSaveScript },
@@ -187,7 +182,6 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     );
     const cache = (action: 'inspect' | 'corrupt' | 'delete') =>
       inPage(owner.browser, cacheOperation, {
-        relicId: first.relicId,
         identityId: first.ownerKeys.identityId,
         action,
       });
@@ -211,6 +205,46 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       await signCountTotal(owner.browser),
       warmCount,
       'same-version reopen used a passkey'
+    );
+
+    // One unlock covers every relik: this one was never opened in the browser.
+    const secondMarker = 'A second private relik, never opened before.';
+    const secondPath = join(env.scratchDir, 'second.md');
+    await Bun.write(secondPath, `${secondMarker}\n`);
+    const second = await callMcp(
+      env.mcpCommand,
+      env.scratchDir,
+      env.statePath,
+      env.serviceOrigin,
+      'relic_publish',
+      { path: secondPath, private: true }
+    );
+    const secondId = second['relic_id'];
+    const secondUrl = second['url'];
+    assert.ok(typeof secondId === 'string' && typeof secondUrl === 'string');
+    await goto(owner.browser, secondUrl);
+    await poll('second relik content', 15000, async () =>
+      (await owner.browser.evaluate<boolean>(
+        `document.body.innerText.includes(${JSON.stringify(secondMarker)})`
+      ))
+        ? true
+        : undefined
+    );
+    await goto(owner.browser, `${env.serviceOrigin}/dashboard`);
+    const reveal = '[data-reveal-fingerprint="identity"]';
+    await owner.browser.waitForSelector(reveal, 15000);
+    await click(owner.browser, reveal);
+    await poll('dashboard fingerprint', 15000, async () =>
+      (await owner.browser.evaluate<boolean>(
+        `document.querySelector(${JSON.stringify(reveal)}).hidden`
+      ))
+        ? true
+        : undefined
+    );
+    assert.equal(
+      await signCountTotal(owner.browser),
+      warmCount,
+      'the second relik or the dashboard used a passkey'
     );
     const disabledRestore = await owner.browser.evaluate<string>(`(() => {
       window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
@@ -299,7 +333,7 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     const stopSessionInterception = await interceptResume(
       owner,
       env.serviceOrigin,
-      first.relicId,
+      SEED_PATH,
       async () => {
         await env.store!.putSession({
           ...newSession,
@@ -330,14 +364,13 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     const stopMintInterception = await interceptResume(
       owner,
       env.serviceOrigin,
-      first.relicId,
+      `/api/relics/${first.relicId}/mint`,
       async () => {
         await env.store!.putSession({
           ...newSession,
           expiresAt: Date.now() - 1,
         });
-      },
-      'mint'
+      }
     );
     try {
       await goto(owner.browser, first.relicUrl);
@@ -362,7 +395,7 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     await owner.browser.cdp.send(
       'Network.setBlockedURLs',
       {
-        urls: [`${env.serviceOrigin}/api/relics/${first.relicId}/read-resume`],
+        urls: [`${env.serviceOrigin}${SEED_PATH}`],
       },
       owner.browser.sessionId
     );
@@ -489,7 +522,6 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     );
     await poll('reader encrypted resume record', 15000, async () =>
       (await inPage(reader.browser, cacheOperation, {
-        relicId: first.relicId,
         identityId: readerIdentity.identityId,
         action: 'inspect',
       }))
@@ -540,7 +572,7 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     const stopDeletionInterception = await interceptResume(
       reader,
       env.serviceOrigin,
-      first.relicId,
+      SEED_PATH,
       async () => {
         await env.store!.putRelic({
           ...beforeDeletion,
@@ -559,7 +591,6 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       );
       assert.equal(
         await inPage(reader.browser, cacheOperation, {
-          relicId: first.relicId,
           identityId: readerIdentity.identityId,
           action: 'inspect',
         }),
@@ -575,7 +606,6 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
     await stepEight(env, owner, reader, first.relicId, first.relicUrl);
     assert.equal(
       await inPage(reader.browser, cacheOperation, {
-        relicId: first.relicId,
         identityId: readerIdentity.identityId,
         action: 'inspect',
       }),
@@ -583,6 +613,14 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       'reader record disappeared before revoked-open test'
     );
     const beforeRevoked = await signCountTotal(reader.browser);
+    // The remembered unlock opens nothing the reader was never granted.
+    await goto(reader.browser, secondUrl);
+    await waitForState(
+      reader.browser,
+      ['request'],
+      'never-granted reader is refused'
+    );
+    assert.equal(await signCountTotal(reader.browser), beforeRevoked);
     await goto(reader.browser, first.relicUrl);
     await waitForState(
       reader.browser,
@@ -601,6 +639,21 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       false,
       'revoked reader saw the document'
     );
+
+    // Asking is signed with a tap. Seeing your own fingerprint afterwards is not.
+    await goto(reader.browser, secondUrl);
+    await waitForState(reader.browser, ['request'], 'reader can ask');
+    await click(reader.browser, '[data-action="private-request"]');
+    await waitForState(reader.browser, ['requested'], 'reader asked');
+    const afterRequest = await signCountTotal(reader.browser);
+    await goto(reader.browser, secondUrl);
+    await waitForState(
+      reader.browser,
+      ['requested'],
+      'requested fingerprint without a tap'
+    );
+    assert.equal(await signCountTotal(reader.browser), afterRequest);
+    assert.equal(afterRequest, beforeRevoked + 1, 'asking took one tap');
     assert.equal(
       await cache('inspect'),
       true,
@@ -623,7 +676,7 @@ export async function runPrivateResume(env: PrivateShareEnv): Promise<void> {
       'expired relik opened from cache'
     );
     console.log(
-      'PRIVATE_RESUME_OK cold=passkey delayed-save=complete immediate-reload=no-passkey signed-out=signin gate-401=signin mint-401=signin new-session=no-passkey offline=denied new-profile=passkey storage-unavailable=passkey corrupt=passkey missing=passkey new-version=no-passkey version-deleted=older-version revoked=denied expired=denied'
+      'PRIVATE_RESUME_OK cold=passkey delayed-save=complete immediate-reload=no-passkey second-relik=no-passkey dashboard-fingerprint=no-passkey never-granted=refused requested-fingerprint=no-passkey signed-out=signin gate-401=signin mint-401=signin new-session=no-passkey offline=denied new-profile=passkey storage-unavailable=passkey corrupt=passkey missing=passkey new-version=no-passkey version-deleted=older-version revoked=denied expired=denied'
     );
   } finally {
     await other?.browser.close().catch(() => {});
