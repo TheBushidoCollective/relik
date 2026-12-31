@@ -263,6 +263,7 @@ export const SERVER_ROUTES: readonly string[] = Object.freeze([
   'POST /api/relics/:id/links/:linkId/join',
   'POST /api/relics/:id/levels',
   'POST /api/relics/:id/edits',
+  'POST /api/relics/:id/edits/cancel',
   'other',
 ]);
 

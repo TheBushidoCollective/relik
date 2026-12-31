@@ -10,6 +10,9 @@ import {
   LINK_PROOF_HEADER,
   linkVerifierOf,
   parseLinkProof,
+  type SealAuthorityJSON,
+  type SignedStatementBody,
+  type SignedStatementJSON,
 } from '@relic/format/private';
 import { ProblemError } from '../problems.ts';
 import type { IdentityRecord, InviteRow, LinkRow, RelicRow } from '../store.ts';
@@ -22,6 +25,7 @@ import {
   publishTokenOk,
   readableVersions,
   type AccessRole,
+  signedGrant,
   standingOf,
 } from './access.ts';
 import { type PrivateEnv, sameString } from './context.ts';
@@ -87,6 +91,121 @@ export async function provenLink(
     throw new ProblemError('link_expired', { relic_id: row.id });
   }
   return link;
+}
+
+/** What lets an identity that is not the owner publish a version. */
+export interface EditorStanding {
+  /** The owner-signed facts, stored with the seal for readers to check. */
+  readonly authority: SealAuthorityJSON;
+  /** The earliest time the seal may carry: no fact in the authority is later. */
+  readonly notBefore: number;
+}
+
+function signed(item: {
+  readonly statement: Record<string, unknown>;
+  readonly identitySignature: string;
+}): SignedStatementBody {
+  return {
+    statement: item.statement,
+    identity_signature: item.identitySignature,
+  };
+}
+
+/**
+ * For an identity the owner removed from editing: whether it was added back,
+ * and with which statement. `undefined` is an identity still blocked, `null`
+ * one that never was.
+ */
+export async function editorRestore(
+  env: PrivateEnv,
+  row: RelicRow,
+  identityId: string
+): Promise<SignedStatementJSON | null | undefined> {
+  const block = row.editorBlocks?.[identityId];
+  if (block === undefined) return null;
+  const grant = await env.store.getGrant(row.id, identityId);
+  if (grant === undefined || grant.revokedAt !== undefined) return undefined;
+  // The level first: it names no address, so a link reader may be served it.
+  // Both times are the owner's, so the service's own clock does not enter.
+  for (const [kind, item] of [
+    ['access_level', grant.level],
+    ['grant', signedGrant(grant)],
+  ] as const) {
+    if (
+      item !== undefined &&
+      Number(item.statement['at']) > Number(block.statement['at'])
+    ) {
+      return { kind, ...signed(item) };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * What lets `identityId` publish (sharing-links D4 and D8): the owner's `edit`
+ * level on their grant, or membership of a live `edit` link the request proves.
+ * An identity the owner removed needs adding back first. The owner publishes on
+ * their own and has no standing here.
+ */
+export async function editorStanding(
+  env: PrivateEnv,
+  row: RelicRow,
+  identityId: string,
+  request: Request
+): Promise<EditorStanding | undefined> {
+  const restore = await editorRestore(env, row, identityId);
+  if (restore === undefined) return undefined;
+  const restored = restore === null ? {} : { restored_by: restore };
+  const latest = (...statements: (Record<string, unknown> | undefined)[]) =>
+    Math.max(
+      0,
+      ...[...statements, restore?.statement].map((s) => Number(s?.['at'] ?? 0))
+    );
+
+  const grant = await env.store.getGrant(row.id, identityId);
+  if (
+    grant !== undefined &&
+    grant.revokedAt === undefined &&
+    grant.level?.level === 'edit'
+  ) {
+    return {
+      authority: {
+        kind: 'identity',
+        level_statement: signed(grant.level),
+        ...restored,
+      },
+      notBefore: latest(grant.level.statement),
+    };
+  }
+
+  const link = await provenLink(env, row, request);
+  const member = link?.members.find((m) => m.identityId === identityId);
+  if (
+    link === undefined ||
+    member === undefined ||
+    linkLevel(link) !== 'edit' ||
+    link.signerKind !== 'identity'
+  ) {
+    return undefined;
+  }
+  return {
+    authority: {
+      kind: 'link',
+      link: {
+        statement: link.statement,
+        signature: link.signature,
+        signer_kind: 'identity',
+      },
+      level_statement: link.level === undefined ? null : signed(link.level),
+      join: {
+        statement: member.statement,
+        link_signature: member.linkSignature,
+        identity_signature: member.identitySignature,
+      },
+      ...restored,
+    },
+    notBefore: latest(link.statement, link.level?.statement, member.statement),
+  };
 }
 
 /** Sealed, undeleted versions a link's wraps open. */
@@ -184,6 +303,7 @@ export async function resolveCaller(
   }
   const facts: Fact[] = [];
   let linkRefusal: ProblemError | undefined;
+  let proven: LinkRow | undefined;
   if (
     typeof input.publishToken === 'string' &&
     (await publishTokenOk(row, input.publishToken))
@@ -191,11 +311,11 @@ export async function resolveCaller(
     facts.push({ level: 'edit', versions: 'all', via: 'publish_token' });
   } else {
     try {
-      const link = await provenLink(env, row, request);
-      if (link !== undefined) {
+      proven = await provenLink(env, row, request);
+      if (proven !== undefined) {
         facts.push({
-          level: linkLevel(link),
-          versions: await linkVersions(env, row, link),
+          level: linkLevel(proven),
+          versions: await linkVersions(env, row, proven),
           via: 'link',
         });
       }
@@ -208,6 +328,21 @@ export async function resolveCaller(
       if (me !== undefined) {
         const owner = await ownerRecord(env, row);
         const { sources } = await identityStanding(env, row, owner, me);
+        // A person who joined an edit link edits as themselves, on the
+        // versions the link opens, while the link is live and at edit.
+        const joined = proven;
+        if (
+          joined !== undefined &&
+          linkLevel(joined) === 'edit' &&
+          joined.members.some((m) => m.identityId === me.identityId) &&
+          (await editorRestore(env, row, me.identityId)) !== undefined
+        ) {
+          facts.push({
+            level: 'edit',
+            versions: await linkVersions(env, row, joined),
+            via: 'identity',
+          });
+        }
         if (sources.length > 0) {
           const readable = await readableVersions(
             env,

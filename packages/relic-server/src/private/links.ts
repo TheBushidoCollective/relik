@@ -42,6 +42,7 @@ import {
   recipientKeys,
   removeWrapsUpTo,
   requireSharing,
+  sharingJson,
 } from './access.ts';
 import { verifyAttestation, type VerifiedStatement } from './attest.ts';
 import { linkLevel, linkVersions, provenLink } from './caller.ts';
@@ -764,6 +765,7 @@ export async function openLink(
       sig_public_key: owner.sigPublicKey,
     },
     settings: settingsView(row),
+    sharing: sharingJson(env.config, owner.email),
   };
 }
 

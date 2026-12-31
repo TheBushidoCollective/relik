@@ -1009,7 +1009,7 @@ These are limits the build keeps by design or defers. Each is stated where it ap
 
 ### 10.10 Sharing links
 
-Added 2026-12-30. The contract is `docs/plans/sharing-links/plan.md` D2 to D10; this records what is served. `RELIC_SHARING_LINKS` (empty, an address list, or `all`) gates making links and setting levels; opening and turning off always work. `RELIC_LINK_PUBLISH` (`allowed` or `refused`) gates only new link reliks, which then answer `409 link_publish_closed`; republishing existing ones always works.
+Added 2026-12-30. The contract is `docs/plans/sharing-links/plan.md` D2 to D10; this records what is served. `RELIC_SHARING_LINKS` (empty, an address list, or `all`) gates making links, setting levels and editing; opening and turning off always work. `RELIC_LINK_PUBLISH` (`allowed` or `refused`) gates only new link reliks, which then answer `409 link_publish_closed`; republishing existing ones always works.
 
 A caller's level is `view`, `comment` or `edit`, from a publish token, a signed-in identity or a link proof (`x-relic-link: <link_id>.<proof>`, never logged). `view` reads the file, its version list and saved values without authors. Reading or writing comments and decisions and saving a value need `comment`, and every write needs a signed-in session. A caller below the level gets `403 level_required`. No stored level means `comment`.
 
@@ -1019,7 +1019,16 @@ A caller's level is `view`, `comment` or `edit`, from a publish token, a signed-
 - `POST /api/relics/{id}/levels`: the owner's attested level for a person, an invitation or a link.
 - `POST /api/relics/{id}/republish` on a private relik that has a live link refuses a client that does not send `recipients: 2` with `409 client_outdated`, before a version opens. A client that does sends `base_version`.
 
-Limits: 20 live links per relik, 60 link creations an hour per owner, and 600 link opens, keys and mints an hour per IP. Publishing a new version through an edit link or invite is not built.
+Editing (added with S6, D4, D6 and D8). `edit` is everything in `comment` plus publishing a new version; editors cannot share, change settings or delete. A person edits through an `edit` level the owner set on their grant, or as a joined member of a live `edit` link; a bare link never edits, and a person the owner removed needs adding back first.
+
+- `POST /api/relics/{id}/links/{linkId}/join`: a signed-in identity with the link proof, a `link_join` signed by the link and the identity. At most 50 per link (`409 link_full`). Answers `201`.
+- `POST /api/relics/{id}/edits`: the signed-in editor or owner, an `edit_publish` signed by their identity over the body. Opens the next version and answers an upload grant. `base_version` must be the sealed version, else `409 version_moved`. An editor waits (`409 version_conflict` with `retry_after_seconds`) while another person's upload is in flight, for up to the upload URL's life; the owner does not. 30 an hour per identity.
+- `POST /api/relics/{id}/edits/cancel`: the person who opened the unsealed version gives it up.
+- `POST /api/relics/{id}/recipients` also answers an editor: the roster they wrap to, without links' names or members, the owner's address left out for a link editor, and `seal_not_before`.
+- `POST /api/relics/{id}/complete` with `signer_kind: 'editor'`: the editor's session. The level or membership is checked before the seal is written and again after, so lowering it mid-upload refuses the seal (`403 level_required`, or `409 recipients_changed` when the access epoch moved).
+- A version an editor sealed makes the machine's next republish answer `409 version_moved` unless it sends `replace_newer: true`.
+
+Limits: 20 live links per relik, 60 link creations an hour per owner, and 600 link opens, keys and mints an hour per IP.
 
 ## 11. Live relik settings
 

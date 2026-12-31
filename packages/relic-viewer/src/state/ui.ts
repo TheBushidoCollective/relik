@@ -1356,7 +1356,9 @@ export function createSharedState(options: SharedStateOptions): SharedState {
         relicId,
         deps,
         private: first.access === 'private',
-        owner: first.access === 'private' && first.manage === true,
+        owner:
+          first.access === 'private' &&
+          (first.manage === true || first.canUpload === true),
         version: first.currentVersion,
         keyFor: keyForView(first),
         onSessionChange: () => void shared.refreshSession(),

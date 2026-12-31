@@ -28,6 +28,8 @@ import {
   type InviteJSON,
   type InviteOpenJSON,
   type KeyJSON,
+  type KeySignerJSON,
+  LINK_PROOF_HEADER,
   type PartyJSON,
   type PrivateAccessJSON,
   type RedactedPartyJSON,
@@ -88,12 +90,15 @@ import {
   removeWrapsUpTo,
   requireRead,
   requireSharing,
+  signedGrant,
   standingOf,
   type ServedWrap,
 } from './access.ts';
 import { ownerParty } from './context.ts';
 import { verifyOwnerBind } from './devices.ts';
 import {
+  type EditorStanding,
+  editorStanding,
   identityStanding,
   LEVEL_RANK,
   linkLevel,
@@ -147,13 +152,7 @@ export interface GrantWireJSON extends GrantJSON {
 }
 
 function grantJson(grant: GrantRow, grantee: IdentityRecord): GrantWireJSON {
-  const signed =
-    grant.grantStatement ??
-    grant.attestation.statements.find(
-      (item) =>
-        item.kind === 'grant' &&
-        item.statement['grantee_identity_id'] === grant.granteeIdentityId
-    );
+  const signed = signedGrant(grant);
   return {
     ...(grant.level === undefined ? {} : { level: levelJson(grant.level) }),
     statement: signed?.statement ?? {},
@@ -166,7 +165,7 @@ function grantJson(grant: GrantRow, grantee: IdentityRecord): GrantWireJSON {
 }
 
 /** Upload grant for a version, signed for its ciphertext length. */
-async function uploadFor(
+export async function uploadFor(
   env: PrivateEnv,
   relicId: string,
   version: number,
@@ -1360,6 +1359,8 @@ export async function revokeAccess(
       return {
         ...cur,
         version: newVersion,
+        openedBy: owner.identityId,
+        versionOpenedAt: env.now,
         accessEpoch: commitEpoch,
         accessFence: {
           ...cur.accessFence,
@@ -1515,6 +1516,8 @@ export async function recipientsState(
   auth: {
     readonly publishToken?: unknown;
     readonly email?: string | undefined;
+    /** The browser request, whose link proof may make its sender an editor. */
+    readonly request: Request;
     /** An approved machine's request, when it carries `device_auth`. */
     readonly device?: OwnerRequest | undefined;
   }
@@ -1522,6 +1525,9 @@ export async function recipientsState(
   const row = privateRow(await liveRelic(env, relicId));
   const owner = await ownerRecord(env, row);
   let ownerSession = false;
+  // An editor wraps the version they publish to everyone who has access, so
+  // they read the same roster the owner does, without what only the owner keeps.
+  let editor: EditorStanding | undefined;
   if (auth.device !== undefined) {
     await ownerOrDevice(env, auth.device);
   } else if (
@@ -1532,13 +1538,29 @@ export async function recipientsState(
       auth.email === undefined
         ? undefined
         : await currentIdentity(env, auth.email);
-    if (me === undefined || me.identityId !== owner.identityId) {
+    if (me?.identityId === owner.identityId) {
+      ownerSession = true;
+    } else {
       if (auth.publishToken !== undefined) {
         throw new ProblemError('invalid_publish_token');
       }
-      throw new ProblemError('owner_required', { relic_id: row.id });
+      if (me !== undefined) {
+        editor = await editorStanding(env, row, me.identityId, auth.request);
+      }
+      if (editor === undefined) {
+        const known =
+          me !== undefined &&
+          (auth.request.headers.has(LINK_PROOF_HEADER) ||
+            (await env.store.getGrant(row.id, me.identityId)) !== undefined);
+        throw known
+          ? new ProblemError('level_required', {
+              relic_id: row.id,
+              needs: 'edit',
+            })
+          : new ProblemError('owner_required', { relic_id: row.id });
+      }
+      requireSharing(env, owner);
     }
-    ownerSession = true;
   }
   const devices = await env.store.listDevicesForOwner(owner.identityId);
   // Revoked grants stay in the roster, each with its owner-signed revocation, so
@@ -1557,7 +1579,10 @@ export async function recipientsState(
     owner_epoch: owner.recipientsEpoch,
     current_version: row.version,
     sealed_version: row.sealedVersion ?? null,
-    owner: partyJson(owner),
+    owner:
+      editor?.authority.kind === 'link'
+        ? redactedOwner(owner)
+        : partyJson(owner),
     devices: devices.map(deviceJson),
     grants,
     recovery,
@@ -1565,10 +1590,15 @@ export async function recipientsState(
     recipient_key_ids: await recipientKeys(env, row, owner),
     // Turned-off links stay, each with its owner-signed revocation.
     links: await Promise.all(
-      (await committedLinks(env, row)).map((link) =>
-        linkJson(env, link, { escrow: ownerSession })
-      )
+      (await committedLinks(env, row)).map(async (link) => {
+        const json = await linkJson(env, link, { escrow: ownerSession });
+        return editor === undefined
+          ? json
+          : { ...json, members: [], label: null };
+      })
     ),
+    // The earliest time an editor's seal may carry.
+    ...(editor === undefined ? {} : { seal_not_before: editor.notBefore }),
     blocks: Object.values(row.editorBlocks ?? {}).map((block) => ({
       statement: block.statement,
       signature: block.identitySignature,
@@ -1738,10 +1768,7 @@ export async function deliverKey(
   }
 
   const seal = (await env.store.getSeal(row.id, version)) as SealRow;
-  const signer =
-    seal.signerKind === 'identity'
-      ? ({ kind: 'identity' } as const)
-      : await deviceSigner(env, seal.signerId);
+  const signer = await sealSigner(env, row, seal, link !== undefined);
   if (link !== undefined && caller.kind === 'link') {
     // Signed-out opens write no event: the log costs a read per event.
     if (caller.email === undefined) {
@@ -1814,10 +1841,52 @@ async function recipientWrap(
   return wrap;
 }
 
-async function deviceSigner(env: PrivateEnv, deviceId: string) {
-  const device = await env.store.getDevice(deviceId);
-  if (device === undefined) throw new ProblemError('device_not_found');
-  return { kind: 'device' as const, device: deviceJson(device) };
+/**
+ * Who sealed a version, as a key answer names them. A reader with no identity
+ * of their own is told no address, so an editor's restoring `grant` is left out.
+ */
+async function sealSigner(
+  env: PrivateEnv,
+  row: RelicRow,
+  seal: SealRow,
+  noAddresses: boolean
+): Promise<KeySignerJSON> {
+  if (seal.signerKind === 'identity') return { kind: 'identity' };
+  if (seal.signerKind === 'device') {
+    const device = await env.store.getDevice(seal.signerId);
+    if (device === undefined) throw new ProblemError('device_not_found');
+    return { kind: 'device', device: deviceJson(device) };
+  }
+  const editor = await env.store.getIdentity(seal.signerId);
+  if (editor === undefined || seal.authority === undefined) {
+    throw new Error(`relik ${row.id} has an editor seal without its editor`);
+  }
+  const { restored_by: restore, ...authority } = seal.authority;
+  const block = row.editorBlocks?.[editor.identityId];
+  return {
+    kind: 'editor',
+    editor: {
+      identity_id: editor.identityId,
+      kem_public_key: editor.kemPublicKey,
+      sig_public_key: editor.sigPublicKey,
+    },
+    authority:
+      restore === undefined ||
+      restore === null ||
+      (noAddresses && 'grantee_email' in restore.statement)
+        ? authority
+        : { ...authority, restored_by: restore },
+    blocks:
+      block === undefined
+        ? []
+        : [
+            {
+              statement: block.statement,
+              signature: block.identitySignature,
+              signer: { kind: 'identity' },
+            },
+          ],
+  };
 }
 
 // ---------------------------------------------------------------- seal
@@ -1837,6 +1906,11 @@ export async function completeSeal(
     readonly objectLength: number;
     readonly objectCrc32c: string;
     readonly digest: string;
+    /** The browser session and request behind an editor's seal. */
+    readonly editor: {
+      readonly email: string | undefined;
+      readonly request: Request;
+    };
   }
 ): Promise<{
   version: number;
@@ -1872,9 +1946,57 @@ export async function completeSeal(
     throw new ProblemError('version_conflict');
   }
 
-  // Signer: the owner's identity, or one of the owner's live devices.
+  // Signer: the owner's identity, one of the owner's live devices, or a person
+  // the owner lets edit.
   const kind = sealBody['signer_kind'];
-  if (kind === 'identity') {
+  /** Refuses unless the editor may still publish the row as it stands. */
+  let requireEditor:
+    | ((current: RelicRow) => Promise<EditorStanding>)
+    | undefined;
+  let authority: SealRow['authority'];
+  if (kind === 'editor') {
+    const { email, request } = input.editor;
+    if (email === undefined) throw new ProblemError('sign_in_required');
+    requireSharing(env, owner);
+    const me = await currentIdentity(env, email);
+    if (me === undefined || me.identityId !== statement.signer_id) {
+      throw new ProblemError('invalid_seal', { seal_check: 'signer' });
+    }
+    if (row.openedBy !== me.identityId) {
+      throw new ProblemError('version_conflict');
+    }
+    requireEditor = async (current) => {
+      const standing = await editorStanding(
+        env,
+        current,
+        me.identityId,
+        request
+      );
+      if (standing === undefined) {
+        throw new ProblemError('level_required', {
+          relic_id: current.id,
+          needs: 'edit',
+        });
+      }
+      return standing;
+    };
+    const standing = await requireEditor(row);
+    authority = standing.authority;
+    // Readers refuse a seal dated before what let it be made.
+    if (
+      statement.at < standing.notBefore ||
+      statement.at > env.now + env.config.passkeyChallengeTtlSeconds * 1000
+    ) {
+      throw new ProblemError('invalid_seal', { seal_check: 'at' });
+    }
+    const valid = await verifyStatement(
+      decodeBase64url(me.sigPublicKey),
+      statementBytes('seal', statement),
+      sealBody['signature']
+    );
+    if (!valid)
+      throw new ProblemError('invalid_seal', { seal_check: 'signature' });
+  } else if (kind === 'identity') {
     if (statement.signer_id !== owner.identityId) {
       throw new ProblemError('invalid_seal', { seal_check: 'signer' });
     }
@@ -1965,6 +2087,7 @@ export async function completeSeal(
     signerKind: kind,
     signerId: statement.signer_id,
     sealedAt: env.now,
+    ...(authority === undefined ? {} : { authority }),
   };
   if (!(await env.store.putSeal(sealRow))) {
     await env.store.deleteWraps(row.id, { version: statement.version });
@@ -1985,25 +2108,48 @@ export async function completeSeal(
           owner_epoch: owner.recipientsEpoch,
         });
       }
-      return { ...cur, sealedVersion: statement.version };
+      return {
+        ...cur,
+        sealedVersion: statement.version,
+        ...(authority === undefined
+          ? {}
+          : { editorSealedVersion: statement.version }),
+      };
     });
   } catch (error) {
     await undo();
     throw error;
   }
+  const unseal = async () => {
+    await env.store.updateRelic(row.id, (cur) =>
+      cur.sealedVersion === statement.version
+        ? {
+            ...cur,
+            sealedVersion: row.sealedVersion,
+            editorSealedVersion: row.editorSealedVersion,
+          }
+        : cur
+    );
+    await undo();
+  };
   // The owner's recipients may have moved during the seal (a device revoked,
   // a recovery changed). Re-check the epoch once; a moved epoch undoes it.
   const after = await env.store.getIdentity(owner.identityId);
   if (after !== undefined && after.recipientsEpoch !== statement.owner_epoch) {
-    await env.store.updateRelic(row.id, (cur) =>
-      cur.sealedVersion === statement.version
-        ? { ...cur, sealedVersion: row.sealedVersion }
-        : cur
-    );
-    await undo();
+    await unseal();
     throw new ProblemError('recipients_changed', {
       owner_epoch: after.recipientsEpoch,
     });
+  }
+  // A level or link written after the check above, whose epoch bump landed
+  // after the commit, must still refuse an editor's seal.
+  if (requireEditor !== undefined) {
+    try {
+      await requireEditor(privateRow(await liveRelic(env, row.id)));
+    } catch (error) {
+      await unseal();
+      throw error;
+    }
   }
   await env.store.recordVersionDigest(row.id, statement.version, input.digest);
   if (row.publishedAt === undefined) {
@@ -2013,6 +2159,12 @@ export async function completeSeal(
       input.objectLength,
       input.objectCrc32c
     );
+  }
+  if (authority !== undefined) {
+    await logAccess(env, owner.identityId, row.id, 'edit', {
+      version: statement.version,
+      actorIdentityId: statement.signer_id,
+    });
   }
   const current = await env.store.getRelic(row.id);
   return {
@@ -2328,10 +2480,7 @@ export async function deliverInviteKey(
     input.ip
   );
   const seal = (await env.store.getSeal(held.row.id, version)) as SealRow;
-  const signer =
-    seal.signerKind === 'identity'
-      ? ({ kind: 'identity' } as const)
-      : await deviceSigner(env, seal.signerId);
+  const signer = await sealSigner(env, held.row, seal, true);
   const address = normalizeEmail(input.email);
   await logAccess(env, held.owner.identityId, held.row.id, 'wrap_fetch', {
     version,

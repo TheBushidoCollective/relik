@@ -17,6 +17,7 @@ import {
 import type {
   AccessLevel,
   AttestPurpose,
+  SealAuthorityJSON,
   StatementKind,
 } from '@relic/format/private';
 import type { CoverKind, CoverType } from '@relic/format/cover';
@@ -204,6 +205,9 @@ export interface RelicRow {
     | undefined;
   /** The highest version an editor, not the owner, sealed. */
   readonly editorSealedVersion?: number | undefined;
+  /** When the latest version was opened, and the identity that opened it. An editor waits for another's upload. */
+  readonly versionOpenedAt?: number | undefined;
+  readonly openedBy?: string | undefined;
   /**
    * The links whose creation committed. A link row not named here is invisible:
    * it belongs to a create that has not committed, or lost.
@@ -506,9 +510,12 @@ export interface SealRow {
   readonly version: number;
   readonly statement: Record<string, unknown>;
   readonly signature: string;
-  readonly signerKind: 'device' | 'identity';
+  readonly signerKind: 'device' | 'identity' | 'editor';
+  /** The owner-side signer, or the editor's identity ID. */
   readonly signerId: string;
   readonly sealedAt: number;
+  /** For an editor's seal: the owner-signed facts that let them publish. */
+  readonly authority?: SealAuthorityJSON | undefined;
 }
 /** The owner's level for one grant, invitation or link. Absent means `comment`, or the link's own level. */
 export interface LevelRecord {
@@ -656,33 +663,43 @@ export interface AddressOwnedRow {
   readonly at: number;
 }
 /**
- * A republish by a client that cannot wrap to links. It opens a version only if
- * no link or editor version has committed since the row it was checked
- * against, and marks the version so no link is made while its upload can land.
+ * What a private relik's republish holds the row to as it opens a version,
+ * checked in the same write.
  */
 export interface RecipientFence {
-  readonly links: number;
-  readonly editorSealedVersion: number | undefined;
-  /** How long the opened version's upload can still land. */
-  readonly until: number;
+  /**
+   * A publisher that cannot wrap to links: no link may have committed since
+   * the row it was checked against, and none may be made while its upload can
+   * land.
+   */
+  readonly legacy?: { readonly links: number; readonly until: number };
+  /** No editor version may have been sealed since the check. Absent replaces it. */
+  readonly editor?: { readonly sealedVersion: number | undefined };
+  /** Who opened the version: an editor waits for it. */
+  readonly opened: { readonly by: string; readonly at: number };
 }
 
-/** The new version's row, fenced for a publisher that cannot wrap to links. */
+/** The new version's row, fenced as the republish asked. */
 export function fencedForRecipients(
   row: RelicRow,
   next: RelicRow,
   fence: RecipientFence | undefined
 ): RelicRow {
   if (fence === undefined) return next;
+  const { legacy, editor, opened } = fence;
   if (
-    (row.linkIds?.length ?? 0) !== fence.links ||
-    row.editorSealedVersion !== fence.editorSealedVersion
+    (legacy !== undefined && (row.linkIds?.length ?? 0) !== legacy.links) ||
+    (editor !== undefined && row.editorSealedVersion !== editor.sealedVersion)
   ) {
     throw new ProblemError('version_conflict');
   }
   return {
     ...next,
-    legacyUpload: { version: next.version, until: fence.until },
+    openedBy: opened.by,
+    versionOpenedAt: opened.at,
+    ...(legacy === undefined
+      ? {}
+      : { legacyUpload: { version: next.version, until: legacy.until } }),
   };
 }
 

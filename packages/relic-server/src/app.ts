@@ -25,6 +25,7 @@ import {
   setLevels,
   stampOpened,
 } from './private/links.ts';
+import { cancelEdit, joinLink, openEdit } from './private/edits.ts';
 import { LINK_PROOF_HEADER } from '@relic/format/private';
 /**
  * The app server.
@@ -1821,17 +1822,59 @@ export function createApp(options: AppOptions = {}): RelicApp {
             session === undefined ? undefined : normalizeEmail(session.email),
             request
           );
+          if (view.me.role === 'owner' && session !== undefined) {
+            return Response.json({
+              ...view,
+              can_make_public_copy: publicCopiesAllowed(config, session.email),
+              sharing: sharingJson(config, session.email),
+            });
+          }
+          // Someone who may edit is told whether editing is on for this owner.
           return Response.json(
-            view.me.role === 'owner' && session !== undefined
+            view.me.level === 'edit'
               ? {
                   ...view,
-                  can_make_public_copy: publicCopiesAllowed(
+                  sharing: sharingJson(
                     config,
-                    session.email
+                    (await ownerRecord(env, row)).email
                   ),
-                  sharing: sharingJson(config, session.email),
                 }
               : view
+          );
+        }
+        if (
+          third === 'edits' &&
+          fourth === 'cancel' &&
+          fifth === undefined &&
+          post
+        ) {
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          requireOwnerOrigin(request);
+          const body = await privateBody(request, 'invalid_publish_metadata');
+          return Response.json(
+            await cancelEdit(env, {
+              relicId,
+              email: normalizeEmail(session.email),
+              body,
+            })
+          );
+        }
+        if (third === 'edits' && fourth === undefined && post) {
+          if (config.killSwitchEngaged) {
+            return refuse('service_paused', { retry_after_seconds: 300 });
+          }
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          requireOwnerOrigin(request);
+          const body = await privateBody(request, 'invalid_publish_metadata');
+          return Response.json(
+            await openEdit(env, {
+              relicId,
+              email: normalizeEmail(session.email),
+              request,
+              body,
+            })
           );
         }
         if (third === 'complete' && fourth === undefined && post) {
@@ -1860,9 +1903,24 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const create = fourth === undefined;
           const list = fourth === 'list' && fifth === undefined;
           const revoke = fifth === 'revoke' && rest[5] === undefined;
-          if (!create && !list && !revoke) return undefined as never;
+          const join = fifth === 'join' && rest[5] === undefined;
+          if (!create && !list && !revoke && !join) return undefined as never;
           const session = await sessionOf(request, now);
           const body = await privateBody(request, 'invalid_statement');
+          if (join) {
+            if (session === undefined) return refuse('sign_in_required');
+            requireOwnerOrigin(request);
+            return Response.json(
+              await joinLink(env, {
+                relicId,
+                linkId: fourth ?? '',
+                email: normalizeEmail(session.email),
+                request,
+                body,
+              }),
+              { status: 201 }
+            );
+          }
           if (body['device_auth'] === undefined) {
             if (session === undefined) return refuse('sign_in_required');
             if (!list) requireOwnerOrigin(request);
@@ -2171,6 +2229,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
             await recipientsState(env, relicId, {
               publishToken: body['publish_token'],
               email,
+              request,
               device:
                 body['device_auth'] === undefined
                   ? undefined
@@ -2485,14 +2544,31 @@ export function createApp(options: AppOptions = {}): RelicApp {
           retry_after_seconds: 5,
         });
       }
+      const session = await sessionOf(request, now);
+      const seal = body['seal'];
+      // An editor's seal is a browser write by a signed-in person.
+      if (
+        typeof seal === 'object' &&
+        seal !== null &&
+        'signer_kind' in seal &&
+        seal.signer_kind === 'editor' &&
+        session !== undefined
+      ) {
+        requireOwnerOrigin(request);
+      }
       const result = await completeSeal(env, {
         relicId,
-        seal: body['seal'],
+        seal,
         wraps: body['wraps'],
         publishToken: body['publish_token'],
         objectLength: object.length,
         objectCrc32c: object.crc32c,
         digest,
+        editor: {
+          email:
+            session === undefined ? undefined : normalizeEmail(session.email),
+          request,
+        },
       });
       // A pending upload may have an older, later erasure deadline. Read the
       // row again after sealing and never shorten the ciphertext's custom time.
@@ -3256,13 +3332,17 @@ export function createApp(options: AppOptions = {}): RelicApp {
    * send `recipients: 2` would leave live links out of the seal, so it is
    * refused before a version opens, and what it may open is fenced against a
    * link made meanwhile. One that does names `base_version`, and an editor's
-   * newer version is replaced only with `replace_newer`.
+   * newer version is replaced only with `replace_newer`, fenced against one
+   * sealed after this check.
    */
   async function refuseStaleRepublish(
     row: RelicRow,
     body: Record<string, unknown>,
     now: number
-  ): Promise<RecipientFence | undefined> {
+  ): Promise<RecipientFence> {
+    // A private relik always has an owner; an editor waits for their upload.
+    const opened = { by: row.ownerIdentityId as string, at: now };
+    const editor = { sealedVersion: row.editorSealedVersion };
     if (body['recipients'] !== 2) {
       if (
         row.editorSealedVersion === undefined &&
@@ -3271,10 +3351,13 @@ export function createApp(options: AppOptions = {}): RelicApp {
         )
       ) {
         return {
-          links: row.linkIds?.length ?? 0,
-          editorSealedVersion: row.editorSealedVersion,
-          // The signed upload URL's life, and as long again for a slow upload.
-          until: now + 2 * config.uploadUrlValiditySeconds * 1000,
+          legacy: {
+            links: row.linkIds?.length ?? 0,
+            // The signed upload URL's life, and as long again for a slow upload.
+            until: now + 2 * config.uploadUrlValiditySeconds * 1000,
+          },
+          editor,
+          opened,
         };
       }
       throw new ProblemError('client_outdated', {
@@ -3286,15 +3369,14 @@ export function createApp(options: AppOptions = {}): RelicApp {
     if (typeof base !== 'number' || !Number.isSafeInteger(base) || base < 0) {
       throw new ProblemError('invalid_publish_metadata', { relic_id: row.id });
     }
-    if (
-      (row.editorSealedVersion ?? 0) > base &&
-      body['replace_newer'] !== true
-    ) {
+    if (body['replace_newer'] === true) return { opened };
+    if ((row.editorSealedVersion ?? 0) > base) {
       throw new ProblemError('version_moved', {
         relic_id: row.id,
         current_version: row.version,
       });
     }
+    return { editor, opened };
   }
 
   /**

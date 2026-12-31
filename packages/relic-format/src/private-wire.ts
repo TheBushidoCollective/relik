@@ -491,6 +491,8 @@ export interface LinkOpenJSON {
     readonly sig_public_key: string;
   };
   readonly settings: RelicSettingsJSON;
+  /** Whether editing is on for this owner. */
+  readonly sharing: { readonly edits: boolean };
 }
 
 /** `POST /api/relics/{id}/levels` */

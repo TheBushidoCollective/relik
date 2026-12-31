@@ -49,14 +49,12 @@ import {
   sealOwnerTitle,
   type SignedOwnerStatementJSON,
   type SignedStatementBody,
-  type SignedStatementJSON,
   statementBytes,
   type StatementMap,
   unwrapVersionKey,
+  verifyEditorAuthority,
   verifyEditorBlock,
-  verifyEditorRestore,
   verifyLinkGrant,
-  verifyLinkJoin,
   verifyLinkRevocation,
   verifySignedStatement,
   verifyStatement,
@@ -1789,9 +1787,8 @@ async function editorKeys(value: unknown): Promise<IdentityPublicKeys> {
 
 /**
  * Whether an editor was let publish when they sealed: the owner-signed facts
- * in `authority` chain to the pinned owner, none is dated after the seal, and
- * no block the owner signed covers it. Editors removed later keep the versions
- * they published before.
+ * the seal carries hold, and no block the owner signed, held to this machine's
+ * floor, covers it.
  */
 async function editorMaySeal(input: {
   readonly origin: string;
@@ -1802,110 +1799,22 @@ async function editorMaySeal(input: {
   readonly authority: unknown;
   readonly blocks: unknown;
 }): Promise<boolean> {
-  const { relicId, editor, sealedAt, pin } = input;
-  const owner = pinnedOwnerKeys(pin);
-  const authority = expectRecord(input.authority, 'seal authority');
-  const levelBody = authority['level_statement'] as
-    | SignedStatementBody
-    | null
-    | undefined;
-  const level =
-    levelBody === null || levelBody === undefined
-      ? undefined
-      : await verifySignedStatement(
-          'access_level',
-          levelBody,
-          owner.sigPublicKey
-        );
-  if (level !== undefined && level.at > sealedAt) return false;
-
-  if (authority['kind'] === 'identity') {
-    if (
-      level === undefined ||
-      level.level !== 'edit' ||
-      level.relic_id !== relicId ||
-      level.owner_identity_id !== owner.identityId ||
-      level.subject_kind !== 'identity' ||
-      level.subject_id !== editor.identityId
-    ) {
-      return false;
-    }
-  } else if (authority['kind'] === 'link') {
-    const link = expectRecord(authority['link'], 'link grant');
-    // Only the owner identity's own signature makes an edit link.
-    if (link['signer_kind'] !== 'identity') return false;
-    try {
-      const statement = parseStatement(
-        'link_grant',
-        expectRecord(link['statement'], 'link statement')
-      );
-      const verified = await verifyLinkGrant({
-        grant: {
-          statement: { ...statement },
-          signature: expectString(link['signature'], 'link signature'),
-          signer: { kind: 'identity' },
-        },
-        levelStatement: levelBody,
-        owner,
-        relicId,
-        linkId: statement.link_id,
-        now: sealedAt,
-      });
-      if (verified.level !== 'edit' || statement.at > sealedAt) return false;
-      const join = expectRecord(authority['join'], 'link join');
-      const joined = await verifyLinkJoin({
-        join: {
-          statement: expectRecord(join['statement'], 'join statement'),
-          link_signature: expectString(
-            join['link_signature'],
-            'join signature'
-          ),
-          identity_signature: expectString(
-            join['identity_signature'],
-            'join signature'
-          ),
-        },
-        linkSigPublicKey: decodeBase64url(statement.sig_public_key),
-        identity: editor,
-        relicId,
-        linkId: statement.link_id,
-      });
-      if (joined.at > sealedAt) return false;
-    } catch (error) {
-      if (error instanceof PublishError) throw error;
-      return false;
-    }
-  } else {
-    return false;
-  }
-
-  const blockKey = grantKey(relicId, editor.identityId);
-  const blocks: Record<string, number> = {};
-  for (const item of optionalList(input.blocks, 'editor block list')) {
-    const signed = signedOwnerStatement(item);
-    const block =
-      signed === undefined
-        ? undefined
-        : await verifyEditorBlock({ block: signed, owner, relicId });
-    if (block?.identity_id !== editor.identityId) continue;
-    blocks[blockKey] = Math.max(block.at, blocks[blockKey] ?? block.at);
-  }
-  const floor = await observeOwnerState(input.origin, { blocks });
-  const restore = authority['restored_by'];
-  const restoredAt =
-    restore === null || restore === undefined
-      ? undefined
-      : await verifyEditorRestore({
-          restore: restore as SignedStatementJSON,
-          owner,
-          relicId,
-          identityId: editor.identityId,
-        });
-  return editorAdmits(
-    floor.blocks?.[blockKey],
+  const { relicId, editor, sealedAt } = input;
+  const verified = await verifyEditorAuthority({
+    authority: input.authority,
+    blocks: optionalList(input.blocks, 'editor block list'),
+    owner: pinnedOwnerKeys(input.pin),
+    relicId,
+    editor,
     sealedAt,
-    restoredAt === undefined ? [] : [restoredAt]
-  );
+  });
+  if (verified === undefined) return false;
+  const key = grantKey(relicId, editor.identityId);
+  const floor = await observeOwnerState(input.origin, {
+    blocks:
+      verified.blockedAt === undefined ? {} : { [key]: verified.blockedAt },
+  });
+  return editorAdmits(floor.blocks?.[key], sealedAt, verified.restoredAt);
 }
 
 async function openFetchedKey(

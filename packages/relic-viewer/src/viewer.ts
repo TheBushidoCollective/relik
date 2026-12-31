@@ -192,6 +192,11 @@ export interface ReadyView {
    */
   readonly belowComment?: boolean;
   /**
+   * This reader may upload a new version: the owner, or someone with edit
+   * access. Their browser also carries saved values onto it.
+   */
+  readonly canUpload?: boolean;
+  /**
    * Set when a sharing link opened the view. `url` carries the link secret and
    * only ever goes to the clipboard or, for a reload, back to the address bar.
    */

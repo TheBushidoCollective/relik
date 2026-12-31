@@ -27,10 +27,12 @@ import {
   generateLinkSecret,
   identityFingerprint,
   type IdentityKeys,
+  editPublishBodySha256,
   identityIdOf,
   kemKeyIdOf,
   keyCommitment,
   LINK_PROOF_HEADER,
+  verifyEditorAuthority,
   ownerPublishBodySha256,
   sealLinkEscrow,
   signStatement,
@@ -384,6 +386,7 @@ async function publishSealed(
 interface Link {
   readonly id: string;
   readonly proof: string;
+  readonly keys: IdentityKeys;
 }
 
 /** A link creation request, signed by the owner or by the publishing machine. */
@@ -414,6 +417,7 @@ async function linkRequest(
     link: {
       id: secrets.linkId,
       proof: encodeLinkProof(secrets.linkId, secrets.linkAuth),
+      keys,
     },
     body: {
       statement,
@@ -496,7 +500,12 @@ async function grantTo(owner: Person, reader: Person, versionKey: Uint8Array) {
   expect(response.status).toBe(201);
 }
 
-async function setLevel(owner: Person, subjectId: string, level: AccessLevel) {
+async function setLevel(
+  owner: Person,
+  subjectId: string,
+  level: AccessLevel,
+  subjectKind: 'identity' | 'link' = 'identity'
+) {
   const response = await send(
     'POST',
     `/api/relics/${RELIC_ID}/levels`,
@@ -510,7 +519,7 @@ async function setLevel(owner: Person, subjectId: string, level: AccessLevel) {
             owner_identity_id: owner.identityId,
             relic_id: RELIC_ID,
             subject_id: subjectId,
-            subject_kind: 'identity',
+            subject_kind: subjectKind,
           },
         },
       ]),
@@ -819,7 +828,8 @@ const NEVER_BY_LINK: Readonly<Record<string, RouteCall>> = Object.fromEntries(
 
 /**
  * Routes outside link levels: mail preferences, access requests and
- * invitations by their own keys, and routes not built yet (edits, joining).
+ * invitations by their own keys, and editing, which takes a signed-in person
+ * (joining a link, opening and cancelling a version; asserted on their own).
  */
 const OUTSIDE_LEVELS = [
   'GET /api/relics/:id/unsubscribe',
@@ -830,6 +840,7 @@ const OUTSIDE_LEVELS = [
   'POST /api/relics/:id/invites/:inviteId/open',
   'POST /api/relics/:id/links/:linkId/join',
   'POST /api/relics/:id/edits',
+  'POST /api/relics/:id/edits/cancel',
   // Carry takes a person with edit access, never a link; asserted on its own.
   'POST /api/relics/:id/state/carry',
 ];
@@ -845,6 +856,123 @@ test('every Relik route has a stated sharing rule', () => {
   ]);
   expect(routes.filter((route) => !classified.has(route))).toEqual([]);
 });
+
+async function joinToEdit(who: Person, link: Link) {
+  const statement = {
+    at: now,
+    identity_id: who.identityId,
+    link_id: link.id,
+    relic_id: RELIC_ID,
+  };
+  return send(
+    'POST',
+    `/api/relics/${RELIC_ID}/links/${link.id}/join`,
+    {
+      statement,
+      link_signature: await sign(link.keys, 'link_join', statement),
+      identity_signature: await sign(
+        who.keys as IdentityKeys,
+        'link_join',
+        statement
+      ),
+    },
+    { cookie: who.cookie, proof: link.proof }
+  );
+}
+
+/** Open a version from the browser and, when it opens, upload its bytes. */
+async function openVersion(who: Person, base: number, proof?: string) {
+  const content = randomBytes(64);
+  const request = {
+    base_version: base,
+    renderer_class: 'markdown',
+    declared_size_bytes: content.byteLength,
+    declared_ciphertext_bytes: encryptedSize(content.byteLength),
+  };
+  const statement = {
+    at: now,
+    base_version: base,
+    body_sha256: await editPublishBodySha256(request),
+    editor_identity_id: who.identityId,
+    relic_id: RELIC_ID,
+  };
+  const response = await send(
+    'POST',
+    `/api/relics/${RELIC_ID}/edits`,
+    {
+      ...request,
+      statement,
+      identity_signature: await sign(
+        who.keys as IdentityKeys,
+        'edit_publish',
+        statement
+      ),
+    },
+    { cookie: who.cookie, proof }
+  );
+  if (response.status === 200) {
+    storage.put(`${RELIC_ID}/v${String(response.body['version'])}`, content);
+  }
+  return { response, content, version: Number(response.body['version']) };
+}
+
+/** The complete body an editor sends, wrapped to the roster they read. */
+async function sealBody(
+  who: Person,
+  opened: { content: Uint8Array; version: number },
+  versionKey: Uint8Array,
+  proof?: string
+) {
+  const roster = await send(
+    'POST',
+    `/api/relics/${RELIC_ID}/recipients`,
+    {},
+    { cookie: who.cookie, proof }
+  );
+  expect({ status: roster.status, code: roster.body['code'] }).toEqual({
+    status: 200,
+    code: undefined,
+  });
+  const ids = roster.body['recipient_key_ids'] as string[];
+  const statement = {
+    access_epoch: roster.body['access_epoch'],
+    at: now,
+    ciphertext_sha256: sha256(opened.content),
+    key_commitment: await keyCommitment({
+      relicId: RELIC_ID,
+      version: opened.version,
+      key: versionKey,
+    }),
+    owner_epoch: roster.body['owner_epoch'],
+    recipient_key_ids: ids,
+    relic_id: RELIC_ID,
+    signer_id: who.identityId,
+    version: opened.version,
+  };
+  // The service checks which keys are wrapped to, never what a wrap holds.
+  const sample = await wrap(
+    (who.keys as IdentityKeys).kemPublicKey,
+    versionKey,
+    opened.version
+  );
+  return {
+    roster,
+    body: {
+      seal: {
+        statement,
+        signature: await sign(who.keys as IdentityKeys, 'seal', statement),
+        signer_kind: 'editor',
+      },
+      wraps: ids.map((id) => ({ ...sample, recipient_key_id: id })),
+    },
+  };
+}
+
+const complete = (who: Person, body: unknown, proof?: string) =>
+  send('POST', `/api/relics/${RELIC_ID}/complete`, body, {
+    cookie: who.cookie,
+    proof,
+  });
 
 const backends: readonly {
   readonly name: string;
@@ -1446,6 +1574,233 @@ for (const backend of backends) {
       const row = await store.getRelic(RELIC_ID);
       expect(row?.expiresAt).toBeUndefined();
       expect(storage.customTimeOf(RELIC_ID)).toBe(row!.privateErasureAt!);
+    });
+
+    test('a person with an edit link publishes a version everyone opens', async () => {
+      const published = await publishSealed(owner);
+      const viewer = await makeLink(owner, published, 'view');
+      const link = await makeLink(owner, published, 'edit');
+      const editor = await register('editor@example.com');
+
+      const early = await openVersion(editor, 1, link.proof);
+      expect(early.response.body['code']).toBe('level_required');
+      expect((await joinToEdit(editor, link)).status).toBe(201);
+      expect((await joinToEdit(editor, link)).status).toBe(201);
+      expect(
+        (await store.getLink(RELIC_ID, link.id))?.members.map((m) => m.email)
+      ).toEqual([editor.email]);
+
+      const opened = await openVersion(editor, 1, link.proof);
+      expect(opened.response.status).toBe(200);
+      const versionKey = randomBytes(16);
+      const sealing = await sealBody(editor, opened, versionKey, link.proof);
+      // A link editor reads the roster they wrap to, and no owner address.
+      expect(sealing.roster.text).not.toContain(owner.email);
+      expect((await complete(editor, sealing.body, link.proof)).status).toBe(
+        200
+      );
+      const row = await store.getRelic(RELIC_ID);
+      expect([row?.sealedVersion, row?.editorSealedVersion]).toEqual([2, 2]);
+
+      const served = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/versions/2/key`,
+        {},
+        { proof: viewer.proof }
+      );
+      expect(served.status).toBe(200);
+      expect(served.text).not.toContain(editor.email);
+      expect(served.text).not.toContain(owner.email);
+      const signerAnswer = served.body['signer'] as Body;
+      expect(signerAnswer['kind']).toBe('editor');
+      const ownerKeys = owner.keys as IdentityKeys;
+      const editorKeys = editor.keys as IdentityKeys;
+      expect(
+        await verifyEditorAuthority({
+          authority: signerAnswer['authority'],
+          blocks: signerAnswer['blocks'] as unknown[],
+          owner: {
+            identityId: owner.identityId as string,
+            kemPublicKey: ownerKeys.kemPublicKey,
+            sigPublicKey: ownerKeys.sigPublicKey,
+          },
+          relicId: RELIC_ID,
+          editor: {
+            identityId: editor.identityId as string,
+            kemPublicKey: editorKeys.kemPublicKey,
+            sigPublicKey: editorKeys.sigPublicKey,
+          },
+          sealedAt: now,
+        })
+      ).toEqual({ blockedAt: undefined, restoredAt: [] });
+      expect(
+        (
+          await send(
+            'POST',
+            `/api/relics/${RELIC_ID}/versions/2/key`,
+            {},
+            owner
+          )
+        ).status
+      ).toBe(200);
+
+      // The machine's next republish was made from the version before.
+      const stale = await send('POST', `/api/relics/${RELIC_ID}/republish`, {
+        ...republishBody(published.publishToken),
+        recipients: 2,
+        base_version: 1,
+      });
+      expect(stale.body['code']).toBe('version_moved');
+    });
+
+    test('a level lowered mid-upload refuses the seal', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'edit');
+      const editor = await register('editor@example.com');
+      expect((await joinToEdit(editor, link)).status).toBe(201);
+      const opened = await openVersion(editor, 1, link.proof);
+      const sealing = await sealBody(
+        editor,
+        opened,
+        randomBytes(16),
+        link.proof
+      );
+      await setLevel(owner, link.id, 'comment', 'link');
+      const refused = await complete(editor, sealing.body, link.proof);
+      expect(refused.body['code']).toBe('level_required');
+      expect((await store.getRelic(RELIC_ID))?.sealedVersion).toBe(1);
+      expect(await store.getSeal(RELIC_ID, 2)).toBeUndefined();
+    });
+
+    for (const bumps of [true, false]) {
+      test(`a level lowered while the seal is written loses it (${
+        bumps ? 'with' : 'before'
+      } the epoch bump)`, async () => {
+        const published = await publishSealed(owner);
+        const editor = await register('editor@example.com');
+        await grantTo(owner, editor, published.versionKey);
+        await setLevel(owner, editor.identityId as string, 'edit');
+        const opened = await openVersion(editor, 1);
+        const sealing = await sealBody(editor, opened, randomBytes(16));
+        const putSeal = store.putSeal.bind(store);
+        store.putSeal = async (row) => {
+          // Past the level check, before the relik moves to the new version.
+          if (bumps) {
+            await setLevel(owner, editor.identityId as string, 'comment');
+          } else {
+            await store.updateGrant(
+              RELIC_ID,
+              editor.identityId as string,
+              (current) => ({ ...current, level: levelRow('comment') })
+            );
+          }
+          return putSeal(row);
+        };
+        const refused = await complete(editor, sealing.body);
+        expect(refused.body['code']).toBe(
+          bumps ? 'recipients_changed' : 'level_required'
+        );
+        const row = await store.getRelic(RELIC_ID);
+        expect([row?.sealedVersion, row?.editorSealedVersion]).toEqual([
+          1,
+          undefined,
+        ]);
+        expect(await store.getSeal(RELIC_ID, 2)).toBeUndefined();
+        expect(await store.listWraps(RELIC_ID, 2)).toEqual([]);
+      });
+    }
+
+    test('removing a person mid-upload blocks their seal and their link editing', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'edit');
+      const editor = await register('editor@example.com');
+      await grantTo(owner, editor, published.versionKey);
+      await setLevel(owner, editor.identityId as string, 'edit');
+      expect((await joinToEdit(editor, link)).status).toBe(201);
+      const opened = await openVersion(editor, 1, link.proof);
+      const sealing = await sealBody(
+        editor,
+        opened,
+        randomBytes(16),
+        link.proof
+      );
+      const removed = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/revocations`,
+        {
+          attestation: await attest(owner, 'revoke', RELIC_ID, [
+            {
+              kind: 'revocation',
+              statement: {
+                at: now,
+                grantee_identity_id: editor.identityId,
+                owner_identity_id: owner.identityId,
+                relic_id: RELIC_ID,
+              },
+            },
+            {
+              kind: 'republish',
+              statement: {
+                at: now,
+                owner_identity_id: owner.identityId,
+                previous_version: 1,
+                reason: 'rekey',
+                relic_id: RELIC_ID,
+              },
+            },
+            {
+              kind: 'editor_block',
+              statement: {
+                at: now,
+                identity_id: editor.identityId,
+                owner_identity_id: owner.identityId,
+                relic_id: RELIC_ID,
+              },
+            },
+          ]),
+          renderer_class: 'markdown',
+          declared_size_bytes: 64,
+          declared_ciphertext_bytes: encryptedSize(64),
+        },
+        owner
+      );
+      expect(removed.status).toBe(200);
+      const refused = await complete(editor, sealing.body, link.proof);
+      expect(refused.status).toBeGreaterThanOrEqual(400);
+      expect((await store.getRelic(RELIC_ID))?.sealedVersion).toBe(1);
+      const again = await openVersion(editor, 1, link.proof);
+      expect(again.response.body['code']).toBe('level_required');
+    });
+
+    test('an editor waits for another upload, which its owner can cancel', async () => {
+      const published = await publishSealed(owner);
+      const first = await register('first@example.com');
+      const second = await register('second@example.com');
+      for (const who of [first, second]) {
+        await grantTo(owner, who, published.versionKey);
+        await setLevel(owner, who.identityId as string, 'edit');
+      }
+      const held = await openVersion(first, 1);
+      expect(held.response.status).toBe(200);
+      const waiting = await openVersion(second, 1);
+      expect(waiting.response.body['code']).toBe('version_conflict');
+      expect(waiting.response.body['retry_after_seconds']).toBeGreaterThan(0);
+      expect((await openVersion(owner, 1)).response.status).toBe(200);
+
+      const retried = await openVersion(first, 1);
+      expect(retried.response.body['code']).toBe('version_conflict');
+      const mine = await openVersion(owner, 1);
+      expect(
+        (
+          await send(
+            'POST',
+            `/api/relics/${RELIC_ID}/edits/cancel`,
+            { version: mine.version },
+            owner
+          )
+        ).body
+      ).toEqual({ cancelled: true });
+      expect((await openVersion(second, 1)).response.status).toBe(200);
     });
 
     test('an old publisher and a new link cannot cross', async () => {

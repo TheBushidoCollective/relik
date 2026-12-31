@@ -260,7 +260,9 @@ relic_revoke_link(relic_id: "0a2c...", link_id: "ab12...")
   and save values; it is what a link relik does today, so use it unless the
   user says otherwise.
 - An `edit` link is made only by the owner in the browser. `relic_create_link`
-  with `level: "edit"` returns that page.
+  with `level: "edit"` returns that page. People with edit access upload new
+  versions in the browser; `relic_republish` then answers `version_moved` until
+  their change is in your file.
 - A link keeps working across republishes, at the same URL. `versions: "all"`
   also opens earlier versions.
 - The secret is saved in `publish-state.json` on this machine and never sent to

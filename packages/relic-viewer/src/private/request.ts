@@ -31,6 +31,8 @@ export interface AccessView {
   readonly sealedVersion: number | null;
   readonly readableVersions: readonly number[];
   readonly settings: RelicSettingsJSON | null;
+  /** Whether editing is on for this relik's owner. */
+  readonly edits: boolean;
 }
 
 function nullableNumber(value: unknown): number | null {
@@ -95,6 +97,7 @@ export async function loadAccess(
       (version): version is number => typeof version === 'number'
     ),
     settings: (readField(body, 'settings') as RelicSettingsJSON | null) ?? null,
+    edits: readField(readField(body, 'sharing'), 'edits') === true,
   };
 }
 

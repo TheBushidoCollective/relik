@@ -40,6 +40,22 @@ export interface ServedWrap {
 }
 
 /** Grants and links include their selected versions and all subsequently sealed versions. */
+/** The owner's own signed `grant` statement for a grant row. */
+export function signedGrant(
+  grant: GrantRow
+):
+  | { statement: Record<string, unknown>; identitySignature: string }
+  | undefined {
+  return (
+    grant.grantStatement ??
+    grant.attestation.statements.find(
+      (item) =>
+        item.kind === 'grant' &&
+        item.statement['grantee_identity_id'] === grant.granteeIdentityId
+    )
+  );
+}
+
 export function grantCovers(
   grant: Pick<GrantRow, 'versions'>,
   version: number
@@ -405,15 +421,15 @@ export function sharingAllowed(config: RelicConfig, email: string): boolean {
 
 export interface SharingJSON {
   readonly links: boolean;
+  /** Edit links, edit invitations and browser editing: the same gate as links. */
+  readonly edits: boolean;
   readonly link_publish: RelicConfig['linkPublish'];
 }
 
 /** What a client reads to know whether sharing is on for an owner. */
 export function sharingJson(config: RelicConfig, email: string): SharingJSON {
-  return {
-    links: sharingAllowed(config, email),
-    link_publish: config.linkPublish,
-  };
+  const on = sharingAllowed(config, email);
+  return { links: on, edits: on, link_publish: config.linkPublish };
 }
 
 export function requireSharing(env: PrivateEnv, owner: IdentityRecord): void {
