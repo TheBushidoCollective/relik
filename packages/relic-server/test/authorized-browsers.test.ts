@@ -494,7 +494,58 @@ async function authorize(
   return enrolled.browser;
 }
 
-async function removeBrowser(owner: Person, id: string): Promise<Answer> {
+function deviceRevocation(owner: Person, deviceId: string) {
+  return {
+    kind: 'device_revocation',
+    statement: {
+      at: now,
+      device_id: deviceId,
+      owner_identity_id: owner.identityId,
+    },
+  };
+}
+
+async function rows<T>(owner: Person, path: string, key: string): Promise<T[]> {
+  const answer = await send(path, undefined, owner.cookie);
+  expect(outcome(answer)).toEqual(ok());
+  return answer.body[key] as T[];
+}
+
+async function browserRow(
+  owner: Person,
+  id: string
+): Promise<BrowserListRowJSON | undefined> {
+  const listed = await rows<BrowserListRowJSON>(
+    owner,
+    '/api/browsers',
+    'browsers'
+  );
+  return listed.find((row) => row.browser_id === id);
+}
+
+async function deviceRowOf(
+  owner: Person,
+  id: string
+): Promise<DeviceListRowJSON> {
+  const listed = await rows<DeviceListRowJSON>(
+    owner,
+    '/api/devices',
+    'devices'
+  );
+  return listed.find((row) => row.device_id === id) as DeviceListRowJSON;
+}
+
+/**
+ * Removes a browser as the dashboard does: one tap signs the removal and the
+ * revocation of every machine the list says it takes, unless told otherwise.
+ */
+async function removeBrowser(
+  owner: Person,
+  id: string,
+  machines?: readonly string[]
+): Promise<Answer> {
+  const revoked =
+    machines ?? (await browserRow(owner, id))?.removal_cascade.device_ids ?? [];
   return send(
     `/api/browsers/${id}/revoke`,
     {
@@ -1645,6 +1696,29 @@ describe('removal', () => {
     expect(
       (await store.getDevice(machine.id))?.browserAuthority
     ).toBeUndefined();
+  });
+
+  test('nothing is removed until every cascaded machine has a revocation', async () => {
+    const owner = await register('owner@example.com');
+    const bad = await authorize(owner, 'bad');
+    const taken = (await certifyDevice(owner, bad)).machine;
+    const unrelated = (await certifyDevice(owner)).machine;
+
+    expect(await removeBrowser(owner, bad.id, [])).toMatchObject({
+      status: 409,
+      body: { code: 'device_revocations_required', device_ids: [taken.id] },
+    });
+    for (const machines of [
+      [taken.id, unrelated.id],
+      [taken.id, taken.id],
+    ]) {
+      expect(outcome(await removeBrowser(owner, bad.id, machines))).toEqual(
+        refused(400, 'invalid_browser', 'statement')
+      );
+    }
+    expect((await store.getBrowser(bad.id))?.revokedAt).toBeUndefined();
+    expect((await store.getDevice(taken.id))?.revokedAt).toBeUndefined();
+    expect((await store.getDevice(unrelated.id))?.revokedAt).toBeUndefined();
   });
 
   test('replacing the identity removes the old browsers', async () => {

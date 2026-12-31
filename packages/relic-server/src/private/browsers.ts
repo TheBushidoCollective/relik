@@ -833,10 +833,16 @@ export async function removeCascade(
     for (const { deviceId, browserAuthority } of devices) {
       if (deviceId === from.deviceId || fenced.has(deviceId)) continue;
       const granter =
-        device.browserAuthority?.attestation.browser?.assertion.browser_id;
-      if (approver !== undefined && browsers.has(approver)) {
-        await fenceDevice(env, owner, device.deviceId);
-        devices.add(device.deviceId);
+        browserAuthority?.attestation.browser?.assertion.browser_id;
+      if (reach.devices.has(deviceId)) {
+        // A machine approved while this removal ran has no signed revocation.
+        await fenceDevice(
+          env,
+          owner,
+          deviceId,
+          signed.has(deviceId) ? revocation : undefined
+        );
+        fenced.add(deviceId);
         grew = true;
       } else if (granter !== undefined && reach.browsers.has(granter)) {
         await env.store.updateDevice(deviceId, (current) => {

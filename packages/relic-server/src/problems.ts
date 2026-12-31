@@ -418,6 +418,8 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   invalid_browser: 'Invalid authorized browser payload',
   browser_authority_required: 'This machine may not authorize browsers',
   browser_limit_reached: 'This address has too many authorized browsers',
+  device_revocations_required:
+    'Sign the revocation of every machine this removes',
   link_not_found: 'No such link',
   link_revoked: 'This link was turned off',
   link_expired: 'This link expired',

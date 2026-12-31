@@ -314,6 +314,16 @@ function deviceRow(
     authorizes_browsers:
       record.revokedAt === undefined && record.browserAuthority !== undefined,
     approved_by_browser: record.cert.browser?.assertion.browser_id ?? null,
+    authority_granted_by_browser:
+      record.browserAuthority?.attestation.browser?.assertion.browser_id ??
+      null,
+    browser_authority_granted_at:
+      record.browserAuthority === undefined
+        ? null
+        : iso(record.browserAuthority.grantedAt),
+    removal_cascade: removalCascade(browsers, devices, {
+      deviceId: record.deviceId,
+    }),
   };
 }
 
