@@ -20,6 +20,7 @@ import {
 } from './access-log.ts';
 import { mountIdentitySetup } from './account-setup.ts';
 import {
+  type DeviceNotice,
   deviceApprovalSection,
   devicesSection,
   type LinkHolder,
@@ -95,7 +96,7 @@ export function renderPrivateDashboard(
 async function render(
   host: HTMLElement,
   ctx: PrivateDashboardContext,
-  notice?: string
+  notice?: DeviceNotice
 ): Promise<void> {
   try {
     const state = await privateKeysOf(ctx.deps).loadIdentityState(ctx.deps);
@@ -133,8 +134,8 @@ async function render(
             () => []
           ),
           ...(notice === undefined ? {} : { notice }),
-          onChanged: (message) => {
-            void render(host, ctx, message);
+          onChanged: (text, bad = false) => {
+            void render(host, ctx, { text, bad });
           },
         })
       );

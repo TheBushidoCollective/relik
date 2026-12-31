@@ -19,6 +19,7 @@ import {
   shareMailtoUrl,
 } from '@relic/format';
 import {
+  NOT_A_RELIC_ID,
   type PublishDeps,
   PublishError,
   postJson,
@@ -105,13 +106,7 @@ export async function shareRelic(
   // 1. Refuse a non-id, including a share URL, with no_local_publish_state,
   //    using the message pattern at comments.ts:892-899.
   if (!isValidRelicId(input.relic_id)) {
-    throw new PublishError(
-      'no_local_publish_state',
-      `"${input.relic_id}" is not a relik id. These tools take the 26-character id ` +
-        'the original publish returned, never the share URL: the URL carries ' +
-        'the key in its fragment, and passing it would put the key in this ' +
-        'transcript for nothing.'
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
 
   // 2. Load local state. If the relic is missing, refuse with no_local_publish_state:

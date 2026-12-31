@@ -32,6 +32,7 @@ import {
   revokeLink,
 } from '../src/links.ts';
 import {
+  listPrivateRelics,
   privateVersionKey,
   publishPrivate,
   republishPrivate,
@@ -728,6 +729,87 @@ describe('a link the owner did not authorize gets no wrap', () => {
     const shown = await showPrivateRelic(w.deps, published.relic_id);
     expect(shown.links[0]?.status).toBe('revoked');
     expect(shown.links[0]?.url).toBeUndefined();
+  });
+});
+
+describe('relic_list shows a link only as the service reports it', () => {
+  async function listed(w: World, deps = w.deps) {
+    const rows = await listPrivateRelics(deps);
+    return rows.flatMap((row) => row.links);
+  }
+
+  async function madeLink(w: World) {
+    const published = await publishPrivateWithLink(
+      { path: SOURCE_PATH, link: 'view' },
+      w.deps
+    );
+    if (published.link === null) throw new Error('no link was made');
+    return published.link;
+  }
+
+  test('a live link has its URL, and the level the owner set since', async () => {
+    const w = await world();
+    const link = await madeLink(w);
+    const statement: StatementMap['access_level'] = {
+      at: Date.now(),
+      level: 'comment',
+      owner_identity_id: w.owner.identityId,
+      relic_id: (w.state.created[0]?.['statement'] as { relic_id: string })
+        .relic_id,
+      subject_id: link.link_id,
+      subject_kind: 'link',
+    };
+    (w.state.links[0] as Body)['level_statement'] = {
+      statement,
+      identity_signature: await signed(
+        'access_level',
+        statement,
+        w.owner.keys.sig.privateKey
+      ),
+    };
+    expect(await listed(w)).toMatchObject([
+      { status: 'live', level: 'comment', url: link.url },
+    ]);
+  });
+
+  test('a link turned off in the browser has no URL', async () => {
+    const w = await world();
+    const link = await madeLink(w);
+    (w.state.links[0] as Body)['revoked_at'] = new Date().toISOString();
+    const rows = await listed(w);
+    expect(rows).toMatchObject([{ link_id: link.link_id, status: 'revoked' }]);
+    expect(rows[0]?.url).toBeUndefined();
+
+    w.state.links.length = 0;
+    const gone = await listed(w);
+    expect(gone[0]?.status).toBe('not_found');
+    expect(gone[0]?.url).toBeUndefined();
+  });
+
+  test('with the service unreachable the link is unverified, with no URL anywhere', async () => {
+    const w = await world();
+    const link = await madeLink(w);
+    const offline = {
+      ...w.deps,
+      fetch: (async () => {
+        throw new TypeError('network down');
+      }) as unknown as typeof globalThis.fetch,
+    };
+    const rows = await listed(w, offline);
+    expect(rows).toMatchObject([{ status: 'unverified' }]);
+    expect(rows[0]?.url).toBeUndefined();
+    const response = await handleMessage(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'relic_list', arguments: {} },
+      },
+      offline
+    );
+    const text = JSON.stringify(response);
+    expect(text).toContain('unverified');
+    expect(text).not.toContain(new URL(link.url).hash);
   });
 });
 

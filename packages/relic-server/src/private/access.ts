@@ -78,6 +78,29 @@ export function linkLive(link: LinkRow, now: number): boolean {
   );
 }
 
+/** Every link whose creation committed, turned-off ones included. */
+export async function committedLinks(
+  env: PrivateEnv,
+  row: RelicRow
+): Promise<LinkRow[]> {
+  if (row.linkIds === undefined) return [];
+  const committed = new Set(row.linkIds);
+  return (await env.store.listLinks(row.id)).filter((link) =>
+    committed.has(link.linkId)
+  );
+}
+
+/** One committed link, or undefined. */
+export async function committedLink(
+  env: PrivateEnv,
+  row: RelicRow,
+  linkId: string
+): Promise<LinkRow | undefined> {
+  return row.linkIds?.includes(linkId) === true
+    ? env.store.getLink(row.id, linkId)
+    : undefined;
+}
+
 /**
  * The recipient set R for a relic at this moment (plan 4.12): the owner's
  * key, every owner device that is not revoked and not expired, the recovery
@@ -127,7 +150,7 @@ export async function recipientCoverage(
     }
   }
   if (options.withoutLinks !== true) {
-    for (const link of await env.store.listLinks(row.id)) {
+    for (const link of await committedLinks(env, row)) {
       if (linkLive(link, env.now) && !keys.has(link.kemKeyId)) {
         keys.set(link.kemKeyId, (version) => grantCovers(link, version));
       }

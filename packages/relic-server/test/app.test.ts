@@ -2928,6 +2928,31 @@ describe('the abuse form', () => {
     expect(JSON.stringify(reports)).not.toContain(key);
   });
 
+  test('keeps no pasted link secret from any field, and no bare key as an ID', async () => {
+    const secret = 's1BBBBBBBBBBBBBBBBBBBBBB';
+    const id = generateRelicId();
+    const link = `https://relic.example/${id}#${secret}`;
+    const form = new FormData();
+    form.set('relic_id', link);
+    form.set('category', 'phishing');
+    form.set('description', `see ${link} and the key ${secret}`);
+    form.set('reference', `https://relic.example/${id}%23${secret}`);
+    expect(
+      (await app.fetch(req('/abuse', { method: 'POST', body: form }))).status
+    ).toBe(202);
+    expect(JSON.stringify(await app.store.readAbuseReports())).not.toContain(
+      secret
+    );
+
+    form.set('relic_id', secret);
+    expect(
+      (await app.fetch(req('/abuse', { method: 'POST', body: form }))).status
+    ).toBe(400);
+    // The page cuts the fragment before it is sent at all.
+    const page = await (await app.fetch(req('/abuse'))).text();
+    expect(page).toContain("addEventListener('submit'");
+  });
+
   test('requires authority and reference on legal process', async () => {
     const form = new FormData();
     form.set('relic_id', generateRelicId());

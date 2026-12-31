@@ -76,6 +76,7 @@ import {
 } from './identity.ts';
 import {
   isDeleted,
+  committedLinks,
   grantCovers,
   invitationRevokedByEpoch,
   logAccess,
@@ -87,7 +88,6 @@ import {
   removeWrapsUpTo,
   requireRead,
   requireSharing,
-  servedWrap,
   standingOf,
   type ServedWrap,
 } from './access.ts';
@@ -1565,7 +1565,7 @@ export async function recipientsState(
     recipient_key_ids: await recipientKeys(env, row, owner),
     // Turned-off links stay, each with its owner-signed revocation.
     links: await Promise.all(
-      (await env.store.listLinks(row.id)).map((link) =>
+      (await committedLinks(env, row)).map((link) =>
         linkJson(env, link, { escrow: ownerSession })
       )
     ),
@@ -1698,27 +1698,15 @@ export async function deliverKey(
       throw new ProblemError('private_access_denied', { relic_id: row.id });
     wrap = await requireRead(env, row, owner, me, version);
   } else if (caller.kind === 'link') {
-    if (caller.email !== undefined) {
-      me = await currentIdentity(env, caller.email);
-      wrap =
-        me === undefined
-          ? undefined
-          : await servedWrap(env, row, owner, me, version);
+    // A caller who sends a link proof opens with the link's key, signed in or
+    // not: another wrap of theirs would not open with it.
+    link = await provenLink(env, row, caller.request);
+    if (link === undefined) {
+      throw new ProblemError('link_not_found', { relic_id: row.id });
     }
-    if (
-      wrap === undefined ||
-      version > (row.sealedVersion ?? 0) ||
-      isDeleted(row, version)
-    ) {
-      me = undefined;
-      link = await provenLink(env, row, caller.request);
-      if (link === undefined) {
-        throw new ProblemError('link_not_found', { relic_id: row.id });
-      }
-      wrap = await recipientWrap(env, row, version, link.kemKeyId, (v) =>
-        grantCovers(link!, v)
-      );
-    }
+    wrap = await recipientWrap(env, row, version, link.kemKeyId, (v) =>
+      grantCovers(link!, v)
+    );
   } else {
     if (caller.kind === 'publish') {
       if (!(await publishTokenOk(row, caller.token))) {

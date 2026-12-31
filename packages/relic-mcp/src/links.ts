@@ -33,7 +33,13 @@ import {
   privateVersionKey,
   publishPrivate,
 } from './private.ts';
-import { PublishError, type PublishDeps, ServerRefusal } from './publish.ts';
+import {
+  NOT_A_RELIC_ID,
+  NOT_A_TOOL_ID,
+  PublishError,
+  type PublishDeps,
+  ServerRefusal,
+} from './publish.ts';
 import { postAsPublisher } from './publisher.ts';
 import {
   loadPrivatePublishState,
@@ -73,10 +79,7 @@ export interface CreateLinkResult {
 
 function requireRelicId(relicId: string): void {
   if (!isValidRelicId(relicId)) {
-    throw new PublishError(
-      'local_link_invalid',
-      'relic_id is the 26-character relik id, never a share URL.'
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
 }
 
@@ -270,10 +273,7 @@ export async function revokeLink(
   const { relic_id: relicId, link_id: linkId } = input;
   requireRelicId(relicId);
   if (!LINK_ID_RE.test(linkId)) {
-    throw new PublishError(
-      'local_link_invalid',
-      'link_id is the 64-character id relic_show reports, never the link URL.'
-    );
+    throw new PublishError('local_id_invalid', NOT_A_TOOL_ID);
   }
   const { pin, entry, signer } = await deviceSession(deps);
   const statement: StatementMap['link_revocation'] = {

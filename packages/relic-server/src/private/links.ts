@@ -34,6 +34,8 @@ import type {
 } from '../store.ts';
 import {
   isDeleted,
+  committedLink,
+  committedLinks,
   linkLive,
   logAccess,
   ownerRecord,
@@ -370,10 +372,45 @@ async function point(
   }
 }
 
+/** A publisher that cannot wrap to links has a version open: its seal would leave a new link out. */
+function assertNoLegacyUpload(env: PrivateEnv, row: RelicRow): void {
+  const open = row.legacyUpload;
+  if (
+    open !== undefined &&
+    open.version === row.version &&
+    open.version > (row.sealedVersion ?? 0) &&
+    open.until > env.now
+  ) {
+    throw new ProblemError('version_conflict', {
+      relic_id: row.id,
+      detail:
+        'An older publisher is uploading a new version. Make the link once it has finished.',
+    });
+  }
+}
+
+/** Removes what a create that never committed wrote. */
+async function discardLink(env: PrivateEnv, link: LinkRow): Promise<void> {
+  try {
+    await env.store.deleteLink(link.relicId, link.linkId);
+    // Another link holding this key owns its wraps.
+    const shared = (await env.store.listLinks(link.relicId)).some(
+      (other) => other.kemKeyId === link.kemKeyId
+    );
+    if (!shared) {
+      await env.store.deleteWraps(link.relicId, {
+        recipientKeyId: link.kemKeyId,
+      });
+    }
+  } catch (cleanup) {
+    console.error('relic: link rollback failed:', cleanup);
+  }
+}
+
 /**
- * `POST /api/relics/{id}/links`. The wraps and the link row are written first,
- * then one compare-and-swap moves the access epoch, so a seal that did not see
- * the link fails and retries.
+ * `POST /api/relics/{id}/links`. The link row and its wraps are written first,
+ * then one compare-and-swap names the link on the relik and moves the access
+ * epoch, so the link appears at once and a seal that did not see it retries.
  */
 export async function createLink(
   env: PrivateEnv,
@@ -405,6 +442,12 @@ export async function createLink(
       ? undefined
       : parseOwnerSeal(rawLabel, LABEL_MAX_BYTES, 'label');
 
+  // A repeated submission of a link that committed answers with that link.
+  const made = await committedLink(env, row, statement.link_id);
+  if (made?.signature === signed.signature && made.verifier === verifier) {
+    return linkJson(env, made, { escrow: device === undefined });
+  }
+
   const kem = await point(statement.kem_public_key, 'ECDH', 'kem_public_key');
   await point(statement.sig_public_key, 'ECDSA', 'sig_public_key');
   const kemKeyId = await kemKeyIdHex(kem);
@@ -422,11 +465,14 @@ export async function createLink(
     refuse('link_key');
   }
   if (
-    links.filter((link) => linkLive(link, env.now)).length >=
-    PRIVATE_SHARE_MAX_LINKS
+    links.filter(
+      (link) =>
+        row.linkIds?.includes(link.linkId) === true && linkLive(link, env.now)
+    ).length >= PRIVATE_SHARE_MAX_LINKS
   ) {
     throw new ProblemError('link_limit');
   }
+  assertNoLegacyUpload(env, row);
 
   const sealed = row.sealedVersion;
   if (sealed === undefined) {
@@ -515,7 +561,11 @@ export async function createLink(
 
   const epochAtStart = row.accessEpoch ?? 0;
   const commitEpoch = epochAtStart + 1;
-  let created = false;
+  // The row is reserved first and create-only, so only the request that made it
+  // writes wraps or cleans up. It stays invisible until the relik names it.
+  if (!(await env.store.putLink(link))) refuse('link_id');
+  let committed: RelicRow | undefined;
+  let failure: unknown;
   try {
     for (const wrap of wraps) {
       const record: WrapRow = {
@@ -533,14 +583,13 @@ export async function createLink(
         (current) => (current.epoch ?? 0) < commitEpoch
       );
     }
-    created = await env.store.putLink(link);
-    if (!created) refuse('link_id');
-    const committed = await env.store.updateRelic(row.id, (cur) => {
+    committed = await env.store.updateRelic(row.id, (cur) => {
       const deleted = versions.find((version) => isDeleted(cur, version));
       if (deleted !== undefined) {
         throw new ProblemError('version_deleted', { version: deleted });
       }
-      // The epoch also guards the link limit: another create moves it.
+      // The epoch also guards the link limit and a revoked machine: another
+      // create and a device revocation both move it.
       if (
         cur.sealedVersion !== sealed ||
         (cur.accessEpoch ?? 0) !== epochAtStart
@@ -549,17 +598,24 @@ export async function createLink(
           current_version: cur.version,
         });
       }
-      return { ...cur, accessEpoch: commitEpoch };
+      assertNoLegacyUpload(env, cur);
+      return {
+        ...cur,
+        accessEpoch: commitEpoch,
+        linkIds: [...(cur.linkIds ?? []), link.linkId],
+      };
     });
-    if (committed === undefined) throw new ProblemError('relic_removed');
   } catch (error) {
-    try {
-      if (created) await env.store.deleteLink(row.id, link.linkId);
-      await env.store.deleteWraps(row.id, { recipientKeyId: kemKeyId });
-    } catch (cleanup) {
-      console.error('relic: link rollback failed:', cleanup);
+    failure = error;
+  }
+  if (committed === undefined) {
+    // A lost response can hide a commit that did land: the stored row decides.
+    const stored = await env.store.getRelic(row.id).catch(() => null);
+    if (stored?.linkIds?.includes(link.linkId) !== true) {
+      // Unreadable: leave the rows, which stay invisible unless committed.
+      if (stored !== null) await discardLink(env, link);
+      throw failure ?? new ProblemError('relic_removed');
     }
-    throw error;
   }
   await logAccess(env, owner.identityId, row.id, 'link_create', {
     version: sealed,
@@ -577,7 +633,7 @@ export async function listLinks(
 ): Promise<LinkJSON[]> {
   const { row, device } = await ownerOrDevice(env, input);
   return Promise.all(
-    (await env.store.listLinks(row.id)).map((link) =>
+    (await committedLinks(env, row)).map((link) =>
       linkJson(env, link, { escrow: device === undefined })
     )
   );
@@ -594,7 +650,7 @@ export async function revokeLink(
 ): Promise<LinkJSON> {
   const caller = await ownerOrDevice(env, input);
   const { row, owner, device } = caller;
-  const link = await env.store.getLink(row.id, input.linkId);
+  const link = await committedLink(env, row, input.linkId);
   if (link === undefined) throw new ProblemError('link_not_found');
   let marked = link;
   if (link.revokedAt === undefined) {
@@ -779,7 +835,7 @@ export async function setLevels(
         }))
       );
     } else {
-      const link = await env.store.getLink(row.id, id);
+      const link = await committedLink(env, row, id);
       if (link === undefined) throw new ProblemError('link_not_found');
       if (link.revokedAt !== undefined) {
         throw new ProblemError('link_revoked');

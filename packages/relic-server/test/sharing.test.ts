@@ -44,7 +44,15 @@ import { MemoryStorage } from '../src/storage.ts';
 import { MemoryStore, type RelicStore } from '../src/store.ts';
 import { fakeAuthenticator } from './fake-authenticator.ts';
 import { fakeGcs, storeOn } from './fake-gcs.ts';
-import { DAY, NOW, RELIC_ID } from './private-fixtures.ts';
+import {
+  attestation,
+  DAY,
+  grant,
+  NOW,
+  RELIC_ID,
+  seal,
+  wrap as wrapRow,
+} from './private-fixtures.ts';
 
 type FakeAuthenticator = Awaited<ReturnType<typeof fakeAuthenticator>>;
 type Body = Record<string, unknown>;
@@ -249,12 +257,15 @@ async function wrap(
 interface Published {
   readonly versionKey: Uint8Array;
   readonly publishToken: string;
+  readonly deviceId: string;
+  readonly deviceKeys: IdentityKeys;
 }
 
 /** A private relik published by the owner's approved machine, sealed at version 1. */
 async function publishSealed(
   owner: Person,
-  extras: Body = {}
+  extras: Body = {},
+  beforeUpload?: (publishToken: string) => Promise<void>
 ): Promise<Published> {
   const keys = await generateIdentityKeys();
   const deviceId = await deviceIdOf(keys.kemPublicKey, keys.sigPublicKey);
@@ -327,6 +338,7 @@ async function publishSealed(
     status: 200,
     code: undefined,
   });
+  await beforeUpload?.(granted.body['publish_token'] as string);
   storage.put(RELIC_ID, content);
 
   const versionKey = randomBytes(16);
@@ -364,6 +376,8 @@ async function publishSealed(
   return {
     versionKey,
     publishToken: granted.body['publish_token'] as string,
+    deviceId,
+    deviceKeys: keys,
   };
 }
 
@@ -372,11 +386,13 @@ interface Link {
   readonly proof: string;
 }
 
-async function makeLink(
+/** A link creation request, signed by the owner or by the publishing machine. */
+async function linkRequest(
   owner: Person,
   published: Published,
-  level: AccessLevel
-): Promise<Link> {
+  level: AccessLevel,
+  by: 'identity' | 'device' = 'identity'
+): Promise<{ body: Body; link: Link }> {
   const secret = generateLinkSecret();
   const secrets = await deriveLinkSecrets(secret, RELIC_ID);
   const keys = await generateIdentityKeys();
@@ -390,16 +406,23 @@ async function makeLink(
     owner_identity_id: owner.identityId as string,
     relic_id: RELIC_ID,
     sig_public_key: encodeBase64url(keys.sigPublicKey),
-    signer_id: owner.identityId as string,
+    signer_id:
+      by === 'device' ? published.deviceId : (owner.identityId as string),
     versions: [1],
   };
-  const response = await send(
-    'POST',
-    `/api/relics/${RELIC_ID}/links`,
-    {
+  return {
+    link: {
+      id: secrets.linkId,
+      proof: encodeLinkProof(secrets.linkId, secrets.linkAuth),
+    },
+    body: {
       statement,
-      signature: await sign(ownerKeys, 'link_grant', statement),
-      signer_kind: 'identity',
+      signature: await sign(
+        by === 'device' ? published.deviceKeys : ownerKeys,
+        'link_grant',
+        statement
+      ),
+      signer_kind: by,
       link_verifier: secrets.linkVerifier,
       encrypted_bundle: await encryptLinkBundle({
         relicId: RELIC_ID,
@@ -422,16 +445,24 @@ async function makeLink(
           }
         : {}),
     },
-    owner
-  );
+  };
+}
+
+const createLinkWith = (owner: Person, body: Body) =>
+  send('POST', `/api/relics/${RELIC_ID}/links`, body, owner);
+
+async function makeLink(
+  owner: Person,
+  published: Published,
+  level: AccessLevel
+): Promise<Link> {
+  const { body, link } = await linkRequest(owner, published, level);
+  const response = await createLinkWith(owner, body);
   expect({ status: response.status, code: response.body['code'] }).toEqual({
     status: 201,
     code: undefined,
   });
-  return {
-    id: secrets.linkId,
-    proof: encodeLinkProof(secrets.linkId, secrets.linkAuth),
-  };
+  return link;
 }
 
 async function grantTo(owner: Person, reader: Person, versionKey: Uint8Array) {
@@ -512,6 +543,99 @@ async function revokeLink(owner: Person, linkId: string) {
     owner
   );
   expect(response.status).toBe(200);
+}
+
+/** Version 2, sealed, with the owner and any reader wrapped, written as a seal leaves it. */
+async function sealVersionTwo(
+  published: Published,
+  people: readonly Person[]
+): Promise<void> {
+  await store.updateRelic(RELIC_ID, (row) => ({
+    ...row,
+    version: 2,
+    sealedVersion: 2,
+  }));
+  storage.put(`${RELIC_ID}/v2`, randomBytes(64));
+  await store.putSeal(seal(2));
+  for (const who of people) {
+    const sealed = await wrap(
+      (who.keys as IdentityKeys).kemPublicKey,
+      published.versionKey,
+      2
+    );
+    await store.putWrap({
+      ...wrapRow(sealed.recipient_key_id, 2),
+      enc: sealed.enc,
+      ct: sealed.ct,
+    });
+  }
+}
+
+/** A claimed invitation and its index, as an atomic claim leaves them. */
+async function claimInvite(
+  owner: Person,
+  invitee: Person,
+  versions: number[],
+  level: AccessLevel
+): Promise<void> {
+  const inviteId = randomBytes(32).toString('hex');
+  await store.putInvite({
+    relicId: RELIC_ID,
+    inviteId,
+    ownerIdentityId: owner.identityId as string,
+    invitedEmail: invitee.email,
+    invitePublicKey: 'public',
+    versions,
+    expiresAt: now + DAY,
+    createdAt: now,
+    status: 'claimed',
+    claimantIdentityId: invitee.identityId as string,
+    claimedAt: now,
+    wraps: [],
+    claimWraps: versions.map((version) => ({ version, enc: 'enc', ct: 'ct' })),
+    level: levelRow(level),
+    attestation: attestation(),
+  });
+  await store.addInviteClaimIndex(
+    RELIC_ID,
+    invitee.identityId as string,
+    inviteId
+  );
+}
+
+const levelRow = (level: AccessLevel) => ({
+  level,
+  statement: {},
+  identitySignature: 'signature',
+  attestation: attestation(),
+});
+
+const comment = (who: Person, version: number) =>
+  send(
+    'POST',
+    `/api/relics/${RELIC_ID}/comments`,
+    { version, ciphertext: encodeBase64url(randomBytes(40)) },
+    who
+  );
+
+async function revokeDevice(owner: Person, deviceId: string) {
+  return send(
+    'POST',
+    `/api/devices/${deviceId}/revoke`,
+    {
+      attestation: await attest(owner, 'device_revoke', undefined, [
+        {
+          kind: 'device_revocation',
+          statement: {
+            at: now,
+            device_id: deviceId,
+            owner_identity_id: owner.identityId,
+          },
+        },
+      ]),
+    },
+    owner
+  );
 }
 
 const republishBody = (publishToken: string) => ({
@@ -1104,6 +1228,255 @@ for (const backend of backends) {
         (await send('GET', `/api/relics/${RELIC_ID}/access`, undefined, owner))
           .status
       ).toBeGreaterThanOrEqual(400);
+    });
+
+    test('a level given on one version does not reach another', async () => {
+      const published = await publishSealed(owner);
+      const viewThenComment = await register('a@example.com');
+      const commentThenView = await register('b@example.com');
+      await claimInvite(owner, viewThenComment, [1], 'view');
+      await claimInvite(owner, commentThenView, [1], 'comment');
+      await sealVersionTwo(published, [
+        owner,
+        viewThenComment,
+        commentThenView,
+      ]);
+      for (const [reader, level] of [
+        [viewThenComment, 'comment'],
+        [commentThenView, 'view'],
+      ] as const) {
+        await store.putGrant({
+          ...grant(reader.identityId as string),
+          ownerIdentityId: owner.identityId as string,
+          versions: [2],
+          level: levelRow(level),
+        });
+      }
+
+      expect((await comment(viewThenComment, 1)).body['code']).toBe(
+        'level_required'
+      );
+      expect((await comment(viewThenComment, 2)).status).toBe(201);
+      expect((await comment(commentThenView, 1)).status).toBe(201);
+      expect((await comment(commentThenView, 2)).body['code']).toBe(
+        'level_required'
+      );
+    });
+
+    test('saved values name their author only on versions read at comment level', async () => {
+      const published = await publishSealed(owner);
+      const view = await makeLink(owner, published, 'view');
+      expect(
+        (
+          await send(
+            'POST',
+            `/api/relics/${RELIC_ID}/state`,
+            stateWrite(owner),
+            owner
+          )
+        ).status
+      ).toBe(200);
+      const reader = await register('reader@example.com');
+      await sealVersionTwo(published, [owner, reader]);
+      await store.putGrant({
+        ...grant(reader.identityId as string),
+        ownerIdentityId: owner.identityId as string,
+        versions: [2],
+      });
+
+      const listed = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/state/list`,
+        {},
+        { cookie: reader.cookie, proof: view.proof }
+      );
+      expect(listed.status).toBe(200);
+      expect((listed.body['epochs'] as unknown[]).length).toBe(1);
+      expect(listed.text).not.toContain(owner.email);
+      expect(listed.text).toContain('"author":null');
+    });
+
+    test('a view-only grant reads no signing request it is not named in', async () => {
+      const published = await publishSealed(owner);
+      const reader = await register('reader@example.com');
+      await grantTo(owner, reader, published.versionKey);
+      const requestId = encodeBase64url(Buffer.alloc(16, 7));
+      await store.putSigningRequest(RELIC_ID, requestId, {
+        statement: {
+          at: now,
+          ciphertext_sha256: 'a'.repeat(64),
+          consent: 'relic/sign-consent/v1',
+          content_mac: 'a'.repeat(64),
+          layout_sha256: 'a'.repeat(64),
+          order: 'parallel',
+          owner_identity_id: owner.identityId,
+          relic_id: RELIC_ID,
+          request_id: requestId,
+          require_opened: false,
+          signer_id: owner.identityId,
+          signers: [{ email: 'signer@example.com', identity_id: null }],
+          version: 1,
+        },
+        signature: 'signature',
+        signerKind: 'identity',
+        signerId: owner.identityId as string,
+        layoutCiphertext: 'layout',
+        status: 'open',
+        createdAt: now,
+      });
+      await store.updateRelic(RELIC_ID, (row) => ({
+        ...row,
+        signingOpen: { requestId, version: 1 },
+      }));
+      const read = () =>
+        send('POST', `/api/relics/${RELIC_ID}/signing/read`, {}, reader);
+
+      expect((await read()).text).toContain('signer@example.com');
+      await setLevel(owner, reader.identityId as string, 'view');
+      const viewed = await read();
+      expect(viewed.status).toBe(403);
+      expect(viewed.text).not.toContain('@example.com');
+    });
+
+    test('an editor who cannot read older values cannot hide them by carrying', async () => {
+      const published = await publishSealed(owner);
+      expect(
+        (
+          await send(
+            'POST',
+            `/api/relics/${RELIC_ID}/state`,
+            stateWrite(owner),
+            owner
+          )
+        ).status
+      ).toBe(200);
+      const editor = await register('editor@example.com');
+      await sealVersionTwo(published, [owner, editor]);
+      await store.putGrant({
+        ...grant(editor.identityId as string),
+        ownerIdentityId: owner.identityId as string,
+        versions: [2],
+        level: levelRow('edit'),
+      });
+
+      const carried = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/state/carry`,
+        { version: 2, reset: 0, entries: [] },
+        editor
+      );
+      expect(carried.status).toBe(200);
+      const listed = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/state/list`,
+        {},
+        owner
+      );
+      expect(
+        (listed.body['epochs'] as { epoch: number }[]).map((e) => e.epoch)
+      ).toContain(1);
+    });
+
+    test('a signed-in reader opening a link gets the link wrap and no address', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'view');
+      const answer = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/versions/1/key`,
+        {},
+        { cookie: owner.cookie, proof: link.proof }
+      );
+      expect(answer.status).toBe(200);
+      const [row] = await store.listLinks(RELIC_ID);
+      expect((answer.body['wrap'] as Body)['recipient_key_id']).toBe(
+        row!.kemKeyId
+      );
+      expect((answer.body['owner'] as Body)['email']).toBeNull();
+    });
+
+    test('a link submitted twice at once keeps the wraps of the one made', async () => {
+      const published = await publishSealed(owner);
+      const { body, link } = await linkRequest(owner, published, 'view');
+      const putLink = store.putLink.bind(store);
+      // The second submission runs whole while the first is about to store its row.
+      store.putLink = async (row) => {
+        store.putLink = putLink;
+        expect((await createLinkWith(owner, body)).status).toBe(201);
+        return putLink(row);
+      };
+      expect((await createLinkWith(owner, body)).status).toBe(400);
+      expect(
+        (await send('POST', `/api/relics/${RELIC_ID}/versions/1/key`, {}, link))
+          .status
+      ).toBe(200);
+      expect((await createLinkWith(owner, body)).status).toBe(201);
+      expect((await store.getRelic(RELIC_ID))?.linkIds).toEqual([link.id]);
+    });
+
+    test('a link a machine is still making cannot outlive the machine', async () => {
+      const published = await publishSealed(owner);
+      const { body } = await linkRequest(owner, published, 'view', 'device');
+      const putLink = store.putLink.bind(store);
+      store.putLink = async (row) => {
+        store.putLink = putLink;
+        expect((await revokeDevice(owner, published.deviceId)).status).toBe(
+          200
+        );
+        return putLink(row);
+      };
+      const made = await createLinkWith(owner, body);
+      expect(made.status).toBeGreaterThanOrEqual(400);
+      const listed = await send(
+        'POST',
+        `/api/relics/${RELIC_ID}/links/list`,
+        {},
+        owner
+      );
+      expect(listed.body['links']).toEqual([]);
+    });
+
+    test('an upload landing after the lifetime became never is not erased early', async () => {
+      await publishSealed(owner, {}, async (publishToken) => {
+        const set = await send('POST', `/api/relics/${RELIC_ID}/settings`, {
+          publish_token: publishToken,
+          settings: { ttl_days: null },
+        });
+        expect(set.status).toBe(200);
+      });
+      const row = await store.getRelic(RELIC_ID);
+      expect(row?.expiresAt).toBeUndefined();
+      expect(storage.customTimeOf(RELIC_ID)).toBe(row!.privateErasureAt!);
+    });
+
+    test('an old publisher and a new link cannot cross', async () => {
+      const published = await publishSealed(owner);
+      const path = `/api/relics/${RELIC_ID}/republish`;
+      const first = await linkRequest(owner, published, 'view');
+      const beginVersion = store.beginVersion.bind(store);
+      // The link commits between the old client's check and its version.
+      store.beginVersion = async (...args) => {
+        store.beginVersion = beginVersion;
+        expect((await createLinkWith(owner, first.body)).status).toBe(201);
+        return beginVersion(...args);
+      };
+      const raced = await send(
+        'POST',
+        path,
+        republishBody(published.publishToken)
+      );
+      expect(raced.status).toBe(409);
+      expect((await store.getRelic(RELIC_ID))?.version).toBe(1);
+
+      await revokeLink(owner, first.link.id);
+      expect(
+        (await send('POST', path, republishBody(published.publishToken))).status
+      ).toBe(200);
+      const late = await linkRequest(owner, published, 'view');
+      const refused = await createLinkWith(owner, late.body);
+      expect([refused.status, refused.body['code']]).toEqual([
+        409,
+        'version_conflict',
+      ]);
     });
   });
 }

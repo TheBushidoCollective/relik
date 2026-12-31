@@ -142,6 +142,20 @@ async function noPrf(origin: string): Promise<void> {
   );
 }
 
+/** Old publishing closed, this account not offered links. */
+async function closedWithoutLinks(origin: string): Promise<void> {
+  const { sent } = await open(origin, { links: false, linkPublish: 'refused' });
+  await until(() => !go().disabled, 'a publishable review');
+  check(!shown('.pub-public'), 'the closed public choice is not offered');
+  check(one<HTMLInputElement>('.pub-open-me').checked, 'Only me');
+  check(!shown('.pub-open-view'), 'no view link without sharing');
+  check(!shown('.pub-open-comment'), 'no comment link without sharing');
+  go().click();
+  await until(published, 'the result');
+  check(sent('/api/grant')[0]!.body['access'] === 'private', 'private');
+  check(sent('/links').length === 0, 'no link made');
+}
+
 async function unchanged(origin: string): Promise<void> {
   await open(origin, {});
   await until(() => shown('.pub-public') && !go().disabled, 'the old review');
@@ -207,6 +221,7 @@ async function previewAndDays(origin: string): Promise<void> {
 export async function publishSharingCases(origin: string): Promise<void> {
   await commentLink(origin);
   await noPrf(origin);
+  await closedWithoutLinks(origin);
   await unchanged(origin);
   await signsIn(origin);
   await previewAndDays(origin);

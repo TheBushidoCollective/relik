@@ -12,12 +12,23 @@ import {
   type ReviewedPrivateOwner,
 } from './keys.ts';
 
+/** An owner whose every new relik is private. */
+export interface PrivateOnly {
+  /** Whether this owner may also make a view or comment link with it. */
+  readonly links: boolean;
+}
+
 /**
- * Whether the service offers this signed-in owner sharing links. A service that
- * predates them says nothing, and so does one that has them turned off.
+ * Publishing is private only for an owner offered sharing links, and for
+ * everyone once old publishing is closed: the two flags are independent.
+ * Undefined keeps the public choice, as a service that predates both does.
  */
-export function offersSharing(state: IdentityStateJSON): boolean {
-  return readField(readField(state, 'sharing'), 'links') === true;
+export function privateOnly(state: IdentityStateJSON): PrivateOnly | undefined {
+  const sharing = readField(state, 'sharing');
+  const links = readField(sharing, 'links') === true;
+  return links || readField(sharing, 'link_publish') === 'refused'
+    ? { links }
+    : undefined;
 }
 
 /** Why a passkey without PRF cannot publish, once every relik is private. */
@@ -30,8 +41,8 @@ export type PrivateSetupOutcome =
       readonly defaultTtlDays: number;
       readonly maxTtlDays: number;
       readonly owner: ReviewedPrivateOwner;
-      /** Present and true when the owner is offered sharing links. */
-      readonly sharing?: boolean;
+      /** Present when every new relik of this owner is private. */
+      readonly sharing?: PrivateOnly;
     }
   | {
       readonly kind: 'blocked';
@@ -44,7 +55,7 @@ export async function mountPrivatePublishSetup(
   host: HTMLElement,
   deps: ViewerDeps,
   signal: AbortSignal,
-  /** The review already offers sharing, so there is no public choice to name. */
+  /** The review is already private only, so there is no public choice to name. */
   sharing = false
 ): Promise<PrivateSetupOutcome> {
   if (signal.aborted)
@@ -113,13 +124,15 @@ export async function mountPrivatePublishSetup(
   }
 
   const ready = async (owner: ReviewedPrivateOwner): Promise<void> => {
-    const state = await loadReviewedIdentity(deps, owner, signal);
+    const offered = privateOnly(
+      await loadReviewedIdentity(deps, owner, signal)
+    );
     if (!settled)
       finish({
         kind: 'ready',
         ...capability,
         owner,
-        ...(offersSharing(state) ? { sharing: true } : {}),
+        ...(offered === undefined ? {} : { sharing: offered }),
       });
   };
 

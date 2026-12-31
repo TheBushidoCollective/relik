@@ -27,8 +27,9 @@ import {
 } from './private/publish.ts';
 import {
   mountPrivatePublishSetup,
-  offersSharing,
   PRF_REFUSAL,
+  type PrivateOnly,
+  privateOnly,
 } from './private/publish-setup.ts';
 import {
   generateCoverPreview,
@@ -287,7 +288,7 @@ export type PublishPrivateSetup =
       readonly defaultTtlDays: number;
       readonly maxTtlDays: number;
       readonly owner: ReviewedPrivateOwner;
-      readonly sharing?: boolean;
+      readonly sharing?: PrivateOnly;
     }
   | {
       readonly kind: 'blocked';
@@ -324,8 +325,8 @@ export interface PublishReviewAdapter {
     signal: AbortSignal,
     sharing?: boolean
   ) => Promise<PublishPrivateSetup>;
-  /** Whether the signed-in address is offered sharing links. */
-  readonly sharing?: () => Promise<boolean>;
+  /** Present when every new relik of the signed-in address is private. */
+  readonly sharing?: () => Promise<PrivateOnly | undefined>;
   /** Offer a second passkey or recovery holder after a private publish. */
   readonly secondWay?: (slot: HTMLElement, signal: AbortSignal) => void;
   /** Forget any retained incomplete private publication. */
@@ -371,11 +372,11 @@ function browserReviewAdapter(deps: PublishDeps): PublishReviewAdapter {
       mountPrivatePublishSetup(slot, privateDeps, signal, sharing),
     async sharing() {
       try {
-        return offersSharing(await loadIdentityState(privateDeps));
+        return privateOnly(await loadIdentityState(privateDeps));
       } catch (error) {
         // A service with private shares off has no identity route.
         if (error instanceof PrivateRequestError && error.status === 404)
-          return false;
+          return undefined;
         throw error;
       }
     },
@@ -791,11 +792,13 @@ function createPublisher(
     const accessHelp = el('p', 'pub-help');
     accessHelp.id = `${id}-access-help`;
     accessHelp.setAttribute('role', 'status');
-    // Sharing mode: every relik is private, and the choice is which link to
-    // make with it.
+    // Sharing mode: every relik is private, and an owner offered links chooses
+    // which one to make with it.
     const openChoices = el('div', 'pub-open-choices');
     openChoices.hidden = true;
+    const linkChoices = el('div', 'pub-open-links');
     const openChoice = (
+      host: HTMLElement,
       value: SharingChoices['access'],
       text: string,
       help: string
@@ -807,25 +810,30 @@ function createPublisher(
       const note = el('p', 'pub-help', help);
       note.id = `${id}-open-${value}-help`;
       input.setAttribute('aria-describedby', note.id);
-      openChoices.append(reviewChoice(input, text), note);
+      host.append(reviewChoice(input, text), note);
       return input;
     };
     const onlyMe = openChoice(
+      openChoices,
       'me',
       'Only me',
       'You can add people or links at any time.'
     );
     onlyMe.checked = true;
     const linkView = openChoice(
+      linkChoices,
       'view',
       'Anyone with the link can view',
       'They read and download the file. No account needed.'
     );
     const linkComment = openChoice(
+      linkChoices,
       'comment',
       'Anyone with the link can comment',
       'They also read comments, and add their own after confirming an email address.'
     );
+    openChoices.append(linkChoices);
+    const onlyMeHelp = openChoices.querySelector('.pub-help')!;
     const setupStatus = el('p', 'pub-review-status');
     setupStatus.setAttribute('role', 'status');
     const setupSlot = el('div', 'pub-setup-slot');
@@ -1000,7 +1008,7 @@ function createPublisher(
     let privateSettings:
       | Extract<PublishPrivateSetup, { kind: 'ready' }>
       | undefined;
-    /** Whether the signed-in owner is offered sharing links. */
+    /** Whether every new relik of the signed-in owner is private. */
     let sharing = false;
     let coverRevision = 0;
     let coverScope: AbortController | undefined;
@@ -1069,9 +1077,9 @@ function createPublisher(
       accountStatus.textContent = 'Checking your sign-in.';
       let session = await adapter.session();
       if (!live || scope.signal.aborted) return;
-      // Asked before anything can be submitted: an owner who is offered
-      // sharing must never be handed the old public choice.
-      let offered = false;
+      // Asked before anything can be submitted: a private-only owner must never
+      // be handed the old public choice.
+      let offered: PrivateOnly | undefined;
       if (session.kind === 'verified' && adapter.sharing !== undefined) {
         try {
           offered = await adapter.sharing();
@@ -1454,9 +1462,9 @@ function createPublisher(
       ) {
         privateSettings = result;
         setupStatus.textContent = `Private owner: ${result.owner.email}. Review your options, then publish.`;
-        if (result.sharing === true && !sharing) {
+        if (result.sharing !== undefined && !sharing) {
           // Signed in from the private choice: the capability arrives here.
-          setSharing(true);
+          setSharing(result.sharing);
           accountStatus.textContent = `Publishing as ${result.owner.email}`;
           accountSwitch.hidden = false;
         }
@@ -1479,7 +1487,15 @@ function createPublisher(
       updateExpiry();
     };
     const titleHelp = titleField.help.textContent;
-    const setSharing = (on: boolean): void => {
+    const setSharing = (offered: PrivateOnly | undefined): void => {
+      const on = offered !== undefined;
+      // Applied on every answer: another account may differ only in links.
+      const links = offered?.links === true;
+      linkChoices.hidden = !links;
+      if (!links) onlyMe.checked = true;
+      onlyMeHelp.textContent = links
+        ? 'You can add people or links at any time.'
+        : 'You can add people at any time.';
       if (sharing === on) return;
       sharing = on;
       accessLegend.textContent = on ? 'Who can open it' : 'Access';

@@ -35,6 +35,7 @@ import {
   sharingOf,
   shortLinkId,
   turnOffLink,
+  unlockOwner,
 } from './links-section.ts';
 import { privateKeysOf } from './ops.ts';
 
@@ -57,9 +58,14 @@ export interface DevicesContext {
   /** The owner's reliks, for the links each machine made. */
   readonly relics?: Promise<readonly LinkHolder[]>;
   /** The outcome of the last action, carried across the page's re-render. */
-  readonly notice?: string;
+  readonly notice?: DeviceNotice;
   /** Called after a device is revoked or approved. */
-  onChanged(message: string): void;
+  onChanged(message: string, bad?: boolean): void;
+}
+
+export interface DeviceNotice {
+  readonly text: string;
+  readonly bad: boolean;
 }
 
 /** A live link a machine made. */
@@ -74,26 +80,26 @@ interface MadeLinks {
   readonly partial: boolean;
 }
 
-/** Read links only where the listing says a machine may have made one. */
-async function madeLinks(ctx: DevicesContext): Promise<MadeLinks | undefined> {
-  // With sharing off, the dashboard is as it was: links made earlier are still
-  // turned off from each relik's Share panel.
-  if (ctx.relics === undefined || sharingOf(ctx.state)?.links !== true) {
-    return undefined;
-  }
+/** Whether the listing leaves room for a live link this device, or any, signed. */
+function mayHoldLinks(relic: LinkHolder, deviceId?: string): boolean {
+  if (relic.access !== 'private') return false;
+  if (relic.link_devices === undefined) return relic.links !== 0;
+  return deviceId === undefined
+    ? relic.link_devices.length > 0
+    : relic.link_devices.includes(deviceId);
+}
+
+/** The live links machines signed on these reliks, read from the service now. */
+async function readMadeLinks(
+  deps: ViewerDeps,
+  relics: readonly LinkHolder[]
+): Promise<MadeLinks> {
   const byDevice = new Map<string, MadeLink[]>();
   let partial = false;
-  const relics = (await ctx.relics).filter(
-    (relic) =>
-      relic.access === 'private' &&
-      (relic.link_devices === undefined
-        ? relic.links !== 0
-        : relic.link_devices.length > 0)
-  );
   const now = Date.now();
   await Promise.all(
     relics.map(async ({ relic_id: relicId }) => {
-      const links = await listLinks(ctx.deps, relicId).catch(() => {
+      const links = await listLinks(deps, relicId).catch(() => {
         partial = true;
         return [];
       });
@@ -115,6 +121,67 @@ async function madeLinks(ctx: DevicesContext): Promise<MadeLinks | undefined> {
   return { byDevice, partial };
 }
 
+/** What turning a device's links off did. `unread`: some could not be looked for. */
+interface Swept {
+  readonly off: number;
+  readonly failed: number;
+  readonly unread: boolean;
+}
+
+/**
+ * Turn off every link one device signed, as the service holds them now. Run
+ * only after the device is retired: the service then lets it make no more, so
+ * a link committed after the dashboard was drawn, or while the passkey sheet
+ * was open, is found here. Running it again finishes what failed.
+ */
+async function turnOffDeviceLinks(
+  deps: ViewerDeps,
+  identity: UnlockedIdentity,
+  deviceId: string
+): Promise<Swept> {
+  let found: MadeLinks;
+  try {
+    const { owned } = await privateApi<{ owned: LinkHolder[] }>(
+      deps,
+      'GET',
+      '/api/identity/relics'
+    );
+    found = await readMadeLinks(
+      deps,
+      owned.filter((relic) => mayHoldLinks(relic, deviceId))
+    );
+  } catch {
+    return { off: 0, failed: 0, unread: true };
+  }
+  const links = found.byDevice.get(deviceId) ?? [];
+  let failed = 0;
+  for (const { relicId, json } of links) {
+    try {
+      await turnOffLink(deps, identity, relicId, json.link_id);
+    } catch {
+      failed += 1;
+    }
+  }
+  return { off: links.length - failed, failed, unread: found.partial };
+}
+
+function sweptLine({ off, failed, unread }: Swept): string {
+  const parts: string[] = [];
+  if (off > 0) parts.push(`Turned off ${plural(off, 'link')} it made.`);
+  if (failed > 0) {
+    parts.push(`${plural(failed, 'link')} couldn\u2019t be turned off.`);
+  }
+  if (unread) {
+    parts.push('Relik couldn\u2019t check every relik for links it made.');
+  }
+  if (failed > 0 || unread) {
+    parts.push(
+      'Turn them off from this list or from each relik\u2019s Share panel.'
+    );
+  }
+  return parts.join(' ');
+}
+
 /** The device list with revoke, for the dashboard. */
 export function devicesSection(ctx: DevicesContext): HTMLElement {
   const list = h('ul', { class: 'row-list', id: 'devices' });
@@ -129,9 +196,9 @@ export function devicesSection(ctx: DevicesContext): HTMLElement {
     id: 'device-dialog',
     'aria-labelledby': 'device-dialog-title',
   });
-  if (ctx.notice) {
-    outcome.className = 'dash-outcome is-ok';
-    setChildren(outcome, ctx.notice);
+  if (ctx.notice?.text) {
+    outcome.className = `dash-outcome ${ctx.notice.bad ? 'is-bad' : 'is-ok'}`;
+    setChildren(outcome, ctx.notice.text);
   }
   void loadDevices(ctx, list, outcome, dialog);
   return h(
@@ -165,8 +232,20 @@ async function loadDevices(
       'GET',
       '/api/devices'
     );
-    // Without the listing, revoking still works; it just offers no links.
-    const made = await madeLinks(ctx).catch(() => undefined);
+    // Without the listing, revoking still works; it just offers no links. With
+    // sharing off, the dashboard is as it was: links made earlier are turned
+    // off from each relik's Share panel.
+    let made: MadeLinks | undefined;
+    if (ctx.relics !== undefined && sharingOf(ctx.state)?.links === true) {
+      made = await ctx.relics
+        .then((relics) =>
+          readMadeLinks(
+            ctx.deps,
+            relics.filter((relic) => mayHoldLinks(relic))
+          )
+        )
+        .catch(() => undefined);
+    }
     const rows = await Promise.all(
       answer.devices.map((device) =>
         deviceRow(ctx, device, outcome, dialog, made)
@@ -208,14 +287,47 @@ async function deviceRow(
     'Revoke'
   );
   button.addEventListener('click', () => {
+    // Turning its links off is the default, also when none are known yet.
     if (links.length === 0) {
-      void revokeDevice(ctx, device, button, outcome, []);
+      void revokeDevice(ctx, device, button, outcome, true);
       return;
     }
-    askRevoke(dialog, device, links, (off) => {
-      void revokeDevice(ctx, device, button, outcome, off);
+    askRevoke(dialog, device, links, (turnOff) => {
+      void revokeDevice(ctx, device, button, outcome, turnOff);
     });
   });
+  // A retired machine whose links still work: kept on purpose, or a turn-off
+  // that did not finish.
+  let again: HTMLButtonElement | null = null;
+  if (revoked && links.length > 0) {
+    const retry = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn is-small is-danger',
+        'data-action': 'turn-off-device-links',
+      },
+      links.length === 1 ? 'Turn off its link' : 'Turn off its links'
+    );
+    retry.addEventListener('click', () => {
+      const restore = waiting(retry);
+      void unlockOwner(ctx.deps)
+        .then(async (identity) => {
+          const swept = await turnOffDeviceLinks(
+            ctx.deps,
+            identity,
+            device.device_id
+          );
+          ctx.onChanged(sweptLine(swept), swept.failed > 0 || swept.unread);
+        })
+        .catch((error: unknown) => {
+          restore();
+          outcome.className = 'dash-outcome is-bad';
+          setChildren(outcome, problemMessage(error));
+        });
+    });
+    again = retry;
+  }
   return h(
     'li',
     { 'data-device': device.device_id },
@@ -232,7 +344,14 @@ async function deviceRow(
       ),
       h('span', { class: 'row-meta is-mono' }, fingerprint)
     ),
-    revoked ? h('span', { class: 'row-kind' }, 'Revoked') : button
+    revoked
+      ? h(
+          'span',
+          { class: 'row-end' },
+          again,
+          h('span', { class: 'row-kind' }, 'Revoked')
+        )
+      : button
   );
 }
 
@@ -244,7 +363,7 @@ function askRevoke(
   dialog: HTMLDialogElement,
   device: DevicePublicJSON,
   links: readonly MadeLink[],
-  revoke: (off: readonly MadeLink[]) => void
+  revoke: (turnOff: boolean) => void
 ): void {
   const check = h('input', {
     type: 'checkbox',
@@ -272,7 +391,7 @@ function askRevoke(
   cancel.addEventListener('click', () => dialog.close());
   confirm.addEventListener('click', () => {
     dialog.close();
-    revoke(check.checked ? links : []);
+    revoke(check.checked);
   });
   setChildren(
     dialog,
@@ -325,29 +444,12 @@ function askRevoke(
   dialog.showModal();
 }
 
-/** Turn off a revoked machine's links with the same tap. Returns how many failed. */
-async function turnOffMade(
-  deps: ViewerDeps,
-  identity: UnlockedIdentity,
-  links: readonly MadeLink[]
-): Promise<number> {
-  let failed = 0;
-  for (const { relicId, json } of links) {
-    try {
-      await turnOffLink(deps, identity, relicId, json.link_id);
-    } catch {
-      failed += 1;
-    }
-  }
-  return failed;
-}
-
 async function revokeDevice(
   ctx: DevicesContext,
   device: DevicePublicJSON,
   button: HTMLButtonElement,
   outcome: HTMLElement,
-  off: readonly MadeLink[]
+  turnOff: boolean
 ): Promise<void> {
   const restore = waiting(button, 'Waiting');
   const at = Date.now();
@@ -371,18 +473,19 @@ async function revokeDevice(
       `/api/devices/${device.device_id}/revoke`,
       { attestation: tapped.bundle }
     );
-    const failed = await turnOffMade(ctx.deps, tapped.identity, off);
+    // The retirement above is the fence; only now is the list of links final.
+    const swept =
+      turnOff && sharingOf(ctx.state)?.links === true
+        ? await turnOffDeviceLinks(ctx.deps, tapped.identity, device.device_id)
+        : undefined;
     restore();
-    outcome.className = `dash-outcome ${failed === 0 ? 'is-ok' : 'is-bad'}`;
-    let links = '';
-    if (failed > 0) {
-      links = ` ${plural(failed, 'link')} couldn\u2019t be turned off. Turn ${failed === 1 ? 'it' : 'them'} off from each relik\u2019s Share panel.`;
-    } else if (off.length > 0) {
-      links = ` Turned off the ${plural(off.length, 'link')} it made.`;
-    }
-    const message = `Revoked ${device.label}. Its keys are deleted, and new versions aren\u2019t wrapped to it.${links}`;
+    const bad = swept !== undefined && (swept.failed > 0 || swept.unread);
+    outcome.className = `dash-outcome ${bad ? 'is-bad' : 'is-ok'}`;
+    const links = swept === undefined ? '' : ` ${sweptLine(swept)}`;
+    const message =
+      `Revoked ${device.label}. Its keys are deleted, and new versions aren\u2019t wrapped to it.${links}`.trim();
     setChildren(outcome, message);
-    ctx.onChanged(message);
+    ctx.onChanged(message, bad);
   } catch (error) {
     restore();
     outcome.className = 'dash-outcome is-bad';

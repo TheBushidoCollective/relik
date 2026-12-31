@@ -41,6 +41,7 @@ import { verifyAttestation, type VerifiedAttestation } from './attest.ts';
 import { servedCopy } from './public-copy.ts';
 import {
   readableVersions,
+  committedLinks,
   linkLive,
   recipientCoverage,
   sharingAllowed,
@@ -753,7 +754,7 @@ export async function ownedAndShared(
       if (sharing) {
         const [grants, links] = await Promise.all([
           env.store.listGrants(row.id),
-          env.store.listLinks(row.id),
+          committedLinks(env, row),
         ]);
         const live = links.filter((link) => linkLive(link, env.now));
         item['people'] = grants.filter(

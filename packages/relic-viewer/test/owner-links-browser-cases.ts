@@ -463,9 +463,44 @@ export async function dashboard(): Promise<void> {
   dialog
     .querySelector<HTMLButtonElement>('[data-action="confirm-device"]')!
     .click();
+  // The machine commits a second link as it is retired, and one turn-off
+  // fails: the retired row keeps a way to finish.
   await until(
-    () => text('#device-outcome').includes('Turned off the 1 link it made.'),
-    'the revoke outcome'
+    () =>
+      text('#device-outcome').includes('Turned off 1 link it made.') &&
+      text('#device-outcome').includes('1 link couldn\u2019t be turned off.'),
+    'the partial revoke outcome'
+  );
+  checkNoOverflow('partial revoke outcome');
+  await click('[data-action="turn-off-device-links"]');
+  await until(
+    () => text('#device-outcome') === 'Turned off 1 link it made.',
+    'the retry outcome'
+  );
+  await until(
+    () => text('li[data-device]').includes('Revoked'),
+    'the retired row'
+  );
+  check(
+    document.querySelector('[data-action="turn-off-device-links"]') === null,
+    'a retry is still offered'
+  );
+}
+
+/** Case H: no link is known at the click, and one lands during the retirement. */
+export async function retireWithRace(): Promise<void> {
+  const deps = await stubDeps();
+  const host = document.createElement('main');
+  document.body.append(host);
+  renderPrivateDashboard(host, { deps, email: 'ines@harborstudio.example' });
+  await until(
+    () => text('li[data-device]').includes('No links.'),
+    'a machine with no links'
+  );
+  await click('[data-action="revoke-device"]');
+  await until(
+    () => text('#device-outcome').includes('Turned off 1 link it made.'),
+    'the raced link turned off'
   );
 }
 

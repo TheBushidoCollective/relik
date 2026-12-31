@@ -15,6 +15,8 @@ export interface SharingServiceOptions {
   readonly origin: string;
   /** What the identity answer says about sharing links. */
   readonly links?: boolean;
+  /** `RELIC_LINK_PUBLISH` as the identity answer reports it. */
+  readonly linkPublish?: 'allowed' | 'refused';
   /** The passkey returns no PRF output. */
   readonly noPrf?: boolean;
   /** Start signed out; a passkey sign-in starts the session. */
@@ -148,7 +150,10 @@ export async function sharingService(options: SharingServiceOptions) {
         ...(options.links === undefined
           ? {}
           : {
-              sharing: { links: options.links, link_publish: 'allowed' },
+              sharing: {
+                links: options.links,
+                link_publish: options.linkPublish ?? 'allowed',
+              },
             }),
       });
     }

@@ -58,6 +58,7 @@ import {
   saveCachedMetadata,
 } from './metadata-cache.ts';
 import {
+  NOT_A_RELIC_ID,
   getJson,
   type PublishDeps,
   PublishError,
@@ -1090,13 +1091,7 @@ function optionalText(value: unknown): string | undefined {
  */
 async function requireLocalState(relicId: string): Promise<PublishState> {
   if (!isValidRelicId(relicId)) {
-    throw new PublishError(
-      'no_local_publish_state',
-      `"${relicId}" is not a relik id. This tool takes the 26-character id a ` +
-        'publish returned, never the share URL: the URL carries the key in ' +
-        'its fragment, and passing it would put the key in this transcript ' +
-        'for nothing. Call relic_list to see the ids this machine holds.'
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
   try {
     const loaded = await loadPublishState(relicId);

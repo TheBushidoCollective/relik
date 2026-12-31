@@ -158,8 +158,23 @@ describe.skipIf(shell === undefined)('owner sharing panel', () => {
     await inBrowser('turnOff', PHONE, { url });
   }, 60_000);
 
-  test('the dashboard names private reliks and turns off a machine link', async () => {
+  test('retiring a machine also turns off a link it committed meanwhile', async () => {
+    service.raceLinkOnRevoke();
+    service.failNextTurnOff();
     await inBrowser('dashboard', PHONE);
+    expect(service.liveMachineLinks()).toBe(0);
+  }, 60_000);
+
+  test('a machine with no known links is still swept after retirement', async () => {
+    const first = service;
+    service = await createOwnerService({ machineLink: false });
+    service.raceLinkOnRevoke();
+    try {
+      await inBrowser('retireWithRace', DESKTOP);
+      expect(service.liveMachineLinks()).toBe(0);
+    } finally {
+      service = first;
+    }
   }, 60_000);
 
   test('with edits served an edit link is attested with a passkey', async () => {

@@ -79,13 +79,18 @@ export interface OwnerService {
   handle(request: Request): Promise<Response | undefined>;
   /** Turns sharing flags on or off for later answers. */
   setSharing(sharing: { links: boolean; edits?: boolean } | undefined): void;
+  raceLinkOnRevoke(): void;
+  failNextTurnOff(): void;
+  liveMachineLinks(): number;
   readonly facts: {
     revocationKinds: string[];
     linkAttestations: string[];
   };
 }
 
-export async function createOwnerService(): Promise<OwnerService> {
+export async function createOwnerService(
+  options: { readonly machineLink?: boolean } = {}
+): Promise<OwnerService> {
   const owner = await generateIdentityKeys();
   const dana = await generateIdentityKeys();
   const device = await generateIdentityKeys();
@@ -244,7 +249,11 @@ export async function createOwnerService(): Promise<OwnerService> {
       },
     });
   }
-  await seedMachineLink();
+  if (options.machineLink !== false) await seedMachineLink();
+  /** The next retirement first commits a link the machine was making. */
+  let racing = false;
+  /** The next turn-off fails, as a dropped request would. */
+  let failTurnOff = false;
 
   const ownerWrapId = hex(await kemKeyIdOf(owner.kemPublicKey));
   const ownerRecipient = {
@@ -395,6 +404,11 @@ export async function createOwnerService(): Promise<OwnerService> {
     if (path === `/api/devices/${deviceId}/revoke`) {
       const { attestation } = await body<{ attestation: Attestation }>();
       await verified('device_revocation', attestation, 0);
+      // A create authenticated before the retirement lands ahead of it.
+      if (racing) {
+        racing = false;
+        await seedMachineLink();
+      }
       deviceJson.revoked_at = new Date().toISOString();
       deviceJson.revocation = {
         statement: attestation.statements[0]!.statement,
@@ -521,6 +535,10 @@ export async function createOwnerService(): Promise<OwnerService> {
     if (revoke) {
       const link = links.get(revoke[1]!);
       if (link === undefined) return problem('link_not_found', 404);
+      if (failTurnOff) {
+        failTurnOff = false;
+        return problem('service_paused', 503);
+      }
       const signed = await body<{
         statement: Record<string, unknown>;
         signature: string;
@@ -656,6 +674,15 @@ export async function createOwnerService(): Promise<OwnerService> {
 
   return {
     handle,
+    raceLinkOnRevoke() {
+      racing = true;
+    },
+    failNextTurnOff() {
+      failTurnOff = true;
+    },
+    liveMachineLinks: () =>
+      liveLinks().filter((link) => link.json.link.signer.kind === 'device')
+        .length,
     setSharing(next) {
       sharing = next;
     },

@@ -198,6 +198,7 @@ export type ClientCode =
   | 'recipient_forged_link'
   | 'local_link_name_invalid'
   | 'local_link_invalid'
+  | 'local_id_invalid'
   | 'seal_signature_invalid'
   | 'seal_key_mismatch'
   | 'wrap_unopenable'
@@ -214,6 +215,21 @@ export class PublishError extends Error {
 }
 
 /** A refusal the app server originated, carrying its problem document. */
+/**
+ * The one refusal for a value that is not a relik id. It never repeats the
+ * value: a pasted share URL carries a secret, and an error message is copied,
+ * forwarded and logged.
+ */
+export const NOT_A_RELIC_ID =
+  'That value is not a relik id. These tools take the 26-character id the ' +
+  'original publish returned, never the share URL: the URL carries the key in ' +
+  'its fragment, and passing it would put the key in this transcript for nothing.';
+
+/** The same refusal for every other id argument. */
+export const NOT_A_TOOL_ID =
+  'That value is not an id a relik tool returned. Pass the id itself, never a ' +
+  'URL: a share URL carries a secret.';
+
 export class ServerRefusal extends Error {
   override readonly name = 'ServerRefusal';
   constructor(

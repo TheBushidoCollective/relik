@@ -31,6 +31,7 @@ import {
   type AuthLinkRow,
   assertPublicRepublishUnlocked,
   bindRowOwner,
+  fencedForRecipients,
   applyCommentPatch,
   type CommentedRelic,
   type CommentPatch,
@@ -51,6 +52,7 @@ import {
   type OptOutRow,
   type OwnedRelicRow,
   type OwnerBinding,
+  type RecipientFence,
   type PublicCopyIndexRow,
   type PasskeyRecord,
   type RelicCover,
@@ -1116,7 +1118,8 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
       noticePending?: boolean,
       shareVerifierUpdate?: { readonly shareVerifier: string },
       decisionsUpdate?: { readonly decisionsOpen: boolean },
-      ownerBinding?: OwnerBinding
+      ownerBinding?: OwnerBinding,
+      recipientFence?: RecipientFence
     ): Promise<RelicRow | undefined> {
       return mutateRelic(id, (row) => {
         assertPublicRepublishUnlocked(row);
@@ -1124,7 +1127,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
           row,
           ownerBinding
         );
-        return {
+        const next: RelicRow = {
           ...restRow,
           version: row.version + 1,
           rendererClass,
@@ -1146,6 +1149,7 @@ export function gcsStore(options: GcsStoreOptions): RelicStore {
               : row.decisionsOpen,
           ...(noticePending === true ? { noticePending: true } : {}),
         };
+        return fencedForRecipients(row, next, recipientFence);
       });
     },
 

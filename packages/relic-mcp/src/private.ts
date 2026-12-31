@@ -102,6 +102,7 @@ import type { FolderReport } from './folder-publish-source.ts';
 import { buildProgramArchive, isOtioBundleName } from './program/build.ts';
 import type { ProgramReport } from './program/report.ts';
 import {
+  NOT_A_RELIC_ID,
   contentDigest,
   lookupPublishedSource,
   postJson,
@@ -1491,10 +1492,7 @@ export async function republishPrivate(
   deps: PublishDeps
 ): Promise<PrivateRepublishResult> {
   if (!isValidRelicId(input.relic_id)) {
-    throw new PublishError(
-      'no_local_publish_state',
-      `"${input.relic_id}" is not a relik id. Republish takes the 26-character id the original publish returned.`
-    );
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
   }
   refuseRegulatedOptions(input.title, input.cover, false);
   const state = await loadPrivatePublishState(input.relic_id);
@@ -2227,52 +2225,107 @@ export interface PrivateRelicRow {
   readonly filename: string | null;
   readonly published_at: string | null;
   readonly expires_at: string | null;
-  /** Links this machine made and has not turned off. Each URL is a credential. */
+  /** Links this machine made, as the service reports them now. */
   readonly links: readonly LocalLink[];
 }
 
-/** A link this machine made, with the URL only it can rebuild. */
+/**
+ * A link this machine made. `url` is present only when the service, just now,
+ * reported the link live: the local record is key material, and says nothing
+ * about a link turned off or changed in the browser or on another machine.
+ */
 export interface LocalLink {
   readonly link_id: string;
-  readonly url: string;
-  readonly level: 'view' | 'comment';
+  /** `unverified`: the service could not be asked, so nothing here is current. */
+  readonly status: ServedLink['status'] | 'not_found' | 'unverified';
+  /** The level in force, or the level it was made with when unverified. */
+  readonly level: AccessLevel;
   readonly expires_at: string | null;
+  readonly url?: string | undefined;
   readonly name?: string | undefined;
 }
 
-function localLinks(
+/** Relics asked about at once while listing. */
+const LIST_LINK_CONCURRENCY = 4;
+
+async function localLinks(
+  deps: PublishDeps,
   relicId: string,
-  links: Readonly<Record<string, LinkState>> | undefined,
+  state: PrivatePublishState,
+  made: Readonly<Record<string, LinkState>>,
   now: number
-): LocalLink[] {
-  return Object.entries(links ?? {})
-    .filter(
-      ([, link]) =>
-        link.expires_at === null || Date.parse(link.expires_at) > now
-    )
-    .map(([linkId, link]) => ({
+): Promise<LocalLink[]> {
+  const unexpired = Object.entries(made).filter(
+    ([, link]) => link.expires_at === null || Date.parse(link.expires_at) > now
+  );
+  if (unexpired.length === 0) return [];
+  let served: readonly ServedLink[] | undefined;
+  // The publish token only ever goes to the service that issued it.
+  if (state.service_origin === deps.serviceOrigin) {
+    try {
+      const session = await deviceSession(deps);
+      served = (
+        await fetchRecipients(deps, relicId, state.publish_token, session.pin)
+      ).links;
+    } catch {
+      served = undefined;
+    }
+  }
+  return unexpired.map(([linkId, link]) => {
+    const current = served?.find((item) => item.linkId === linkId);
+    return {
       link_id: linkId,
-      url: linkUrl(link.relic_origin, relicId, decodeKey(link.secret)),
-      level: link.level,
+      status:
+        served === undefined ? 'unverified' : (current?.status ?? 'not_found'),
+      level: current?.level ?? link.level,
       expires_at: link.expires_at,
+      ...(current?.status === 'live'
+        ? {
+            url: linkUrl(link.relic_origin, relicId, decodeKey(link.secret)),
+          }
+        : {}),
       ...(link.name === undefined ? {} : { name: link.name }),
-    }));
+    };
+  });
 }
 
-/** The private relics this machine holds, read from local state with no network. */
-export async function listPrivateRelics(): Promise<PrivateRelicRow[]> {
+/**
+ * The private relics this machine holds. Rows come from local state; only a
+ * relik with links this machine made is asked about, which spends no open.
+ */
+export async function listPrivateRelics(
+  deps: PublishDeps
+): Promise<PrivateRelicRow[]> {
   const rows = await loadPrivateInventory();
-  const links = await loadLinkInventory();
+  const made = await loadLinkInventory();
   const now = Date.now();
-  return rows.map(({ relic_id, state }) => ({
-    relic_id,
-    access: 'private',
-    version: state.version,
-    filename: state.filename ?? null,
-    published_at: state.published_at ?? null,
-    expires_at: state.expires_at ?? null,
-    links: localLinks(relic_id, links[relic_id], now),
-  }));
+  const listed: PrivateRelicRow[] = [];
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = next++;
+      const row = rows[index];
+      if (row === undefined) return;
+      const { relic_id, state } = row;
+      listed[index] = {
+        relic_id,
+        access: 'private',
+        version: state.version,
+        filename: state.filename ?? null,
+        published_at: state.published_at ?? null,
+        expires_at: state.expires_at ?? null,
+        links: await localLinks(
+          deps,
+          relic_id,
+          state,
+          made[relic_id] ?? {},
+          now
+        ),
+      };
+    }
+  };
+  await Promise.all(Array.from({ length: LIST_LINK_CONCURRENCY }, worker));
+  return listed;
 }
 
 /** One private relic as the show tool reports it: the current version and who can open it. */

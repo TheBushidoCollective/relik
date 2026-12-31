@@ -22,6 +22,7 @@
 
 import type { DecisionList, SuggestionOutcome } from '@relic/format';
 import type { CoverKind, CoverReport } from '@relic/format/cover';
+import { isValidRelicId } from '@relic/format';
 import { MNEMONIC_WORDS } from '@relic/format/mnemonic';
 import {
   APPLY_SUGGESTIONS_TOOL_DEFINITION,
@@ -70,6 +71,8 @@ import {
   publish,
   republishToolCall,
   ServerRefusal,
+  NOT_A_RELIC_ID,
+  NOT_A_TOOL_ID,
 } from './publish.ts';
 import { type RepublishAddressEntry, republish } from './republish.ts';
 import {
@@ -95,7 +98,7 @@ import {
 } from './links.ts';
 import { confirmDevice, enrollDevice } from './device.ts';
 import { type PublisherOwner, renewalNotice } from './publisher.ts';
-import { loadPrivatePublishState } from './state.ts';
+import { isPlainObject, loadPrivatePublishState } from './state.ts';
 import { readDecisions } from './decisions.ts';
 import { readSharedState, savedStateTranscript } from './shared-state.ts';
 import { shareRelic } from './share.ts';
@@ -2828,6 +2831,7 @@ export async function handleMessage(
 
     case 'tools/call': {
       try {
+        refusePastedId(message.params?.['arguments']);
         return await callTool(id, message.params ?? {}, deps);
       } catch (error) {
         if (
@@ -2931,6 +2935,46 @@ function isolationNote(rendererClass: string): string {
     'images, fonts, scripts, and fetches will not load. Inline whatever the ' +
     'page needs.\n'
   );
+}
+
+/** Every id a relik tool hands out is a short token of this alphabet. */
+const TOOL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Refuse, before any tool reads or sends it, an id argument that is not an id.
+ * A person pastes a share URL where an id belongs, and the refusal must not
+ * repeat it, send it to the service, or put it in a request path.
+ */
+function refusePastedId(args: unknown): void {
+  if (!isPlainObject(args)) return;
+  const relicId = args['relic_id'];
+  if (
+    typeof relicId === 'string' &&
+    relicId !== '' &&
+    !isValidRelicId(relicId)
+  ) {
+    throw new PublishError('no_local_publish_state', NOT_A_RELIC_ID);
+  }
+  const { accept, addresses } = args;
+  const ids = [
+    args['comment_id'],
+    args['link_id'],
+    args['request_id'],
+    ...(Array.isArray(accept) ? accept : []),
+    ...(Array.isArray(addresses)
+      ? addresses.map((entry) =>
+          isPlainObject(entry) ? entry['comment_id'] : undefined
+        )
+      : []),
+  ];
+  if (
+    ids.some(
+      (value) =>
+        typeof value === 'string' && value !== '' && !TOOL_ID_RE.test(value)
+    )
+  ) {
+    throw new PublishError('local_id_invalid', NOT_A_TOOL_ID);
+  }
 }
 
 async function callTool(
@@ -3997,7 +4041,7 @@ async function callList(
       },
       deps
     );
-    const privateRelics = await listPrivateRelics();
+    const privateRelics = await listPrivateRelics(deps);
     return {
       jsonrpc: '2.0',
       id,
@@ -4093,15 +4137,23 @@ function privateListText(rows: readonly PrivateRelicRow[]): string {
       `  ${row.filename ?? '[name not recorded]'} (${row.relic_id}, v${row.version}, ` +
       `${row.expires_at === null ? 'no expiry recorded' : `expires ${row.expires_at}`}, private)` +
       row.links
-        .map(
-          (link) =>
-            `\n    ${link.level} link ${link.link_id.slice(0, 8)}${link.name === undefined ? '' : ` ${jsonLine(link.name)}`}: ${link.url}`
-        )
+        .map((link) => {
+          const named = `${link.link_id.slice(0, 8)}${link.name === undefined ? '' : ` ${jsonLine(link.name)}`}`;
+          if (link.url !== undefined) {
+            return `
+    ${link.level} link ${named}: ${link.url}`;
+          }
+          return link.status === 'unverified'
+            ? `
+    link ${named}: unverified, the service could not be asked. It was made as ${link.level}; relic_show reports it when the service answers.`
+            : `
+    link ${named}: ${link.status.replace('_', ' ')}, not in use`;
+        })
         .join('')
   );
   return (
     '\n\nPrivate reliks (no key in the URL; each reader needs a grant or a share link). ' +
-    'Share links listed are the ones this machine made and are credentials; relic_show has their current state:\n' +
+    'Share links listed are the ones this machine made. A URL is shown only when the service reports the link live, and is a credential:\n' +
     lines.join('\n')
   );
 }

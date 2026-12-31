@@ -237,7 +237,9 @@ publishing is closed). Before that, `private: true` asks for one.
   prefills what the owner form grants.
 - **`relic_list` and `relic_show` include private reliks.** Show reports the
   current version, the expiry, the owner, the readers who can open it now and
-  its share links. A link URL is shown only for links this machine made.
+  its share links. A link URL is shown only for links this machine made that the
+  service reports live; `relic_list` marks a link `unverified`, with no URL, when
+  the service cannot be asked.
 - **Someone else may publish.** `version_moved` means another person published
   a newer version. Ask the user to bring that change into the file, then call
   `relic_republish` with `replace_newer: true`.

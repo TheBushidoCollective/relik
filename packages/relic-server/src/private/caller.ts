@@ -12,9 +12,10 @@ import {
   parseLinkProof,
 } from '@relic/format/private';
 import { ProblemError } from '../problems.ts';
-import type { IdentityRecord, LinkRow, RelicRow } from '../store.ts';
+import type { IdentityRecord, InviteRow, LinkRow, RelicRow } from '../store.ts';
 import {
   claimedInvitations,
+  committedLink,
   grantCovers,
   isDeleted,
   ownerRecord,
@@ -71,7 +72,7 @@ export async function provenLink(
   const link =
     proof === undefined || row.access !== 'private'
       ? undefined
-      : await env.store.getLink(row.id, proof.linkId);
+      : await committedLink(env, row, proof.linkId);
   if (
     proof === undefined ||
     link === undefined ||
@@ -110,16 +111,31 @@ export async function linkVersions(
   return wrapped.filter((_, i) => sealed[i] !== undefined);
 }
 
-export interface IdentityStanding {
-  readonly role: AccessRole;
-  /** Null when the standing grants nothing. */
-  readonly level: Level | null;
+/** A grant or invitation that gives a level, and the versions it gives it on. */
+export interface LevelSource {
+  readonly level: Level;
+  readonly covers: (version: number) => boolean;
 }
 
-/**
- * What a signed-in identity's own standing lets it do. A claimed invitation the
- * owner has not confirmed is capped at `comment`.
- */
+export interface IdentityStanding {
+  readonly role: AccessRole;
+  /** The highest level any source gives. Null when the standing grants nothing. */
+  readonly level: Level | null;
+  /** Kept apart: a level on one version says nothing about another. */
+  readonly sources: readonly LevelSource[];
+}
+
+/** A claimed invitation the owner has not confirmed is capped at `comment`. */
+function claimSource(claim: InviteRow): LevelSource {
+  return {
+    level: claim.level?.level === 'view' ? 'view' : 'comment',
+    covers: (version) =>
+      claim.versions.includes(version) &&
+      claim.claimWraps?.some((wrap) => wrap.version === version) === true,
+  };
+}
+
+/** What a signed-in identity's own standing lets it do. */
 export async function identityStanding(
   env: PrivateEnv,
   row: RelicRow,
@@ -127,28 +143,30 @@ export async function identityStanding(
   me: IdentityRecord
 ): Promise<IdentityStanding> {
   const standing = await standingOf(env, row, owner, me);
-  switch (standing.role) {
-    case 'owner':
-      return { role: 'owner', level: 'owner' };
-    case 'recovery':
-      return { role: 'recovery', level: 'comment' };
-    case 'grantee':
-      return {
-        role: 'grantee',
-        level: standing.grant?.level?.level ?? 'comment',
-      };
-    case 'invited': {
-      const { live } = await claimedInvitations(env, row, me.identityId);
-      return {
-        role: 'invited',
-        level: live.every((invite) => invite.level?.level === 'view')
-          ? 'view'
-          : 'comment',
-      };
+  const sources: LevelSource[] = [];
+  if (standing.role === 'owner') {
+    sources.push({ level: 'owner', covers: () => true });
+  } else if (standing.role === 'recovery') {
+    sources.push({ level: 'comment', covers: () => true });
+  } else if (standing.role === 'grantee' || standing.role === 'invited') {
+    const { grant } = standing;
+    if (grant !== undefined) {
+      sources.push({
+        level: grant.level?.level ?? 'comment',
+        covers: (version) => grantCovers(grant, version),
+      });
     }
-    default:
-      return { role: standing.role, level: null };
+    // A grantee keeps what the invitations they claimed give.
+    const { live } = await claimedInvitations(env, row, me.identityId);
+    sources.push(...live.map(claimSource));
   }
+  let level: Level | null = null;
+  for (const source of sources) {
+    if (level === null || LEVEL_RANK[source.level] > LEVEL_RANK[level]) {
+      level = source.level;
+    }
+  }
+  return { role: standing.role, level, sources };
 }
 
 export async function resolveCaller(
@@ -189,13 +207,22 @@ export async function resolveCaller(
       const me = await currentIdentity(env, input.email);
       if (me !== undefined) {
         const owner = await ownerRecord(env, row);
-        const { level } = await identityStanding(env, row, owner, me);
-        if (level !== null) {
-          facts.push({
-            level,
-            versions: await readableVersions(env, row, me.kemKeyId, me, owner),
-            via: 'identity',
-          });
+        const { sources } = await identityStanding(env, row, owner, me);
+        if (sources.length > 0) {
+          const readable = await readableVersions(
+            env,
+            row,
+            me.kemKeyId,
+            me,
+            owner
+          );
+          for (const source of sources) {
+            facts.push({
+              level: source.level,
+              versions: readable.filter(source.covers),
+              via: 'identity',
+            });
+          }
         }
       }
     }

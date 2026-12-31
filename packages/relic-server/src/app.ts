@@ -1,6 +1,7 @@
 import { PRIVATE_CARD } from './card.ts';
 import { privateActivityMail } from './mail.ts';
 import {
+  committedLinks,
   grantCovers,
   invitationRevokedByEpoch,
   isDeleted,
@@ -139,6 +140,7 @@ import {
   MemoryStore,
   type MintLogEntry,
   type OwnerBinding,
+  type RecipientFence,
   type PasskeyCredential,
   type PasskeyRecord,
   type ReasonClass,
@@ -2495,13 +2497,16 @@ export function createApp(options: AppOptions = {}): RelicApp {
       // A pending upload may have an older, later erasure deadline. Read the
       // row again after sealing and never shorten the ciphertext's custom time.
       const current = await liveRelic(env, relicId);
-      if (current.expiresAt !== undefined) {
+      // A relik that now has no expiry still carries an erasure date, which
+      // replaces the earlier one an upload grant stamped on the object.
+      const erasureAt =
+        current.privateErasureAt === undefined
+          ? current.expiresAt
+          : Math.max(current.privateErasureAt, current.expiresAt ?? 0);
+      if (erasureAt !== undefined) {
         await storage.setCustomTime(
           objectKey(relicId, result.version),
-          Math.max(
-            current.expiresAt,
-            current.privateErasureAt ?? current.expiresAt
-          )
+          erasureAt
         );
       }
       return Response.json({
@@ -3158,6 +3163,12 @@ export function createApp(options: AppOptions = {}): RelicApp {
       ownerCheck = unverifiedPublish(error);
     }
 
+    // Before a version is opened: a client that cannot wrap to links, or that
+    // did not see an editor's newer version, must not replace it.
+    const recipientFence =
+      row.access === 'private'
+        ? await refuseStaleRepublish(row, body, now)
+        : undefined;
     const open = (ownerBinding: OwnerBinding | undefined) =>
       store.beginVersion(
         relicId,
@@ -3168,13 +3179,9 @@ export function createApp(options: AppOptions = {}): RelicApp {
         notify,
         shareVerifierUpdate,
         decisionsUpdate,
-        ownerBinding
+        ownerBinding,
+        recipientFence
       );
-    // Before a version is opened: a client that cannot wrap to links, or that
-    // did not see an editor's newer version, must not replace it.
-    if (row.access === 'private') {
-      await refuseStaleRepublish(row, body, now);
-    }
 
     let next: RelicRow | undefined;
     try {
@@ -3247,20 +3254,28 @@ export function createApp(options: AppOptions = {}): RelicApp {
   /**
    * `/republish` on a private relik (sharing-links D8). A client that does not
    * send `recipients: 2` would leave live links out of the seal, so it is
-   * refused before a version opens. One that does names `base_version`, and an
-   * editor's newer version is replaced only with `replace_newer`.
+   * refused before a version opens, and what it may open is fenced against a
+   * link made meanwhile. One that does names `base_version`, and an editor's
+   * newer version is replaced only with `replace_newer`.
    */
   async function refuseStaleRepublish(
     row: RelicRow,
     body: Record<string, unknown>,
     now: number
-  ): Promise<void> {
+  ): Promise<RecipientFence | undefined> {
     if (body['recipients'] !== 2) {
       if (
         row.editorSealedVersion === undefined &&
-        !(await store.listLinks(row.id)).some((link) => linkLive(link, now))
+        !(await committedLinks(privateEnv(now), row)).some((link) =>
+          linkLive(link, now)
+        )
       ) {
-        return;
+        return {
+          links: row.linkIds?.length ?? 0,
+          editorSealedVersion: row.editorSealedVersion,
+          // The signed upload URL's life, and as long again for a slow upload.
+          until: now + 2 * config.uploadUrlValiditySeconds * 1000,
+        };
       }
       throw new ProblemError('client_outdated', {
         relic_id: row.id,
@@ -5142,8 +5157,18 @@ export function createApp(options: AppOptions = {}): RelicApp {
     // The server-side strip is the one that counts, because it is the only
     // one a no-JavaScript submission reaches. A stored fragment would put the
     // key in the operator's hands and convert "we structurally cannot read it"
-    // into "we chose not to".
-    const relicId = stripToRelicId(submitted);
+    // into "we chose not to". Only a relik ID is stored in this field, so a
+    // key pasted by itself is refused rather than kept.
+    let relicId: string;
+    try {
+      relicId = parseRelicId(stripToRelicId(submitted));
+    } catch {
+      return new Response('Enter the relik ID, or its link.', { status: 400 });
+    }
+    const text = (field: string) => {
+      const value = optional(form.get(field));
+      return value === undefined ? undefined : scrubSecrets(value);
+    };
 
     const category = String(form.get('category') ?? 'other');
     const valid = [
@@ -5169,10 +5194,10 @@ export function createApp(options: AppOptions = {}): RelicApp {
     await store.putAbuseReport({
       relicId,
       category: category as never,
-      description: String(form.get('description') ?? ''),
-      contact: optional(form.get('contact')),
-      authority: optional(form.get('authority')),
-      reference: optional(form.get('reference')),
+      description: scrubSecrets(String(form.get('description') ?? '')),
+      contact: text('contact'),
+      authority: text('authority'),
+      reference: text('reference'),
       receivedAt: now,
     });
 
@@ -8279,6 +8304,17 @@ function canonicalApiRoute(rest: readonly string[]): readonly string[] {
   }
 }
 
+/**
+ * What opens a relik, inside free text: a link's fragment (also as `%23`), or a
+ * bare key or link secret.
+ */
+const SECRET_IN_TEXT =
+  /(?:#|%23)[A-Za-z0-9_-]{20,}[^\s"'<>]*|(?<![A-Za-z0-9_-])[rs]1[A-Za-z0-9_-]{22}(?![A-Za-z0-9_-])/g;
+
+export function scrubSecrets(text: string): string {
+  return text.replace(SECRET_IN_TEXT, '#[removed]');
+}
+
 /** Accept a full URL and strip the origin and everything from `#`. */
 export function stripToRelicId(submitted: string): string {
   const withoutFragment = submitted.split('#')[0] ?? '';
@@ -9357,6 +9393,17 @@ the decryption key, and we do not want it. We strip it either way.</p>
 <footer>
   <div class="wrap"><a href="/policy">What we store and what we can see</a></div>
 </footer>
+<script>
+// A pasted link carries its secret after "#". Cut it here, before anything is sent.
+document.querySelector('form').addEventListener('submit', (event) => {
+  for (const field of event.target.querySelectorAll('input, textarea')) {
+    field.value =
+      field.name === 'relic_id'
+        ? field.value.split(/#|%23/)[0].trim()
+        : field.value.replace(${SECRET_IN_TEXT}, '#[removed]');
+  }
+});
+</script>
 </body>
 </html>
 `;

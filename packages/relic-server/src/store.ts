@@ -204,6 +204,18 @@ export interface RelicRow {
     | undefined;
   /** The highest version an editor, not the owner, sealed. */
   readonly editorSealedVersion?: number | undefined;
+  /**
+   * The links whose creation committed. A link row not named here is invisible:
+   * it belongs to a create that has not committed, or lost.
+   */
+  readonly linkIds?: readonly string[] | undefined;
+  /**
+   * A version opened by a publisher that cannot wrap to links. No link is made
+   * while its upload can still land.
+   */
+  readonly legacyUpload?:
+    | { readonly version: number; readonly until: number }
+    | undefined;
   /** Identity ID to the owner's latest signed `editor_block` for that person. */
   readonly editorBlocks?:
     | Readonly<
@@ -643,6 +655,37 @@ export interface AddressOwnedRow {
   readonly ownerAddress: string;
   readonly at: number;
 }
+/**
+ * A republish by a client that cannot wrap to links. It opens a version only if
+ * no link or editor version has committed since the row it was checked
+ * against, and marks the version so no link is made while its upload can land.
+ */
+export interface RecipientFence {
+  readonly links: number;
+  readonly editorSealedVersion: number | undefined;
+  /** How long the opened version's upload can still land. */
+  readonly until: number;
+}
+
+/** The new version's row, fenced for a publisher that cannot wrap to links. */
+export function fencedForRecipients(
+  row: RelicRow,
+  next: RelicRow,
+  fence: RecipientFence | undefined
+): RelicRow {
+  if (fence === undefined) return next;
+  if (
+    (row.linkIds?.length ?? 0) !== fence.links ||
+    row.editorSealedVersion !== fence.editorSealedVersion
+  ) {
+    throw new ProblemError('version_conflict');
+  }
+  return {
+    ...next,
+    legacyUpload: { version: next.version, until: fence.until },
+  };
+}
+
 /** The owner a verified republish writes, inside the new version's own write. */
 export interface OwnerBinding {
   readonly ownerIdentityId: string;
@@ -1061,7 +1104,9 @@ export interface RelicStore {
     ownerUpdate?: { readonly ownerEmail: string | undefined },
     noticePending?: boolean,
     shareVerifierUpdate?: { readonly shareVerifier: string },
-    decisionsUpdate?: { readonly decisionsOpen: boolean }
+    decisionsUpdate?: { readonly decisionsOpen: boolean },
+    ownerBinding?: OwnerBinding,
+    recipientFence?: RecipientFence
   ): Promise<RelicRow | undefined>;
   claimVersionNotice(
     id: string,
@@ -1652,7 +1697,8 @@ export class MemoryStore implements RelicStore {
     noticePending?: boolean,
     shareVerifierUpdate?: { readonly shareVerifier: string },
     decisionsUpdate?: { readonly decisionsOpen: boolean },
-    ownerBinding?: OwnerBinding
+    ownerBinding?: OwnerBinding,
+    recipientFence?: RecipientFence
   ): Promise<RelicRow | undefined> {
     const row = this.relics.get(id);
     if (row === undefined) return undefined;
@@ -1686,8 +1732,9 @@ export class MemoryStore implements RelicStore {
           : row.decisionsOpen,
       ...(noticePending === true ? { noticePending: true } : {}),
     };
-    this.relics.set(id, next);
-    return next;
+    const fenced = fencedForRecipients(row, next, recipientFence);
+    this.relics.set(id, fenced);
+    return fenced;
   }
 
   async claimVersionNotice(
