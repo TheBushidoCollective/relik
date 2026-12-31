@@ -1,7 +1,7 @@
 # relic-mcp
 
 Publish a file as an encrypted relik and get back a shareable link. The
-encryption key is generated on your machine and publishing never sends it to the service. The one exception is a public relik: a copy that only the relik's owner can make, in the browser, whose key the service holds, so the service can read it. Its title and cover, if the owner turns them on, are readable by anyone, and a deleted key stays restorable by the operator for 7 days. No MCP tool makes one.
+encryption key is generated on your machine and publishing never sends it to the service. The one exception is a public relik: a copy that only the relik's owner, or a browser they authorized, can make, whose key the service holds, so the service can read it. Its title and cover, if the owner turns them on, are readable by anyone, and a deleted key stays restorable by the operator for 7 days. No MCP tool makes one.
 
 ```bash
 claude mcp add relic -- npx -y relic-mcp@latest
@@ -116,8 +116,9 @@ once, for two minutes; opening it in that browser is the whole flow. It takes no
 link, code or browser id, so only a browser that can reach this machine's
 loopback interface can take part.
 
-The owner allows each machine once, with a passkey tap on the dashboard. Until
-then the tool returns `browser_authority_required` with `grant_url`.
+The owner allows each machine once on the dashboard, with a passkey tap or from
+a browser already authorized. Until then the tool returns
+`browser_authority_required` with `grant_url`.
 
 Know what that grants. A machine with this authority can open the owner's
 identity keys, so anyone who steals its device key has every owner power until

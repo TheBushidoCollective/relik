@@ -44,6 +44,10 @@ module "service" {
     # link reliks can still be published.
     RELIC_SHARING_LINKS = var.sharing_links
     RELIC_LINK_PUBLISH  = var.link_publish
+
+    # Who may authorize a browser to act as them. Listing and removing browsers
+    # work with it empty.
+    RELIC_AUTHORIZED_BROWSERS = var.authorized_browsers
   })
 
   # Gated on the from address rather than a second flag. Cloud Run fails a

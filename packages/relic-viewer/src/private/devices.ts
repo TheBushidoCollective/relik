@@ -234,7 +234,7 @@ export function devicesSection(ctx: DevicesContext): HTMLElement {
     h(
       'p',
       { class: 'dashboard-section-note' },
-      'Agents such as relic-mcp that publish private reliks for you without a passkey tap. Each one can read every private relik you own. Revoking one deletes its keys.'
+      'Agents such as relic-mcp that publish private reliks for you without a passkey tap. Each one can read every private relik you own, and one you let authorize browsers can act as you. Revoking one deletes its keys.'
     ),
     list,
     outcome,

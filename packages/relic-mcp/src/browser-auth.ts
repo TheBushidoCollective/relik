@@ -6,7 +6,7 @@
  * opens it goes to the service, makes its own keys, and comes back with the
  * enrollment it made. This process then seals the owner's identity to that
  * browser, signs its certificate and approves it, using the authority the owner
- * granted this machine with a passkey tap.
+ * granted this machine, with a passkey tap or from a browser they authorized.
  *
  * The tool takes no link, code, browser or enrollment, so nothing a comment, a
  * page or a file says can point the approval at another browser: only a browser
@@ -105,7 +105,7 @@ export async function authorizeBrowser(
   if (!context.browserAuthority) {
     throw new PublishError(
       'browser_authority_required',
-      'the owner has not allowed this machine to authorize browsers. They allow it once, with a passkey tap, at grant_url; then call this again.',
+      'the owner has not allowed this machine to authorize browsers. They allow it once at grant_url, with a passkey tap or from a browser they authorized; then call this again.',
       {
         grant_url: `${deps.relicOrigin}/dashboard?browser-authority=${entry.device_id}`,
       }

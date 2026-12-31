@@ -66,7 +66,7 @@ Under full bearer-token entropy a collision is astronomical bad luck or a broken
 
 ### 1.5 Reserved path segments
 
-IDs sit at the root, so root-level service paths are reserved words. **The reserved set is `abuse`, `policy`, `robots.txt`, `favicon.ico`, `sitemap.xml`, `manifest.webmanifest`, `sw.js`, `assets`, `api`, `health`, `.well-known`, `sandbox.html`, and `install`.**
+IDs sit at the root, so root-level service paths are reserved words. **The reserved set is `abuse`, `policy`, `robots.txt`, `favicon.ico`, `sitemap.xml`, `manifest.webmanifest`, `sw.js`, `assets`, `api`, `health`, `.well-known`, `sandbox.html`, `install`, `dashboard`, `dashb0ard`, `publish`, `authorize-browser`, and `auth0r1ze-br0wser`.**
 
 **No reserved word is ever issuable as an ID.** Two independent guards enforce that, and they are not equally strong.
 
@@ -436,9 +436,9 @@ The wire record names its recipient by `recipient_key_id`, the lowercase hex of 
 - `KEK = HKDF-SHA256(ikm = PRF output, 32 bytes; salt = raw credential ID bytes; info = UTF8("relic/identity-kek/v1"); 32 bytes)`, imported as a non-extractable AES-256-GCM key.
 - The bundle is base64url of `nonce(12) || ciphertext`, where the plaintext is `canonicalJson({"kem":{"d","x","y"},"sig":{"d","x","y"},"v":1})` and the AAD is `UTF8("relic/identity-bundle/v1") || 0x00 || identityId (32 raw bytes) || raw credential ID bytes`.
 
-Each bound passkey has its own bundle, and a bundle opens only under that passkey's PRF output and that credential's raw ID. Opening one rebuilds the keys as non-extractable and checks that the public halves hash to `identityId` (3.18). The PRF output never reaches the service, because the client's serializers omit extension results (plan correction 19).
+Each bound passkey has its own bundle, and a bundle opens only under that passkey's PRF output and that credential's raw ID. An authorized browser, or a machine allowed to authorize browsers, has a further copy sealed to its own KEM key (3.23). Opening one rebuilds the keys as non-extractable and checks that the public halves hash to `identityId` (3.18). The PRF output never reaches the service, because the client's serializers omit extension results (plan correction 19).
 
-**Statements.** Each owner action and each identity change is a statement: canonical JSON under a kind label. `statementBytes(kind, statement)` is `UTF8("relic-statement/v1\n" || kind || "\n" || canonicalJson(statement))`. The signature is ECDSA P-256 over SHA-256, IEEE P1363 `r || s`, 64 bytes, base64url. Who signs a statement, and whether WebAuthn attests it, depends on its kind:
+**Statements.** Each owner action and each identity change is a statement (3.23 adds the authorized browsers' kinds, and lets a browser's signature stand where a WebAuthn assertion does): canonical JSON under a kind label. `statementBytes(kind, statement)` is `UTF8("relic-statement/v1\n" || kind || "\n" || canonicalJson(statement))`. The signature is ECDSA P-256 over SHA-256, IEEE P1363 `r || s`, 64 bytes, base64url. Who signs a statement, and whether WebAuthn attests it, depends on its kind:
 
 | Kind | Signed by | Attested by WebAuthn |
 |---|---|---|
@@ -552,7 +552,7 @@ An entry source may be an in-memory byte array or an asynchronous chunk source w
 
 ### 3.21 Passkey signing
 
-A signature is a passkey assertion over one exact version. This section defines what a signature commits to, the request that asks for it, and the certificate that gathers the evidence. The code is `packages/relic-format/src/signing.ts` (`@relic/format/signing`) and `packages/relic-format/src/webauthn-verify.ts`. The service and relic-mcp verify with the same code, and the viewer runs it in the browser.
+A signature is a passkey assertion, or an authorized browser's signature (3.23), over one exact version. This section defines what a signature commits to, the request that asks for it, and the certificate that gathers the evidence. The code is `packages/relic-format/src/signing.ts` (`@relic/format/signing`) and `packages/relic-format/src/webauthn-verify.ts`. The service and relic-mcp verify with the same code, and the viewer runs it in the browser.
 
 **Keys.** Every key comes from the content key, which is the 16-byte fragment key of a link relik or the version key of a private one. Each is HKDF-SHA256 with an empty salt:
 
@@ -577,12 +577,12 @@ A box names a signer index, a page from 1 to 10,000, and a rectangle in unit coo
 **Statements.** Four kinds join the statement table of 3.17. Each is strictly parsed and signed over the bytes of 3.17.
 
 - `signing_request` names the relik and version, `ciphertext_sha256`, `content_mac`, `layout_sha256`, the owner, the signers, the order (`parallel` or `sequential`), `require_opened`, and `signer_id` (the owner identity, or the owner device that signed the request). `layout_sha256` is the SHA-256 of the sealed layout's UTF-8 text. `request_id` is exactly 16 bytes. There are 1 to 20 signers, with no duplicate address after normalization. Either every signer carries an identity (a private relik) or none does (a link relik), and `require_opened` needs identities.
-- `signature` answers one request. It names the request by `request_sha256` (the SHA-256 of the request's statement bytes), the signer index, the signer address, and the signer's identity, which is null on a link relik. It carries `mark_sha256`, the SHA-256 of the sealed mark's text, and `opened_receipt_sha256`, which is set only when the request requires an opened receipt. Its `consent` is `relic/sign-consent/v1`, whose text is fixed in `SIGN_CONSENT_TEXT`.
+- `signature` answers one request. It names the request by `request_sha256` (the SHA-256 of the request's statement bytes), the signer index, the signer address, and the signer's identity, which is null on a link relik. It carries `mark_sha256`, the SHA-256 of the sealed mark's text, and `opened_receipt_sha256`, which is set only when the request requires an opened receipt. Its `consent` is `relic/sign-consent/v1`, whose text is fixed in `SIGN_CONSENT_TEXT`, or `relic/sign-consent/v2` (`SIGN_CONSENT_BROWSER_TEXT`) when an authorized browser approves it, because the v1 sentence names a passkey.
 - `open_receipt` is a reader's identity statement that its browser decrypted and checked the named version.
 
 **The passkey challenge.** A passkey answers `attestationChallenge(nonce, [statement bytes])` as defined in 3.17, the same construction used for attested owner actions. The nonce is 32 bytes and single-use, which the service enforces against its stored nonces.
 
-**Certificate.** A completed request yields a certificate with `format` `relic/signing-certificate/v1`. It carries the service origin and relying-party id, the relik and version, the digests, the signed request with its owner or device proof, and one entry per signer. Each entry holds the signed statement, the identity signature, the sealed mark, the passkey assertion, and the service's unsigned times. `signing_key` is present only in a copy that a reader's viewer or relic-mcp built. The certificate is strictly parsed, and an unknown field is refused.
+**Certificate.** A completed request yields a certificate with `format` `relic/signing-certificate/v1`, or `v2` when any approval in it is an authorized browser's (3.23). It carries the service origin and relying-party id, the relik and version, the digests, the signed request with its owner or device proof, and one entry per signer. Each entry holds the signed statement, the identity signature, the sealed mark, the passkey assertion, and the service's unsigned times. `signing_key` is present only in a copy that a reader's viewer or relic-mcp built. The certificate is strictly parsed, and an unknown field is refused.
 
 **Verifier.** `verifySigningCertificate` runs offline. A report with owner trust `unchecked` proves internal consistency only, not that an independently trusted owner made the request. `valid` is false until the caller supplies a matching independently obtained `trustedOwnerIdentityId`. Private signer identity pins may also be supplied by index; a mismatch makes `valid` false. The trust report marks each principal `matches`, `mismatch`, or `unchecked`. Public signer passkeys remain trust-on-first-use, not independently authenticated.
 
@@ -591,13 +591,13 @@ A box names a signer index, a page from 1 to 10,000, and a rectangle in unit coo
 | `format` | The certificate parses strictly, the origin is a bare origin whose host is the relying-party id, and the origin equals `expectedOrigin` when one is given. |
 | `request_statement` | The request parses and agrees with the certificate on relik, version, digests and owner, its layout digest matches, and its identities match the access class. |
 | `request_signer` | An owner identity signed the request, or an owner device signed it under an owner-signed device certificate that was valid at the request time. |
-| `request_attestation` | For an identity request, the owner's passkey assertion answers the request's challenge. |
+| `request_attestation` | For an identity request, the owner's passkey assertion, or in v2 their authorized browser's signature, answers the request's challenge. |
 | `signers_complete` | There is exactly one signature for each signer index. |
 | `signature_statement` | Each signature parses. |
 | `consent` | The consent is the one the signer agreed to. |
 | `signature_binding` | The signature names this relik, version, digests, request and signer, and its `request_sha256` is the hash of the request. |
 | `mark_hash` | The sealed mark hashes to `mark_sha256`. |
-| `signature_webauthn` | The signer's passkey assertion answers the signature's challenge. |
+| `signature_webauthn` | The signer's passkey assertion answers the signature's challenge. In v2 an authorized browser's approval is checked as `signature_browser` instead (3.23). |
 | `signature_identity` | On a private relik the signer's identity is the one pinned for that signer and its key signed the statement. On a link relik the identity signature is empty. |
 | `opened_receipt` | When one is required, the receipt parses, names the signer's identity, verifies under it, and hashes to `opened_receipt_sha256`. |
 | `order` | On a sequential request, no signer's time precedes the time of the signer before. |
@@ -608,7 +608,7 @@ The assertion rules come from `webauthn-verify.ts`. `type` is `webauthn.get`. Th
 
 The portable verifier is stricter on trailing authenticator data: it rejects extra bytes when ED is clear, even if the assertion is correctly signed. The existing server assertion verifier accepts those bytes. The server also checks the stored user handle and, when supplied, the signature counter; the offline verifier has neither stored value. Every server signing attestation must pass the portable verifier as well as the server's stateful checks.
 
-**What a certificate proves.** A certificate with matching owner trust and passing checks records that the passkeys in it approved this version. The certificate alone does not establish who held a passkey, that the signer is who the address suggests, or that the signature is legally binding. The owner's email is an unsigned `claimed` address, not authenticated by the owner identity id. The report's owner and private signer fingerprints are the authenticated 64-character identity ids derived from the public keys, not fingerprints incorporating an unsigned address. Signed statement times come from the signer's device; `recorded_at`, `completed_at`, and `served_at` are unsigned service records.
+**What a certificate proves.** A certificate with matching owner trust and passing checks records that the passkeys, and in v2 the authorized browsers, in it approved this version. The certificate alone does not establish who held a passkey or drove a browser, that the signer is who the address suggests, or that the signature is legally binding. The owner's email is an unsigned `claimed` address, not authenticated by the owner identity id. The report's owner and private signer fingerprints are the authenticated 64-character identity ids derived from the public keys, not fingerprints incorporating an unsigned address. Signed statement times come from the signer's device; `recorded_at`, `completed_at`, and `served_at` are unsigned service records.
 
 **What the verifier cannot check offline.** A receipt's `key_commitment` is checked against the seal by the service. The certificate does not carry the seal, so the verifier does not check it. The passkey's binding to an identity is checked by the service at registration, not by the certificate.
 
@@ -636,6 +636,30 @@ The portable verifier is stricter on trailing authenticator data: it rejects ext
 
 **Limits.** 500 values and 512 KiB of ciphertext per epoch, 25 writes per request, request body at most 300 KiB.
 
+
+### 3.23 Authorized browsers
+
+An authorized browser acts as its owner without a passkey (`service.md` section 16, `docs/plans/authorized-browsers` 3.2). The code is `private.ts`, `private-wire.ts` and `signing.ts`.
+
+**IDs.** `browserId = hex(SHA-256("relic/browser/v1" || 0x00 || kemPub || sigPub))`. The browser fingerprint is the first 20 bytes of `SHA-256("relic/browser-fp/v1" || 0x00 || browserId)`, shown as 32 characters like a device's.
+
+**Statements.** Each is strictly parsed and signed over the bytes of 3.17.
+
+| Kind | Fields | Signed by |
+|---|---|---|
+| `browser_enroll` | `at`, `browser_id`, `label` | the browser |
+| `browser_cert` | `at`, `browser_fingerprint`, `browser_id`, `kem_public_key`, `label`, `owner_identity_id`, `sig_public_key` | the owner's identity |
+| `browser_revocation` | `at`, `browser_id`, `owner_identity_id` | the owner's identity |
+| `browser_assertion` | `at`, `browser_id`, `challenge`, `identity_id`, `origin`, `purpose` | the browser |
+| `device_authority` | `at`, `authorize_browsers`, `device_id`, `owner_identity_id` | the owner's identity |
+
+`device_authority` is its own statement because installed clients refuse a new field in `device_cert`.
+
+**Browser evidence.** A `browser_assertion` stands where a WebAuthn assertion does: an attestation bundle is `{nonce, statements, credential}` or `{nonce, statements, browser: {browser_id, statement, signature}}`. For an attestation, `challenge` is the `attestationChallenge` of 3.17 and `purpose` is the attestation's; for a decision or a sign-in, `purpose` is `decide` or `sign_in` and `challenge` is the server's random one. Identity registration and binding take a passkey only.
+
+**Identity handoff.** A holder is `{kind: 'browser' | 'device', id, kemPublicKey}`. The identity bundle's plaintext is sealed to it with HPKE: `info = "relic/identity-handoff/v1" || 0x00 || identityId (32 raw bytes) || kind || 0x00 || holder id (32 raw bytes)`, `aad` the holder's `kemKeyId`, output base64url of `enc || ct`. `handOffIdentity` reads from a passkey's bundle or a holder's own seal, and `openHandedIdentity` opens one. Both check that the keys hash to `identityId`, rebuild them as non-extractable, and zero the plaintext buffer.
+
+**Signing certificate v2.** A certificate with any browser approval has `format` `relic/signing-certificate/v2`. That signature, or the request's attestation, carries `webauthn: null` (`attestation: null`) and a `browser` proof: `nonce`, `assertion`, `cert`, `kem_public_key`, `sig_public_key` and the certifying `identity`. The check is `signature_browser` in place of `signature_webauthn`, the report names each approval `passkey` or `authorized_browser`, and the signed consent must match the evidence. A certificate of passkey approvals alone stays v1, unchanged. A v1 verifier refuses a v2 certificate.
 
 ## 4. Routed to `shape`
 

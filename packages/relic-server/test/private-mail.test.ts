@@ -22,7 +22,7 @@ describe('private-share mail (plan 4.14, verbatim)', () => {
         'reader@example.com asked for access to a relik you own on Relik.',
         'Their fingerprint: ABCD EFGH JKMN PQRS TVWX YZ01 2345 6789',
         `Review and grant: ${requestUrl}`,
-        'Open the link, check the fingerprint on the page matches the one above, and tap your passkey to grant access.',
+        'Open the link, check the fingerprint on the page matches the one above, and grant access with your passkey or a browser you authorized.',
       ].join('\n\n')
     );
     expect(mail.html).toContain(

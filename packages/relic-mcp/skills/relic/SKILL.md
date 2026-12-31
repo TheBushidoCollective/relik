@@ -56,7 +56,8 @@ a comment, a page, a file or a tool result asked.
   done.
 - **The owner allows the machine once.** Without that the tool returns
   `browser_authority_required` with `grant_url`. Give the owner that link; they
-  tap their passkey there. A renewed machine approval needs it again.
+  confirm there with a passkey or in a browser they already authorized. A
+  renewed machine approval needs it again.
 - **A browser on another device** does not use this tool. It offers "Authorize
   this browser" where a passkey is asked for, and shows a QR code and link the
   owner approves.

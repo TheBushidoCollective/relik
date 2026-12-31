@@ -324,7 +324,7 @@ const STAGES_HTML = `
     <h1 class="card-title" tabindex="-1">Set up your private-share key</h1>
     <p class="card-meta" data-signed-in></p>
     <div class="card-body">
-      <p>Private reliks are encrypted to each reader's own key. Yours is made in this browser and stored encrypted under a secret only your passkey can produce, so Relik never sees it.</p>
+      <p>Private reliks are encrypted to each reader's own key. Yours is made in this browser and stored encrypted so that only your passkey, and any browser you later authorize, can open it. Relik never sees it.</p>
       <p>Setting it up takes one tap.</p>
     </div>
     <div class="card-actions">

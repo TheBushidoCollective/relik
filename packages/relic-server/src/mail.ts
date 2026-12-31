@@ -590,7 +590,7 @@ export function accessRequestedMail(p: {
     `${p.requesterAddress} asked for access to a relik you own on Relik.`,
     `Their fingerprint: ${p.fingerprint}`,
     `Review and grant: ${p.requestUrl}`,
-    'Open the link, check the fingerprint on the page matches the one above, and tap your passkey to grant access.',
+    'Open the link, check the fingerprint on the page matches the one above, and grant access with your passkey or a browser you authorized.',
   ];
   return {
     subject: `${p.requesterAddress} asked for access to a relik`,

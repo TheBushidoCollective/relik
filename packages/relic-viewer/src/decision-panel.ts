@@ -59,15 +59,17 @@ import { readOwnSession } from './private/own-session.ts';
 /* ---------- copy ---------- */
 
 export const DECISION_LEAD =
-  'A decision is a stamp on one exact version, made with a passkey. It is ' +
-  'separate from comments: nothing written in a comment counts as one.';
+  'A decision is a stamp on one exact version, made with a passkey or an ' +
+  'authorized browser. It is separate from comments: nothing written in a ' +
+  'comment counts as one.';
 /** The lead in an authorized browser, which is asked for no passkey. */
 const DECISION_LEAD_OWN =
   'A decision is a stamp on one exact version. It is separate from ' +
   'comments: nothing written in a comment counts as one.';
 export const DECISION_TOFU =
-  'The first passkey set up for an address becomes the only way to record ' +
-  'decisions as that address. Adding another later needs this one.';
+  'The first passkey set up for an address controls who can record decisions ' +
+  'as that address: that passkey, ones added with it, and browsers it ' +
+  'authorizes. Adding another passkey needs this one.';
 export const DECISION_LINK_REQUIRED = `${COPY_LINK_REQUIRED_LEAD} Email a new code, type it here, and setting up the passkey carries on. Nothing was recorded.`;
 export const DECISION_CANCELLED = 'Cancelled. Nothing was recorded.';
 export const DECISION_UNAVAILABLE =
@@ -1104,8 +1106,9 @@ export function openDecisionPanel(
         return {
           title: 'This browser cannot use passkeys',
           detail:
-            'A decision has to be confirmed with a passkey. Open this link ' +
-            'in a browser that supports them. Nothing was recorded.',
+            'A decision is confirmed with a passkey or an authorized browser. ' +
+            'Open this link in a browser that supports passkeys, or authorize ' +
+            'this one. Nothing was recorded.',
           extra: authorizeBrowserOffer(),
         };
       case 'browser_revoked':

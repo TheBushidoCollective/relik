@@ -106,7 +106,7 @@ Add `authorize-browser` to `RESERVED_SEGMENTS` (`id.ts:31`), following the alias
 | `POST /api/browsers/enrollments/{id}/approve` | session + `browser_approve`, **or** a device-signed request | `{sealed_bundle, attestation}` or `{sealed_bundle, cert, device_id, device_auth}` |
 | `GET /api/browsers` | session | list, with `authorized_by` |
 | `POST /api/browsers/{id}/revoke` | session + `browser_revoke` | `{attestation}` |
-| `POST /api/auth/browser/options` | none, per-IP limit | `{browser_id}` → `{challenge, expires_at}` |
+| `POST /api/auth/browser/options` | none, per-IP limit | `{browser_id}` → `{challenge, expires_at, identity_id?}`; `identity_id` only for a browser that can sign in, which needs it to sign |
 | `POST /api/auth/browser` | none, per-IP limit | `{assertion}` → 200 `{email}` + `relic_session` |
 | `POST /api/devices/{id}/browser-authority` | session + `device_authority` | `{attestation, sealed_bundle \| null}` |
 | `POST /api/devices/{id}/browser-authority/open` | device-signed | → `{identity_id, sealed_bundle}` |
@@ -123,6 +123,8 @@ New problem codes: `browser_auth_unavailable` 403, `browser_not_found` 404, `bro
 
 `browser_revoked` is returned only after the signature verifies.
 
+A removal request signs every revocation in one tap. `POST /api/browsers/{id}/revoke` takes `[browser_revocation, device_revocation × removal_cascade.device_ids]`, and `POST /api/devices/{id}/revoke` takes `[device_revocation × ({id} and removal_cascade.device_ids)]`. A missing machine answers 409 `device_revocations_required` with `device_ids`, nothing is removed, and the client refetches and taps again. A machine outside the cascade, or listed twice, is refused. `GET /api/browsers` and `GET /api/devices` rows carry `removal_cascade: {browser_ids, device_ids}`, never the row itself.
+
 ### 3.5 Server rules
 
 1. **One session reader.** All 8 sites go through `sessionOf`. For a session with `browserId`, it loads the record and returns `undefined` if the browser is missing, revoked, or gated off.
@@ -130,7 +132,7 @@ New problem codes: `browser_auth_unavailable` 403, `browser_not_found` 404, `bro
 3. **Identity membership.** Replace the `identity.credentials.some(...)` checks with one helper that accepts a bound passkey or a live browser of that identity: `app.ts:6659`, `signing.ts:342,729,1075,1223`, `public-copy.ts:505`, `publish.ts:243,256`.
 4. **Refused for browser evidence:** `identity_register`, `identity_bind` and adding a passkey. The first two are WebAuthn ceremonies. A passkey added this way could never be removed (Relik has no passkey removal), which would break "until removed".
 5. **Everything else is allowed,** including approving other browsers and machines.
-6. **Removal.** Set `revokedAt`, delete `sealedBundle`, then cascade to every browser it authorized, recursively. Revoking a machine does the same and clears its authority. Replacing the identity revokes all browsers of the old one.
+6. **Removal.** Set `revokedAt`, delete `sealedBundle`, then cascade, recursively, to every browser it authorized (directly or through a machine it approved or allowed). Removal also revokes the machines that browser approved and clears the authority it granted, with owner-signed `device_revocation` statements signed in the same tap, so that what those machines signed earlier still verifies. Revoking a machine does the same and clears its authority. Replacing the identity revokes all browsers of the old one.
 7. **Approve race.** Write the record, re-read the approver, and if it is now dead, revoke the new record and refuse.
 8. **Email the owner** on every browser added and every machine granted authority: label, time, how it was allowed, link to `/dashboard#browsers`. No stop link. A failed send is logged and does not block, as with `passkeyAddedMail`.
 9. **Gate.** `RELIC_AUTHORIZED_BROWSERS` is empty, a list, or `all`, parsed like `RELIC_SHARING_LINKS`. It gates enrollment approval, authority, sign-in and assertions. Listing and removal always work, so it is also a kill switch.
@@ -145,6 +147,8 @@ The page strips the fragment with `history.replaceState` before doing anything e
 | `#m=<port>.<state43>[.<label b64url>]` | Started by a machine |
 | `#d=<enrollmentId>` | Back from the machine: finish |
 | `#x=<code>` | Machine refused; fixed code list |
+
+`#x=` codes: `authority`, `expired`, `used`, `browser`, `fingerprint`, `account`, `revoked`, `network`, `off`, `limit`, `failed`.
 
 None of these is a bearer secret. The QR carries the new browser's key fingerprint, so the approver detects the service swapping keys.
 
@@ -212,6 +216,8 @@ A Secure Enclave machine key cannot be copied off the Mac, but any process runni
 ## 5. Invariants reversed
 
 S7 updates each of these and adds a dated `docs/decisions.md` entry quoting Jason's three answers. Old entries stay.
+
+Line numbers are those of the base commit.
 
 | Statement | Where |
 |---|---|
@@ -314,25 +320,20 @@ Real server in memory, built viewer, built relic-mcp. One browser has a virtual 
 9. `AUTHORIZED_BROWSER_PATH_OK`
 
 **Rollout:**
-1. Merge with the gate empty and deploy through CI.
+1. Merge and deploy through CI with the gate on for Jason's address only: `deploy.yml` passes `vars.RELIC_AUTHORIZED_BROWSERS`, and `jason@waldrip.net` while that variable is unset.
 2. Release relic-mcp by its tag.
-3. Set the gate to Jason's address.
-4. In Tern, using the repository profile, he grants the Mac authority once. The agent then authorizes Tern, opens one of his private reliks, and removes the browser.
+3. In Tern, using the repository profile, he grants the Mac authority once. The agent then authorizes Tern, opens one of his private reliks, and removes the browser.
 
-Until step 4 passes, report Tern as unverified. Rollback is emptying the gate.
+Until step 3 passes, report Tern as unverified. Rollback is setting `RELIC_AUTHORIZED_BROWSERS` to `off`, which matches no address, and deploying.
 
 **What would prove this spec wrong:**
 - Tern does not keep IndexedDB keys across restarts, or blocks the loopback return.
 - An owner action reaches WebAuthn without going through `attest()`, `unlock()`, the decision panel or the signing panel.
 
-## 9. For Jason only
+## 9. Jason's decision
 
-**The sentence people agree to when signing a document from an authorized browser.** Today's says "My passkey approval is my signature on this exact version", which would be untrue there. This blocks only S6.
-- **Recommended:** "I agree to sign this document electronically. My approval in this authorized browser is my signature on this exact version."
-- **Or** he supplies wording, for example from counsel.
+The sentence people agree to when signing a document from an authorized browser. Today's says "My passkey approval is my signature on this exact version", which would be untrue there. He approved: "I agree to sign this document electronically. My approval in this authorized browser is my signature on this exact version."
 
-Tell him plainly, not as a question:
+What it costs him, stated plainly:
 - Agents on his Mac will be able to stamp and sign as him.
 - Giving a machine this authority gives it his identity keys.
-
-I opened no pull request and changed nothing in the checkout.

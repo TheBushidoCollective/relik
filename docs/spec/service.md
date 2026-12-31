@@ -272,7 +272,7 @@ Decisions exist. The endpoints are `POST /api/relics/{id}/decisions/options`, `P
 | Egress kill switch engaged | `503` | `service_paused` |
 | Relik id fails canonical format validation | `400` | `invalid_relic_id` |
 
-**A decision requires a reader, never the publish token.** If the request body carries `publish_token`, the server refuses with `403 decision_requires_reader`. Decisions cannot be recorded by publisher authority or MCP tools; only a human reader in the viewer with a verified session and a passkey can record one.
+**A decision requires a reader, never the publish token.** If the request body carries `publish_token`, the server refuses with `403 decision_requires_reader`. Decisions cannot be recorded by publisher authority or MCP tools; only a reader in the viewer with a verified session and a passkey, or an authorized browser (section 16), can record one.
 
 **Key proof and reader authorization.** Both recording routes and the list route require proof of holding the decryption key. The caller presents `share_proof` (the unpadded base64url encoding of the 32-byte proof derived via HKDF-SHA256 with info `relic/share-proof/v1`). If the publisher did not ask for decisions (`row.decisionsOpen` is not `true`, set by `decisions: true` on the grant or republish and kept across republishes that omit it) or `row.shareVerifier` is absent, the server returns `409 decision_unavailable`, before it looks at the proof. If `share_proof` is malformed, it returns `400 invalid_decision`. If `timingSafeEqual(sha256Hex(proof), row.shareVerifier)` fails, it returns `403 invalid_share_proof`.
 
@@ -286,7 +286,7 @@ Decisions exist. The endpoints are `POST /api/relics/{id}/decisions/options`, `P
 
 ### 1.15 The passkey refusals
 
-Passkey registration, authentication, and sign-in exist for decision confirmation and returning-reader sign-in without email. The endpoints are `POST /api/auth/passkeys/options`, `POST /api/auth/passkeys`, `POST /api/auth/passkeys/sign-in/options`, and `POST /api/auth/passkeys/sign-in`. Section 9 owns the surface; this subsection owns the codes.
+Passkey registration, authentication, and sign-in exist for decision confirmation and returning-reader sign-in without email. An owner's authorized browser does both without a passkey (section 16). The endpoints are `POST /api/auth/passkeys/options`, `POST /api/auth/passkeys`, `POST /api/auth/passkeys/sign-in/options`, and `POST /api/auth/passkeys/sign-in`. Section 9 owns the surface; this subsection owns the codes.
 
 Identity setup for private shares uses these endpoints with the `prf` extension and the replacement flag, as section 9.3 and section 10 describe.
 
@@ -561,8 +561,8 @@ Items 1 to 10 describe link reliks, whose key is in the URL fragment. The paragr
 
 
 10. **Decisions, passkeys, and version digests.**
-> **Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
-> **Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous 15 minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
+> **Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey, or of the authorized browser, that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
+> **Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. A browser its owner authorized can do both too. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous 15 minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
 > **Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and holds no key.
 **One more, assigned by `format.md` 3.8: the length leak.** Ciphertext length reveals plaintext length to within a record, so alongside the class, title, and cover image the operator learns something like "an image of roughly 2.4 MB". For an OpenTimelineIO archive, the length is that of the whole archive, which can include a rendered program added under `format.md` 3.19. The operator sees one number and cannot tell whether it includes a rendered program. A relik with no program has the length it had before. The published statement must say that an OpenTimelineIO relik's length can include a rendered program. Whether the container pads to buckets is `shape`'s, and the disclosure appears under either branch.
 
@@ -626,7 +626,7 @@ Only the selected row is removed, including its ciphertext and edit and resoluti
 
 **Patch: `PATCH /api/relics/{id}/comments/{comment_id}`.** The body is JSON with optional `ciphertext` and optional `resolved`. The two fields are settable by different people and the request is authorized per field rather than per caller: `ciphertext` for the comment's author only, by the same rule delete already uses (a verified session whose address equals `author`, or the relik's publish token when `author` is the literal `publisher`), stamping `edited_at`; `resolved` for the comment's author or the holder of the relik's publish token, stamping `resolved_at` and `resolved_by`. Setting `resolved: false` clears the resolution. Read: `GET /api/relics/{id}/comments` rows carry `edited_at`, `resolved_at`, and `resolved_by`, each an ISO string or `null`, exactly as they are stored. Success is `200` with `{comment_id, author, created_at, edited_at, resolved_at, resolved_by}`. Refusals reuse the codes above: `comment_not_found` (404), `comment_forbidden` (403), `invalid_comment` (400), and `nothing_to_change` (400).
 **Sign-in: link or passkey.**
-**Sign-in: link, code, or passkey.**
+**Sign-in: link, code, passkey, or an authorized browser (section 16).**
 
 1. *Link sign-in: `POST /api/auth/request` then `GET /api/auth/callback`.* The request always answers `202`. A well-formed address mints a single-use link, hashed at rest, valid for a short TTL. The body is `{email, relic_id}` or `{email, return_to}`; `relic_id` becomes `/{id}` when `return_to` is absent. `return_to` must be a same-origin path (starts with `/`, not `//`); an absolute URL is dropped and the callback lands on `/`, because a sign-in link that leaves the service would take the session cookie with it. Following the link spends it, sets the HttpOnly Secure SameSite=Lax `relic_session` cookie, and sets a non-HttpOnly `relic_passkey_offer=1` marker cookie (Path=/, Secure, SameSite=Lax, Max-Age 600 s) so the viewer can offer passkey enrollment to returning browsers that have not dismissed it, then redirects to that path. The fragment is the caller's to keep: the server never sees it and never needs to. The session row records `via: 'link'` and its `createdAt`, which is what lets it begin adding the address's first passkey for the next 15 minutes (1.15). A spent or missing token is `401 invalid_session`.
 
@@ -665,7 +665,7 @@ The relay can observe each socket's room, IP address, user agent, connection tim
 
 ## 9. Decisions and passkeys
 
-**Decisions are first-class approval and rejection records.** They bind to exact version content, verified reader identity, and a passkey confirmation. Comments mean no approval; approval requires a deliberate decision action in the viewer confirmed with a passkey.
+**Decisions are first-class approval and rejection records.** They bind to exact version content, verified reader identity, and a confirmation by a passkey or an authorized browser. Comments mean no approval; approval requires a deliberate decision action in the viewer so confirmed. A record confirmed by a browser stores `browserId` in place of `credentialId`, and the record and list answers carry `confirmed_by: 'passkey' | 'authorized_browser'` (section 16).
 
 ### 9.1 The decision record and lifecycle
 
@@ -793,7 +793,7 @@ A private relik's own URL carries no key. A share link carries a link secret (10
 
 ### 10.1 Routes
 
-Every new POST that relies on the session cookie requires `content-type: application/json`. Without it the route refuses with 400 and its malformed code. "Owner session" means a session whose current identity is the relik's `ownerIdentityId`. The table lists every new route.
+Every new POST that relies on the session cookie requires `content-type: application/json`. Without it the route refuses with 400 and its malformed code. "Owner session" means a session whose current identity is the relik's `ownerIdentityId`. Where a route takes an `attestation`, an authorized browser's session may carry that browser's signature in place of the passkey assertion, except for identity registration and binding (section 16). The table lists every new route.
 
 | Method and path | Auth | Body | Success | Refusals |
 |---|---|---|---|---|
@@ -994,6 +994,7 @@ These are limits the build keeps by design or defers. Each is stated where it ap
 - **PS-07 and PS2-09, uploads that are not erased.** An upload that is never sealed, or is overwritten through a signed upload URL that still works after the seal (no `x-goog-if-generation-match`), carries no `customTime`, so the lifecycle rule does not erase it. The owner-session-only upload-grant reissue can overwrite an open version until it is sealed, so someone holding a stolen owner session can deny service to an open version. Both are open.
 - **PS2-08, key squatting.** KEM keys are first-come claims. Registration and device enrollment do not prove possession of the KEM private key. A discoverable key can be squatted, which is a denial of service. A pending device enrollment's KEM key is visible to anyone who holds the enrollment id.
 - **PS2-10, owner bind by a leaked token.** A leaked publish token lets its holder bind a passkey identity as owner of a link relik that has no owner. That is the same power the token already gives: republish and delete.
+- **Authorized browsers and machines (section 16).** Anything that can drive an authorized browser, an agent included, has every owner power, and can be led by a malicious page into approving another browser. Script served by the service can use the identity's keys in such a browser with no tap. A machine with browser authority hands whoever holds its device key the owner's identity keys, from anywhere, until the machine is revoked.
 - **Recovery lookup.** A signed-in identity learns whether an address has an identity, and receives its public keys. The lookup is rate-limited per viewer.
 - **Direct shares and invitations.** Lookup reveals whether an address has an identity to a signed-in identity holder. Budgets are per service instance. Access notices bypass notification settings and name the owner; claim notices name the invited address to the owner. Until an invitation is claimed, anyone holding both its link and access to its mailbox can open its listed versions. A claim outlives the invitation until the owner revokes that address's access, and gives access only to its listed versions until the owner grants later versions. The service cannot recover an invitation link's key, and a reader can retain content already opened.
 - **Identity replacement during claim.** The claimant's current identity is checked again after the invitation compare-and-swap. If it changed, the call returns `identity_changed`, but the invitation remains consumed by the retired identity. The owner must share directly or invite again. Replacement can still race the final check because the identity and invitation occupy separate rows.
@@ -1050,7 +1051,7 @@ Added 2026-12-30. The owner's Access panel can have the service email a share li
 ## 11. Live relik settings
 
 The publisher may read or change a relik's settings with its publish token.
-The signed-in owner identity may change them with an attested passkey statement.
+The signed-in owner identity may change them with an attested statement, confirmed by a passkey or an authorized browser.
 An unowned link relik has no owner settings control.
 Settings reads and writes have separate per-IP rate budgets. Exhausting either
 returns `429 settings_rate_limited`. Session-backed writes require an
@@ -1250,7 +1251,7 @@ general notifications setting. No signing mail contains a fragment key.
 Progress notices reserve one unit of the per-recipient signing mail budget for
 completion. The global change-notice fuse still applies.
 
-Public signers' passkeys are trusted on first use. A malicious service could
+A signer may approve in an authorized browser in place of a passkey (section 16). Public signers' passkeys are trusted on first use. A malicious service could
 register its own passkey under an address and produce an internally valid
 certificate. A passkey approval identifies a credential, not the person holding
 it, and does not establish whether a signature is legally binding. Statement
@@ -1300,7 +1301,7 @@ The first real issue and PR remain a post-production gate: audit the issue, insp
 
 A **public copy**, shown to readers as a **public relik**, is a re-encrypted copy of one version whose key the service holds. It opens at `https://<relic-domain>/{id}` with no fragment. On the wire and in rows it is `public_copy`; the wire value `public` still means a link relik and is unchanged. The full design is `docs/plans/public-copy/plan.md`.
 
-**Who can make one.** The owner of a private relik, or of a link relik with a bound owner, in the browser, with a session, the owner `Origin` check and one passkey assertion (`public_copy`). Agents and relic-mcp cannot. `RELIC_PUBLIC_COPIES` gates creation and the offer only: empty (the default) is off, otherwise a comma-separated address list or `all`. It is opened to everyone after the post-deploy checks pass (`decisions.md`). Serving, revoking and cascading always work.
+**Who can make one.** The owner of a private relik, or of a link relik with a bound owner, in the browser, with a session, the owner `Origin` check and one passkey assertion or authorized-browser signature (`public_copy`). relic-mcp cannot; an agent that drives an authorized browser can. `RELIC_PUBLIC_COPIES` gates creation and the offer only: empty (the default) is off, otherwise a comma-separated address list or `all`. It is opened to everyone after the post-deploy checks pass (`decisions.md`). Serving, revoking and cascading always work.
 
 **Routes.**
 
@@ -1363,3 +1364,36 @@ Readers save values on a relik that everyone who opens it sees. The service stor
 **Limits.** Lists: 7,200 an hour per IP. Writes: 1,200 an hour per address and 2,400 an hour per IP; `carry` and `clear` draw on the per-IP write budget. Per epoch 500 values and 512 KiB of ciphertext; per write request 25 values and 300 KiB. A private version that is not complete yet keeps room for the values still to be carried: a write that adds a slot is `state_full` when this version's values and the earlier ones together would pass a limit.
 
 **Deletion and expiry.** Takedown and owner delete remove every epoch, and takedown reports `state_deleted`. Deleting a private version removes that version's epoch, and removes from every other epoch the values saved on it that a carry copied there. A relik with a lifetime erases its saved values with it. Soft-deleted bytes persist for 7 days.
+
+## 16. Authorized browsers
+
+An authorized browser is one an owner has approved to act as them until removed, for a browser that cannot use a passkey. It holds its own non-extractable ECDSA and ECDH P-256 keys. The owner's identity bundle is sealed to its ECDH key and kept by the service, and the browser's signature stands where a WebAuthn assertion would (`format.md` 3.23). The design and threat model are `docs/plans/authorized-browsers/plan.md`; the decision is `decisions.md`, 2026-12-31.
+
+**Gate.** `RELIC_AUTHORIZED_BROWSERS` is empty (the default, off), a comma-separated address list, or `all`. It is checked against the owner's address at enrollment approval, at machine authority, at sign-in, at every browser signature and on every request of a browser session. Listing and removal work with it off, so it is also a kill switch.
+
+**Routes.**
+
+| Method and path | Auth | Body | Success |
+|---|---|---|---|
+| `POST /api/browsers/enrollments` | none, IP limited | `{kem_public_key, sig_public_key, label, proof}` | 201 `{enrollment_id, browser_id, expires_at}`, good for 15 minutes |
+| `GET /api/browsers/enrollments/{id}` | the id | | pending: keys, label and times; approved: `{status, browser_id}`, never the owner |
+| `POST /api/browsers/enrollments/{id}/approve` | a session and a `browser_approve` attestation, or a machine with authority signing the request | `{sealed_bundle, attestation}` or `{sealed_bundle, cert, device_id, device_auth}` | 200, the browser |
+| `GET /api/browsers` | session | | 200, each browser with `authorized_by` and `removal_cascade` |
+| `POST /api/browsers/{id}/revoke` | session and a `browser_revoke` attestation | `{attestation}` | 200 |
+| `POST /api/auth/browser/options` | none, IP limited | `{browser_id}` | 200 `{challenge, expires_at, identity_id?}`; `identity_id` only for a browser that can sign in |
+| `POST /api/auth/browser` | none, IP limited | `{assertion}` | 200 `{email}` and the `relic_session` cookie |
+| `POST /api/devices/{id}/browser-authority` | session and a `device_authority` attestation | `{attestation, sealed_bundle \| null}` | 200 `{device}`; `null` withdraws, also with the gate off |
+| `POST /api/devices/{id}/browser-authority/open` | device-signed | `{device_auth}` | 200 `{identity_id, sealed_bundle}` |
+
+**Additive fields.** `GET /api/identity` carries `browser_auth` and, for a session of an authorized browser, that browser's `sealed_bundle` and certificate. `POST /api/attest/nonce` and the decision options answer `public_key: null` and name the browser to a browser session. A decision carries `confirmed_by`. A device's context carries `browser_authority`.
+
+**Refusals.** `browser_auth_unavailable` 403, `browser_not_found` 404, `browser_revoked` 401 (only after the signature verifies), `browser_sign_in_failed` 401, `invalid_browser` 400 with `browser_check`, `browser_authority_required` 403, `browser_limit_reached` 409 (50 live per owner), and `device_revocations_required` 409 when a removal does not carry the `device_revocation` statement for every other machine it revokes.
+
+**Rules.**
+
+- Every session read goes through one reader. A browser's session ends on its next request once the browser is removed, its owner's identity is replaced, or the gate is off for that owner.
+- A browser may take every owner action, record decisions, sign documents, approve other browsers and allow machines. It may not register or bind an identity, or add a passkey.
+- Removing a browser deletes its sealed bundle, removes the browsers it authorized (directly, or through a machine it allowed or approved), revokes the machines it approved and withdraws the authority it granted. Revoking a machine removes the browsers it authorized, by the same rule. Replacing an identity removes its browsers.
+- The owner is emailed each time a browser is authorized and each time a machine is allowed to authorize browsers, naming what allowed it, with a link to the dashboard. A failed send is logged and blocks nothing. The mail has no stop link.
+
+**What a removal cannot do.** It does not recall a file already opened or a download URL already issued, and it cannot take back identity keys copied out of a page or a machine before it. The service refuses owner actions signed with such a copy alone.

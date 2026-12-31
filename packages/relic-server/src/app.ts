@@ -9786,7 +9786,8 @@ stopped early but never see the key.
 **A public relik is the exception to everything above: the service receives its
 key, stores it, and can read the file.** The owner of a private relik, or of a
 link relik they own, can make one from a single version, in their browser, with
-one passkey tap. Agents and the publishing tool cannot. The browser encrypts that
+one passkey tap or one confirmation in a browser they authorized. The publishing
+tool cannot; an agent that drives an authorized browser can. The browser encrypts that
 version again under a fresh key and sends the key to us. The new link has no
 \`#\`, so anyone who has it can open the file. The original's key never leaves
 the owner's browser, and the copy carries no comments, decisions or signatures.
@@ -9814,7 +9815,8 @@ key and the ciphertext restorable by us for 7 days after deletion.
 ## Relik settings
 
 The publisher can change settings with the publish token. A signed-in owner can
-change them with a passkey. An unowned link relik has no owner settings control.
+change them with a passkey or an authorized browser. An unowned link relik has no
+owner settings control.
 A public relik has two controls, both the owner's: search indexing and
 revocation.
 Closing comments stops new reader comments and edits, but the publisher and owner
@@ -9923,7 +9925,7 @@ the same publisher in a dialog and starts a new relik. Publishing here needs
 sign-in, and we record you as the relik's owner. Nothing about your file is sent
 until you confirm it. The file is encrypted by JavaScript in your browser.
 For link reliks, the link holds the key; we cannot recover it. A private
-relik's link has no key, and access requires an authorized passkey. A public
+relik's link has no key, and access requires an authorized passkey or browser. A public
 relik is made later from one of these, and we hold its key. No model receives a
 key through this publishing path.
 
@@ -9997,11 +9999,36 @@ Each update is encrypted in your browser with a key derived from the relik's key
 
 What we do see: that a browser at your IP address joined a room, when it connected and left, how many browsers share the room, and when yours is sending updates, which shows when you are suggesting. The room's name is derived from that key and does not name the relik, but we can usually match it to the relik from your IP address and timing. Your browser sends your sign-in cookie with the connection, as with every request to Relik; the relay does not read it. Connection records are kept with our other request logs for ${retention} days.
 
+## Authorized browsers
+
+Where we offer it for your address, you can authorize a browser that cannot use
+a passkey to act as you until you remove it. You approve it with a passkey on
+another device, from a browser you already authorized, or from a machine you
+allowed. An authorized browser signs in without email, opens your private
+reliks, takes every owner action, approves and rejects, and signs documents,
+with no passkey tap. **Anything that can drive that browser can do the same,
+including an AI agent.** A machine you allow can authorize browsers, so whoever
+holds that machine's key can act as you until you revoke it.
+
+To do this we store, for each browser, its public keys, the name it gave itself,
+when and how it was authorized, when it last signed in, your signed statement
+certifying it, and a copy of your private-share key encrypted to a key that only
+that browser holds. For a machine you allow, we store a copy encrypted to the
+machine's key. We cannot open either copy. The JavaScript that uses them comes
+from this service, and while a browser is authorized it could use your keys with
+no tap. We email you each time a browser is authorized or a machine is allowed.
+
+Removing a browser on your dashboard refuses its next request and deletes our
+copy of the key for it, along with the browsers and machines that came from it.
+We keep a record that it was removed, and the deleted copy stays in soft-delete
+for 7 days. Removal cannot recall a file already opened, a download already
+issued, or a key already copied out of a browser or machine.
+
 ## Decisions and passkeys
 
-**Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
+**Decisions.** When a signed-in reader approves or rejects a version in the viewer, the service stores that decision in the clear: the verdict, the reader's verified email address, the version number, the SHA-256 of that version's ciphertext, the id of the passkey or authorized browser that confirmed it, and the time. Anyone holding the relik's link can read its decisions. Decisions are never edited or deleted, except that removing a relik removes its decisions with it.
 
-**Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
+**Passkeys.** A passkey is registered to a reader's verified address. It confirms decisions, and it can sign that reader in instead of a link. A browser that reader authorized can do both too. The service keeps one record per address, filed under a hash of the address: the address itself, the random user handle its passkeys carry, and for each passkey its public key, credential id, signature counter, and when it was created and last used. A second entry, filed under a hash of the user handle, points to that record, so a passkey can sign you in without your typing the address. The first passkey registered for an address is trusted on first use, and only a session that a sign-in email started in the previous ${config.passkeyFreshLinkSeconds / 60} minutes, by its link or its code, can begin adding it; adding another requires confirming with an existing one. Whenever a passkey is added, the service emails that address to say so, with the time and how many passkeys the address has. That email has no stop link, because it is about the address rather than a relik. Signing in with a passkey sends no email, updates that passkey's counter and last-used time, and starts the same session a link does, except that the session records a passkey started it. If you type your address to use a passkey, the service answers the same way whether or not that address has one. The service never receives a private key.
 
 **Version digests.** To bind a decision to exact content, the service reads each version's ciphertext once and stores its SHA-256. It reads ciphertext only and uses no key. Public reliks, whose keys we do hold, take no decisions.
 
@@ -10128,7 +10155,7 @@ ${config.downloadCap} times before the link stops working. A public relik has no
 open limit, and it lives no longer than its original: it expires when the
 original does and follows changes to the original's lifetime.
 
-> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
+> **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey, and a further copy for each browser or machine they authorized. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
 > **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that reaches us only if the owner has us email the link. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
 
