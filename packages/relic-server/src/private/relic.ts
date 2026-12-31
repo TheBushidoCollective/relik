@@ -1591,6 +1591,7 @@ export async function recipientsState(
     owner_epoch: owner.recipientsEpoch,
     current_version: row.version,
     sealed_version: row.sealedVersion ?? null,
+    editor_sealed_version: row.editorSealedVersion ?? null,
     owner:
       editor?.authority.kind === 'link'
         ? redactedOwner(owner)

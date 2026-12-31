@@ -1481,7 +1481,7 @@ async function writeState(
   }
 }
 
-/** Whether the service has sealed a version after the one this machine knows. */
+/** Whether an editor sealed a version after the one this machine knows. */
 async function hasNewerVersion(
   deps: PublishDeps,
   relicId: string,
@@ -1495,7 +1495,9 @@ async function hasNewerVersion(
     ),
     'recipients'
   );
-  const sealed = answer['sealed_version'];
+  // Not `sealed_version`: the owner's re-key after removing a reader also
+  // advances it, over the same content.
+  const sealed = answer['editor_sealed_version'];
   return typeof sealed === 'number' && sealed > state.version;
 }
 
@@ -1549,8 +1551,8 @@ export async function republishPrivate(
   if (
     state.content_sha256 === digest &&
     input.replace_newer !== true &&
-    // Someone may have published since: then readers see other content, and
-    // the republish below says whose.
+    // An editor may have published since: then readers see other content, and
+    // the republish below says so.
     !(await hasNewerVersion(deps, input.relic_id, state))
   ) {
     throw new PublishError(
