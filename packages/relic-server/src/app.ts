@@ -1302,6 +1302,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       keyWrapper: options.keyWrapper,
       config,
       now,
+      clock,
       sendMail: async (to, mail) => {
         if (mailer?.sendMail !== undefined) await mailer.sendMail(to, mail);
       },
@@ -9916,7 +9917,7 @@ original does and follows changes to the original's lifetime.
 
 > **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that reaches us only if the owner has us email the link. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
 
-> **Links we email for an owner.** In Access, the owner of a private relik can have us send a share link to addresses they type. When they invite someone, we email that person the invitation link at once. To send either, we and our mail provider see the whole link, including the secret after \`#\`, and anyone with that secret can open what the link opens (an invitation also needs the invited address). We check that the secret belongs to that link, send one fixed message to each address, and keep neither the secret nor the message; the addresses a share link was sent to are not kept either. Our mail provider keeps sent mail under its own retention. An owner who does not want us to see a link can make a share link, copy it and send it themselves.
+> **Links we email for an owner.** In Access, the owner of a private relik can have us send a share link to addresses they type. When they invite someone, we email that person the invitation link at once. To send either, we and our mail provider see the whole link, including the secret after \`#\`, and anyone with that secret can open what the link opens (an invitation also needs the invited address). We check that the secret belongs to that link, send one fixed message to each address, and keep neither the secret nor the message. We do not send a share link to an address that stopped emails about that relik, and we tell the owner that is why; the addresses a share link was sent to are not kept either. Our mail provider keeps sent mail under its own retention. An owner who does not want us to see a link can make a share link, copy it and send it themselves.
 
 ## Reporting abuse
 

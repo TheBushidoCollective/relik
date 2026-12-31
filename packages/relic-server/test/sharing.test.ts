@@ -78,6 +78,8 @@ let mailed: { to: string; mail: OutboundMail }[];
 let refused: Set<string>;
 /** Seconds the service's clock runs ahead of `now`. */
 let ahead = 0;
+/** Runs once the provider has taken a message, before the next one is built. */
+let afterMail: (() => Promise<unknown>) | undefined;
 
 interface Person {
   readonly email: string;
@@ -1131,6 +1133,7 @@ for (const backend of backends) {
     beforeEach(async () => {
       ({ store, held } = backend.make());
       ahead = 0;
+      afterMail = undefined;
       storage = new MemoryStorage();
       app = createApp({
         store,
@@ -1142,6 +1145,7 @@ for (const backend of backends) {
           sendMail: async (to, mail) => {
             if (refused.has(to)) throw new Error(`refused: ${mail.text}`);
             mailed.push({ to, mail });
+            await afterMail?.();
           },
         },
         config: {
@@ -1167,7 +1171,7 @@ for (const backend of backends) {
       ]);
       expect(sent).toMatchObject({
         status: 200,
-        body: { sent: ['lin@example.com', 'sam@example.com'], failed: [] },
+        body: { sent: ['lin@example.com', 'sam@example.com'], not_sent: [] },
       });
       expect(mailed.map((m) => m.to)).toEqual([
         'lin@example.com',
@@ -1240,6 +1244,65 @@ for (const backend of backends) {
       expect(mailed).toEqual([]);
     });
 
+    test('Send skips an address that stopped emails about the relik', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'view');
+      await store.putOptOut({
+        relicId: RELIC_ID,
+        addressHash: sha256('sam@example.com'),
+        at: now,
+      });
+      const stopped = { email: 'sam@example.com', reason: 'stopped' };
+      expect(
+        (
+          await mailLink(owner, link.id, link.secret, [
+            'Sam@example.com',
+            'lin@example.com',
+          ])
+        ).body
+      ).toEqual({ sent: ['lin@example.com'], not_sent: [stopped] });
+      expect(
+        await mailLink(owner, link.id, link.secret, ['sam@example.com'])
+      ).toMatchObject({ status: 200, body: { sent: [], not_sent: [stopped] } });
+      expect(mailed.map((m) => m.to)).toEqual(['lin@example.com']);
+    });
+
+    for (const [how, end] of [
+      [
+        'turned off',
+        (id: string) =>
+          store.updateLink(RELIC_ID, id, (row) => ({ ...row, revokedAt: now })),
+      ],
+      [
+        'expired',
+        async (id: string) => {
+          await store.updateLink(RELIC_ID, id, (row) => ({
+            ...row,
+            expiresAt: now + 5000,
+          }));
+          ahead = 5;
+        },
+      ],
+    ] as const) {
+      test(`a link ${how} during a batch goes to nobody after that`, async () => {
+        const published = await publishSealed(owner);
+        const link = await makeLink(owner, published, 'view');
+        afterMail = () => end(link.id);
+        expect(
+          (
+            await mailLink(owner, link.id, link.secret, [
+              'lin@example.com',
+              'sam@example.com',
+            ])
+          ).body
+        ).toEqual({
+          sent: ['lin@example.com'],
+          not_sent: [{ email: 'sam@example.com', reason: 'link_ended' }],
+        });
+        expect(mailed.map((m) => m.to)).toEqual(['lin@example.com']);
+      });
+    }
+
     test('Send spends the owner\u2019s budget by address', async () => {
       const published = await publishSealed(owner);
       const link = await makeLink(owner, published, 'view');
@@ -1288,7 +1351,7 @@ for (const backend of backends) {
         ]);
         expect(some.body).toEqual({
           sent: ['lin@example.com'],
-          failed: ['gone@example.com'],
+          not_sent: [{ email: 'gone@example.com', reason: 'mail_failed' }],
         });
         const none = await mailLink(owner, link.id, link.secret, [
           'gone@example.com',
@@ -1340,7 +1403,7 @@ for (const backend of backends) {
       expect(mailed).toEqual([]);
       expect((await mailInvite(owner, invite.id, invite.d)).body).toEqual({
         sent: ['ada@example.com'],
-        failed: [],
+        not_sent: [],
       });
       expect(mailed.map((m) => m.to)).toEqual(['ada@example.com']);
       expect(mailed[0]!.mail.text).toContain(

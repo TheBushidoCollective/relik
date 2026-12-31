@@ -32,7 +32,10 @@ import { copyText } from '../popover.ts';
 import type { ReadyView, ViewerDeps } from '../viewer.ts';
 import { createDeleteDialog, type DeleteDialog } from './delete.ts';
 import { createShareSection } from './share-section.ts';
-import { createInvitationsSection } from './invitations-section.ts';
+import {
+  createInvitationsSection,
+  type InvitationCounts,
+} from './invitations-section.ts';
 import {
   describeVersions,
   formatUtcDay,
@@ -848,12 +851,16 @@ export function openAccessPanel(
     );
   }
 
-  function renderReaders(data: PanelData, invited: number): void {
+  function renderReaders(
+    data: PanelData,
+    invited: InvitationCounts | undefined
+  ): void {
     const readers = data.grants.filter((grant) =>
       data.admitted.has(grant.grantee.identity.identity_id)
     );
     grantList.hidden =
-      readers.length === 0 && (invited > 0 || data.requests.length > 0);
+      readers.length === 0 &&
+      ((invited?.open ?? 0) > 0 || data.requests.length > 0);
     setChildren(
       grantList,
       ...(readers.length > 0
@@ -902,16 +909,29 @@ export function openAccessPanel(
     }
   }
 
-  /** The status line and lead: who can open the relik, and what everyone else gets. */
-  function paintStatus(data: PanelData, invited: number): void {
+  /**
+   * The status line and lead: who can open the relik, and what everyone else
+   * gets. `invited` is undefined when the invitations could not be read, and
+   * then nothing here claims the owner is alone.
+   */
+  function paintStatus(
+    data: PanelData,
+    invited: InvitationCounts | undefined
+  ): void {
     const people = data.admitted.size;
     const links = data.links.filter(isOpen).length;
+    const { open, accepted } = invited ?? { open: 0, accepted: 0 };
     const parts = [
       people === 0 ? '' : plural(people, 'person', 'people'),
       links === 0 ? '' : plural(links, 'link'),
+      open === 0 ? '' : plural(open, 'open invitation'),
+      accepted === 0 ? '' : plural(accepted, 'accepted invitation'),
     ].filter((part) => part !== '');
-    const only = parts.length === 0;
-    setChildren(statusCount, only ? 'Only you' : parts.join(', '));
+    const only = parts.length === 0 && invited !== undefined;
+    setChildren(
+      statusCount,
+      only ? 'Only you' : parts.join(', ') || 'Invitations not loaded'
+    );
     setChildren(peopleCount, people === 0 ? '' : String(people));
     const machines = data.devices.filter(
       (device) => device.revoked_at === null
@@ -929,7 +949,7 @@ export function openAccessPanel(
       `${
         only
           ? 'Nobody else can open this relik. Its own link works for you and shows everyone else a way to ask you.'
-          : `Anyone else who opens the relik\u2019s own link can only ask you for access.${invited > 0 ? ` ${plural(invited, 'invitation')} still open.` : ''}`
+          : `Anyone else who opens the relik\u2019s own link can only ask you for access.`
       }${also}`
     );
   }
@@ -963,7 +983,7 @@ export function openAccessPanel(
         levels: offering,
       });
       const invited = focusedView
-        ? 0
+        ? undefined
         : await invitations
             .update(
               data.access,
@@ -976,7 +996,7 @@ export function openAccessPanel(
             )
             .catch((error: unknown) => {
               showNotice(problemMessage(error), true);
-              return 0;
+              return undefined;
             });
       setChildren(requestsHost);
       const focus = ctx.focusRequester;

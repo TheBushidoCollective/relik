@@ -180,7 +180,9 @@ async function signsIn(origin: string): Promise<void> {
   go().click();
   await until(published, 'the result');
   check(
-    document.body.textContent?.includes('Only you can open it.'),
+    document.body.textContent?.includes(
+      'Only you can open it. To let someone in, open it and choose Access.'
+    ),
     'keyless'
   );
   const address = one<HTMLTextAreaElement>('textarea').value;

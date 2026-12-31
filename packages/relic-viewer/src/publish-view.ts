@@ -1820,10 +1820,10 @@ function createPublisher(
         'p',
         'pub-help',
         made !== undefined
-          ? `Anyone with this link can ${made.level}. You can turn it off or make others under Share.`
+          ? `Anyone with this link can ${made.level}. You can turn it off or make others under Access.`
           : result.link !== undefined
-            ? 'Only you can open it for now. The link may not have been made: open the relik and choose Share to check.'
-            : 'Only you can open it. To let someone in, open it and choose Share.'
+            ? 'Only you can open it for now. The link may not have been made: open the relik and choose Access to check.'
+            : 'Only you can open it. To let someone in, open it and choose Access.'
       )
     );
     const address = made?.url ?? result.url;

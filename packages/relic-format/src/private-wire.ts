@@ -471,10 +471,20 @@ export interface SendLinkRequestJSON {
   readonly to?: readonly string[];
 }
 
-/** Which addresses the mail provider took, and which it refused. */
+/** Which addresses the mail provider took, and why any other got nothing. */
 export interface SentLinkJSON {
   readonly sent: readonly string[];
-  readonly failed: readonly string[];
+  readonly not_sent: readonly NotSentJSON[];
+}
+
+export interface NotSentJSON {
+  readonly email: string;
+  /**
+   * `mail_failed`: the provider refused it. `stopped`: that address stopped
+   * emails about this relik. `link_ended`: the link was turned off or expired
+   * before its turn.
+   */
+  readonly reason: 'mail_failed' | 'stopped' | 'link_ended';
 }
 
 /** `POST /api/relics/{id}/links/list` */

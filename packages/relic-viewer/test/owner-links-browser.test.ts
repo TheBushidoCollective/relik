@@ -149,8 +149,10 @@ describe.skipIf(shell === undefined)('owner sharing panel', () => {
     await inBrowser('send', PHONE, { url });
     expect(service.facts.mailed).toEqual([
       { url, to: ['lin@example.com'] },
+      { url, to: ['slow@example.com'] },
       { url, to: ['sam@example.com'] },
     ]);
+    expect(service.facts.linkSends).toBe(3);
   }, 60_000);
 
   test('inviting mails each invitation once, and retries only on request', async () => {
@@ -198,6 +200,29 @@ describe.skipIf(shell === undefined)('owner sharing panel', () => {
       service = first;
     }
   }, 60_000);
+
+  test('the status line counts invitations before it says Only you', async () => {
+    const first = service;
+    service = await createOwnerService({ machineLink: false, reader: false });
+    try {
+      for (const [statuses, expected, alone] of [
+        [['open'], '1 open invitation', false],
+        [
+          ['open', 'open', 'claimed'],
+          '2 open invitations, 1 accepted invitation',
+          false,
+        ],
+        [null, 'Invitations not loaded', false],
+        [['expired', 'revoked'], 'Only you', true],
+      ] as const) {
+        service.setInvites(statuses);
+        const lead = await inBrowser('summary', PHONE, { expected });
+        expect(String(lead).includes('Nobody else can open')).toBe(alone);
+      }
+    } finally {
+      service = first;
+    }
+  }, 120_000);
 
   test('with edits served an edit link is attested with a passkey', async () => {
     service.setSharing({ links: true, edits: true });

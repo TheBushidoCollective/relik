@@ -12,18 +12,25 @@ import {
   generateInviteKeyPair,
   inviteFragment,
   inviteRecipient,
+  type NotSentJSON,
   type SentLinkJSON,
 } from '@relic/format/private';
 import { invitationMail, type OutboundMail, shareLinkMail } from '../mail.ts';
 import { ProblemError } from '../problems.ts';
-import type { IdentityRecord } from '../store.ts';
+import type { IdentityRecord, LinkRow, RelicRow } from '../store.ts';
 import {
   committedLink,
   invitationRevokedByEpoch,
   requireSharing,
 } from './access.ts';
 import { linkLevel } from './caller.ts';
-import { originOf, type PrivateEnv, sameString } from './context.ts';
+import {
+  liveRelic,
+  originOf,
+  type PrivateEnv,
+  sameString,
+  sha256Hex,
+} from './context.ts';
 import { ownedPrivate } from './relic.ts';
 
 const LINK_SECRET_BYTES = 16;
@@ -73,12 +80,15 @@ async function opensInvitation(
   }
 }
 
-/** One message per address, so no recipient sees another's. */
+/**
+ * One message per address, so no recipient sees another's. `compose` runs just
+ * before each delivery, because a batch waits on the provider between them.
+ */
 async function mailEach(
   env: PrivateEnv,
   owner: IdentityRecord,
   to: readonly string[],
-  mail: OutboundMail
+  compose: (address: string) => Promise<OutboundMail | NotSentJSON['reason']>
 ): Promise<SentLinkJSON> {
   env.limit(
     'link-mail',
@@ -87,19 +97,44 @@ async function mailEach(
     to.length
   );
   const sent: string[] = [];
-  const failed: string[] = [];
+  const notSent: NotSentJSON[] = [];
   for (const address of to) {
     try {
+      const mail = await compose(address);
+      if (typeof mail === 'string') {
+        notSent.push({ email: address, reason: mail });
+        continue;
+      }
       await env.sendMail(address, mail);
       sent.push(address);
     } catch {
       // The provider's error could quote the message, so it is not logged.
       console.error('relic: link mail failed');
-      failed.push(address);
+      notSent.push({ email: address, reason: 'mail_failed' });
     }
   }
-  if (sent.length === 0) throw new ProblemError('mail_failed');
-  return { sent, failed };
+  if (
+    sent.length === 0 &&
+    notSent.every(({ reason }) => reason === 'mail_failed')
+  ) {
+    throw new ProblemError('mail_failed');
+  }
+  return { sent, not_sent: notSent };
+}
+
+/** The named link while it still opens at `env.now`, or the refusal. */
+async function openLink(
+  env: PrivateEnv,
+  row: RelicRow,
+  linkId: string
+): Promise<LinkRow> {
+  const link = await committedLink(env, row, linkId);
+  if (link === undefined) throw new ProblemError('link_not_found');
+  if (link.revokedAt !== undefined) throw new ProblemError('link_revoked');
+  if (link.expiresAt !== undefined && link.expiresAt <= env.now) {
+    throw new ProblemError('link_expired');
+  }
+  return link;
 }
 
 /** `POST /api/relics/{id}/links/{linkId}/send`: mails a live link to addresses the owner typed. */
@@ -113,12 +148,7 @@ export async function sendLink(
 ): Promise<SentLinkJSON> {
   const { row, owner } = await ownedPrivate(env, input.email, input.relicId);
   requireSharing(env, owner);
-  const link = await committedLink(env, row, input.linkId);
-  if (link === undefined) throw new ProblemError('link_not_found');
-  if (link.revokedAt !== undefined) throw new ProblemError('link_revoked');
-  if (link.expiresAt !== undefined && link.expiresAt <= env.now) {
-    throw new ProblemError('link_expired');
-  }
+  const link = await openLink(env, row, input.linkId);
   const secret = secretBytes(input.secret, LINK_SECRET_BYTES);
   const derived = await deriveLinkSecrets(secret, row.id);
   if (
@@ -127,17 +157,29 @@ export async function sendLink(
   ) {
     refuseSecret();
   }
-  return mailEach(
-    env,
-    owner,
-    input.to,
-    shareLinkMail({
-      ownerAddress: owner.email,
-      level: linkLevel(link),
-      url: linkUrl(originOf(env.config), row.id, secret),
-      expiresAt: link.expiresAt,
-    })
-  );
+  const url = linkUrl(originOf(env.config), row.id, secret);
+  return mailEach(env, owner, input.to, async (address) => {
+    if (await env.store.isOptedOut(row.id, await sha256Hex(address))) {
+      return 'stopped';
+    }
+    const at = { ...env, now: env.clock() };
+    try {
+      const live = await openLink(
+        at,
+        await liveRelic(at, row.id),
+        input.linkId
+      );
+      return shareLinkMail({
+        ownerAddress: owner.email,
+        level: linkLevel(live),
+        url,
+        expiresAt: live.expiresAt,
+      });
+    } catch (error) {
+      if (error instanceof ProblemError) return 'link_ended';
+      throw error;
+    }
+  });
 }
 
 /** `POST /api/relics/{id}/invites/{inviteId}/send`: mails an open invitation to the address it names. */
@@ -157,14 +199,15 @@ export async function sendInvitation(
   if (!(await opensInvitation(d, decodeBase64url(invite.invitePublicKey)))) {
     refuseSecret();
   }
+  const mail = invitationMail({
+    ownerAddress: owner.email,
+    url: `${originOf(env.config)}/${row.id}?invite=${invite.inviteId}#${inviteFragment(d)}`,
+    expiresAt: invite.expiresAt,
+  });
   return mailEach(
     env,
     owner,
     [normalizeEmail(invite.invitedEmail)],
-    invitationMail({
-      ownerAddress: owner.email,
-      url: `${originOf(env.config)}/${row.id}?invite=${invite.inviteId}#${inviteFragment(d)}`,
-      expiresAt: invite.expiresAt,
-    })
+    async () => mail
   );
 }

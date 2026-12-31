@@ -86,6 +86,8 @@ interface InviteCard {
   readonly element: HTMLElement;
   /** Have Relik email the invitation. The card says how it went. */
   send(): Promise<boolean>;
+  /** The link went out by email, or failed to and the owner copied it. */
+  settled(): boolean;
 }
 
 function dayOption(days: number, selected: number): HTMLOptionElement {
@@ -494,7 +496,11 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       },
       'Send again'
     );
+    let outcome: 'sending' | 'sent' | 'failed' = 'sending';
+    let kept = false;
     const send = async (): Promise<boolean> => {
+      outcome = 'sending';
+      paintDone();
       say(`Sending to ${link.email}.`);
       try {
         await mailLink(
@@ -505,11 +511,15 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
         );
         say(`Sent to ${link.email}.`);
         retry.hidden = true;
+        outcome = 'sent';
         return true;
       } catch (error) {
         say(problemMessage(error), true);
         retry.hidden = false;
+        outcome = 'failed';
         return false;
+      } finally {
+        paintDone();
       }
     };
     const copied = h('span', { class: 'feedback', 'aria-live': 'polite' });
@@ -524,12 +534,14 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       'Copy link'
     );
     copy.addEventListener('click', () => {
-      void copyText(link.url).then((ok) =>
+      void copyText(link.url).then((ok) => {
+        kept ||= ok;
+        paintDone();
         setChildren(
           copied,
           ok ? 'Copied.' : 'Copy failed. Select the link and copy it.'
-        )
-      );
+        );
+      });
     });
     retry.addEventListener('click', () => {
       const restore = waiting(retry, 'Sending');
@@ -542,6 +554,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
     say(`Sending to ${link.email}.`);
     return {
       send,
+      settled: () => outcome === 'sent' || (outcome === 'failed' && kept),
       element: h(
         'div',
         { class: 'link-card', 'data-invite-link': link.inviteId },
@@ -558,21 +571,28 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
     };
   }
 
+  const done = h(
+    'button',
+    { type: 'button', class: 'btn', 'data-action': 'links-done' },
+    'Done'
+  );
+  done.addEventListener('click', () => {
+    cards = [];
+    paintLinks();
+  });
+
+  /** Done throws the only copy of each link away, so it waits for all of them. */
+  function paintDone(): void {
+    done.disabled = cards.some((card) => !card.settled());
+  }
+
   function paintLinks(): void {
     linksHost.hidden = cards.length === 0;
     if (cards.length === 0) {
       setChildren(linksHost);
       return;
     }
-    const done = h(
-      'button',
-      { type: 'button', class: 'btn', 'data-action': 'links-done' },
-      'Done'
-    );
-    done.addEventListener('click', () => {
-      cards = [];
-      paintLinks();
-    });
+    paintDone();
     setChildren(
       linksHost,
       h('h4', {}, cards.length === 1 ? 'Invitation' : 'Invitations'),
@@ -668,7 +688,9 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
         })),
         origin,
       });
-      cards = made.map(inviteCard);
+      const fresh = made.map(inviteCard);
+      // An earlier invitation nobody has yet keeps its card.
+      cards = [...cards.filter((card) => !card.settled()), ...fresh];
       const parts: string[] = [];
       if (grants.length > 0) {
         parts.push(
@@ -682,7 +704,7 @@ export function createShareSection(options: ShareSectionOptions): ShareSection {
       setChildren(addError, '');
       paintRows();
       paintLinks();
-      void sendAll(cards);
+      void sendAll(fresh);
       options.onChanged(parts.join(' '));
     } catch (error) {
       if (error instanceof VerificationRefusedError) {

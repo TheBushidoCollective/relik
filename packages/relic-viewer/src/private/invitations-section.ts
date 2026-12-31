@@ -69,6 +69,13 @@ export interface InvitationLevels {
   readonly ownerSigPublicKey: Uint8Array;
 }
 
+export interface InvitationCounts {
+  /** Sent and not used yet. */
+  readonly open: number;
+  /** Accepted, reading the invited versions, and not shared with directly yet. */
+  readonly accepted: number;
+}
+
 export function createInvitationsSection(options: {
   readonly relicId: string;
   readonly deps: ViewerDeps;
@@ -76,8 +83,11 @@ export function createInvitationsSection(options: {
   readonly inviteAgain: (email: string) => void;
 }): {
   element: HTMLElement;
-  /** Repaints the list; resolves to the number of invitations still open. */
-  update(access: PrivateAccessJSON, levels?: InvitationLevels): Promise<number>;
+  /** Repaints the list, and counts who it lets in. */
+  update(
+    access: PrivateAccessJSON,
+    levels?: InvitationLevels
+  ): Promise<InvitationCounts>;
 } {
   const section = h('section', {
     class: 'panel-section',
@@ -170,7 +180,7 @@ export function createInvitationsSection(options: {
   async function update(
     next: PrivateAccessJSON,
     nextLevels?: InvitationLevels
-  ): Promise<number> {
+  ): Promise<InvitationCounts> {
     access = next;
     levels = nextLevels;
     const invites = await listInvites(options.deps, options.relicId);
@@ -390,9 +400,12 @@ export function createInvitationsSection(options: {
     );
     const open = invites.filter((invite) => invite.status === 'open').length;
     setChildren(openCount, open === 0 ? '' : `${open} open`);
-    foot.hidden = !invites.some((invite) => invite.status === 'claimed');
+    const accepted = invites.filter(
+      (invite) => invite.status === 'claimed'
+    ).length;
+    foot.hidden = accepted === 0;
     confirm.disabled = selected.size === 0;
-    return open;
+    return { open, accepted };
   }
   confirm.addEventListener('click', () => {
     confirmTargets([...selected.values()], confirm);

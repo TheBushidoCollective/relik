@@ -18,10 +18,12 @@ import {
   type IdentityKeys,
   identityFingerprint,
   inviteFragment,
+  type InviteJSON,
   kemKeyIdOf,
   keyCommitment,
   linkVerifierOf,
   type LinkJSON,
+  type NotSentJSON,
   parseStatement,
   sealLinkEscrow,
   sealOwnerTitle,
@@ -80,6 +82,8 @@ export interface OwnerService {
   handle(request: Request): Promise<Response | undefined>;
   /** Turns sharing flags on or off for later answers. */
   setSharing(sharing: { links: boolean; edits?: boolean } | undefined): void;
+  /** The invitations later answers list, by status. Null fails the listing. */
+  setInvites(statuses: readonly InviteJSON['status'][] | null): void;
   raceLinkOnRevoke(): void;
   failNextTurnOff(): void;
   liveMachineLinks(): number;
@@ -90,11 +94,13 @@ export interface OwnerService {
     mailed: { url: string; to: readonly string[] }[];
     /** Every request to mail an invitation, by invitation, failed ones too. */
     inviteSends: string[];
+    /** Every request to mail a share link. */
+    linkSends: number;
   };
 }
 
 export async function createOwnerService(
-  options: { readonly machineLink?: boolean } = {}
+  options: { readonly machineLink?: boolean; readonly reader?: boolean } = {}
 ): Promise<OwnerService> {
   const owner = await generateIdentityKeys();
   const dana = await generateIdentityKeys();
@@ -109,10 +115,16 @@ export async function createOwnerService(
     linkAttestations: [],
     mailed: [],
     inviteSends: [],
+    linkSends: 0,
   };
   let sharing: { links: boolean; edits?: boolean } | undefined = {
     links: true,
   };
+
+  let invited: readonly InviteJSON['status'][] | null = [];
+  const waiting: (() => void)[] = [];
+  /** Keeps a request open until the page asks for `/test/release`. */
+  const held = (): Promise<void> => new Promise((go) => waiting.push(go));
 
   const versionKeys = new Map<number, Uint8Array>([[1, generateKey()]]);
   const objects = new Map<number, Uint8Array>();
@@ -331,6 +343,12 @@ export async function createOwnerService(
     const body = async <T>(): Promise<T> => (await request.json()) as T;
     const base = `/api/relics/${RELIC_ID}`;
 
+    if (path === '/test/release') {
+      // The page can ask before the request it means has arrived.
+      while (waiting.length === 0) await Bun.sleep(5);
+      for (const go of waiting.splice(0)) go();
+      return json({});
+    }
     if (path === '/test/owner') {
       return json({
         identity: identityJson(owner, OWNER_EMAIL),
@@ -448,14 +466,32 @@ export async function createOwnerService(
       });
     }
     if (path === `${base}/requests`) return json({ requests: [] });
-    if (path === `${base}/invites`) return json({ invites: [] });
+    if (path === `${base}/invites`) {
+      if (invited === null) return problem('service_unavailable', 503);
+      return json({
+        invites: invited.map(
+          (status, i): InviteJSON => ({
+            invite_id: String(i).repeat(64),
+            invited_email: `guest${i}@example.com`,
+            versions: [1],
+            created_at: '2026-12-28T00:00:00.000Z',
+            expires_at: '2027-01-04T00:00:00.000Z',
+            status,
+            claimed_by: null,
+            claimed_at: null,
+            statement: {},
+            identity_signature: '',
+          })
+        ),
+      });
+    }
     if (path === `${base}/public-copies`) return json({ copies: [] });
     if (path === `${base}/recipients`) {
       return json({
         access_epoch: 3,
         owner_epoch: 1,
         devices: [deviceJson],
-        grants: [grant],
+        grants: options.reader === false ? [] : [grant],
         recovery: null,
         links: [...links.values()].map((link) => {
           const { escrow: _escrow, ...rest } = link.json;
@@ -582,19 +618,22 @@ export async function createOwnerService(
       });
     }
     if (path === `${base}/grants`) return json({});
-    const invited = new RegExp(`^${base}/invites/([0-9a-f]{64})/send$`).exec(
+    const inviteSend = new RegExp(`^${base}/invites/([0-9a-f]{64})/send$`).exec(
       path
     );
-    if (invited) {
+    if (inviteSend) {
       const { secret } = await body<{ secret: string }>();
-      facts.inviteSends.push(invited[1]!);
+      facts.inviteSends.push(inviteSend[1]!);
       // The first try fails, as a busy provider would.
-      if (facts.inviteSends.length === 1) return problem('mail_failed', 503);
+      if (facts.inviteSends.length === 1) {
+        await held();
+        return problem('mail_failed', 503);
+      }
       facts.mailed.push({
-        url: `${url.origin}/${RELIC_ID}?invite=${invited[1]}#${inviteFragment(decodeBase64url(secret))}`,
+        url: `${url.origin}/${RELIC_ID}?invite=${inviteSend[1]}#${inviteFragment(decodeBase64url(secret))}`,
         to: [],
       });
-      return json({ sent: ['invited'], failed: [] });
+      return json({ sent: ['invited'], not_sent: [] });
     }
     const send = new RegExp(`^${base}/links/([0-9a-f]{64})/send$`).exec(path);
     if (send) {
@@ -605,14 +644,24 @@ export async function createOwnerService(
       if (link === undefined || derived.linkVerifier !== link.verifier) {
         return problem('invalid_statement', 400);
       }
-      const sent = input.to.filter((address) => !address.startsWith('bounce@'));
+      facts.linkSends++;
+      if (input.to.includes('slow@example.com')) await held();
+      const reasons = {
+        'bounce@example.com': 'mail_failed',
+        'stopped@example.com': 'stopped',
+        'late@example.com': 'link_ended',
+      } as Readonly<Record<string, NotSentJSON['reason'] | undefined>>;
+      const sent = input.to.filter((address) => reasons[address] === undefined);
       facts.mailed.push({
         url: linkUrl(url.origin, RELIC_ID, secret),
         to: sent,
       });
       return json({
         sent,
-        failed: input.to.filter((address) => !sent.includes(address)),
+        not_sent: input.to.flatMap((email) => {
+          const reason = reasons[email];
+          return reason === undefined ? [] : [{ email, reason }];
+        }),
       });
     }
     if (path === `${base}/levels`) {
@@ -735,6 +784,9 @@ export async function createOwnerService(
     liveMachineLinks: () =>
       liveLinks().filter((link) => link.json.link.signer.kind === 'device')
         .length,
+    setInvites(statuses) {
+      invited = statuses;
+    },
     setSharing(next) {
       sharing = next;
     },

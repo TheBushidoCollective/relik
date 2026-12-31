@@ -52,6 +52,8 @@ export interface PrivateEnv {
   readonly config: RelicConfig;
   /** The request's clock. Every expiry and freshness check reads this. */
   readonly now: number;
+  /** The time right now, for work that outlasts the check that let it start. */
+  readonly clock: () => number;
   /** One message to one address. The caller decides whether a failure matters. */
   readonly sendMail: (to: string, mail: OutboundMail) => Promise<void>;
   readonly sendSigningMail?: (

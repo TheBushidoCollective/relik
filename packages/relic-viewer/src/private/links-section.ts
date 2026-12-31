@@ -31,6 +31,7 @@ import {
   sealLinkEscrow,
   sealLinkLabel,
   type SendLinkRequestJSON,
+  type NotSentJSON,
   type SentLinkJSON,
   signStatement,
   statementBytes,
@@ -645,6 +646,29 @@ interface Mailing {
   text: string;
   said: string;
   bad: boolean;
+  /** What the button reads while a send runs, however often the form is redrawn. */
+  pending?: string | undefined;
+  /** Shows this state on the form now on the page. */
+  show?: () => void;
+}
+
+/** Why an address got nothing, and what the owner can do instead. */
+const NOT_SENT: Readonly<Record<NotSentJSON['reason'], string>> = {
+  mail_failed: 'the email failed. Try again, or copy the link.',
+  stopped: 'they stopped emails about this relik. Copy the link instead.',
+  link_ended: 'the link was turned off or expired first.',
+};
+
+/** "Sent to a. Not sent to b: they stopped emails about this relik. ..." */
+function sentence({ sent, not_sent: notSent }: SentLinkJSON): string {
+  const parts = sent.length === 0 ? [] : [`Sent to ${sent.join(', ')}.`];
+  for (const reason of new Set(notSent.map((item) => item.reason))) {
+    const who = notSent.filter((item) => item.reason === reason);
+    parts.push(
+      `Not sent to ${who.map((item) => item.email).join(', ')}: ${NOT_SENT[reason]}`
+    );
+  }
+  return parts.join(' ');
 }
 
 function dayOrToday(value: string, now: number): string {
@@ -769,7 +793,11 @@ export function createLinksSection(options: {
     held: boolean
   ): HTMLElement {
     const id = shortLinkId(linkId);
-    const state = mailings.get(linkId) ?? { text: '', said: '', bad: false };
+    const state: Mailing = mailings.get(linkId) ?? {
+      text: '',
+      said: '',
+      bad: false,
+    };
     mailings.set(linkId, state);
     const input = h('input', {
       class: 'compose-input',
@@ -780,7 +808,6 @@ export function createLinksSection(options: {
       placeholder: 'name@example.com',
       'aria-label': `Email link ${id} to`,
       'data-mail-to': true,
-      value: state.text,
     });
     input.addEventListener('input', () => {
       state.text = input.value;
@@ -788,16 +815,28 @@ export function createLinksSection(options: {
     const submit = h(
       'button',
       { type: 'submit', class: 'action primary', 'data-action': 'mail-link' },
-      held ? 'Send' : 'Send with passkey'
+      ''
     );
     const said = h('p', { role: 'status', 'aria-live': 'polite' });
+    state.show = (): void => {
+      const pending = state.pending !== undefined;
+      input.value = state.text;
+      input.readOnly = pending;
+      submit.disabled = pending;
+      submit.toggleAttribute('data-waiting', pending);
+      setChildren(
+        submit,
+        state.pending ?? (held ? 'Send' : 'Send with passkey')
+      );
+      said.className = `dash-outcome ${state.bad ? 'is-bad' : 'is-ok'}`;
+      setChildren(said, state.said);
+    };
+    state.show();
     const report = (text: string, bad: boolean): void => {
       state.said = text;
       state.bad = bad;
-      said.className = `dash-outcome ${bad ? 'is-bad' : 'is-ok'}`;
-      setChildren(said, text);
+      state.show?.();
     };
-    report(state.said, state.bad);
     const element = h(
       'form',
       { class: 'mail-form', novalidate: true },
@@ -807,33 +846,33 @@ export function createLinksSection(options: {
     );
     element.addEventListener('submit', (event) => {
       event.preventDefault();
+      if (state.pending !== undefined) return;
       const typed = typedAddresses(input.value);
       if ('problem' in typed) {
         report(typed.problem, true);
         input.focus();
         return;
       }
-      const restore = waiting(submit, held ? 'Sending' : undefined);
+      state.pending = held ? 'Sending' : 'Waiting for your passkey';
+      report('', false);
       void (async () => {
         try {
-          const { sent, failed } = await mailLink(
+          const answer = await mailLink(
             deps,
             relicId,
             { kind: 'links', id: linkId },
             { secret: encodeBase64url(await secret()), to: typed.to }
           );
-          // What failed stays in the field, ready to try again.
-          input.value = state.text = failed.join(', ');
-          report(
-            failed.length === 0
-              ? `Sent to ${sent.join(', ')}.`
-              : `Sent to ${sent.join(', ')}. Not sent to ${failed.join(', ')}.`,
-            failed.length > 0
-          );
+          // What could work next time stays in the field, ready to try again.
+          state.text = answer.not_sent
+            .filter((item) => item.reason === 'mail_failed')
+            .map((item) => item.email)
+            .join(', ');
+          state.pending = undefined;
+          report(sentence(answer), answer.not_sent.length > 0);
         } catch (error) {
+          state.pending = undefined;
           report(problemMessage(error), true);
-        } finally {
-          restore();
         }
       })();
     });
@@ -1275,7 +1314,10 @@ export function createLinksSection(options: {
       act: () => {
         if (fresh) made = undefined;
         else copied = undefined;
-        mailings.delete(shown.linkId);
+        // A send still running keeps its state, so the row cannot start another.
+        if (mailings.get(shown.linkId)?.pending === undefined) {
+          mailings.delete(shown.linkId);
+        }
         paint();
       },
     });

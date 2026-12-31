@@ -1037,14 +1037,15 @@ Added 2026-12-30. The owner's Access panel can have the service email a share li
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /api/relics/{id}/links/{linkId}/send` | `{secret, to}`: the 16-byte link secret, base64url, and 1 to 20 addresses | `{sent, failed}` |
-| `POST /api/relics/{id}/invites/{inviteId}/send` | `{secret}`: the 32-byte invitation scalar, base64url | `{sent, failed}` |
+| `POST /api/relics/{id}/links/{linkId}/send` | `{secret, to}`: the 16-byte link secret, base64url, and 1 to 20 addresses | `{sent, not_sent}` |
+| `POST /api/relics/{id}/invites/{inviteId}/send` | `{secret}`: the 32-byte invitation scalar, base64url | `{sent, not_sent}` |
 
 - **Who.** The relik owner's session with the owner `Origin` check. A link proof, a reader's session and a machine's `device_auth` are refused. Sending a share link also needs `RELIC_SHARING_LINKS`.
 - **Only this link.** The service derives the link ID and verifier from the secret and the relik ID and compares both with the stored row; for an invitation it checks that the scalar is the private half of the signed public key. Anything else is `400 invalid_statement` with `statement_check: "secret"`. A link that is off or expired, or an invitation that is used, cancelled or expired, is refused with its own code. The request carries no URL: the service builds it, so nothing else can be sent.
 - **One fixed message.** `shareLinkMail` and `invitationMail` name the owner and what the link allows, and nothing in them is the owner's to word. Each address gets its own message. An invitation goes only to the address it was made for; a `to` in the body is ignored.
+- **Before each delivery.** A share link goes to nobody who used the stop link in an email about this relik. The service also reads the link again, at the current time, so turning it off or its expiry stops the rest of a batch. `not_sent` lists each address skipped as `{email, reason}`, with `reason` one of `stopped`, `link_ended` or `mail_failed`. An invitation is not held back by a stop, like the notice a direct share sends.
 - **Not kept.** The secret and the URL are not stored, logged or returned, and a provider refusal is logged without its text. No access-log event is written, so the addresses a link was sent to are not kept. The mail provider keeps sent mail under its own retention, and click tracking must stay off on the sending domain, because it would rewrite the link.
-- **Limits.** `linkMailRateLimit`: 60 addresses an hour per owner, for links and invitations together. A batch over the limit sends nothing. If the provider takes none of the addresses, or the deployment has no mailer, the answer is `503 mail_failed`.
+- **Limits.** `linkMailRateLimit`: 60 addresses an hour per owner, for links and invitations together. A batch over the limit sends nothing. The budget is counted per service instance. If the provider refuses every address, or the deployment has no mailer, the answer is `503 mail_failed`.
 
 ## 11. Live relik settings
 
