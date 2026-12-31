@@ -453,10 +453,16 @@ Each bound passkey has its own bundle, and a bundle opens only under that passke
 | `signing_request`, `signing_cancel` | An owner identity (browser, passkey attested), or an owner device (relic-mcp, not attested) | Yes for an identity, no for a device |
 | `signature` | Private: the signer's identity. Public: nobody (`identity_signature` is `''`) | Always |
 | `open_receipt` | The reader's identity | No |
-| `seal` | an owner device or the owner's identity | no |
+| `link_grant`, `link_revocation` | the owner's identity or an owner device; an `edit` link only the identity | yes for an `edit` link |
+| `access_level`, `editor_block` | the owner's identity | yes |
+| `link_join` | the link's signing key and the joining identity | no |
+| `edit_publish` | an editor's identity, or the owner's | no |
+| `seal` | an owner device, the owner's identity, or an editor's identity | no |
 | `device_enroll`, `device_request`, `owner_bind`, `private_publish` | a device | no |
 
 The field list for each kind is `StatementMap` in `private.ts`. Strict parsing refuses an extra field, a missing field, or a wrong type, and the known-answer fixtures freeze the bytes (3.18).
+
+**Editor seals.** A version published by someone the owner lets edit is sealed with their identity key (`signer_kind: 'editor'`). The key answer carries their public keys, the owner-signed facts that let them publish (their `access_level` of `edit`, or the edit link's `link_grant`, any `access_level` on it, and their `link_join`), and the owner's `editor_block` for them if one exists. Before opening the version, a client checks that the keys hash to the signer's identity ID, that the facts chain to the pinned owner and none is dated after the seal, and that no block it has seen covers the seal unless the owner added the person back in between. The service checks the same at commit, so a level lowered or a person removed mid-upload refuses the seal. `verifyEditorAuthority` in `link.ts` is the client check.
 
 **Attestation.** A WebAuthn-attested action is verified against a challenge the server issues. The server issues a random 32-byte nonce that expires, and the challenge is `attestationChallenge(nonce, statements)`: the SHA-256 of `UTF8("relic-attest/v1") || 0x00 || nonce || SHA-256(statementBytes_1) || ... || SHA-256(statementBytes_n)`, with the statements in request order and n at least 1. Its base64url is the WebAuthn challenge. The server refuses any statement whose `at` is more than 300 seconds from its clock. The service stores each owner action's full assertion with its statements, so a stored grant can be re-verified from the stored bytes alone (plan decision 3).
 

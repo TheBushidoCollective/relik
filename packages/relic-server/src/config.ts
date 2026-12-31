@@ -43,6 +43,8 @@ export interface RelicConfig {
   readonly linkOpenRateLimit: RateLimitConfig;
   /** Links created per owner. */
   readonly linkCreateRateLimit: RateLimitConfig;
+  /** Versions opened for editing per identity. */
+  readonly editRateLimit: RateLimitConfig;
   /**
    * Whether publishing needs a verified publisher. `required` refuses a grant
    * or republish that proves none, and is what the server boots with. `off`
@@ -301,6 +303,7 @@ export const DEFAULT_CONFIG: RelicConfig = {
   linkPublish: 'allowed',
   linkOpenRateLimit: { limit: 600, windowSeconds: 3600 },
   linkCreateRateLimit: { limit: 60, windowSeconds: 3600 },
+  editRateLimit: { limit: 30, windowSeconds: 3600 },
   publishIdentity: 'off',
 
   plaintextCapBytes: PLAINTEXT_CAP_BYTES,

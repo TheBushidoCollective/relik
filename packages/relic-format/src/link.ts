@@ -721,6 +721,140 @@ export async function verifyLinkJoin(p: {
   return statement;
 }
 
+/**
+ * Check what an editor's seal carries (D8 item 5): the owner-signed facts in
+ * `authority` chain to the pinned owner, let this editor publish, and none is
+ * dated after the seal. An editor removed later keeps the versions they sealed
+ * before. The caller checks the editor's keys against their identity ID.
+ *
+ * Returns undefined when the chain does not hold. Otherwise the latest block
+ * the owner signed for the editor among `blocks`, and when they were added
+ * back: record the block in the roster floor, then refuse with `editorAdmits`.
+ */
+export async function verifyEditorAuthority(p: {
+  /** As served: nothing about its shape is trusted. */
+  readonly authority: unknown;
+  readonly blocks: readonly unknown[];
+  readonly owner: IdentityPublicKeys;
+  readonly relicId: string;
+  readonly editor: IdentityPublicKeys;
+  readonly sealedAt: number;
+}): Promise<
+  | {
+      readonly blockedAt: number | undefined;
+      readonly restoredAt: readonly number[];
+    }
+  | undefined
+> {
+  const { owner, relicId, editor, sealedAt } = p;
+  await requireIdentity(owner);
+  if (!isObject(p.authority)) return undefined;
+  const authority = p.authority;
+  const levelBody = authority['level_statement'] ?? undefined;
+  let level: StatementMap['access_level'] | undefined;
+  if (levelBody !== undefined) {
+    level = isObject(levelBody)
+      ? await verifySignedStatement(
+          'access_level',
+          levelBody as unknown as SignedStatementBody,
+          owner.sigPublicKey
+        )
+      : undefined;
+    if (level === undefined || level.at > sealedAt) return undefined;
+  }
+
+  if (authority['kind'] === 'identity') {
+    if (
+      level === undefined ||
+      level.level !== 'edit' ||
+      level.relic_id !== relicId ||
+      level.owner_identity_id !== owner.identityId ||
+      level.subject_kind !== 'identity' ||
+      level.subject_id !== editor.identityId
+    ) {
+      return undefined;
+    }
+  } else if (authority['kind'] === 'link') {
+    const { link, join } = authority;
+    // Only the owner identity's own signature makes an edit link.
+    if (
+      !isObject(link) ||
+      link['signer_kind'] !== 'identity' ||
+      !isObject(link['statement']) ||
+      typeof link['signature'] !== 'string' ||
+      !isObject(join) ||
+      !isObject(join['statement']) ||
+      typeof join['link_signature'] !== 'string' ||
+      typeof join['identity_signature'] !== 'string'
+    ) {
+      return undefined;
+    }
+    try {
+      const statement = parseStatement('link_grant', link['statement']);
+      const verified = await verifyLinkGrant({
+        grant: {
+          statement: link['statement'],
+          signature: link['signature'],
+          signer: { kind: 'identity' },
+        },
+        levelStatement: levelBody as SignedStatementBody | undefined,
+        owner,
+        relicId,
+        linkId: statement.link_id,
+        now: sealedAt,
+      });
+      if (verified.level !== 'edit' || statement.at > sealedAt)
+        return undefined;
+      const joined = await verifyLinkJoin({
+        join: {
+          statement: join['statement'],
+          link_signature: join['link_signature'],
+          identity_signature: join['identity_signature'],
+        },
+        linkSigPublicKey: decodeBase64url(statement.sig_public_key),
+        identity: editor,
+        relicId,
+        linkId: statement.link_id,
+      });
+      if (joined.at > sealedAt) return undefined;
+    } catch (error) {
+      if (error instanceof RelicFormatError) return undefined;
+      throw error;
+    }
+  } else {
+    return undefined;
+  }
+
+  let blockedAt: number | undefined;
+  for (const block of p.blocks) {
+    if (!isObject(block) || !isObject(block['signer'])) continue;
+    const verified = await verifyEditorBlock({
+      block: block as unknown as SignedOwnerStatementJSON,
+      owner,
+      relicId,
+    });
+    if (verified?.identity_id !== editor.identityId) continue;
+    blockedAt = Math.max(verified.at, blockedAt ?? verified.at);
+  }
+  const restore = authority['restored_by'];
+  const restoredAt = isObject(restore)
+    ? await verifyEditorRestore({
+        restore: restore as unknown as SignedStatementJSON,
+        owner,
+        relicId,
+        identityId: editor.identityId,
+      })
+    : undefined;
+  return {
+    blockedAt,
+    restoredAt: restoredAt === undefined ? [] : [restoredAt],
+  };
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 async function requireIdentity(identity: IdentityPublicKeys): Promise<void> {
   const id = await identityIdOf(identity.kemPublicKey, identity.sigPublicKey);
   if (id !== identity.identityId) throw new LinkVerificationError('owner');

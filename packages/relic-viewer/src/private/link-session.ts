@@ -51,6 +51,10 @@ export interface SharedLink {
   readonly readableVersions: readonly number[];
   readonly settings: RelicSettingsJSON;
   readonly opener: LinkOpener;
+  /** Whether editing is on for this owner. */
+  readonly edits: boolean;
+  /** Sign as the link, which joining it to edit needs beside the identity. */
+  sign(bytes: Uint8Array): Promise<Uint8Array>;
 }
 
 /**
@@ -199,6 +203,15 @@ export async function openSharedLink(
     currentVersion: answer.sealed_version ?? 0,
     readableVersions: answer.readable_versions,
     settings: answer.settings,
+    edits: readField(readField(answer, 'sharing'), 'edits') === true,
+    sign: async (bytes) =>
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          keys.sig.privateKey,
+          new Uint8Array(bytes)
+        )
+      ),
     opener: {
       linkKeyId: Array.from(await kemKeyIdOf(keys.kemPublicKey), (byte) =>
         byte.toString(16).padStart(2, '0')

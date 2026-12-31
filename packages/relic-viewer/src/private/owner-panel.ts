@@ -737,8 +737,9 @@ export function openAccessPanel(
               versions,
             },
           },
-          // No stored level means comment.
-          ...(level === 'view' || level === 'edit'
+          // Comment is signed too: a level dated after a removal is what adds
+          // the person back to editing.
+          ...(level === 'view' || level === 'comment' || level === 'edit'
             ? [
                 {
                   kind: 'access_level' as const,

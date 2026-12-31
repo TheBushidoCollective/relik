@@ -186,7 +186,9 @@ function bytesLength(body: Blob | Uint8Array): number {
   return body instanceof Blob ? body.size : body.byteLength;
 }
 
-async function ciphertextDigest(body: Blob | Uint8Array): Promise<string> {
+export async function ciphertextDigest(
+  body: Blob | Uint8Array
+): Promise<string> {
   const hash = new Sha256();
   if (body instanceof Uint8Array) return hash.update(body).hex();
   const reader = body.stream().getReader();
@@ -200,6 +202,41 @@ async function ciphertextDigest(body: Blob | Uint8Array): Promise<string> {
     reader.releaseLock();
   }
   return hash.hex();
+}
+
+/**
+ * Where the service's signed PUT may point: the service itself, or its
+ * storage, at the object of this relik's version.
+ */
+export function trustedUploadUrl(
+  value: string,
+  relicId: string,
+  version: number,
+  serviceOrigin: string
+): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new PrivateRequestError('invalid_private_grant', 0);
+  }
+  const trustedTarget =
+    url.origin === new URL(serviceOrigin).origin ||
+    (url.protocol === 'https:' &&
+      url.hostname === 'storage.googleapis.com' &&
+      url.port === '');
+  if (
+    !trustedTarget ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.hash !== '' ||
+    !`/${url.pathname.split('/').map(decodeURIComponent).join('/')}`.endsWith(
+      version === 1 ? `/${relicId}` : `/${relicId}/v${version}`
+    )
+  ) {
+    throw new PrivateRequestError('invalid_private_grant', 0);
+  }
+  return url;
 }
 
 /** Validate the service's target and the headers pinned in the signed PUT. */
@@ -233,27 +270,7 @@ function uploadGrant(
   ) {
     throw new PrivateRequestError('invalid_private_grant', 0);
   }
-  let url: URL;
-  try {
-    url = new URL(grant['upload_url']);
-  } catch {
-    throw new PrivateRequestError('invalid_private_grant', 0);
-  }
-  const service = new URL(serviceOrigin);
-  const trustedTarget =
-    url.origin === service.origin ||
-    (url.protocol === 'https:' &&
-      url.hostname === 'storage.googleapis.com' &&
-      url.port === '');
-  if (
-    !trustedTarget ||
-    url.username !== '' ||
-    url.password !== '' ||
-    url.hash !== '' ||
-    decodeURIComponent(url.pathname.split('/').pop() ?? '') !== relicId
-  ) {
-    throw new PrivateRequestError('invalid_private_grant', 0);
-  }
+  const url = trustedUploadUrl(grant['upload_url'], relicId, 1, serviceOrigin);
   const headers = record(grant['upload_headers']);
   // A relik that never expires signs no erasure time.
   const expectedTime = never

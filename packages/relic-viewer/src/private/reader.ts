@@ -63,6 +63,7 @@ import {
   LinkVerificationError,
   type PrivateAccessJSON,
   identityFingerprint,
+  parseStatement,
 } from '@relic/format/private';
 import {
   type LinkSession,
@@ -103,6 +104,7 @@ import {
   type UnlockedIdentity,
 } from './keys.ts';
 import { privateKeysOf } from './ops.ts';
+import { openUploadPanel } from './edit-panel.ts';
 import {
   forgetRemembered,
   rememberIdentity,
@@ -202,6 +204,7 @@ const STAGES_HTML = `
       <p class="card-note" id="signin-note" hidden></p>
       <div class="passkey-sign-in" id="signin-passkey-host"></div>
     </div>
+    <p class="card-note"><button type="button" class="btn" data-read-only hidden>Just read it</button></p>
     <details class="disclosure">
       <summary>What Relik records about private reliks</summary>
       <blockquote>Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your identity key is stored encrypted. This browser can remember an unlock while your account has access. <a href="/policy" target="_blank" rel="noopener">Read the full statement.</a></blockquote>
@@ -313,6 +316,7 @@ const STAGES_HTML = `
     </div>
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-setup">Set up with passkey</button>
+      <button type="button" class="btn" data-read-only hidden>Just read it</button>
     </div>
     ${LINK_ENTRY_HTML}
   </div>
@@ -621,6 +625,8 @@ class PrivateReader {
   private readonly linkKeys = new Map<number, Promise<Uint8Array>>();
   /** The file a link named. It left the address bar with the secret. */
   private linkEntry: string | undefined;
+  /** Upload was asked for before the reader had signed in or set up a key. */
+  private pendingUpload = false;
 
   constructor(private mount: PrivateReaderMount) {
     this.host = document.createElement('section');
@@ -812,6 +818,12 @@ class PrivateReader {
       'click',
       () => this.show('signin')
     );
+    for (const button of this.host.querySelectorAll('[data-read-only]')) {
+      button.addEventListener('click', () => {
+        this.pendingUpload = false;
+        void this.route();
+      });
+    }
     for (const form of this.host.querySelectorAll<HTMLFormElement>(
       '[data-link-entry]'
     )) {
@@ -1154,9 +1166,10 @@ class PrivateReader {
       );
       this.mountReady(
         await this.readyView(opened, target, undefined, undefined, link),
-        (page) => this.decorateLink(page, shared),
+        (page) => this.decorateLink(page, link),
         session.deps
       );
+      if (this.pendingUpload) await this.startUpload(link, false);
     } catch (error) {
       const code = linkCode(error);
       if (code !== undefined) {
@@ -1192,7 +1205,9 @@ class PrivateReader {
   }
 
   /** The strip of a view a link opened: what the link lets its holder do. */
-  private decorateLink(page: HTMLElement, shared: SharedLink): void {
+  private decorateLink(page: HTMLElement, link: LinkContext): void {
+    const { level, edits } = link.shared;
+    const editable = level === 'edit' && edits;
     const strip = document.createElement('div');
     strip.className = 'private-strip';
     strip.id = 'ready-strip';
@@ -1201,13 +1216,175 @@ class PrivateReader {
     label.textContent = 'Private.';
     who.append(
       label,
-      // Editing by link has no upload here yet, so it reads as commenting.
-      ` You opened this with a link that lets you ${shared.level === 'view' ? 'view' : 'comment'}.`
+      ` You opened this with a link that lets you ${
+        level === 'view' ? 'view' : editable ? 'edit' : 'comment'
+      }.`
     );
+    if (editable && this.identity === undefined) {
+      const needs = document.createElement('span');
+      needs.setAttribute('data-edit-needs', '');
+      needs.textContent =
+        ' To upload a new version, confirm your email address and set up a passkey.';
+      who.append(needs);
+    }
     strip.append(who);
     const bar = page.querySelector<HTMLElement>('.bar');
     if (bar === null) page.prepend(strip);
     else bar.after(strip);
+    if (editable) this.attachUploadControl(page, link);
+  }
+
+  /** "Upload new version" on the relik's taskbar. */
+  private attachUploadControl(
+    page: HTMLElement,
+    link: LinkContext | undefined
+  ): void {
+    const bar = page.querySelector<HTMLElement>('.bar');
+    if (bar === null) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'action action-new-version';
+    button.setAttribute('data-band-extra', '');
+    button.setAttribute('data-action', 'upload-version');
+    button.title = 'Upload new version';
+    const label = document.createElement('span');
+    label.textContent = 'Upload new version';
+    button.append(icon('version'), label);
+    button.addEventListener('click', () => {
+      void this.startUpload(link, true);
+    });
+    bar.append(button);
+  }
+
+  /**
+   * Upload new version: sign in, set up or unlock a key, join the link when
+   * editing by one, then the panel. `tapped` is false when the page resumes a
+   * request on its own, where a passkey prompt would have no gesture behind it.
+   */
+  private async startUpload(
+    link: LinkContext | undefined,
+    tapped: boolean
+  ): Promise<void> {
+    this.pendingUpload = false;
+    const deps = link?.session.deps ?? this.mount.deps;
+    const { relicId } = this.mount;
+    const base = link?.shared.currentVersion ?? this.access?.currentVersion;
+    if (base === undefined) return;
+    try {
+      let identity = this.identity;
+      if (identity === undefined) {
+        const session = await readSession(this.mount.deps);
+        if (session.kind !== 'verified') {
+          this.pendingUpload = true;
+          this.email = undefined;
+          this.mountSignIn();
+          this.signInCopy(false, true);
+          this.show('signin');
+          return;
+        }
+        this.email = session.email;
+        const keys = privateKeysOf(this.mount.deps);
+        const state = await keys.loadIdentityState(this.mount.deps);
+        if (state.identity === null) {
+          this.pendingUpload = true;
+          this.setupToUpload();
+          this.show('setup');
+          return;
+        }
+        this.identityState = state;
+        if (!tapped) return;
+        identity = await keys.unlock(this.mount.deps, state);
+        this.identity = identity;
+      }
+      const ownerId =
+        link?.shared.opener.ownerId ??
+        (this.access?.role === 'owner'
+          ? identity.identityId
+          : pinnedOwnerFor(relicId)?.identityId);
+      if (ownerId === undefined) return;
+      if (link !== undefined && identity.identityId !== ownerId) {
+        await this.joinLink(link, identity);
+      }
+      // Signed in with a key now, so the notice stops asking for both.
+      document.querySelector('[data-edit-needs]')?.remove();
+      const host = this.attachPanelHost();
+      openUploadPanel(host, {
+        relicId,
+        deps,
+        identity,
+        ownerId,
+        baseVersion: base,
+        onClose: (published) => {
+          // The Access control renders into the same host.
+          this.attachPanelHost();
+          if (published) void this.readPublished(link, identity);
+        },
+      });
+    } catch (error) {
+      if (link !== undefined && linkCode(error) !== undefined) {
+        await this.route();
+        return;
+      }
+      this.failure(error);
+    }
+  }
+
+  /** The setup card, worded for someone setting up a passkey to edit. */
+  private setupToUpload(): void {
+    const stage = this.stage('setup');
+    required<HTMLElement>(stage, '.card-title').textContent =
+      'Set up a passkey to edit';
+    required<HTMLElement>(stage, '.card-body p').textContent =
+      'Your passkey protects a key made in this browser. It signs each version you upload, so everyone who opens it can check it came from you. Relik never sees the key.';
+    required<HTMLElement>(stage, '.link-entry').hidden = true;
+    required<HTMLElement>(stage, '[data-read-only]').hidden = false;
+  }
+
+  /** Both the link's key and the identity sign the join. */
+  private async joinLink(
+    link: LinkContext,
+    identity: UnlockedIdentity
+  ): Promise<void> {
+    const { relicId } = this.mount;
+    const statement = parseStatement('link_join', {
+      at: nowMs(this.mount.deps),
+      identity_id: identity.identityId,
+      link_id: link.session.linkId,
+      relic_id: relicId,
+    });
+    const bytes = statementBytes('link_join', statement);
+    await postJson(
+      link.session.deps,
+      `/api/relics/${encodeURIComponent(relicId)}/links/${encodeURIComponent(link.session.linkId)}/join`,
+      {
+        statement: { ...statement },
+        link_signature: await signStatement(
+          (data) => link.shared.sign(data),
+          bytes
+        ),
+        identity_signature: await signStatement(
+          (data) => identity.sign(data),
+          bytes
+        ),
+      }
+    );
+  }
+
+  /** Reopen at the version just published. */
+  private async readPublished(
+    link: LinkContext | undefined,
+    identity: UnlockedIdentity
+  ): Promise<void> {
+    try {
+      if (link !== undefined) {
+        await this.openByLink();
+        return;
+      }
+      this.access = await loadAccess(this.mount.deps, this.mount.relicId);
+      await this.openSealed(identity);
+    } catch (error) {
+      this.failure(error);
+    }
   }
 
   /** The card for a link that no longer opens the relik, with a way to ask. */
@@ -1403,7 +1580,7 @@ class PrivateReader {
     this.host.setAttribute('data-private-state', 'invite-signin');
   }
 
-  private signInCopy(invite: boolean): void {
+  private signInCopy(invite: boolean, upload = false): void {
     const stage = this.stage('signin');
     const title = stage.querySelector<HTMLElement>('.card-title');
     const meta = stage.querySelector<HTMLElement>('.card-meta');
@@ -1413,25 +1590,35 @@ class PrivateReader {
     if (title) {
       title.textContent = invite
         ? "You're invited to a private relik"
-        : 'This relik is private';
+        : upload
+          ? 'Confirm your email to upload'
+          : 'This relik is private';
     }
-    // An invitee asks the owner for nothing here: the code only proves the address.
-    if (meta) meta.hidden = invite;
+    // An invitee or an editor asks the owner for nothing here: the code only
+    // proves the address.
+    if (meta) meta.hidden = invite || upload;
     if (body) {
       body.textContent = invite
         ? 'This invitation opens only for the address it was sent to. Sign in with that address. Relik emails it a code.'
-        : 'Only people the owner lets in can open it. Enter your email address to ask the owner for access.';
+        : upload
+          ? 'The owner sees your address with each version you upload. Relik emails you a code.'
+          : 'Only people the owner lets in can open it. Enter your email address to ask the owner for access.';
     }
-    // An invitation is its own way in.
+    // An invitation is its own way in, and an editor already holds one.
     const linkEntry = stage.querySelector<HTMLElement>('.link-entry');
-    if (linkEntry) linkEntry.hidden = invite;
+    if (linkEntry) linkEntry.hidden = invite || upload;
+    const readOnly = stage.querySelector<HTMLElement>('[data-read-only]');
+    if (readOnly) readOnly.hidden = !upload;
     if (submit) {
-      submit.textContent = invite ? 'Email me a code' : 'Request access';
+      submit.textContent =
+        invite || upload ? 'Email me a code' : 'Request access';
     }
     if (fine) {
       fine.textContent = invite
         ? 'Use the code. If you use the link in that email instead, open this invitation again afterwards.'
-        : 'Relik emails you a code to confirm the address. Then the owner is asked.';
+        : upload
+          ? 'Use the code, so this page stays open and the link keeps working here.'
+          : 'Relik emails you a code to confirm the address. Then the owner is asked.';
     }
   }
 
@@ -1840,6 +2027,12 @@ class PrivateReader {
           ? undefined
           : (link?.shared.settings ?? access?.settings),
       manage: invite === undefined && access?.role === 'owner',
+      canUpload:
+        link === undefined
+          ? invite === undefined &&
+            access?.edits === true &&
+            (access.role === 'owner' || access.level === 'edit')
+          : link.shared.edits && link.shared.level === 'edit',
       viewOnly: invite !== undefined,
       belowComment:
         link === undefined
@@ -2040,6 +2233,12 @@ class PrivateReader {
       bar.after(strip);
     }
     void this.attachOwnerControls(page);
+    if (
+      this.access?.edits === true &&
+      (this.access.role === 'owner' || this.access.level === 'edit')
+    ) {
+      this.attachUploadControl(page, undefined);
+    }
   }
 
   /** The strip under the taskbar: who shared it, and the owner's fingerprint. */

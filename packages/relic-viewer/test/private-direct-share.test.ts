@@ -188,6 +188,44 @@ test('invite key stays in the link and opens each returned wrap', async () => {
   }
 });
 
+test('sharing at comment signs that level, which adds a removed person back', async () => {
+  const drafts: Record<string, unknown>[] = [];
+  const owner = 'a'.repeat(64);
+  const deps = {
+    serviceOrigin: 'https://example.test',
+    locationHref: 'https://example.test/0123456789abcdefghjkmnpqrs',
+    now: () => 1_700_000_000_000,
+    fetch: async () => Response.json({ grants: [], invites: [] }),
+    privateKeys: {
+      attest: async (
+        _deps: unknown,
+        request: { build(id: string): Record<string, unknown>[] }
+      ) => {
+        drafts.push(...request.build(owner));
+        return {
+          identity: { identityId: owner },
+          bundle: { statements: drafts },
+        };
+      },
+      fetchVersionKey: async () => ({
+        key: new Uint8Array(16).fill(1),
+        keyJson: { owner: { identity: { identity_id: owner } } },
+      }),
+    },
+  } as unknown as ViewerDeps;
+  await shareBatch(deps, {
+    relicId: '0123456789abcdefghjkmnpqrs',
+    versions: [1],
+    relicExpiresAt: 1_800_000_000_000,
+    grants: [],
+    invites: [{ email: 'back@example.test', days: 7, level: 'comment' }],
+    origin: 'https://example.test',
+  });
+  expect(drafts.filter((draft) => draft.kind === 'access_level')).toMatchObject(
+    [{ statement: { level: 'comment' } }]
+  );
+});
+
 test('an invitation key is never written to storage or sent in a body', async () => {
   const writes: string[] = [];
   const originals = {

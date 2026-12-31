@@ -40,6 +40,22 @@ export interface ServedWrap {
 }
 
 /** Grants and links include their selected versions and all subsequently sealed versions. */
+/** The owner's own signed `grant` statement for a grant row. */
+export function signedGrant(
+  grant: GrantRow
+):
+  | { statement: Record<string, unknown>; identitySignature: string }
+  | undefined {
+  return (
+    grant.grantStatement ??
+    grant.attestation.statements.find(
+      (item) =>
+        item.kind === 'grant' &&
+        item.statement['grantee_identity_id'] === grant.granteeIdentityId
+    )
+  );
+}
+
 export function grantCovers(
   grant: Pick<GrantRow, 'versions'>,
   version: number
@@ -405,21 +421,63 @@ export function sharingAllowed(config: RelicConfig, email: string): boolean {
 
 export interface SharingJSON {
   readonly links: boolean;
+  /** Edit links, edit invitations and browser editing: the same gate as links. */
+  readonly edits: boolean;
   readonly link_publish: RelicConfig['linkPublish'];
 }
 
 /** What a client reads to know whether sharing is on for an owner. */
 export function sharingJson(config: RelicConfig, email: string): SharingJSON {
-  return {
-    links: sharingAllowed(config, email),
-    link_publish: config.linkPublish,
-  };
+  const on = sharingAllowed(config, email);
+  return { links: on, edits: on, link_publish: config.linkPublish };
 }
 
 export function requireSharing(env: PrivateEnv, owner: IdentityRecord): void {
   if (!sharingAllowed(env.config, owner.email)) {
     throw new ProblemError('sharing_unavailable');
   }
+}
+
+/** Longer than any request lives: past this a marked write is taken to be dead. */
+const AUTHORITY_CHANGE_MS = 5 * 60_000;
+
+/**
+ * Marks the relik before an owner write that can take editing away (a level, a
+ * turned-off link, a removed person) and returns the call that unmarks it. The
+ * mark and the version move are one row, so an editor's seal cannot show a
+ * version between that write and its epoch bump.
+ */
+export async function beginAuthorityChange(
+  env: PrivateEnv,
+  relicId: string
+): Promise<() => Promise<void>> {
+  const token = crypto.randomUUID();
+  await env.store.markAuthority(relicId, token, env.now + AUTHORITY_CHANGE_MS);
+  // The mark expires by itself. Failing here would fail, or roll back, a write
+  // that already committed.
+  return () =>
+    env.store.markAuthority(relicId, token).catch((error: unknown) => {
+      console.error('relic: authority unmark failed:', error);
+    });
+}
+
+/**
+ * Whether nothing that decides who may edit moved between `read`, the row the
+ * authority was checked against, and `current`, the row being committed.
+ */
+export function authorityUnmoved(
+  read: RelicRow,
+  current: RelicRow,
+  now: number
+): boolean {
+  const inFlight = (row: RelicRow) =>
+    Object.values(row.authorityPending ?? {}).some((until) => until > now);
+  return (
+    !inFlight(read) &&
+    !inFlight(current) &&
+    (read.authoritySeq ?? 0) === (current.authoritySeq ?? 0) &&
+    (read.accessEpoch ?? 0) === (current.accessEpoch ?? 0)
+  );
 }
 
 /** A publish-token bearer, compared in constant time. */

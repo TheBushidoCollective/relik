@@ -2,7 +2,8 @@
  * Loopback end-to-end check for sharing links (`docs/plans/sharing-links`
  * section I), over what the other paths do not cover: a private relik opened
  * signed out by link, view against comment, turning a link off, a republish
- * and a removal with a live link, an old link relik, and an outdated client.
+ * and a removal with a live link, a new version uploaded by someone holding an
+ * edit link, an old link relik, and an outdated client.
  *
  *   RELIC_CHROME_PATH=<owned headless shell> bun packages/relic-mcp/test/link-sharing-path.ts
  *
@@ -79,6 +80,9 @@ const relicMcpBundle = fileURLToPath(
 const OWNER = 'owner+links@example.test';
 const INVITEE = 'invitee+links@example.test';
 const COMMENTER = 'commenter+links@example.test';
+const EDITOR = 'editor+links@example.test';
+const VERSION_EDITED = 'Link sharing path, the version an editor uploaded.';
+const EDITOR_COMMENT = 'A comment the editor left on their version.';
 const VERSION_ONE = 'Relik private shares proof document';
 const VERSION_TWO = 'Link sharing path, second version.';
 const LINK_COMMENT = 'A comment left through the comment link.';
@@ -406,7 +410,7 @@ async function openByLink(
   link: Link,
   relicId: string,
   content: string,
-  may: 'view' | 'comment'
+  may: 'view' | 'comment' | 'edit'
 ): Promise<void> {
   await load(browser, link.url);
   await see(browser, `${may} link content`, showing(content));
@@ -453,6 +457,100 @@ function formsOf(secret: Uint8Array): string[] {
   ];
 }
 
+/** Clicks the button that reads `label`, once it is there. */
+async function press(
+  browser: RunningProofBrowser,
+  label: string
+): Promise<void> {
+  const find = `[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)} && !b.disabled)`;
+  await see(browser, `the "${label}" button`, find);
+  await browser.evaluate<void>(`${find}.click()`);
+}
+
+/** The owner makes an edit link in the Access panel, with their passkey. */
+async function makeEditLink(
+  owner: Actor,
+  relicId: string,
+  relicUrl: string
+): Promise<Link> {
+  await openPanel(owner, relicUrl, 'access=share');
+  await click(owner.browser, '[data-action="make-link"]');
+  await owner.browser.waitForSelector('.link-form input[value="edit"]', 25000);
+  await owner.browser.evaluate<void>(
+    `document.querySelector('.link-form input[value="edit"]').click()`
+  );
+  await submitForm(owner.browser, '.link-form');
+  await see(
+    owner.browser,
+    'the edit link',
+    `document.querySelector('[data-link-url]')?.textContent.includes('#s1')`
+  );
+  const shown = await owner.browser.evaluate<string>(
+    `document.querySelector('[data-link-url]').textContent`
+  );
+  const url = `${serviceOrigin}/${relicId}${shown.slice(shown.indexOf('#'))}`;
+  const { secret } = parseLinkFragment(new URL(url).hash);
+  const { linkId, linkAuth } = await deriveLinkSecrets(secret, relicId);
+  return { url, linkId, secret, proof: encodeLinkProof(linkId, linkAuth) };
+}
+
+/**
+ * A new person with the edit link signs in by code, sets up a passkey, and
+ * uploads a file as the next version from the browser.
+ */
+async function uploadByEditLink(
+  editor: Actor,
+  link: Link,
+  relicId: string,
+  current: string
+): Promise<void> {
+  const { browser } = editor;
+  await openByLink(browser, link, relicId, current, 'edit');
+  await click(browser, '[data-action="upload-version"]');
+  await waitForState(browser, ['signin'], 'editor sign-in');
+  const since = mailbox.mark();
+  await setField(browser, '#signin-email', editor.email);
+  await submitForm(browser, '#signin-email-form');
+  const mail = await mailbox.await(
+    editor.email,
+    since,
+    (m) => m.code !== undefined,
+    'editor sign-in code'
+  );
+  await see(
+    browser,
+    'editor code box',
+    `!document.querySelector('#signin-code-form').hidden`
+  );
+  await setField(browser, '#signin-code', mail.code ?? '');
+  await submitForm(browser, '#signin-code-form');
+  await waitForState(browser, ['setup'], 'editor key setup');
+  await click(browser, '[data-action="private-setup"]');
+  const panel = `document.querySelector('#upload-file')`;
+  await poll('the upload panel', 60000, async () => {
+    if (await browser.evaluate<boolean>(`!!(${panel})`)) return true;
+    await browser.evaluate<void>(
+      `document.querySelector('#relic-private[data-private-state="replace-offer"] [data-action="private-replace-passkey"]')?.click()`
+    );
+    return undefined;
+  });
+  await browser.evaluate<void>(`(() => {
+    const input = document.querySelector('#upload-file');
+    const files = new DataTransfer();
+    files.items.add(new File([${JSON.stringify(`${VERSION_EDITED}\n`)}], 'private-proof.md', { type: 'text/markdown' }));
+    input.files = files.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await press(browser, 'Encrypt and upload');
+  await see(
+    browser,
+    'the upload finishing',
+    `document.querySelector('#upload-panel')?.textContent.includes('is live')`
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* The steps of section I                                                     */
 /* -------------------------------------------------------------------------- */
 /* The steps of section I                                                     */
 /* -------------------------------------------------------------------------- */
@@ -633,6 +731,63 @@ async function run(owner: Actor, invitee: Actor): Promise<void> {
   );
   console.log('LINK_STEP_6_PERSON_REMOVED view_link=v3');
 
+  // 6b. A person with an edit link uploads version 4. The owner, the view link
+  // and the owner's machine open it; the machine's next republish is stopped.
+  const edit = await makeEditLink(owner, relicId, relicUrl);
+  const editor = await launchActor(env, 'editor', EDITOR, true);
+  browsers.push(editor.browser);
+  await uploadByEditLink(editor, edit, relicId, VERSION_TWO);
+  const row = await store.getRelic(relicId);
+  assert.deepEqual([row?.sealedVersion, row?.editorSealedVersion], [4, 4]);
+  await press(editor.browser, 'Read version 4');
+  await see(editor.browser, 'the editor reading v4', showing(VERSION_EDITED));
+  await setField(
+    editor.browser,
+    '#comment-thread .compose-textarea',
+    EDITOR_COMMENT
+  );
+  await submitForm(editor.browser, '#comment-thread form.compose');
+  await see(
+    editor.browser,
+    'the editor comment',
+    `document.querySelector('#comment-thread').textContent.includes(${JSON.stringify(EDITOR_COMMENT)})`
+  );
+  await load(owner.browser, relicUrl);
+  await poll('the owner reading v4', 60000, async () => {
+    if (await owner.browser.evaluate<boolean>(showing(VERSION_EDITED))) {
+      return true;
+    }
+    await owner.browser.evaluate<void>(
+      `document.querySelector('#relic-private[data-private-state="unlock"] [data-action="private-unlock"]')?.click()`
+    );
+    return undefined;
+  });
+  await openByLink(viewer, view, relicId, VERSION_EDITED, 'view');
+  // The machine opens the editor's version to decrypt the comment on it.
+  const comments = await mcp('relic_read_comments', { relic_id: relicId });
+  assert.ok(
+    comments.everything.includes(EDITOR_COMMENT),
+    'the machine did not open the editor version'
+  );
+  // The file is unchanged here, but readers now see the editor's: the machine
+  // hears the version moved, not that there is nothing new.
+  const unchanged = await callMcpRaw(env, 'relic_republish', {
+    relic_id: relicId,
+    path: docPath,
+  });
+  assert.match(unchanged.text, /version_moved/);
+  await Bun.write(docPath, `${VERSION_TWO} A change made from version 3.\n`);
+  const stale = await callMcpRaw(env, 'relic_republish', {
+    relic_id: relicId,
+    path: docPath,
+  });
+  assert.equal(stale.isError, true, 'the machine replaced the editor version');
+  assert.match(stale.text, /version_moved/);
+  assert.equal((await store.getRelic(relicId))?.sealedVersion, 4);
+  console.log(
+    'LINK_STEP_EDIT editor=v4 owner=ok view_link=ok machine=opens republish=version_moved'
+  );
+
   // 7. An old link relik opens, takes a comment and republishes as before.
   const oldPath = join(scratch, 'old-link.md');
   await Bun.write(oldPath, `${OLD_ONE}\n`);
@@ -683,7 +838,7 @@ async function run(owner: Actor, invitee: Actor): Promise<void> {
   ];
   // The two versions this machine sealed, and the old relik's own key.
   assert.equal(keys.length, 3, 'the version keys were not read');
-  for (const secret of [comment.secret, view.secret, ...keys]) {
+  for (const secret of [comment.secret, view.secret, edit.secret, ...keys]) {
     for (const form of formsOf(secret)) {
       for (const [where, text] of held) {
         assert.ok(!text.includes(form), `a secret is in the service ${where}`);

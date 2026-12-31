@@ -38,10 +38,12 @@ import {
   committedLinks,
   linkLive,
   logAccess,
+  beginAuthorityChange,
   ownerRecord,
   recipientKeys,
   removeWrapsUpTo,
   requireSharing,
+  sharingJson,
 } from './access.ts';
 import { verifyAttestation, type VerifiedStatement } from './attest.ts';
 import { linkLevel, linkVersions, provenLink } from './caller.ts';
@@ -653,6 +655,7 @@ export async function revokeLink(
   const link = await committedLink(env, row, input.linkId);
   if (link === undefined) throw new ProblemError('link_not_found');
   let marked = link;
+  let changed: (() => Promise<void>) | undefined;
   if (link.revokedAt === undefined) {
     const signed = await ownerSigned(
       env,
@@ -662,6 +665,7 @@ export async function revokeLink(
     );
     if (signed.statement.link_id !== link.linkId) refuse('link_id');
     let applied = false;
+    changed = await beginAuthorityChange(env, row.id);
     const updated = await env.store.updateLink(
       row.id,
       link.linkId,
@@ -698,6 +702,7 @@ export async function revokeLink(
     ...cur,
     accessEpoch: (cur.accessEpoch ?? 0) + 1,
   }));
+  await changed?.();
   if (bumped !== undefined) {
     await removeWrapsUpTo(env, row.id, link.kemKeyId, bumped.accessEpoch ?? 0);
   }
@@ -764,6 +769,7 @@ export async function openLink(
       sig_public_key: owner.sigPublicKey,
     },
     settings: settingsView(row),
+    sharing: sharingJson(env.config, owner.email),
   };
 }
 
@@ -848,11 +854,13 @@ export async function setLevels(
       );
     }
   }
+  const changed = await beginAuthorityChange(env, row.id);
   for (const write of writes) await write();
   await env.store.updateRelic(row.id, (cur) => ({
     ...cur,
     accessEpoch: (cur.accessEpoch ?? 0) + 1,
   }));
+  await changed();
   for (const item of verified.statements) {
     const s = item.statement;
     await logAccess(env, owner.identityId, row.id, 'level', {

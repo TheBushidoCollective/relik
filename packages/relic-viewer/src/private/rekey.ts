@@ -24,6 +24,7 @@ import {
   identityIdOf,
   kemKeyIdOf,
   keyCommitment,
+  type IdentityPublicKeys,
   type LinkJSON,
   LinkVerificationError,
   parseStatement,
@@ -458,7 +459,7 @@ export async function rosterGrants(
  * is not wrapped to.
  */
 export async function verifiedRecipients(
-  identity: UnlockedIdentity,
+  identity: IdentityPublicKeys,
   relicId: string,
   parts: {
     readonly devices: readonly DevicePublicJSON[];
@@ -553,7 +554,7 @@ export async function verifiedRecipients(
  * never receives a key.
  */
 async function rosterLinks(
-  owner: UnlockedIdentity,
+  owner: IdentityPublicKeys,
   relicId: string,
   links: readonly LinkJSON[],
   now: number

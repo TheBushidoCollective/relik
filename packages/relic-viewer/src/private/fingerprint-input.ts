@@ -59,11 +59,26 @@ export function setChildren(
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICON_PATHS: Readonly<
   Record<
-    'check' | 'warn' | 'cross' | 'clock' | 'user' | 'users',
+    | 'check'
+    | 'warn'
+    | 'cross'
+    | 'clock'
+    | 'user'
+    | 'users'
+    | 'upload'
+    | 'version',
     readonly string[]
   >
 > = {
   check: ['M3.5 8.5l3 3 6-6.5'],
+  upload: ['M8 10.5v-8', 'M4.8 5.4L8 2.2l3.2 3.2', 'M2.8 10.5v3h10.4v-3'],
+  // A page with an arrow up: a new version of this file, not a new relik.
+  version: [
+    'M9.5 1.8H3.5v12.4h9V4.8z',
+    'M9.5 1.8v3h3',
+    'M8 12V7.4',
+    'M6 9.3l2-2 2 2',
+  ],
   warn: ['M8 2.5l6 11H2z', 'M8 6.5v3', 'M8 11.6v.4'],
   cross: ['M4 4l8 8', 'M12 4l-8 8'],
   clock: [
@@ -126,7 +141,9 @@ export class PrivateApiError extends Error {
 
   constructor(
     readonly status: number,
-    readonly code: string | undefined
+    readonly code: string | undefined,
+    /** How long the service asked the caller to wait. */
+    readonly retryAfterSeconds?: number
   ) {
     super(code ?? `HTTP ${status}`);
   }
@@ -149,13 +166,20 @@ export async function privateApi<T>(
   const response = await deps.fetch(`${deps.serviceOrigin}${path}`, init);
   if (!response.ok) {
     let code: string | undefined;
+    let retryAfter: number | undefined;
     try {
-      const problem = (await response.json()) as { code?: unknown };
+      const problem = (await response.json()) as {
+        code?: unknown;
+        retry_after_seconds?: unknown;
+      };
       if (typeof problem.code === 'string') code = problem.code;
+      if (typeof problem.retry_after_seconds === 'number') {
+        retryAfter = problem.retry_after_seconds;
+      }
     } catch {
       code = undefined;
     }
-    throw new PrivateApiError(response.status, code);
+    throw new PrivateApiError(response.status, code, retryAfter);
   }
   return (await response.json()) as T;
 }

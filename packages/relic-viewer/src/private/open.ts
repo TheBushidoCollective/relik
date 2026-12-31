@@ -21,9 +21,11 @@ import {
   decodeBase64url,
   deviceFingerprint,
   deviceIdOf,
+  editorAdmits,
   fingerprintsEqual,
   type HpkeRecipient,
   identityIdOf,
+  type IdentityPublicKeys,
   type KeyJSON,
   keyCommitment,
   type OwnerPartyJSON,
@@ -33,6 +35,7 @@ import {
   statementBytes,
   unwrapVersionKey,
   type SignedStatementBody,
+  verifyEditorAuthority,
   verifySignedStatement,
   verifyStatement,
   WrapOpenError,
@@ -53,6 +56,7 @@ import {
   recipientOf,
   type UnlockedIdentity,
 } from './keys.ts';
+import { observeRosterFloor } from './roster-floor.ts';
 
 /** A seal, wrap or owner key that does not verify. Nothing from it is shown. */
 export class SealMismatchError extends Error {}
@@ -298,7 +302,11 @@ export async function signedDeviceRevocationAt(
 
 function parseSeal(value: unknown): SealJSON {
   const signerKind = requireString(readField(value, 'signer_kind'));
-  if (signerKind !== 'device' && signerKind !== 'identity') {
+  if (
+    signerKind !== 'device' &&
+    signerKind !== 'identity' &&
+    signerKind !== 'editor'
+  ) {
     throw new InvalidKeyResponseError('signer_kind');
   }
   return {
@@ -314,7 +322,53 @@ function parseSigner(value: unknown): KeyJSON['signer'] {
   if (kind === 'device') {
     return { kind: 'device', device: parseDevice(readField(value, 'device')) };
   }
+  if (kind === 'editor') {
+    const editor = readField(value, 'editor');
+    const blocks = readField(value, 'blocks');
+    if (!Array.isArray(blocks)) throw new InvalidKeyResponseError('blocks');
+    return {
+      kind: 'editor',
+      editor: {
+        identity_id: requireString(readField(editor, 'identity_id')),
+        kem_public_key: requireString(readField(editor, 'kem_public_key')),
+        sig_public_key: requireString(readField(editor, 'sig_public_key')),
+      },
+      // `verifyEditorAuthority` trusts nothing about these two shapes.
+      authority: recordOf(readField(value, 'authority')),
+      blocks,
+    } as unknown as KeyJSON['signer'];
+  }
   throw new InvalidKeyResponseError('signer_kind');
+}
+
+/**
+ * A seal by someone the owner lets edit: the facts it carries chain to the
+ * pinned owner, and no block this browser has seen covers it.
+ */
+async function requireEditorAuthority(
+  signer: Extract<KeyJSON['signer'], { kind: 'editor' }>,
+  owner: IdentityPublicKeys,
+  editor: IdentityPublicKeys,
+  relicId: string,
+  sealedAt: number
+): Promise<void> {
+  const verified = await verifyEditorAuthority({
+    authority: signer.authority,
+    blocks: signer.blocks,
+    owner,
+    relicId,
+    editor,
+    sealedAt,
+  });
+  if (verified === undefined) throw new SealMismatchError('editor_authority');
+  const key = `${relicId}/${editor.identityId}`;
+  const floor = observeRosterFloor(owner.identityId, {
+    blocks:
+      verified.blockedAt === undefined ? {} : { [key]: verified.blockedAt },
+  });
+  if (!editorAdmits(floor.blocks?.[key], sealedAt, verified.restoredAt)) {
+    throw new SealMismatchError('editor_blocked');
+  }
 }
 
 /**
@@ -461,11 +515,27 @@ export async function verifyVersionKey(
   const seal = parseStatement('seal', keyJson.seal.statement);
   let signerKey = ownerSig;
   let signerId = ownerId;
+  let editor: IdentityPublicKeys | undefined;
   if (keyJson.signer.kind === 'device') {
     const device = keyJson.signer.device;
     await verifyDeviceCert(device, ownerSig, ownerId, seal.at);
     signerKey = decodeBase64url(device.sig_public_key);
     signerId = device.device_id;
+  } else if (keyJson.signer.kind === 'editor') {
+    const keys = keyJson.signer.editor;
+    editor = {
+      identityId: keys.identity_id,
+      kemPublicKey: decodeBase64url(keys.kem_public_key),
+      sigPublicKey: decodeBase64url(keys.sig_public_key),
+    };
+    if (
+      (await identityIdOf(editor.kemPublicKey, editor.sigPublicKey)) !==
+      editor.identityId
+    ) {
+      throw new SealMismatchError('editor_keys');
+    }
+    signerKey = editor.sigPublicKey;
+    signerId = editor.identityId;
   }
   if (
     seal.relic_id !== relicId ||
@@ -480,6 +550,15 @@ export async function verifyVersionKey(
     keyJson.seal.signature
   );
   if (!sealed) throw new SealMismatchError('seal_signature');
+  if (keyJson.signer.kind === 'editor' && editor !== undefined) {
+    await requireEditorAuthority(
+      keyJson.signer,
+      { identityId: ownerId, kemPublicKey: ownerKem, sigPublicKey: ownerSig },
+      editor,
+      relicId,
+      seal.at
+    );
+  }
 
   // The wrap is HPKE-sealed to this reader's key and bound to the relic, the
   // version and the recipient, so unwrapping it proves that the holder of the

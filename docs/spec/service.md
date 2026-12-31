@@ -827,7 +827,7 @@ Every new POST that relies on the session cookie requires `content-type: applica
 | `POST /api/relics/{id}/invites/{inviteId}/open` | invited address session | `{}` | 200 invitation status and owner-signed statement | 401, 404 `invite_not_found`, 429 |
 | `POST /api/relics/{id}/invites/{inviteId}/claim` | invited address session | `{statement, identity_signature, wraps}` | 201 `{status:'claimed', versions}`; 200 `{status:'already_reader'}` | 401, 404 `invite_not_found`, 409 `identity_required` or `invite_claimed`, 410 `invite_expired` or `invite_revoked`, 400 `invalid_statement` or `invalid_wrap`, 429 |
 | `POST /api/relics/{id}/revocations` | owner session | `{attestation, renderer_class, declared_size_bytes, declared_ciphertext_bytes}` | 200 `{revoked_identity_id, republish:{version, upload_url, upload_method, upload_headers, upload_expires_at}, access_epoch, owner_epoch}` | 409 `version_conflict`, 404 (grant), 403 |
-| `POST /api/relics/{id}/recipients` | `{publish_token}` or owner session | | 200 `{access_epoch, owner_epoch, current_version, sealed_version, owner: PartyJSON, devices, grants: GrantJSON[] (active), recovery: RecoveryJSON \| null}` | 403 `invalid_publish_token` |
+| `POST /api/relics/{id}/recipients` | `{publish_token}` or owner session | | 200 `{access_epoch, owner_epoch, current_version, sealed_version, editor_sealed_version, owner: PartyJSON, devices, grants: GrantJSON[] (active), recovery: RecoveryJSON \| null}` | 403 `invalid_publish_token` |
 | `POST /api/relics/{id}/versions/{v}/key` | session, or `{publish_token, recipient_key_id}` | | 200 `KeyJSON` (logs `wrap_fetch`) | 401, 403 `private_access_denied`, 409 `relic_not_yet_published` (unsealed), 410 `relic_expired` / `relic_removed` / `version_deleted` |
 | `POST /api/relics/{id}/delete` | owner session | `{attestation}` | 200 `{deleted_versions, relic_deleted}` | 409 `cannot_delete_current_version`, 403 |
 | `POST /api/relics/{id}/owner` | `{publish_token, device_auth}` with an `owner_bind` statement | | 200 `{owner: PartyJSON}`. Public and private reliks both take it; only the owner link is written, and access never changes. A nonce is spent once (`device_check` `replay`). | 409 `owner_exists`, 403 `invalid_publish_token`, 403 `device_revoked`, 400 `invalid_device` (`device_check` `replay`) |
@@ -1009,7 +1009,7 @@ These are limits the build keeps by design or defers. Each is stated where it ap
 
 ### 10.10 Sharing links
 
-Added 2026-12-30. The contract is `docs/plans/sharing-links/plan.md` D2 to D10; this records what is served. `RELIC_SHARING_LINKS` (empty, an address list, or `all`) gates making links and setting levels; opening and turning off always work. `RELIC_LINK_PUBLISH` (`allowed` or `refused`) gates only new link reliks, which then answer `409 link_publish_closed`; republishing existing ones always works.
+Added 2026-12-30. The contract is `docs/plans/sharing-links/plan.md` D2 to D10; this records what is served. `RELIC_SHARING_LINKS` (empty, an address list, or `all`) gates making links, setting levels and editing; opening and turning off always work. `RELIC_LINK_PUBLISH` (`allowed` or `refused`) gates only new link reliks, which then answer `409 link_publish_closed`; republishing existing ones always works.
 
 A caller's level is `view`, `comment` or `edit`, from a publish token, a signed-in identity or a link proof (`x-relic-link: <link_id>.<proof>`, never logged). `view` reads the file, its version list and saved values without authors. Reading or writing comments and decisions and saving a value need `comment`, and every write needs a signed-in session. A caller below the level gets `403 level_required`. No stored level means `comment`.
 
@@ -1019,7 +1019,16 @@ A caller's level is `view`, `comment` or `edit`, from a publish token, a signed-
 - `POST /api/relics/{id}/levels`: the owner's attested level for a person, an invitation or a link.
 - `POST /api/relics/{id}/republish` on a private relik that has a live link refuses a client that does not send `recipients: 2` with `409 client_outdated`, before a version opens. A client that does sends `base_version`.
 
-Limits: 20 live links per relik, 60 link creations an hour per owner, and 600 link opens, keys and mints an hour per IP. Publishing a new version through an edit link or invite is not built.
+Editing (added with S6, D4, D6 and D8). `edit` is everything in `comment` plus publishing a new version; editors cannot share, change settings or delete. A person edits through an `edit` level the owner set on their grant, or as a joined member of a live `edit` link; a bare link never edits, and a person the owner removed needs a level signed after the removal first: a plain grant names their address, so link readers could not be shown it.
+
+- `POST /api/relics/{id}/links/{linkId}/join`: a signed-in identity with the link proof, a `link_join` signed by the link and the identity. At most 50 per link (`409 link_full`). Answers `201`.
+- `POST /api/relics/{id}/edits`: the signed-in editor or owner, an `edit_publish` signed by their identity over the body. Opens the next version and answers an upload grant. `base_version` must be the sealed version, else `409 version_moved`. An editor waits (`409 version_conflict` with `retry_after_seconds`) while another person's upload is in flight, for up to the upload URL's life; the owner does not. 30 an hour per identity.
+- `POST /api/relics/{id}/edits/cancel`: the person who opened the unsealed version gives it up.
+- `POST /api/relics/{id}/recipients` also answers an editor: the roster they wrap to, without links' names or members, the owner's address left out for a link editor, and `seal_not_before`.
+- `POST /api/relics/{id}/complete` with `signer_kind: 'editor'`: the editor's session. Every owner write that can take editing away marks the relik row before it starts and clears the mark after its last write; the seal commits in that same row, so it is refused (`409 recipients_changed`) when such a write is in flight or landed since the level or membership was read, and a cancelled upload is refused (`409 version_conflict`). A seal dated at or past its link's expiry is refused. The upload URL is create-only, so it cannot replace bytes once written, and the published cover stays until a new version commits. With sharing off for the owner, nobody but the owner carries saved values.
+- A version an editor sealed makes the machine's next republish answer `409 version_moved` unless it sends `replace_newer: true`.
+
+Limits: 20 live links per relik, 60 link creations an hour per owner, and 600 link opens, keys and mints an hour per IP.
 
 ## 11. Live relik settings
 
