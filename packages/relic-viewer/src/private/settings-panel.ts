@@ -5,6 +5,7 @@ import {
   h,
   placeUnderBand,
   privateApi,
+  passkeyLabel,
   problemMessage,
   setChildren,
   waiting,
@@ -231,7 +232,7 @@ export function openSettingsPanel(options: {
   const save = h(
     'button',
     { type: 'submit', class: 'btn' },
-    'Save with passkey'
+    passkeyLabel(deps, 'Save')
   );
   const remove = options.private
     ? undefined

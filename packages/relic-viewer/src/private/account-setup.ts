@@ -13,6 +13,8 @@ import {
 } from '../passkey-common.ts';
 import { normalizeSignInCode, submitSignInCode } from '../sign-in-code.ts';
 import type { ViewerDeps } from '../viewer.ts';
+import { authorizeBrowserOffer } from './browser-marker.ts';
+import { passkeyFree } from './fingerprint-input.ts';
 import {
   bindPasskey,
   makeReplacementPasskey,
@@ -225,6 +227,7 @@ export function mountSignIn(host: HTMLElement, options: SignInOptions): void {
     host,
     paragraph(options.intro),
     passkey,
+    ...(passkeyFree(deps) ? [] : [authorizeBrowserOffer()]),
     label,
     send,
     codeLabel,

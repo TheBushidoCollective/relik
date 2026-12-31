@@ -8950,6 +8950,15 @@ ol:has(> .task) {
 .ab-goes li { display: grid; gap: 0.05rem; padding: 0.45rem 0; border-bottom: 1px solid var(--rule); }
 .ab-goes strong { font-weight: 500; }
 .ab-goes span { font-size: 0.8rem; color: var(--ink-soft); }
+[data-browser-removed-card] > .card-actions { margin-bottom: 1.1rem; }
+[data-browser-removed-card] h2:focus { outline: none; }
+.row-list > li > .row-end { display: flex; flex: 0 0 auto; align-items: center; gap: 0.5rem; }
+/* On a narrow screen a row with two controls puts them under its name. */
+@media (max-width: 34rem) {
+  .row-list > li:has(> .row-end > .btn + .btn) { flex-direction: column; align-items: stretch; }
+  .row-list > li:has(> .row-end > .btn + .btn) > .row-end { flex-wrap: wrap; }
+  :is([data-device], [data-browser]) .btn.is-small { min-height: 2.75rem; }
+}
 
 /* A stamp made without a passkey says so wherever it is read. */
 .decision-how { grid-column: 2 / -1; color: var(--ink-soft); font-size: 0.76rem; }

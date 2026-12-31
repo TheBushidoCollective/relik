@@ -20,9 +20,21 @@ import {
 } from '@relic/format';
 import { openContentStore } from '../content.ts';
 import { openFolderRelic, openRequestedEntry } from '../folder-relic.ts';
-import { readSession, requestMagicLink } from '../comments.ts';
+import {
+  readSession,
+  requestMagicLink,
+  type SessionState,
+} from '../comments.ts';
 import { keylessLink } from '../copy-link.ts';
-import { icon, PrivateApiError, privateApi } from './fingerprint-input.ts';
+import {
+  icon,
+  passkeyFree,
+  PrivateApiError,
+  privateApi,
+} from './fingerprint-input.ts';
+import { announceRemoved } from './browser-key.ts';
+import { authorizeBrowserOffer } from './browser-marker.ts';
+import { readOwnSession } from './own-session.ts';
 import { renderPrivateDashboard } from './dashboard-private.ts';
 import { openAccessPanel } from './owner-panel.ts';
 import {
@@ -230,12 +242,13 @@ const STAGES_HTML = `
       </form>
     </div>
     <p class="card-note">Already added by email? <button type="button" class="btn is-small" id="link-dead-passkey">Open with your passkey</button></p>
+    <div class="ab-below" data-authorize-offer></div>
   </div>
 </div>
 <div class="stage" data-for="resuming" hidden>
   <div class="card">
     <h1 class="card-title" tabindex="-1">Checking your access</h1>
-    <p>Opening your remembered unlock in this browser.</p>
+    <p data-resuming-note>Opening your remembered unlock in this browser.</p>
   </div>
 </div>
 
@@ -355,7 +368,8 @@ const STAGES_HTML = `
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-request">Request access</button>
     </div>
-    <p class="card-note">Asking signs the request with your passkey: one tap.</p>
+    <p class="card-note" data-request-how>Asking signs the request with your passkey: one tap.</p>
+    <div class="ab-below" data-authorize-offer></div>
     ${LINK_ENTRY_HTML}
   </div>
 </div>
@@ -376,11 +390,12 @@ const STAGES_HTML = `
     <h1 class="card-title" tabindex="-1">Request sent</h1>
     <p class="card-meta" data-signed-in></p>
     <div class="card-body">
-      <p>Your fingerprint shows here once your passkey unlocks it in this browser. The owner sees it in the email Relik sends them.</p>
+      <p data-locked-note>Your fingerprint shows here once your passkey unlocks it in this browser. The owner sees it in the email Relik sends them.</p>
     </div>
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-unlock-requested">Unlock with passkey</button>
     </div>
+    <div class="ab-below" data-authorize-offer></div>
   </div>
 </div>
 
@@ -396,11 +411,12 @@ const STAGES_HTML = `
   <div class="card">
     <h1 class="card-title" tabindex="-1">You have access</h1>
     <p class="card-meta" data-signed-in data-expiry></p>
-    <p>Your passkey unlocks your key in this browser. The relik is decrypted here; the key never leaves.</p>
-    <p>This browser can remember the unlock while you're signed in and still have access. Clearing site data removes it. Actions like granting access still need your passkey.</p>
+    <p data-unlock-note>Your passkey unlocks your key in this browser. The relik is decrypted here; the key never leaves.</p>
+    <p data-remember-note>This browser can remember the unlock while you're signed in and still have access. Clearing site data removes it. Actions like granting access still need your passkey.</p>
     <div class="card-actions">
       <button type="button" class="action primary" data-action="private-unlock">Unlock with passkey</button>
     </div>
+    <div class="ab-below" data-authorize-offer></div>
   </div>
 </div>
 
@@ -627,6 +643,10 @@ class PrivateReader {
   private linkEntry: string | undefined;
   /** Upload was asked for before the reader had signed in or set up a key. */
   private pendingUpload = false;
+  /** An authorized browser signed itself in: nothing here asks for a tap. */
+  private own = false;
+  /** The owner's panel the address names, opened over the relik once shown. */
+  private openPanelOnReady = false;
 
   constructor(private mount: PrivateReaderMount) {
     this.host = document.createElement('section');
@@ -712,7 +732,7 @@ class PrivateReader {
     const remembered = recallLink(this.mount.relicId);
     if (remembered === undefined) return;
     try {
-      const session = await readSession(this.mount.deps);
+      const session = await this.readSession();
       if (session.kind === 'verified') {
         const state = await privateKeysOf(this.mount.deps).loadIdentityState(
           this.mount.deps
@@ -762,6 +782,47 @@ class PrivateReader {
     return required<HTMLElement>(this.host, `[data-for="${stage}"]`);
   }
 
+  private async readSession(): Promise<SessionState> {
+    const { session, own } = await readOwnSession(this.mount.deps);
+    this.own = own;
+    return session;
+  }
+
+  /** Words for the stages of an authorized browser, which has no passkey. */
+  private sayWithoutPasskey(): void {
+    const say = (selector: string, text: string): void => {
+      const element = this.host.querySelector<HTMLElement>(selector);
+      if (element) element.textContent = text;
+    };
+    say('[data-resuming-note]', 'Opening it with this browser\u2019s key.');
+    say('#link-dead-passkey', 'Open it now');
+    say('[data-request-how]', 'This browser\u2019s key signs the request.');
+    say(
+      '[data-locked-note]',
+      'Your fingerprint shows here once this browser\u2019s key opens it. The owner sees it in the email Relik sends them.'
+    );
+    say('[data-action="private-unlock-requested"]', 'Show my fingerprint');
+    say(
+      '[data-unlock-note]',
+      'This browser\u2019s key opens the relik here. It is decrypted in this browser; the key never leaves.'
+    );
+    say('[data-remember-note]', '');
+    say('[data-action="private-unlock"]', 'Open this relik');
+  }
+
+  /** "Authorize this browser", on a stage that asks for a passkey. */
+  private offerAuthorizing(stage: ReaderStage): void {
+    const slot = this.stage(stage).querySelector<HTMLElement>(
+      '[data-authorize-offer]'
+    );
+    if (!slot) return;
+    const useful =
+      !passkeyFree(this.mount.deps) &&
+      // Signed out, the service has not said whether it has the feature.
+      (stage === 'link-dead' || this.identityState?.browser_auth === true);
+    slot.replaceChildren(...(useful ? [authorizeBrowserOffer()] : []));
+  }
+
   private show(stage: ReaderStage): void {
     // The ready view replaced the page, so a stage shown after it puts the host back.
     if (this.detached) {
@@ -772,6 +833,8 @@ class PrivateReader {
       note.remove();
     }
     this.host.setAttribute('data-private-state', stage);
+    if (this.own) this.sayWithoutPasskey();
+    this.offerAuthorizing(stage);
     for (const element of this.host.querySelectorAll<HTMLElement>(
       ':scope > [data-for]'
     )) {
@@ -914,7 +977,7 @@ class PrivateReader {
       await this.openByLink();
       return;
     }
-    const session = await readSession(this.mount.deps);
+    const session = await this.readSession();
     if (session.kind !== 'verified') {
       this.email = undefined;
       this.mountSignIn();
@@ -961,18 +1024,35 @@ class PrivateReader {
       this.routeAccess(access);
       return;
     }
-    const destination = new URL(this.mount.deps.locationHref).searchParams.get(
-      'access'
-    );
+    const asked = new URL(this.mount.deps.locationHref).searchParams;
+    const destination = asked.get('access');
+    if (access.role === 'requested') {
+      if (!this.own) {
+        this.routeAccess(access);
+        return;
+      }
+      this.show('resuming');
+      await this.unlockRequested();
+      return;
+    }
     if (
-      access.role === 'requested' ||
-      (!ignoreOwnerDestination &&
-        access.role === 'owner' &&
-        (destination === 'requests' ||
-          destination === 'share' ||
-          destination === 'invites'))
+      !ignoreOwnerDestination &&
+      access.role === 'owner' &&
+      (destination === 'requests' ||
+        destination === 'share' ||
+        destination === 'invites')
     ) {
-      this.routeAccess(access);
+      // The request mail's card is the one thing to do there, and needs no key.
+      if (!this.own || (destination === 'requests' && asked.has('grant'))) {
+        this.routeAccess(access);
+        return;
+      }
+      this.openPanelOnReady = true;
+    }
+    if (this.own && Math.max(0, ...access.readableVersions) > 0) {
+      // No tap and nothing to remember: the browser's own key opens it.
+      this.show('resuming');
+      await this.unlockAndOpen();
       return;
     }
     await this.resumeAuthorized(() =>
@@ -1273,7 +1353,7 @@ class PrivateReader {
     try {
       let identity = this.identity;
       if (identity === undefined) {
-        const session = await readSession(this.mount.deps);
+        const session = await this.readSession();
         if (session.kind !== 'verified') {
           this.pendingUpload = true;
           this.email = undefined;
@@ -1292,7 +1372,8 @@ class PrivateReader {
           return;
         }
         this.identityState = state;
-        if (!tapped) return;
+        // A passkey prompt needs a gesture behind it; a browser key does not.
+        if (!tapped && !this.own) return;
         identity = await keys.unlock(this.mount.deps, state);
         this.identity = identity;
       }
@@ -1410,7 +1491,7 @@ class PrivateReader {
       title.textContent = 'This link does not open';
       why.textContent = `It may be mistyped or incomplete. Ask whoever sent it to send it again. ${ask}`;
     }
-    const session = await readSession(this.mount.deps);
+    const session = await this.readSession();
     this.email = session.kind === 'verified' ? session.email : undefined;
     if (this.email !== undefined) {
       required<HTMLInputElement>(stage, '#link-dead-email').value = this.email;
@@ -1442,7 +1523,7 @@ class PrivateReader {
       this.show('invite-key-missing');
       return;
     }
-    const session = await readSession(this.mount.deps);
+    const session = await this.readSession();
     if (session.kind !== 'verified') {
       this.email = undefined;
       this.mountSignIn();
@@ -2233,7 +2314,12 @@ class PrivateReader {
     } else {
       bar.after(strip);
     }
+    // Attaches the panel host before it first waits.
     void this.attachOwnerControls(page, view);
+    if (this.openPanelOnReady) {
+      this.openPanelOnReady = false;
+      void this.openOwnerPanel(view);
+    }
     if (
       this.access?.edits === true &&
       (this.access.role === 'owner' || this.access.level === 'edit')
@@ -2507,6 +2593,10 @@ class PrivateReader {
           'To add a passkey, sign in again with a new code from your email.';
         note.hidden = false;
         return;
+      }
+      if (error.code === 'browser_revoked') {
+        this.own = false;
+        announceRemoved();
       }
       if (error.status === 401) {
         this.email = undefined;

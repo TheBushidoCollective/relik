@@ -675,7 +675,7 @@ body[data-list="off"] .outside { grid-auto-flow: column; justify-content: start;
     )}</div></main>`;
   }
   const home = (self) => (self ? `4f:${self}` : '4b');
-  const MAC_LET_IN = `${goes('Also removed, because it authorized it', [['Safari on iPad', 'Browser, authorized 30 Dec 2026']])}${goes('Not removed, though it approved it', [['render-box', "Device, approved 30 Dec 2026. Revoke it under Devices if you don't know it."]])}`;
+  const MAC_LET_IN = `${goes('Also removed with it', [['Safari on iPad', 'Browser, authorized 30 Dec 2026 from Safari on macOS']])}${goes('Also revoked with it', [['render-box', "Device, approved 30 Dec 2026. It can't publish or open your reliks any more."]])}`;
   const removeOne = (id = 'ipad', self) =>
     dashboard({ self }) +
     sheet(
@@ -690,7 +690,7 @@ body[data-list="off"] .outside { grid-auto-flow: column; justify-content: start;
       'Remove Safari on macOS?',
       `${warn("Its next request is refused. After that it can't open your private reliks or act as you.")}${MAC_LET_IN}${fine('Files they already opened may still be on those computers.')}`,
       signed(
-        'Remove both browsers',
+        'Remove all 3',
         `4e:mac${self ? `:${self}` : ''}`,
         self,
         'danger'
@@ -704,9 +704,10 @@ body[data-list="off"] .outside { grid-auto-flow: column; justify-content: start;
         id === 'mac'
           ? { mac: '', ipad: ', with Safari on macOS' }
           : { [id]: '' },
+      revoked: id === 'mac' ? ['render-box'] : [],
       said4:
         id === 'mac'
-          ? 'Removed Safari on macOS and Safari on iPad. Their next requests are refused.'
+          ? 'Removed Safari on macOS and Safari on iPad. Their next requests are refused. Revoked render-box.'
           : `Removed ${BROWSERS[id][0]}. Its next request is refused.`,
     });
 
@@ -753,7 +754,7 @@ body[data-list="off"] .outside { grid-auto-flow: column; justify-content: start;
     dashboard({ self }) +
     sheet(
       'Revoke studio-mac?',
-      `${warn("It can't publish, open your reliks, make links or authorize browsers any more. Reliks it already published keep opening. Files it already read may still be on it.")}${goes('Also removed, because it authorized it', [['Tern', `Browser, authorized 31 Dec 2026.${self === 'tern' ? ' You are using it now.' : ''}`]])}`,
+      `${warn("It can't publish, open your reliks, make links or authorize browsers any more. Reliks it already published keep opening. Files it already read may still be on it.")}${self === 'tern' ? warn('The browser you are using goes with it: it signs out, and its key is deleted.') : ''}${goes('Also removed with it', [['Tern', 'Browser, authorized 31 Dec 2026 by studio-mac']])}`,
       signed('Revoke', self === 'tern' ? '1e' : `5j:studio-mac${self ? `:${self}` : ''}`, self, 'danger'), self ? home(self) : '5f'
     );
   const revoked = (name = 'studio-mac', self) =>

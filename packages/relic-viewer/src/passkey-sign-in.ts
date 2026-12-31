@@ -30,6 +30,11 @@ import {
   registrationResponseToJSON,
   requestOptionsFromJSON,
 } from './passkey-common.ts';
+import {
+  AUTHORIZE_BROWSER_PATH,
+  authorizeBrowserOffer,
+  browserMarker,
+} from './private/browser-marker.ts';
 import type { ViewerDeps } from './viewer.ts';
 
 /* ---------- Copy (verbatim from spec §4.10) ---------- */
@@ -99,7 +104,7 @@ export interface PasskeySignInMount {
   readonly host: HTMLElement;
   readonly email: HTMLInputElement;
   readonly outcome: HTMLElement;
-  readonly deps: Pick<ViewerDeps, 'serviceOrigin' | 'fetch'>;
+  readonly deps: Pick<ViewerDeps, 'serviceOrigin' | 'fetch' | 'browserKeys'>;
   readonly credentials?: CredentialsLike;
   readonly conditionalAvailable?: () => Promise<boolean>;
   readonly onSignedIn: (email: string) => void;
@@ -109,6 +114,21 @@ interface CachedOptions {
   readonly options: RequestOptionsJSON;
   readonly fetchedAt: number;
   readonly expiresAt: number;
+}
+
+/**
+ * The "No passkey in this browser?" line, or nothing: an authorized browser
+ * has no use for it, and the authorize page is already where it leads.
+ */
+function browserOffer(deps: Pick<ViewerDeps, 'browserKeys'>): HTMLElement[] {
+  if ((deps.browserKeys?.marker() ?? browserMarker()) === 'active') return [];
+  if (
+    typeof location !== 'undefined' &&
+    location.pathname === AUTHORIZE_BROWSER_PATH
+  ) {
+    return [];
+  }
+  return [authorizeBrowserOffer()];
 }
 
 /** Module singleton coordinating arming, refresh, and passkey ceremonies. */
@@ -439,6 +459,7 @@ class PasskeySignInController {
       (typeof navigator !== 'undefined' ? navigator.credentials : undefined);
     if (!credsApi) {
       mount.host.setAttribute('data-state', 'unavailable');
+      mount.host.append(...browserOffer(mount.deps));
       return;
     }
 
@@ -594,7 +615,13 @@ class PasskeySignInController {
       })();
     });
 
-    mount.host.append(orLine, signInBtn, fallbackDiv, confirmBtn);
+    mount.host.append(
+      orLine,
+      signInBtn,
+      fallbackDiv,
+      confirmBtn,
+      ...browserOffer(mount.deps)
+    );
   }
 
   private handleSignInPress(mount: PasskeySignInMount): void {
@@ -674,7 +701,7 @@ export function resetPasskeySignInForTesting(): void {
 
 export interface PasskeyOfferMount {
   readonly host: HTMLElement;
-  readonly deps: Pick<ViewerDeps, 'serviceOrigin' | 'fetch'>;
+  readonly deps: Pick<ViewerDeps, 'serviceOrigin' | 'fetch' | 'browserKeys'>;
   readonly email?: string;
   readonly credentials?: CredentialsLike;
   readonly store: Pick<Storage, 'getItem' | 'setItem'> | undefined;
@@ -684,7 +711,11 @@ export interface PasskeyOfferMount {
 export function mountPasskeyOffer(mount: PasskeyOfferMount): void {
   const { host, deps, onDone } = mount;
 
-  if (mount.store?.getItem('relic:passkey-offer') !== null) {
+  if (
+    mount.store?.getItem('relic:passkey-offer') !== null ||
+    // An authorized browser signs in with its own key.
+    (deps.browserKeys?.marker() ?? browserMarker()) === 'active'
+  ) {
     onDone();
     return;
   }
@@ -760,7 +791,8 @@ export function mountPasskeyOffer(mount: PasskeyOfferMount): void {
     fineEl,
     createBtn,
     linkBtn,
-    dismissBtn
+    dismissBtn,
+    ...browserOffer(deps)
   );
 
   function hideCreateButton(): void {

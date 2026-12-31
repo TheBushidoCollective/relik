@@ -13,7 +13,21 @@ import {
   parseTypedFingerprint,
 } from '@relic/format/private';
 import type { ViewerDeps } from '../viewer.ts';
+import { browserMarker } from './browser-marker.ts';
 import { VerificationRefusedError } from './refusal.ts';
+
+/** Whether this is an authorized browser, which acts with no passkey. */
+export function passkeyFree(deps?: Pick<ViewerDeps, 'browserKeys'>): boolean {
+  return (deps?.browserKeys?.marker() ?? browserMarker()) === 'active';
+}
+
+/** A button's words. An authorized browser is asked for no passkey. */
+export function passkeyLabel(
+  deps: Pick<ViewerDeps, 'browserKeys'>,
+  label: string
+): string {
+  return passkeyFree(deps) ? label : `${label} with passkey`;
+}
 
 export type Attrs = Readonly<
   Record<string, string | boolean | null | undefined | ((event: Event) => void)>

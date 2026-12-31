@@ -17,6 +17,7 @@ import type { ViewerDeps } from '../viewer.ts';
 import {
   h,
   privateApi,
+  passkeyLabel,
   problemMessage,
   setChildren,
   type TypedFingerprint,
@@ -242,7 +243,7 @@ export function recoverySection(ctx: RecoveryContext): HTMLElement {
       'data-action': 'designate-recovery',
       disabled: true,
     },
-    'Designate with passkey'
+    passkeyLabel(ctx.deps, 'Designate')
   );
 
   function removeButton(): HTMLButtonElement {

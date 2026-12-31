@@ -59,8 +59,15 @@ export async function decisionShareProof(key: Uint8Array): Promise<string> {
 
 function parseRecord(value: unknown): DecisionRecord | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
-  const { id, version, verdict, author, created_at, version_digest } =
-    value as Record<string, unknown>;
+  const {
+    id,
+    version,
+    verdict,
+    author,
+    created_at,
+    version_digest,
+    confirmed_by,
+  } = value as Record<string, unknown>;
   if (
     typeof id !== 'string' ||
     typeof version !== 'number' ||
@@ -72,7 +79,17 @@ function parseRecord(value: unknown): DecisionRecord | undefined {
   ) {
     return undefined;
   }
-  return { id, version, verdict, author, created_at, version_digest };
+  return {
+    id,
+    version,
+    verdict,
+    author,
+    created_at,
+    version_digest,
+    ...(confirmed_by === 'passkey' || confirmed_by === 'authorized_browser'
+      ? { confirmed_by }
+      : {}),
+  };
 }
 
 /**

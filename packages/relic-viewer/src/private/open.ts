@@ -416,7 +416,7 @@ function parseKey(
  * sealed before, and only the owner's signature says when that was: a bare flag
  * from the service is refused.
  */
-async function verifyDeviceCert(
+export async function verifyDeviceCert(
   device: DevicePublicJSON,
   ownerSigKey: Uint8Array,
   ownerIdentityId: string,

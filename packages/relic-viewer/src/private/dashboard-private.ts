@@ -19,7 +19,9 @@ import {
   versionsPhrase,
 } from './access-log.ts';
 import { mountIdentitySetup } from './account-setup.ts';
+import { browsersSection, readOwnerAccess } from './browsers.ts';
 import {
+  authoritySection,
   type DeviceNotice,
   deviceApprovalSection,
   devicesSection,
@@ -36,7 +38,7 @@ import {
 } from './fingerprint-input.ts';
 import { bindPasskey } from './identity.ts';
 import { plural, sharingOf, unlockOwner } from './links-section.ts';
-import { privateKeysOf } from './ops.ts';
+import { browserOpsOf, privateKeysOf } from './ops.ts';
 import { recoverySection, repairCoverage } from './recovery.ts';
 
 export interface PrivateDashboardContext {
@@ -48,7 +50,7 @@ export interface PrivateDashboardContext {
 }
 
 const DISCLOSURE_BODY =
-  'Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your key is stored only encrypted under your passkey. ';
+  'Relik records who asked for access and who granted it, their email addresses and public keys, and an access log the owner can read. Your key is stored only encrypted: under your passkey, and to each browser or device you authorize. ';
 
 interface OwnedRelic extends LinkHolder {
   readonly relic_id: string;
@@ -90,20 +92,70 @@ export function renderPrivateDashboard(
       'Loading your private-share key\u2026'
     )
   );
-  void render(host, ctx);
+  const view: View = {
+    grantDeviceId:
+      new URL(ctx.deps.locationHref).searchParams.get('browser-authority') ??
+      undefined,
+  };
+  // Someone who arrived to let a machine authorize browsers sees that first.
+  if (view.grantDeviceId !== undefined) {
+    document.body.querySelector('.dashboard-title')?.after(host);
+  }
+  void render(host, ctx, view);
+}
+
+/** What one visit to the dashboard carries across its re-renders. */
+interface View {
+  /** The device `?browser-authority=` names, until it is answered. */
+  grantDeviceId: string | undefined;
+}
+
+/** The outcome of an action, and the list it happened in. */
+interface Notice extends DeviceNotice {
+  readonly list: 'browsers' | 'devices';
 }
 
 async function render(
   host: HTMLElement,
   ctx: PrivateDashboardContext,
-  notice?: DeviceNotice
+  view: View,
+  notice?: Notice
 ): Promise<void> {
   try {
     const state = await privateKeysOf(ctx.deps).loadIdentityState(ctx.deps);
     const again = (): void => {
-      void render(host, ctx);
+      void render(host, ctx, view);
     };
+    const changed =
+      (list: Notice['list']) =>
+      (text: string, bad = false): void => {
+        void render(host, ctx, view, { list, text, bad });
+      };
+    const noticeFor = (list: Notice['list']): { notice?: DeviceNotice } =>
+      notice?.list === list ? { notice } : {};
+    const access = state.identity
+      ? readOwnerAccess(ctx.deps, state)
+      : undefined;
     const sections: HTMLElement[] = [];
+    if (view.grantDeviceId !== undefined) {
+      const panel = authoritySection(
+        {
+          deps: ctx.deps,
+          state,
+          ...(access === undefined ? {} : { access }),
+          onChanged: changed('devices'),
+        },
+        view.grantDeviceId,
+        () => {
+          view.grantDeviceId = undefined;
+          panel.remove();
+          const url = new URL(window.location.href);
+          url.searchParams.delete('browser-authority');
+          window.history.replaceState(window.history.state, '', url);
+        }
+      );
+      sections.push(panel);
+    }
     if (ctx.approveDeviceEnrollmentId) {
       // Once approved, the section holds the owner fingerprint relic-mcp
       // still needs, so a re-render keeps it instead of asking the service,
@@ -120,23 +172,34 @@ async function render(
           })
       );
     }
-    if (!state.identity) {
+    if (access === undefined) {
       sections.push(await setupSection(ctx, state, again));
     } else {
       sections.push(identitySection(ctx, state, again));
       const listing = loadListing(ctx);
+      // A service that predates authorized browsers says nothing about them.
+      if (state.browser_auth !== undefined) {
+        sections.push(
+          browsersSection({
+            deps: ctx.deps,
+            state,
+            access,
+            ...noticeFor('browsers'),
+            onChanged: changed('browsers'),
+          })
+        );
+      }
       sections.push(
         devicesSection({
           deps: ctx.deps,
           state,
+          access,
           relics: listing.then(
             (answer) => answer.owned,
             () => []
           ),
-          ...(notice === undefined ? {} : { notice }),
-          onChanged: (text, bad = false) => {
-            void render(host, ctx, { text, bad });
-          },
+          ...noticeFor('devices'),
+          onChanged: changed('devices'),
         })
       );
       sections.push(
@@ -242,6 +305,9 @@ function identitySection(
 ): HTMLElement {
   const identity = state.identity;
   if (!identity) throw new Error('identity section needs a private-share key');
+  // An authorized browser opens the key without a tap, and cannot add a
+  // passkey: the service takes that only from a passkey.
+  const passkeyless = browserOpsOf(ctx.deps).isAuthorized(ctx.deps);
   const fingerprint = h('p', {
     class: 'fingerprint',
     'data-fingerprint': 'identity',
@@ -256,7 +322,7 @@ function identitySection(
   const reveal = h(
     'button',
     { type: 'button', class: 'btn', 'data-reveal-fingerprint': 'identity' },
-    'Unlock with passkey to show it'
+    passkeyless ? 'Show it' : 'Unlock with passkey to show it'
   );
   reveal.addEventListener('click', () => {
     void revealFingerprint(ctx.deps, state, reveal, fingerprint, outcome);
@@ -293,7 +359,11 @@ function identitySection(
               : 'Signs you in, but doesn\u2019t hold your key yet.'
           )
         ),
-        passkey.bound ? h('span', { class: 'row-kind' }, 'Bound') : button
+        passkey.bound
+          ? h('span', { class: 'row-kind' }, 'Bound')
+          : passkeyless
+            ? null
+            : button
       );
     })
   );
@@ -324,6 +394,13 @@ function identitySection(
     ),
     h('h3', { class: 'dash-sub' }, 'Passkeys'),
     passkeys,
+    passkeyless
+      ? h(
+          'p',
+          { class: 'dash-outcome' },
+          'To add a passkey, use a browser that already has one of yours.'
+        )
+      : null,
     outcome
   );
 }
@@ -339,7 +416,10 @@ async function revealFingerprint(
   fingerprint: HTMLElement,
   outcome: HTMLElement
 ): Promise<void> {
-  const restore = waiting(button, 'First tap');
+  const restore = waiting(
+    button,
+    browserOpsOf(deps).isAuthorized(deps) ? 'Working' : 'First tap'
+  );
   try {
     const identity = await privateKeysOf(deps).unlock(deps, state);
     const value = await identityFingerprint(

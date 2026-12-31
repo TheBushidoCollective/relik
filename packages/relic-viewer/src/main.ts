@@ -13610,16 +13610,28 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
 
   // Section 2: Relics you have commented on / Auth section
   const session = await readSession(deps);
-  // An agent's device-approval link. Signing in, by passkey, code or emailed
-  // link, has to come back to it.
-  const approveDevice = new URL(
-    deps.locationHref,
-    deps.serviceOrigin
-  ).searchParams.get('approve-device');
-  const signInReturnTo =
-    approveDevice === null
-      ? '/dashboard'
-      : `/dashboard?approve-device=${encodeURIComponent(approveDevice)}`;
+  // An agent's link, to approve a machine or to let one authorize browsers.
+  // Signing in, by passkey, code or emailed link, has to come back to it.
+  const asked = new URL(deps.locationHref, deps.serviceOrigin).searchParams;
+  const approveDevice = asked.get('approve-device');
+  const authorityDevice = asked.get('browser-authority');
+  const request =
+    approveDevice !== null
+      ? {
+          returnTo: `/dashboard?approve-device=${encodeURIComponent(approveDevice)}`,
+          heading: 'Approve a device',
+          prompt:
+            'Sign in with your email address to approve this device. You come back to this request after you sign in.',
+        }
+      : authorityDevice !== null
+        ? {
+            returnTo: `/dashboard?browser-authority=${encodeURIComponent(authorityDevice)}`,
+            heading: 'Let a computer authorize browsers',
+            prompt:
+              'Sign in with your email address to choose. You come back to this request after you sign in.',
+          }
+        : undefined;
+  const signInReturnTo = request?.returnTo ?? '/dashboard';
 
   if (session.kind === 'verified') {
     const commentedSection = document.createElement('section');
@@ -13776,16 +13788,13 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
     const authHeading = document.createElement('h2');
     authHeading.className = 'dashboard-section-title';
     authHeading.textContent =
-      approveDevice === null
-        ? 'Reliks you have commented on'
-        : 'Approve a device';
+      request?.heading ?? 'Reliks you have commented on';
 
     const authPrompt = document.createElement('p');
     authPrompt.className = 'dashboard-section-note';
     authPrompt.textContent =
-      approveDevice === null
-        ? 'Sign in with your email address to view reliks you have commented on.'
-        : 'Sign in with your email address to approve this device. You come back to this request after you sign in.';
+      request?.prompt ??
+      'Sign in with your email address to view reliks you have commented on.';
 
     const form = document.createElement('form');
     form.className = 'compose compose-identity-dashboard';
@@ -13888,7 +13897,7 @@ export async function renderDashboard(deps: ViewerDeps): Promise<void> {
     });
 
     authSection.append(authHeading, authPrompt, form);
-    if (approveDevice === null) container.appendChild(authSection);
+    if (request === undefined) container.appendChild(authSection);
     else container.insertBefore(authSection, toolbar);
   }
 

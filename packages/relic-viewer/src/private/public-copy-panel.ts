@@ -15,6 +15,8 @@ import { formatUtcDay } from './access-log.ts';
 import {
   h,
   icon,
+  passkeyFree,
+  passkeyLabel,
   privateApi,
   setChildren,
   waiting,
@@ -202,7 +204,7 @@ function confirmRevoke(options: {
         'This can\u2019t be undone, so it always asks.'
       ),
     ],
-    action: 'Revoke with passkey',
+    action: passkeyLabel(options.deps, 'Revoke'),
     danger: true,
     async run() {
       await revokePublicCopy(options.deps, options.relicId);
@@ -233,7 +235,10 @@ function indexSwitch(options: {
 
   const apply = async (next: boolean): Promise<void> => {
     label.setAttribute('data-waiting', '');
-    setChildren(text, 'Waiting for your passkey');
+    setChildren(
+      text,
+      passkeyFree(deps) ? 'Waiting' : 'Waiting for your passkey'
+    );
     box.disabled = true;
     try {
       indexed = await setPublicCopyIndexed(deps, relicId, next);
@@ -291,7 +296,7 @@ function indexSwitch(options: {
           'You can turn this off again. Search engines may take a while to drop the listing.'
         ),
       ],
-      action: 'List it with passkey',
+      action: passkeyLabel(deps, 'List it'),
       danger: false,
       run: () => apply(true),
     });
@@ -370,7 +375,7 @@ function makeCopyDialog(options: {
   const submit = h(
     'button',
     { type: 'submit', class: 'action primary', form: 'pc-make-form' },
-    'Make it public with passkey'
+    passkeyLabel(options.deps, 'Make it public')
   );
   const alert = h('p', { class: 'dash-outcome is-bad', role: 'alert' });
 
@@ -577,7 +582,11 @@ function makeCopyDialog(options: {
     percentLabel = sending
       ? h('span', { class: 'pc-pct' }, `${percent}%`)
       : undefined;
-    const steps = STEPS.map((text, index) => {
+    const steps = STEPS.map((words, index) => {
+      const text =
+        index === 1 && passkeyFree(options.deps)
+          ? 'Confirm in this browser'
+          : words;
       const state =
         index < step
           ? 'done'
