@@ -54,7 +54,6 @@ import {
   accessRequestedMail,
   accessGrantedMail,
   directShareMail,
-  inviteNoticeMail,
   inviteClaimedMail,
 } from '../mail.ts';
 import {
@@ -1042,17 +1041,6 @@ export async function applyGrants(
       version: Math.max(...invite.versions),
       subjectEmail: invite.email,
     });
-    try {
-      await env.sendMail(
-        invite.email,
-        inviteNoticeMail({
-          ownerAddress: owner.email,
-          expiresAt: invite.expiresAt,
-        })
-      );
-    } catch {
-      console.error('relic: invitation notice failed');
-    }
     invites.push(
       inviteJson(inviteRow, invite.statement, invite.identitySignature)
     );

@@ -176,7 +176,7 @@ function sweptLine({ off, failed, unread }: Swept): string {
   }
   if (failed > 0 || unread) {
     parts.push(
-      'Turn them off from this list or from each relik\u2019s Share panel.'
+      'Turn them off from this list or from each relik\u2019s Access panel.'
     );
   }
   return parts.join(' ');
@@ -234,7 +234,7 @@ async function loadDevices(
     );
     // Without the listing, revoking still works; it just offers no links. With
     // sharing off, the dashboard is as it was: links made earlier are turned
-    // off from each relik's Share panel.
+    // off from each relik's Access panel.
     let made: MadeLinks | undefined;
     if (ctx.relics !== undefined && sharingOf(ctx.state)?.links === true) {
       made = await ctx.relics

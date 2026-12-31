@@ -43,6 +43,8 @@ export interface RelicConfig {
   readonly linkOpenRateLimit: RateLimitConfig;
   /** Links created per owner. */
   readonly linkCreateRateLimit: RateLimitConfig;
+  /** Links and invitations mailed for an owner, counting addresses. */
+  readonly linkMailRateLimit: RateLimitConfig;
   /** Versions opened for editing per identity. */
   readonly editRateLimit: RateLimitConfig;
   /**
@@ -303,6 +305,7 @@ export const DEFAULT_CONFIG: RelicConfig = {
   linkPublish: 'allowed',
   linkOpenRateLimit: { limit: 600, windowSeconds: 3600 },
   linkCreateRateLimit: { limit: 60, windowSeconds: 3600 },
+  linkMailRateLimit: { limit: 60, windowSeconds: 3600 },
   editRateLimit: { limit: 30, windowSeconds: 3600 },
   publishIdentity: 'off',
 

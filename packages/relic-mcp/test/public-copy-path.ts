@@ -325,17 +325,27 @@ try {
     await until(page, exists('[data-action="open-settings"]'), 'Settings');
   }
 
-  async function openSettings() {
-    await click(page, '[data-action="open-settings"]');
+  /**
+   * Opens the panel that holds the public copies: Access on a private relik,
+   * Settings on a link relik. Returns its selector.
+   */
+  async function openCopies(original: { id: string }): Promise<string> {
+    const isPrivate = original !== link;
+    const panel = isPrivate ? '#access-panel' : '#settings-panel';
+    await click(
+      page,
+      `[data-action="${isPrivate ? 'open-access-panel' : 'open-settings'}"]`
+    );
     await until(
       page,
-      exists('#settings-panel [data-action="make-public-copy"]'),
+      exists(`${panel} [data-action="make-public-copy"]`),
       'the Public copies section'
     );
+    return panel;
   }
 
   /** The dialog flow. Exactly one passkey assertion may follow the submit. */
-  async function makeCopy(cover: boolean) {
+  async function makeCopy(panel: string, cover: boolean) {
     await click(page, '[data-action="make-public-copy"]');
     await until(page, exists('#make-copy #pc-make-form'), 'make-copy dialog');
     const defaults = await page.evaluate<{
@@ -387,22 +397,30 @@ try {
     const id = new URL(url).pathname.slice(1);
     await until(
       page,
-      exists(`#settings-panel a.pc-link[href="${url}"]`),
+      exists(`${panel} a.pc-link[href="${url}"]`),
       'the copy in the list'
     );
     return { id, url, shown };
   }
 
   await openOriginal(privateFile);
-  await openSettings();
-  const covered = await makeCopy(true);
-  const bare = await makeCopy(false);
+  await click(page, '[data-action="open-settings"]');
+  await page.waitForSelector('#settings-panel form', 20000);
+  assert.equal(
+    await page.evaluate<boolean>(
+      `/public cop/i.test(document.querySelector('#settings-panel').textContent)`
+    ),
+    false,
+    'a private relik still mentions public copies in Settings'
+  );
+  await click(page, '#settings-panel .panel-close');
+  const filePanel = await openCopies(privateFile);
+  const covered = await makeCopy(filePanel, true);
+  const bare = await makeCopy(filePanel, false);
   await openOriginal(privateFolder);
-  await openSettings();
-  const folderCopy = await makeCopy(false);
+  const folderCopy = await makeCopy(await openCopies(privateFolder), false);
   await openOriginal(link);
-  await openSettings();
-  const linkCopy = await makeCopy(false);
+  const linkCopy = await makeCopy(await openCopies(link), false);
   console.log('PUBLIC_COPY_02_MADE copies=4 passkey_taps_each=1');
 
   // ------------------------------------------------- a signed-out profile
@@ -516,7 +534,7 @@ try {
 
   // ----------------------------------------------------------- indexing on
   await openOriginal(link);
-  await openSettings();
+  await openCopies(link);
   const row = `#settings-panel .pc-copy:has(a[href="${linkCopy.url}"])`;
   await until(page, exists(`${row} input[role=switch]`), 'indexing switch');
   await page.evaluate<void>(
@@ -582,18 +600,18 @@ try {
     );
   }
 
-  // Revoke, from the original's Settings.
+  // Revoke, from the original's Access panel.
   await openOriginal(privateFile);
-  await openSettings();
+  const revokePanel = await openCopies(privateFile);
   const coverPath = new URL(withCover.image).pathname;
   const coverHash = covered.shown!;
   assert.ok(await store.getCoverBytes(covered.id, coverHash));
-  const revokeRow = `#settings-panel .pc-copy:has(a[href="${covered.url}"])`;
+  const revokeRow = `${revokePanel} .pc-copy:has(a[href="${covered.url}"])`;
   await click(page, `${revokeRow} [data-action="revoke-copy"]`);
   await click(page, '[data-action="confirm-revoke-copy"]');
   await until(
     page,
-    says('#settings-panel', 'Revoked. Its link now says it was removed.'),
+    says(revokePanel, 'Revoked. Its link now says it was removed.'),
     'revoked'
   );
   await assertGone(covered, 'revoked');
@@ -604,7 +622,7 @@ try {
 
   // Delete the original: the panel and dialog count the copies first.
   await openOriginal(link);
-  await openSettings();
+  await openCopies(link);
   await until(
     page,
     says('#settings-panel', '1 public copy will also be removed.'),

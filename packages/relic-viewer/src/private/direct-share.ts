@@ -5,7 +5,7 @@
  *
  * An invitation's private key is generated here, wrapped into the grant
  * request's wraps, and returned as a link. It is never stored: the caller keeps
- * the link only until the owner has sent it.
+ * the link only until the owner is done with it.
  */
 
 import { normalizeEmail } from '@relic/format';
@@ -30,7 +30,7 @@ import { privateKeysOf } from './ops.ts';
 import { VerificationRefusedError } from './refusal.ts';
 import { verifiedPartyKeys } from './rekey.ts';
 
-/** What the Share section shows for one typed address. */
+/** What the add form shows for one typed address. */
 export type ShareRow =
   | { readonly kind: 'reader'; readonly email: string }
   | { readonly kind: 'self'; readonly email: string }
@@ -70,6 +70,8 @@ export interface InviteLink {
   readonly expiresAt: number;
   readonly versions: readonly number[];
   readonly url: string;
+  /** The invitation's private key, base64url: what Send proves it with. */
+  readonly secret: string;
 }
 
 export const INVITE_DAYS_MIN = 1;
@@ -366,6 +368,7 @@ export async function shareBatch(
     expiresAt: item.expiresAt,
     versions,
     url: `${batch.origin}/${encodeURIComponent(batch.relicId)}?invite=${item.inviteId}#${inviteFragment(item.pair.d)}`,
+    secret: encodeBase64url(item.pair.d),
   }));
 }
 

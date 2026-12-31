@@ -129,6 +129,7 @@ export type ProblemCode =
   | 'invite_expired'
   | 'invite_revoked'
   | 'invite_limit_reached'
+  | 'mail_failed'
   | 'recipients_changed'
   | 'version_conflict'
   | 'private_seal_required'
@@ -251,6 +252,7 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   invite_expired: 410,
   invite_revoked: 410,
   invite_limit_reached: 409,
+  mail_failed: 503,
   recipients_changed: 409,
   version_conflict: 409,
   private_seal_required: 409,
@@ -375,6 +377,7 @@ const TITLE: Readonly<Record<ProblemCode, string>> = {
   invite_expired: 'This invitation expired',
   invite_revoked: 'This invitation was withdrawn',
   invite_limit_reached: 'This relik has too many open invitations',
+  mail_failed: 'The email could not be sent',
   recipients_changed: 'Who can read this relik changed',
   version_conflict: 'The relik changed while this was in progress',
   private_seal_required: 'This version needs its seal',

@@ -524,16 +524,181 @@ export async function editLink(): Promise<void> {
   );
 }
 
-/** Case G: with links closed, the panel is the one it was, with no links. */
+/** Case H: Send mails a link, first from its row and then from its card. */
+export async function send(input: { url: string }): Promise<void> {
+  await openPanel();
+  await click('[data-action="link-names"]');
+  const row = async (): Promise<HTMLElement> => rowNamed('Counsel');
+  (await row())
+    .querySelector<HTMLButtonElement>('[data-action="send-link"]')!
+    .click();
+  const field = async (): Promise<HTMLInputElement> => {
+    const found = (await row()).querySelector<HTMLInputElement>(
+      '[data-mail-to]'
+    );
+    if (found === null) throw new Error('no Send field in the row');
+    return found;
+  };
+  const type = async (value: string): Promise<void> => {
+    const to = await field();
+    to.value = value;
+    to.dispatchEvent(new Event('input', { bubbles: true }));
+    to.form!.requestSubmit();
+  };
+  check(document.activeElement === (await field()), 'the field has no focus');
+  check(
+    text('[data-action="mail-link"]') === 'Send with passkey',
+    'the tap is not announced'
+  );
+  checkNoOverflow('send from a row');
+  await type('not an address');
+  await until(
+    () => text('.mail-form [role="status"]').includes('isn\u2019t an email'),
+    'the bad address named'
+  );
+  await type(
+    'lin@example.com, bounce@example.com, stopped@example.com, late@example.com'
+  );
+  await until(
+    () =>
+      text('.mail-form [role="status"]') ===
+      'Sent to lin@example.com. ' +
+        'Not sent to bounce@example.com: the email failed. Try again, or copy the link. ' +
+        'Not sent to stopped@example.com: they stopped emails about this relik. Copy the link instead. ' +
+        'Not sent to late@example.com: the link was turned off or expired first.',
+    'what was sent, what was not and why'
+  );
+  checkNoOverflow('reasons an address got nothing');
+  check(
+    (await field()).value === 'bounce@example.com',
+    'only the address worth another try stays in the field'
+  );
+  // Closing and reopening the field while a send runs offers no second one.
+  await type('slow@example.com');
+  const sending = (): HTMLButtonElement | null =>
+    document.querySelector('[data-action="mail-link"]');
+  await until(() => sending()?.disabled === true, 'the send to start');
+  for (let toggles = 0; toggles < 2; toggles++) {
+    (await row())
+      .querySelector<HTMLButtonElement>('[data-action="send-link"]')!
+      .click();
+  }
+  check(
+    sending()?.disabled === true && (await field()).readOnly,
+    'a redrawn form offers Send while one is running'
+  );
+  (await field()).form!.requestSubmit();
+  await fetch('/test/release');
+  await until(
+    () => text('.mail-form [role="status"]') === 'Sent to slow@example.com.',
+    'the outcome on the redrawn form'
+  );
+  check(sending()?.disabled === false, 'Send stays off after it finished');
+  // The card a copy opens holds the secret, so sending from it takes no tap.
+  (await row())
+    .querySelector<HTMLButtonElement>('[data-action="copy-again"]')!
+    .click();
+  await until(() => text('[data-action="mail-link"]') === 'Send', 'the card');
+  check(
+    document.querySelectorAll('[data-link-card]').length === 1 &&
+      (await row()).querySelector('[data-action="send-link"]') === null,
+    'the row still offers what its card does'
+  );
+  await type('sam@example.com');
+  await until(
+    () => text('.mail-form [role="status"]') === 'Sent to sam@example.com.',
+    'the second send'
+  );
+  check(input.url.length > 0, 'no link');
+  checkNoOverflow('send from the card');
+}
+
+/** Case I: inviting mails each invitation at once, and a failure can be retried. */
+export async function invite(): Promise<void> {
+  await openPanel();
+  await click('[data-action="add-people"]');
+  const field = await one<HTMLInputElement>('[data-share-input]');
+  field.value = 'ada@example.com, grace@example.com';
+  await click('[data-add-address]');
+  await until(
+    () => document.querySelectorAll('[data-share-invite]').length === 2,
+    'both addresses'
+  );
+  check(
+    text('[data-invite-mail-note]').startsWith(
+      'Relik emails each invitation when you share.'
+    ),
+    'the email is not announced before the tap'
+  );
+  await click('[data-action="share-passkey"]:enabled');
+  const statuses = (): string[] =>
+    [...document.querySelectorAll('[data-invite-status]')].map(
+      (node) => node.textContent ?? ''
+    );
+  const offered = (): boolean[] =>
+    [
+      ...document.querySelectorAll<HTMLElement>('[data-action="invite-send"]'),
+    ].map((node) => node.checkVisibility());
+  const done = await one<HTMLButtonElement>('[data-action="links-done"]');
+  await until(
+    () => statuses()[0] === 'Sending to ada@example.com.',
+    'the first invitation on its way'
+  );
+  check(done.disabled, 'Done is offered while an invitation is being sent');
+  await fetch('/test/release');
+  await until(
+    () => statuses()[1] === 'Sent to grace@example.com.',
+    'the second invitation sent'
+  );
+  check(
+    statuses()[0]!.includes('couldn\u2019t send that email'),
+    `the failure is not said: ${statuses()[0]}`
+  );
+  check(
+    offered().join() === 'true,false',
+    'Send again is not offered on the failure alone'
+  );
+  check(
+    document.querySelectorAll('[data-action="invite-copy"]').length === 2,
+    'a card has no Copy'
+  );
+  check(done.disabled, 'Done would drop an invitation nobody has');
+  checkNoOverflow('invitations');
+  await click('[data-action="invite-send"]');
+  await until(
+    () => statuses()[0] === 'Sent to ada@example.com.',
+    'the retry to send'
+  );
+  check(!offered()[0], 'Send again stays after it worked');
+  await until(() => !done.disabled, 'Done once every invitation is out');
+  done.click();
+  check(statuses().length === 0, 'Done left a card');
+}
+
+/** Case J: the status line for one set of invitations. */
+export async function summary(input: { expected: string }): Promise<string> {
+  await openPanel();
+  await until(
+    () => text('[data-share-count]') === input.expected,
+    input.expected
+  );
+  checkNoOverflow('the status line');
+  return text('.share-status .panel-lead');
+}
+
+/** Case G: with links closed, the same panel holds people and no link offer. */
 export async function closed(): Promise<void> {
   await openPanel();
-  await until(() => text('#panel-lead').startsWith('Version'), 'the old lead');
-  check(document.querySelector('[data-share-count]') === null, 'a status line');
-  check(
-    document.querySelector('[data-action="make-link"]') === null,
-    'a link offer'
-  );
-  check(document.querySelector('[data-action="add-people"]') === null, 'add');
+  await until(() => text('[data-share-count]') !== '', 'the status line');
+  for (const absent of [
+    '[data-action="make-link"]',
+    '[data-action="send-link"]',
+    '#grants select[data-level]',
+  ]) {
+    check(document.querySelector(absent) === null, `${absent} is offered`);
+  }
+  await one('[data-action="add-people"]');
+  await one('[data-action="copy-address"]');
   check(text('#panel-title').startsWith('Access'), 'title');
   checkNoOverflow('closed panel');
 }

@@ -5,9 +5,9 @@
  *
  * A link secret is generated here and lives only in this page: in the URL and
  * the 12 words the owner is shown, and in the escrow sealed to the owner's own
- * key. No request, message or log carries it. Every level and link the service
- * reports is checked against the owner's signatures before it is shown as fact
- * or wrapped to.
+ * key. One request carries it, and only when the owner presses Send (`mailLink`).
+ * Every level and link the service reports is checked against the owner's
+ * signatures before it is shown as fact or wrapped to.
  */
 
 import {
@@ -30,6 +30,9 @@ import {
   parseStatement,
   sealLinkEscrow,
   sealLinkLabel,
+  type SendLinkRequestJSON,
+  type NotSentJSON,
+  type SentLinkJSON,
   signStatement,
   statementBytes,
   type StatementMap,
@@ -420,6 +423,47 @@ export async function unlockOwner(deps: ViewerDeps): Promise<UnlockedIdentity> {
   return keys.unlock(deps, await keys.loadIdentityState(deps));
 }
 
+/** Said beside every Send. */
+export const MAIL_NOTE =
+  'Relik and its mail provider see the link while sending it. Relik doesn\u2019t keep it.';
+
+/**
+ * Have Relik email a share link or an invitation. The service checks the secret
+ * against the link it names, so this cannot send anything else.
+ */
+export function mailLink(
+  deps: ViewerDeps,
+  relicId: string,
+  what: { readonly kind: 'links' | 'invites'; readonly id: string },
+  body: SendLinkRequestJSON
+): Promise<SentLinkJSON> {
+  return privateApi<SentLinkJSON>(
+    deps,
+    'POST',
+    `/api/relics/${encodeURIComponent(relicId)}/${what.kind}/${encodeURIComponent(what.id)}/send`,
+    body
+  );
+}
+
+/** Addresses in one Send: the service's per-call maximum. */
+const MAIL_MAX = 20;
+const ADDRESS_RE = /^[^\s@]+@[^\s@.]+\.[^\s@]+$/;
+
+/** The addresses typed into a Send field, or what is wrong with them. */
+function typedAddresses(
+  text: string
+): { readonly to: readonly string[] } | { readonly problem: string } {
+  const to = [...new Set(text.split(/[\s,;]+/).filter((part) => part !== ''))];
+  if (to.length === 0) return { problem: 'Type an email address.' };
+  if (to.length > MAIL_MAX) {
+    return { problem: `Send to ${MAIL_MAX} addresses at a time.` };
+  }
+  const bad = to.find((address) => !ADDRESS_RE.test(address));
+  return bad === undefined
+    ? { to }
+    : { problem: `${bad} isn\u2019t an email address.` };
+}
+
 export interface CreateLinkInput {
   readonly relicId: string;
   readonly level: AccessLevel;
@@ -592,8 +636,39 @@ const EXPIRIES: readonly (readonly [string, number | null])[] = [
 interface Shown {
   readonly linkId: string;
   readonly level: AccessLevel;
+  readonly secret: Uint8Array;
   readonly url: string;
   words?: readonly string[];
+}
+
+/** A Send field: what is typed, and what came of the last send. */
+interface Mailing {
+  text: string;
+  said: string;
+  bad: boolean;
+  /** What the button reads while a send runs, however often the form is redrawn. */
+  pending?: string | undefined;
+  /** Shows this state on the form now on the page. */
+  show?: () => void;
+}
+
+/** Why an address got nothing, and what the owner can do instead. */
+const NOT_SENT: Readonly<Record<NotSentJSON['reason'], string>> = {
+  mail_failed: 'the email failed. Try again, or copy the link.',
+  stopped: 'they stopped emails about this relik. Copy the link instead.',
+  link_ended: 'the link was turned off or expired first.',
+};
+
+/** "Sent to a. Not sent to b: they stopped emails about this relik. ..." */
+function sentence({ sent, not_sent: notSent }: SentLinkJSON): string {
+  const parts = sent.length === 0 ? [] : [`Sent to ${sent.join(', ')}.`];
+  for (const reason of new Set(notSent.map((item) => item.reason))) {
+    const who = notSent.filter((item) => item.reason === reason);
+    parts.push(
+      `Not sent to ${who.map((item) => item.email).join(', ')}: ${NOT_SENT[reason]}`
+    );
+  }
+  return parts.join(' ');
 }
 
 function dayOrToday(value: string, now: number): string {
@@ -625,6 +700,9 @@ export function createLinksSection(options: {
     | undefined;
   let made: Shown | undefined;
   let copied: Shown | undefined;
+  /** The link whose row has its Send field open. */
+  let mailing: string | undefined;
+  const mailings = new Map<string, Mailing>();
   const names = new Map<string, string>();
 
   const count = h('span', {});
@@ -691,14 +769,9 @@ export function createLinksSection(options: {
   function copyButton(
     label: string,
     text: () => string,
-    feedback: HTMLElement,
-    primary: boolean
+    feedback: HTMLElement
   ): HTMLButtonElement {
-    const button = h(
-      'button',
-      { type: 'button', class: primary ? 'action primary' : 'btn' },
-      label
-    );
+    const button = h('button', { type: 'button', class: 'btn' }, label);
     button.addEventListener('click', () => {
       void copyText(text()).then((ok) => {
         setChildren(
@@ -710,7 +783,103 @@ export function createLinksSection(options: {
     return button;
   }
 
-  /** The secret, in both forms it can travel in. */
+  /**
+   * Send a link by email. A link whose secret is not on the page is opened with
+   * a passkey tap first, and its secret is dropped once it is sent.
+   */
+  function mailForm(
+    linkId: string,
+    secret: () => Uint8Array | Promise<Uint8Array>,
+    held: boolean
+  ): HTMLElement {
+    const id = shortLinkId(linkId);
+    const state: Mailing = mailings.get(linkId) ?? {
+      text: '',
+      said: '',
+      bad: false,
+    };
+    mailings.set(linkId, state);
+    const input = h('input', {
+      class: 'compose-input',
+      type: 'text',
+      inputmode: 'email',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      placeholder: 'name@example.com',
+      'aria-label': `Email link ${id} to`,
+      'data-mail-to': true,
+    });
+    input.addEventListener('input', () => {
+      state.text = input.value;
+    });
+    const submit = h(
+      'button',
+      { type: 'submit', class: 'action primary', 'data-action': 'mail-link' },
+      ''
+    );
+    const said = h('p', { role: 'status', 'aria-live': 'polite' });
+    state.show = (): void => {
+      const pending = state.pending !== undefined;
+      input.value = state.text;
+      input.readOnly = pending;
+      submit.disabled = pending;
+      submit.toggleAttribute('data-waiting', pending);
+      setChildren(
+        submit,
+        state.pending ?? (held ? 'Send' : 'Send with passkey')
+      );
+      said.className = `dash-outcome ${state.bad ? 'is-bad' : 'is-ok'}`;
+      setChildren(said, state.said);
+    };
+    state.show();
+    const report = (text: string, bad: boolean): void => {
+      state.said = text;
+      state.bad = bad;
+      state.show?.();
+    };
+    const element = h(
+      'form',
+      { class: 'mail-form', novalidate: true },
+      h('div', { class: 'add-row' }, input, submit),
+      h('p', { class: 'copy-note' }, MAIL_NOTE),
+      said
+    );
+    element.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (state.pending !== undefined) return;
+      const typed = typedAddresses(input.value);
+      if ('problem' in typed) {
+        report(typed.problem, true);
+        input.focus();
+        return;
+      }
+      state.pending = held ? 'Sending' : 'Waiting for your passkey';
+      report('', false);
+      void (async () => {
+        try {
+          const answer = await mailLink(
+            deps,
+            relicId,
+            { kind: 'links', id: linkId },
+            { secret: encodeBase64url(await secret()), to: typed.to }
+          );
+          // What could work next time stays in the field, ready to try again.
+          state.text = answer.not_sent
+            .filter((item) => item.reason === 'mail_failed')
+            .map((item) => item.email)
+            .join(', ');
+          state.pending = undefined;
+          report(sentence(answer), answer.not_sent.length > 0);
+        } catch (error) {
+          state.pending = undefined;
+          report(problemMessage(error), true);
+        }
+      })();
+    });
+    return element;
+  }
+
+  /** The secret, in each way it can travel: mailed, copied or read aloud. */
   function secretCard(
     shown: Shown,
     title: string,
@@ -724,7 +893,7 @@ export function createLinksSection(options: {
       done.label
     );
     doneButton.addEventListener('click', () => done.act());
-    const link = copyButton('Copy link', () => shown.url, feedback, true);
+    const link = copyButton('Copy link', () => shown.url, feedback);
     link.setAttribute('data-action', 'link-copy');
     const words = shown.words;
     let phrase: HTMLElement | null = null;
@@ -745,8 +914,8 @@ export function createLinksSection(options: {
         h(
           'div',
           { class: 'link-actions' },
-          copyButton('Copy phrase', () => words.join(' '), feedback, false),
-          copyButton('Copy address only', () => address, feedback, false)
+          copyButton('Copy phrase', () => words.join(' '), feedback),
+          copyButton('Copy address only', () => address, feedback)
         ),
         h(
           'p',
@@ -759,6 +928,7 @@ export function createLinksSection(options: {
       'div',
       { class: 'link-card', 'data-link-card': shown.linkId },
       h('h4', {}, title),
+      mailForm(shown.linkId, () => shown.secret, true),
       h(
         'div',
         { class: 'copy-row' },
@@ -789,6 +959,7 @@ export function createLinksSection(options: {
     const shown: Shown = {
       linkId,
       level,
+      secret,
       url: linkUrl(new URL(deps.locationHref).origin, relicId, secret),
     };
     // Loaded on demand: the wordlist stays out of the shared chunks. Without it
@@ -800,29 +971,40 @@ export function createLinksSection(options: {
     return shown;
   }
 
+  /** One tap opens a listed link's secret, and the names with it. */
+  async function unseal(link: CheckedLink): Promise<Uint8Array> {
+    const escrow = link.json.escrow;
+    if (escrow === undefined) {
+      throw new VerificationRefusedError(
+        'Only your own sign-in can open this link again.'
+      );
+    }
+    const identity = await unlockOwner(deps);
+    const secret = await openLinkEscrow({
+      recipient: {
+        publicKey: identity.kemPublicKey,
+        dh: (peer) => identity.dh(peer),
+      },
+      relicId,
+      linkId: link.json.link_id,
+      escrow,
+    });
+    await openNames(identity);
+    return secret;
+  }
+
   async function copyAgain(
     link: CheckedLink,
     button: HTMLButtonElement
   ): Promise<void> {
-    const escrow = link.json.escrow;
-    if (escrow === undefined) {
-      say('Sign in as the owner to copy this link again.', true);
-      return;
-    }
     const restore = waiting(button);
     try {
-      const identity = await unlockOwner(deps);
-      const secret = await openLinkEscrow({
-        recipient: {
-          publicKey: identity.kemPublicKey,
-          dh: (peer) => identity.dh(peer),
-        },
-        relicId,
-        linkId: link.json.link_id,
-        escrow,
-      });
-      await openNames(identity);
-      copied = await shownFor(secret, link.json.link_id, link.level);
+      copied = await shownFor(
+        await unseal(link),
+        link.json.link_id,
+        link.level
+      );
+      mailing = undefined;
       say('');
       paint();
     } catch (error) {
@@ -890,6 +1072,7 @@ export function createLinksSection(options: {
         }
         if (copied?.linkId === link.json.link_id) copied = undefined;
         if (made?.linkId === link.json.link_id) made = undefined;
+        if (mailing === link.json.link_id) mailing = undefined;
         dialog.close();
         say(`Link ${id} is off.`);
         options.onChanged();
@@ -1018,11 +1201,37 @@ export function createLinksSection(options: {
       : h('span', { class: 'row-kind' }, CAN_LABEL[link.level]);
     const copy = h(
       'button',
-      { type: 'button', class: 'btn is-small', 'data-action': 'copy-again' },
-      'Copy link'
+      {
+        type: 'button',
+        class: 'btn is-small',
+        'data-action': 'copy-again',
+        'aria-label': `Copy link ${id}`,
+      },
+      'Copy'
     );
     copy.addEventListener('click', () => {
       void copyAgain(link, copy);
+    });
+    const mailOpen = mailing === json.link_id;
+    const send = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn is-small',
+        'data-action': 'send-link',
+        'aria-expanded': String(mailOpen),
+        'aria-label': `Send link ${id} by email`,
+      },
+      'Send'
+    );
+    send.addEventListener('click', () => {
+      mailing = mailOpen ? undefined : json.link_id;
+      paint();
+      body
+        .querySelector<HTMLElement>(
+          `[data-link="${json.link_id}"] ${mailOpen ? '[data-action="send-link"]' : '[data-mail-to]'}`
+        )
+        ?.focus();
     });
     const joined =
       link.level === 'edit' && json.members.length > 0
@@ -1054,7 +1263,14 @@ export function createLinksSection(options: {
         instead
       );
     }
-    const open = copied?.linkId === json.link_id ? copied : undefined;
+    // A link just made shows its card in its own row once the list has it.
+    const fresh = made?.linkId === json.link_id;
+    const open = fresh
+      ? made
+      : copied?.linkId === json.link_id
+        ? copied
+        : undefined;
+    const reopens = open === undefined && json.escrow !== undefined;
     return h(
       'li',
       { 'data-share-row': true, 'data-link': json.link_id },
@@ -1075,20 +1291,36 @@ export function createLinksSection(options: {
       h(
         'div',
         { class: 'row-extra' },
-        open === undefined && json.escrow !== undefined ? copy : null,
+        reopens && data.sharing ? send : null,
+        reopens ? copy : null,
         off
       ),
+      reopens && data.sharing && mailOpen
+        ? h(
+            'div',
+            { class: 'row-mail' },
+            mailForm(json.link_id, () => unseal(link), false)
+          )
+        : null,
       note,
-      open === undefined
-        ? null
-        : secretCard(open, cardTitle(open, false), {
-            label: 'Hide',
-            act: () => {
-              copied = undefined;
-              paint();
-            },
-          })
+      open === undefined ? null : linkCard(open, fresh)
     );
+  }
+
+  /** The card a link's secret is shown on, until the owner puts it away. */
+  function linkCard(shown: Shown, fresh: boolean): HTMLElement {
+    return secretCard(shown, cardTitle(shown, fresh), {
+      label: fresh ? 'Done' : 'Hide',
+      act: () => {
+        if (fresh) made = undefined;
+        else copied = undefined;
+        // A send still running keeps its state, so the row cannot start another.
+        if (mailings.get(shown.linkId)?.pending === undefined) {
+          mailings.delete(shown.linkId);
+        }
+        paint();
+      },
+    });
   }
 
   function openForm(level: AccessLevel): void {
@@ -1313,22 +1545,10 @@ export function createLinksSection(options: {
             )
           : null,
       showNames,
-      made === undefined
+      made === undefined ||
+        open.some((link) => link.json.link_id === made?.linkId)
         ? null
-        : secretCard(made, cardTitle(made, true), {
-            label: 'Done',
-            act: () => {
-              made = undefined;
-              paint();
-            },
-          }),
-      made === undefined
-        ? null
-        : h(
-            'p',
-            { class: 'copy-note' },
-            'You can copy it again later from this list with your passkey.'
-          ),
+        : linkCard(made, true),
       creator,
       off.length === 0
         ? null

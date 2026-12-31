@@ -229,6 +229,7 @@ import {
   openInvitation,
   type HeldInvitation,
 } from './private/relic.ts';
+import { sendInvitation, sendLink } from './private/send-link.ts';
 import {
   identityPublicJson,
   liveRelic,
@@ -1301,6 +1302,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
       keyWrapper: options.keyWrapper,
       config,
       now,
+      clock,
       sendMail: async (to, mail) => {
         if (mailer?.sendMail !== undefined) await mailer.sendMail(to, mail);
       },
@@ -1442,6 +1444,28 @@ export function createApp(options: AppOptions = {}): RelicApp {
       throw new ProblemError(code);
     }
     return parsed as Record<string, unknown>;
+  }
+
+  /** The addresses an owner typed: normalized, distinct, and few enough for one call. */
+  function typedAddresses(value: unknown): string[] {
+    if (
+      !Array.isArray(value) ||
+      value.length < 1 ||
+      value.length > config.privateShareMaxPerCall
+    ) {
+      throw new ProblemError('invalid_identity', { identity_check: 'emails' });
+    }
+    const addresses = new Set<string>();
+    for (const [index, address] of (value as unknown[]).entries()) {
+      if (typeof address !== 'string' || !looksLikeEmail(address.trim())) {
+        throw new ProblemError('invalid_identity', {
+          identity_check: 'email',
+          index,
+        });
+      }
+      addresses.add(normalizeEmail(address));
+    }
+    return [...addresses];
   }
 
   function requireOwnerOrigin(request: Request): void {
@@ -1899,6 +1923,34 @@ export function createApp(options: AppOptions = {}): RelicApp {
           }
           return undefined as never;
         }
+        if (
+          (third === 'links' || third === 'invites') &&
+          fourth !== undefined &&
+          fifth === 'send' &&
+          rest[5] === undefined &&
+          post
+        ) {
+          const session = await sessionOf(request, now);
+          if (session === undefined) return refuse('sign_in_required');
+          requireOwnerOrigin(request);
+          const body = await privateBody(request, 'invalid_statement');
+          // Said plainly: a server without mail has sent nothing.
+          if (mailer?.sendMail === undefined) return refuse('mail_failed');
+          const input = {
+            relicId,
+            email: normalizeEmail(session.email),
+            secret: body['secret'],
+          };
+          return Response.json(
+            third === 'links'
+              ? await sendLink(env, {
+                  ...input,
+                  linkId: fourth,
+                  to: typedAddresses(body['to']),
+                })
+              : await sendInvitation(env, { ...input, inviteId: fourth })
+          );
+        }
         if (third === 'links' && post) {
           if (fourth === 'open' && fifth === undefined) {
             return Response.json(
@@ -2105,31 +2157,7 @@ export function createApp(options: AppOptions = {}): RelicApp {
           const body = await privateBody(request, 'invalid_identity');
           const email = normalizeEmail(session.email);
           const { row, owner } = await ownedPrivate(env, email, relicId);
-          const rawEmails = body['emails'];
-          if (
-            !Array.isArray(rawEmails) ||
-            rawEmails.length < 1 ||
-            rawEmails.length > config.privateShareMaxPerCall
-          ) {
-            throw new ProblemError('invalid_identity', {
-              identity_check: 'emails',
-            });
-          }
-          const addresses: string[] = [];
-          for (let index = 0; index < rawEmails.length; index++) {
-            const address = rawEmails[index];
-            if (
-              typeof address !== 'string' ||
-              !looksLikeEmail(address.trim())
-            ) {
-              throw new ProblemError('invalid_identity', {
-                identity_check: 'email',
-                index,
-              });
-            }
-            const normalized = normalizeEmail(address);
-            if (!addresses.includes(normalized)) addresses.push(normalized);
-          }
+          const addresses = typedAddresses(body['emails']);
           env.limitAll([
             {
               scope: 'identity-lookup',
@@ -9735,7 +9763,8 @@ the key, can register addresses on a relik so they receive these emails. Web sha
 is gated by a proof derived from the key: the service learns the proof, but never the key, and does
 not store who shared it. We store each address in the clear, linked to the relik, and we do not ask
 its owner first. The email that carries the link goes from the sharer's own mail, not from us, so
-the key never reaches our servers.
+the key never reaches our servers. This is about link reliks. Private reliks are
+shared from their owner's Access panel, described below.
 
 **One stop link stops every email about that relik.** Every email (comment, reply, owner, and version)
 carries an unauthenticated stop link and RFC 8058 one-click unsubscribe headers. It stops all emails
@@ -9886,7 +9915,9 @@ original does and follows changes to the original's lifetime.
 
 > **Private reliks.** A private relik's link carries no key. Each reader who is let in has their own encrypted copy of each version's key; the service stores those encrypted copies and never the plaintext keys. It stores each person's private-share key encrypted under a secret derived from their passkey. After a successful unlock and verified open, the browser can remember an encrypted copy of the passkey-derived key alongside a non-extractable browser key. That key opens the person's identity bundle, which contains decryption and identity-signing material. A later open requires a valid sign-in and current access, but not another passkey tap. Clearing this site's data removes the remembered unlock. Someone who can use your signed-in browser can open reliks it remembers. A compromised service or service-origin script can use the identity's keys while you are signed in. Someone who captures the service seed together with usable browser state and the encrypted bundle can retain identity-wide key access even after this relik's access is revoked. Revoking access blocks future service-authorized opens; it cannot recall material already delivered or deliberately saved. To let someone in, the service records who asked and who granted, the email addresses involved, the public keys, and a signed record of each grant and revocation. It keeps an access log of requests, grants, revocations, key fetches and deletions for the owner, for the retention the owner sets. Private reliks carry no title or cover unless the publisher turns on a link preview, which stores that title and any cover image unencrypted; otherwise a title is stored only sealed to the owner, so only they can read it. A private relik may have no expiry, and then it lasts until it is deleted. Their notification emails say only that there is activity on a relik, except the email to the owner when someone asks for access, which names the requester and gives their fingerprint. The JavaScript that decrypts them comes from this service, the same as for every relik.
 
-> **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that never reaches us. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
+> **Share links.** The owner of a private relik, or a machine the owner approved, can make a link to it. The part of the link after \`#\` carries a secret that reaches us only if the owner has us email the link. We store a hash of a value derived from it, the link's own keys encrypted under another, the secret sealed so only the owner can read it, the owner's signed statement of what the link may do, and, if the owner named the link, that name sealed to them. A link opens the relik without signing in, at the level the owner chose. Anyone signed in who comments, decides or saves through it is recorded by their address, and we record when a link was last opened. Turning a link off refuses its next request. It cannot recall anything already downloaded or a key already held, and a download link already issued keeps working for up to ${Math.round(config.urlValiditySeconds / 60)} minutes. Signing in and the access log work as for any private relik.
+
+> **Links we email for an owner.** In Access, the owner of a private relik can have us send a share link to addresses they type. When they invite someone, we email that person the invitation link at once. To send either, we and our mail provider see the whole link, including the secret after \`#\`, and anyone with that secret can open what the link opens (an invitation also needs the invited address). We check that the secret belongs to that link, send one fixed message to each address, and keep neither the secret nor the message. We do not send a share link to an address that stopped emails about that relik, and we tell the owner that is why; the addresses a share link was sent to are not kept either. Our mail provider keeps sent mail under its own retention. An owner who does not want us to see a link can make a share link, copy it and send it themselves.
 
 ## Reporting abuse
 

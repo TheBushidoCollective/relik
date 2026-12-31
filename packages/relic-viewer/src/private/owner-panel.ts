@@ -1,8 +1,8 @@
 /**
- * The owner's access panel on a private relic (section 4.15, mock
- * `#access-panel`). It lists pending requests with the requester's address and
- * fingerprint and a version picker, the current readers with revoke, the
- * parties who can read regardless, and the delete entry point.
+ * The owner's Access panel on a private relic: the one place that answers who
+ * can open it. A status line with the relik's own link, then People (pending
+ * requests with the requester's address and fingerprint, readers, invitations),
+ * Links, Public copies, and the delete entry point.
  *
  * Every owner action that changes access goes through the passkey: grant
  * picks versions, then one tap unlocks the owner identity and attests the
@@ -27,10 +27,15 @@ import {
   type WrapJSON,
   wrapVersionKey,
 } from '@relic/format/private';
-import type { ViewerDeps } from '../viewer.ts';
+import { withEntry } from '@relic/format';
+import { copyText } from '../popover.ts';
+import type { ReadyView, ViewerDeps } from '../viewer.ts';
 import { createDeleteDialog, type DeleteDialog } from './delete.ts';
 import { createShareSection } from './share-section.ts';
-import { createInvitationsSection } from './invitations-section.ts';
+import {
+  createInvitationsSection,
+  type InvitationCounts,
+} from './invitations-section.ts';
 import {
   describeVersions,
   formatUtcDay,
@@ -40,6 +45,7 @@ import {
   fingerprintGroups,
   h,
   icon,
+  placeUnderBand,
   privateApi,
   problemMessage,
   setChildren,
@@ -70,13 +76,15 @@ import {
   rosterGrants,
   verifiedPartyKeys,
 } from './rekey.ts';
-import { listPublicCopies } from './public-copy.ts';
+import { publicCopiesSection } from './public-copy-panel.ts';
 import { observeRosterFloor } from './roster-floor.ts';
 
 export interface OwnerPanelContext {
   readonly relicId: string;
   readonly access: PrivateAccessJSON;
   readonly deps: ViewerDeps;
+  /** The open version: what a public copy would copy. Absent until the relik is unlocked. */
+  readonly view?: ReadyView | undefined;
   /** Called after an action changed the relic (a grant, a revoke, a delete), so the page reloads. */
   onChanged(): void;
   /** The requester's identity ID from the mail link (`?grant=`): their card is listed first. */
@@ -197,19 +205,17 @@ export function openAccessPanel(
   let latest: PrivateAccessJSON = ctx.access;
   /** Set when links and levels are offered for this relik. */
   let offering: SharingFlags | undefined;
-  const lead = h('p', { class: 'panel-lead', id: 'panel-lead' });
   const notice = h('p', {
     class: 'panel-notice',
     id: 'panel-notice',
     role: 'status',
     hidden: true,
   });
-  const requestCount = h('span', { id: 'requests-count' });
   const requestsHost = h('div', { id: 'requests', class: 'dash-grid' });
   const grantList = h('ul', { class: 'row-list', id: 'grants' });
-  const alsoList = h('ul', { class: 'row-list' });
   // `?access=share&level=` asks the new-person rows to start at that level.
-  const asked = new URL(ctx.deps.locationHref).searchParams.get('level');
+  const asking = new URL(ctx.deps.locationHref).searchParams;
+  const asked = asking.get('level');
   const share = createShareSection({
     relicId: ctx.relicId,
     deps: ctx.deps,
@@ -226,7 +232,7 @@ export function openAccessPanel(
   const invitations = createInvitationsSection({
     relicId: ctx.relicId,
     deps: ctx.deps,
-    // A confirmed claimant moves to Readers, so the whole panel reloads.
+    // A confirmed claimant becomes a reader, so the whole panel reloads.
     onChanged: () => {
       ctx.onChanged();
       void refresh('', true);
@@ -274,25 +280,6 @@ export function openAccessPanel(
   });
   deleteOpen.addEventListener('click', () => remove.open(latest));
 
-  const titleText = h('span', {}, 'Access ');
-  const requestsSection = h(
-    'section',
-    { class: 'panel-section', 'aria-labelledby': 'requests-title' },
-    h('h3', { id: 'requests-title' }, 'Requests ', requestCount),
-    requestsHost
-  );
-  const readersSection = h(
-    'section',
-    { class: 'panel-section', 'aria-labelledby': 'readers-title' },
-    h('h3', { id: 'readers-title' }, 'Readers'),
-    grantList
-  );
-  const alsoSection = h(
-    'section',
-    { class: 'panel-section', 'aria-labelledby': 'also-title' },
-    h('h3', { id: 'also-title' }, 'Also able to read'),
-    alsoList
-  );
   const deleteSection = h(
     'section',
     { class: 'panel-section', 'aria-labelledby': 'delete-title' },
@@ -308,14 +295,29 @@ export function openAccessPanel(
     '.'
   );
 
-  // With links offered, the panel reads as one answer to "who can open this":
-  // a status line, then People, Links and the public copy (mock state 1).
   const statusCount = h('p', {
     class: 'share-count',
     'data-share-count': true,
   });
   const statusLead = h('p', { class: 'panel-lead' });
   const keyHost = h('div', {});
+  const copied = h('span', { class: 'copy-note', 'aria-live': 'polite' });
+  const copyAddress = h(
+    'button',
+    { type: 'button', class: 'btn', 'data-action': 'copy-address' },
+    'Copy link'
+  );
+  copyAddress.addEventListener('click', () => {
+    // In a folder the link opens the file on screen, not the folder's default.
+    const folder = ctx.view?.folder;
+    const url = withEntry(
+      new URL(`/${ctx.relicId}`, ctx.deps.locationHref).href,
+      folder?.manifest.entries[folder.index]?.path
+    );
+    void copyText(url).then((ok) => {
+      setChildren(copied, ok ? 'Copied.' : `Copy failed. The link is ${url}`);
+    });
+  });
   const peopleCount = h('span', {});
   const addOpen = h(
     'button',
@@ -333,75 +335,32 @@ export function openAccessPanel(
     addBox.querySelector<HTMLInputElement>('[data-share-input]')?.focus();
   });
   addClose.addEventListener('click', () => showAdding(false));
-  const copyLead = h('p', { class: 'panel-empty' });
-  const publicCopySection = h(
-    'section',
-    { class: 'panel-section', 'data-public-copy-section': true },
-    h('h3', {}, 'Public copy'),
-    copyLead
-  );
+  const copies = publicCopiesSection({
+    relicId: ctx.relicId,
+    deps: ctx.deps,
+    view: ctx.view,
+    link: false,
+    expiresAt: () => latest.expires_at,
+    onCopies: paintDeleteLead,
+  });
   const peopleSection = h(
     'section',
     { class: 'panel-section people-block', 'data-people-section': true },
-    h('h3', {}, 'People ', peopleCount)
+    h('h3', {}, 'People ', peopleCount),
+    requestsHost,
+    grantList,
+    invitations.element,
+    share.links,
+    addBox,
+    addOpen
   );
 
   function showAdding(open: boolean): void {
-    if (!merged) return;
     addBox.hidden = !open;
     addOpen.hidden = open;
   }
 
-  const body = h('div', { class: 'panel-body' });
-  let merged = false;
-  /** The panel's sections, in the arrangement the owner is offered. */
-  function arrange(offers: boolean, hasLinks: boolean): void {
-    merged = offers;
-    setChildren(titleText, offers ? 'Share ' : 'Access ');
-    if (!offers) {
-      addBox.replaceChildren(share.element, addClose);
-      share.element.hidden = false;
-      setChildren(
-        body,
-        lead,
-        notice,
-        share.element,
-        share.links,
-        invitations.element,
-        hasLinks ? linksSection.element : null,
-        requestsSection,
-        readersSection,
-        alsoSection,
-        deleteSection,
-        foot
-      );
-      return;
-    }
-    addBox.replaceChildren(share.element, addClose);
-    peopleSection.replaceChildren(
-      peopleSection.firstChild!,
-      requestsHost,
-      grantList,
-      invitations.element,
-      share.links,
-      addBox,
-      addOpen
-    );
-    showAdding(!addBox.hidden && addOpen.hidden);
-    setChildren(
-      body,
-      h('div', { class: 'share-status' }, statusCount, statusLead, keyHost),
-      notice,
-      peopleSection,
-      linksSection.element,
-      publicCopySection,
-      deleteSection,
-      foot
-    );
-  }
-  addBox.hidden = (ctx.prefill?.length ?? 0) === 0;
-  addOpen.hidden = !addBox.hidden;
-  arrange(false, false);
+  showAdding(asking.get('access') === 'share' || !!ctx.prefill?.length);
 
   const panel = h(
     'aside',
@@ -417,21 +376,42 @@ export function openAccessPanel(
       h(
         'h2',
         { class: 'panel-title', id: 'panel-title', tabindex: '-1' },
-        titleText,
+        'Access ',
         h('span', { class: 'accession' }, ctx.relicId)
       ),
-      h('button', {
-        type: 'button',
-        class: 'panel-close',
-        id: 'panel-close',
-        'aria-label': 'Close access',
-        onclick: () => {
-          panel.hidden = true;
-          ctx.onDone?.();
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'panel-close',
+          id: 'panel-close',
+          'aria-label': 'Close access',
+          onclick: () => {
+            panel.hidden = true;
+            ctx.onDone?.();
+          },
         },
-      })
+        icon('cross')
+      )
     ),
-    body,
+    h(
+      'div',
+      { class: 'panel-body' },
+      h(
+        'div',
+        { class: 'share-status' },
+        statusCount,
+        statusLead,
+        h('div', { class: 'link-actions' }, copyAddress, copied),
+        keyHost
+      ),
+      notice,
+      peopleSection,
+      linksSection.element,
+      copies.element,
+      deleteSection,
+      foot
+    ),
     revoke.element,
     remove.element,
     linksSection.dialog
@@ -443,6 +423,7 @@ export function openAccessPanel(
     'Open the relik instead'
   );
   skip.addEventListener('click', () => ctx.onDone?.());
+  if (!focusedView) placeUnderBand(panel);
   host.replaceChildren(
     ...(focusedView
       ? [notice, requestsHost, h('p', { class: 'card-note' }, skip)]
@@ -800,11 +781,11 @@ export function openAccessPanel(
     }
   }
 
-  /** One person with a level menu and Remove (mock state 4). */
+  /** One person, their level when levels are offered, and Remove. */
   function personRow(
     grant: GrantJSON,
     level: AccessLevel,
-    edits: boolean
+    offered: SharingFlags | undefined
   ): HTMLElement {
     const id = grant.grantee.identity.identity_id;
     const email = grant.grantee.email;
@@ -839,171 +820,69 @@ export function openAccessPanel(
         h(
           'div',
           { class: 'row-end' },
-          levelPick({
-            value: level,
-            name: email,
-            edits,
-            onChange: async (next) => {
-              try {
-                await setAccessLevel(
-                  ctx.deps,
-                  ctx.relicId,
-                  { kind: 'identity', id },
-                  next
-                );
-              } catch (error) {
-                showNotice(problemMessage(error), true);
-                throw error;
-              }
-              ctx.onChanged();
-              await refresh(
-                `${email} ${CAN_LABEL[next].toLowerCase().replace('can', 'can now')}.`,
-                true
-              );
-            },
-          }),
+          offered === undefined
+            ? null
+            : levelPick({
+                value: level,
+                name: email,
+                edits: offered.edits,
+                onChange: async (next) => {
+                  try {
+                    await setAccessLevel(
+                      ctx.deps,
+                      ctx.relicId,
+                      { kind: 'identity', id },
+                      next
+                    );
+                  } catch (error) {
+                    showNotice(problemMessage(error), true);
+                    throw error;
+                  }
+                  ctx.onChanged();
+                  await refresh(
+                    `${email} ${CAN_LABEL[next].toLowerCase().replace('can', 'can now')}.`,
+                    true
+                  );
+                },
+              }),
           remove
         )
       )
     );
   }
 
-  function renderReaders(data: PanelData, invited: number): void {
+  function renderReaders(
+    data: PanelData,
+    invited: InvitationCounts | undefined
+  ): void {
     const readers = data.grants.filter((grant) =>
       data.admitted.has(grant.grantee.identity.identity_id)
     );
-    if (offering !== undefined) {
-      const edits = offering.edits;
-      grantList.hidden =
-        readers.length === 0 && (invited > 0 || data.requests.length > 0);
-      if (readers.length > 0) {
-        setChildren(
-          grantList,
-          ...readers.map((grant) =>
+    grantList.hidden =
+      readers.length === 0 &&
+      ((invited?.open ?? 0) > 0 || data.requests.length > 0);
+    setChildren(
+      grantList,
+      ...(readers.length > 0
+        ? readers.map((grant) =>
             personRow(
               grant,
               data.levels.get(grant.grantee.identity.identity_id) ?? 'comment',
-              edits
+              offering
             )
           )
-        );
-      } else {
-        setChildren(
-          grantList,
-          h(
-            'li',
-            {},
+        : [
             h(
-              'span',
-              { class: 'panel-empty' },
-              'Add someone by email and they open it with their own passkey.'
-            )
-          )
-        );
-      }
-    } else if (readers.length === 0) {
-      grantList.hidden = false;
-      setChildren(
-        grantList,
-        h(
-          'li',
-          {},
-          h(
-            'span',
-            { class: 'panel-empty' },
-            'Only you, your device and your recovery key holder.'
-          )
-        )
-      );
-    } else {
-      grantList.hidden = false;
-      setChildren(
-        grantList,
-        ...readers.map((grant) => {
-          const versions = grant.statement.versions as number[];
-          const button = h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn is-small is-danger',
-              'data-action': 'revoke',
-              'aria-label': `Revoke ${grant.grantee.email}`,
-            },
-            'Revoke'
-          );
-          button.addEventListener('click', () => {
-            void openRevoke(grant);
-          });
-          return h(
-            'li',
-            { 'data-grantee': grant.grantee.identity.identity_id },
-            h(
-              'span',
-              { class: 'row-main' },
-              h('strong', {}, grant.grantee.email),
+              'li',
+              {},
               h(
                 'span',
-                { class: 'row-meta' },
-                `${describeVersions(versions)} and every later version. Granted ${formatUtcDay(grant.granted_at)}.`
+                { class: 'panel-empty' },
+                'Add someone by email and they open it with their own passkey.'
               )
             ),
-            button
-          );
-        })
-      );
-    }
-    const others = [
-      h(
-        'li',
-        {},
-        h(
-          'span',
-          { class: 'row-main' },
-          h('strong', {}, 'You'),
-          h(
-            'span',
-            { class: 'row-meta' },
-            `${data.access.owner?.email ?? ''}, every version`
-          )
-        ),
-        h('span', { class: 'row-kind' }, 'Owner')
-      ),
-      ...data.devices
-        .filter((device) => device.revoked_at === null)
-        .map((device) =>
-          h(
-            'li',
-            {},
-            h(
-              'span',
-              { class: 'row-main' },
-              h('strong', {}, device.label),
-              h('span', { class: 'row-meta' }, 'Your device, every version')
-            ),
-            h('span', { class: 'row-kind' }, 'Device')
-          )
-        ),
-    ];
-    if (data.recovery) {
-      others.push(
-        h(
-          'li',
-          {},
-          h(
-            'span',
-            { class: 'row-main' },
-            h('strong', {}, data.recovery.email),
-            h(
-              'span',
-              { class: 'row-meta' },
-              'Recovery key holder, every version'
-            )
-          ),
-          h('span', { class: 'row-kind' }, 'Recovery')
-        )
-      );
-    }
-    setChildren(alsoList, ...others);
+          ])
+    );
   }
 
   async function openRevoke(grant: GrantJSON): Promise<void> {
@@ -1030,16 +909,29 @@ export function openAccessPanel(
     }
   }
 
-  /** The status line and lead for a relik with links offered (mock state 1). */
-  function paintStatus(data: PanelData, invited: number): void {
+  /**
+   * The status line and lead: who can open the relik, and what everyone else
+   * gets. `invited` is undefined when the invitations could not be read, and
+   * then nothing here claims the owner is alone.
+   */
+  function paintStatus(
+    data: PanelData,
+    invited: InvitationCounts | undefined
+  ): void {
     const people = data.admitted.size;
     const links = data.links.filter(isOpen).length;
+    const { open, accepted } = invited ?? { open: 0, accepted: 0 };
     const parts = [
       people === 0 ? '' : plural(people, 'person', 'people'),
       links === 0 ? '' : plural(links, 'link'),
+      open === 0 ? '' : plural(open, 'open invitation'),
+      accepted === 0 ? '' : plural(accepted, 'accepted invitation'),
     ].filter((part) => part !== '');
-    const only = parts.length === 0;
-    setChildren(statusCount, only ? 'Only you' : parts.join(', '));
+    const only = parts.length === 0 && invited !== undefined;
+    setChildren(
+      statusCount,
+      only ? 'Only you' : parts.join(', ') || 'Invitations not loaded'
+    );
     setChildren(peopleCount, people === 0 ? '' : String(people));
     const machines = data.devices.filter(
       (device) => device.revoked_at === null
@@ -1056,42 +948,22 @@ export function openAccessPanel(
       statusLead,
       `${
         only
-          ? 'Nobody else can open this relik. Its address works for you and shows everyone else a way to ask you.'
-          : `Everyone else who opens its address can only ask you for access.${invited > 0 ? ` ${plural(invited, 'invitation')} still open.` : ''}`
+          ? 'Nobody else can open this relik. Its own link works for you and shows everyone else a way to ask you.'
+          : `Anyone else who opens the relik\u2019s own link can only ask you for access.`
       }${also}`
     );
   }
 
   async function refresh(message: string, keepNotice = false): Promise<void> {
-    // A courtesy line: the service removes copies either way.
-    void listPublicCopies(ctx.deps, ctx.relicId)
-      .then((copies) => {
-        paintDeleteLead(copies.length);
-        setChildren(
-          copyLead,
-          copies.length === 0
-            ? 'None. A public copy is a separate relik that anyone can open. Later versions don\u2019t reach it. Make one from Settings.'
-            : `${plural(copies.length, 'public copy', 'public copies')}. Manage them in Settings.`
-        );
-      })
-      .catch(() => {});
+    if (!focusedView) copies.refresh();
     try {
       const data = await load();
       offering = data.sharing?.links === true ? data.sharing : undefined;
-      if (!focusedView) {
-        arrange(
-          offering !== undefined,
-          data.links.length > 0 || data.linksProblem !== undefined
-        );
-      }
-      const deleted = new Set(data.access.me.deleted_versions);
       linksSection.update({
         links: data.links,
         sharing: offering !== undefined,
         edits: offering?.edits === true,
-        grantable: grantableVersions(data.access).filter(
-          (version) => !deleted.has(version)
-        ),
+        grantable: grantableVersions(data.access),
         relicExpiresAt:
           data.access.expires_at === null
             ? Number.POSITIVE_INFINITY
@@ -1110,37 +982,22 @@ export function openAccessPanel(
         ownerId: data.ownerId,
         levels: offering,
       });
-      let invited = 0;
-      if (ctx.mode !== 'focused') {
-        const listedInvites = invitations
-          .update(
-            data.access,
-            offering === undefined || data.ownerSigPublicKey === undefined
-              ? undefined
-              : {
-                  edits: offering.edits,
-                  ownerSigPublicKey: data.ownerSigPublicKey,
-                }
-          )
-          .catch((error: unknown) => {
-            showNotice(problemMessage(error), true);
-            return 0;
-          });
-        if (offering !== undefined) invited = await listedInvites;
-      }
-      const count = data.admitted.size;
-      const readers =
-        count === 0
-          ? 'only you, your devices and your recovery key holder'
-          : count === 1
-            ? 'you and 1 reader'
-            : `you and ${count} readers`;
-      setChildren(
-        lead,
-        `Version ${data.access.current_version} can be read by ${readers}.`
-      );
-      requestCount.textContent =
-        data.requests.length > 0 ? String(data.requests.length) : '';
+      const invited = focusedView
+        ? undefined
+        : await invitations
+            .update(
+              data.access,
+              offering === undefined || data.ownerSigPublicKey === undefined
+                ? undefined
+                : {
+                    edits: offering.edits,
+                    ownerSigPublicKey: data.ownerSigPublicKey,
+                  }
+            )
+            .catch((error: unknown) => {
+              showNotice(problemMessage(error), true);
+              return undefined;
+            });
       setChildren(requestsHost);
       const focus = ctx.focusRequester;
       // The mail link's card is for one requester; the rest wait in the Access panel.
@@ -1150,7 +1007,7 @@ export function openAccessPanel(
               (request) => request.requester.identity.identity_id === focus
             )
           : data.requests;
-      if (listed.length === 0 && !merged) {
+      if (listed.length === 0 && focusedView) {
         requestsHost.append(
           h('p', { class: 'panel-empty' }, 'No one is waiting.')
         );

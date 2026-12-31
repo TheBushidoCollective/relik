@@ -3,6 +3,7 @@ import type { ReadyView, ViewerDeps } from '../viewer.ts';
 import { createDeleteDialog } from './delete.ts';
 import {
   h,
+  placeUnderBand,
   privateApi,
   problemMessage,
   setChildren,
@@ -171,6 +172,7 @@ export function openSettingsPanel(options: {
     )
   );
   const show = (): HTMLElement => {
+    placeUnderBand(panel);
     document.body.append(panel);
     panel.querySelector<HTMLElement>('#settings-title')?.focus();
     return panel;
@@ -265,17 +267,29 @@ export function openSettingsPanel(options: {
     );
   };
   paintLeads();
-  const copiesSection = publicCopiesSection({
-    relicId,
-    view,
-    deps,
-    link: !options.private,
-    expiresAt: () => settings.expires_at,
-    onCopies: (count) => {
-      copies = count;
-      paintLeads();
-    },
-  });
+  // A private relik keeps its public copies in Access. A link relik has no
+  // Access panel, so its copies stay here.
+  if (!options.private) {
+    const copiesSection = publicCopiesSection({
+      relicId,
+      view,
+      deps,
+      link: true,
+      expiresAt: () => settings.expires_at,
+      onCopies: (count) => {
+        copies = count;
+        copiesBody.hidden = false;
+        paintLeads();
+      },
+    });
+    const copiesBody = h(
+      'div',
+      { class: 'panel-body', hidden: true },
+      copiesSection.element
+    );
+    panel.append(copiesBody);
+    copiesSection.refresh();
+  }
   const rows: HTMLElement[] = [
     h(
       'form',
@@ -364,7 +378,7 @@ export function openSettingsPanel(options: {
       remove.element
     );
   }
-  panel.append(copiesSection, ...rows);
+  panel.append(...rows);
   panel.querySelector('form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const value = Number(days.value);

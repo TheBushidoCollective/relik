@@ -7564,7 +7564,7 @@ fieldset.versions legend { padding: 0; margin: 0 0 0.45rem; font-size: 0.86rem; 
 .row-check { margin: 0.2rem 0 0; accent-color: var(--patina); width: 1rem; height: 1rem; }
 .row-dot { display: inline-flex; width: 1rem; height: 1rem; margin-top: 0.2rem; color: var(--ink-soft); }
 /* The row marks and the remove control are stroked glyphs, not filled ones. */
-.row-dot .icon, .row-end .btn .icon { fill: none; }
+.row-dot .icon, .row-end .btn .icon, .panel-close .icon { fill: none; }
 .row-meta.is-oxide { color: var(--oxide); }
 .row-kind.is-patina { color: var(--patina); border-color: var(--patina); }
 .row-kind.is-oxide { color: var(--oxide); border-color: var(--oxide); }
@@ -7579,11 +7579,6 @@ fieldset.versions legend { padding: 0; margin: 0 0 0.45rem; font-size: 0.86rem; 
   padding: 0.2rem 0.35rem; background: var(--ground); color: var(--ink);
   border: 1px solid var(--rule-strong); font-family: var(--mono); font-size: 0.78rem;
 }
-.lifetime { display: grid; gap: 0.35rem; padding: 0.65rem 0.75rem; background: var(--ground); border: 1px solid var(--rule); }
-.lifetime-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.86rem; }
-.lifetime-row .compose-input { width: 4.5rem; padding: 0.3rem 0.45rem; font-size: 0.88rem; }
-.lifetime-row .compose-input[aria-invalid="true"] { border-color: var(--oxide); }
-.lifetime .hint { margin: 0; font-size: 0.78rem; color: var(--ink-soft); }
 :is([data-share-section], [data-invites-section]) .err {
   display: flex; gap: 0.35rem; align-items: flex-start; margin: 0; font-size: 0.8rem; color: var(--oxide);
 }
@@ -7615,8 +7610,9 @@ fieldset.versions legend { padding: 0; margin: 0 0 0.45rem; font-size: 0.86rem; 
 }
 .link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .link-actions .btn { text-decoration: none; }
-[data-invite-links] .feedback { font-family: var(--mono); font-size: 0.72rem; color: var(--patina); min-height: 1em; }
-.link-gone { margin: 0; font-size: 0.82rem; color: var(--ink-soft); font-style: italic; }
+[data-invite-links] .feedback { margin: 0; font-size: 0.8rem; color: var(--patina-ink); overflow-wrap: anywhere; min-width: 0; }
+[data-invite-links] .feedback.is-bad { color: var(--oxide); }
+[data-invite-links] > h4 { margin: 0; font-size: 0.95rem; font-weight: 600; }
 
 /* The composer's grants: each address with the fingerprint to check with that person. */
 .grant-list { display: grid; gap: 0.6rem; margin: 0.6rem 0 0; padding: 0; list-style: none; }
@@ -8811,8 +8807,11 @@ ol:has(> .task) {
 .people-block > h3 + .dash-grid:empty + .row-list { border-top: 0; margin-top: -0.6rem; }
 /* The People section holds the invitations: one list, not a section in a section. */
 .people-block [data-invites-section] > h3,
-.people-block [data-invites-section]:has(.row-list > .panel-empty),
-.people-block [data-share-section] > h3 { display: none; }
+.people-block [data-invites-section]:has(.row-list > .panel-empty) { display: none; }
+/* Readers and invitations read as one list, so only the first has a top edge. */
+.people-block [data-invites-section] > .row-list { border-top: 0; margin-top: -0.6rem; }
+/* A level menu, a state and an action leave an address no room beside them. */
+[data-invite]:has(> .row-end > .level) > :is(.row-main, .row-end) { grid-column: 2 / -1; }
 .add-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; justify-items: start; }
 .add-box[hidden], .row-list[hidden] { display: none; }
 .add-box > section { justify-self: stretch; }
@@ -8866,6 +8865,13 @@ ol:has(> .task) {
 .form-foot .action.primary { align-self: auto; }
 .form-foot .btn, .form-foot .action, .link-actions .action { min-height: 2.3rem; padding: 0.45rem 0.95rem; }
 .link-card .copy-row { gap: 0.5rem; }
+/* Sending comes first: the address, then the button, then what sending shows Relik. */
+.mail-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.4rem; }
+.mail-form .action { min-height: 2.3rem; padding: 0.45rem 0.95rem; }
+.mail-form .dash-outcome { margin: 0; overflow-wrap: anywhere; }
+.mail-form .dash-outcome:empty { display: none; }
+.row-mail { grid-column: 2 / -1; min-width: 0; margin-top: 0.25rem; }
+.link-card > .mail-form { padding-bottom: 0.85rem; border-bottom: 1px solid var(--rule); }
 .link-card .copy-row + .copy-row { padding-top: 0.85rem; }
 .link-card .copy-phrase, .link-card .copy-value { background: var(--surface); }
 .link-card .copy-value { overflow-wrap: anywhere; }
@@ -8901,4 +8907,6 @@ ol:has(> .task) {
   .ledger > div { padding-right: 0; }
   .ledger > div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--rule); }
   .link-form { padding: 0.85rem 0.85rem 0.95rem; }
+  .mail-form .add-row { grid-template-columns: minmax(0, 1fr); }
+  .mail-form .add-row .action { min-height: 2.6rem; justify-content: center; }
 }

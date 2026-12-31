@@ -1094,14 +1094,14 @@ async function mountReader(
   const root = shellRootInPage();
   const views: ReadyView[] = [];
   const dead: DeadView[] = [];
-  let afterRender: ((page: HTMLElement) => void) | undefined;
+  let afterRender: ((page: HTMLElement, view: ReadyView) => void) | undefined;
   // The stand-in renderer does what the viewer does: it replaces the shell
   // root's content with a taskbar, then hands the root to the reader's hook.
   const paint = (): void => {
     const bar = new El('header');
     bar.className = 'bar';
     root.replaceChildren(bar);
-    afterRender?.(root as unknown as HTMLElement);
+    afterRender?.(root as unknown as HTMLElement, views.at(-1)!);
   };
   await mountPrivateReader({
     relicId,

@@ -202,7 +202,7 @@ if (!chromePath) {
       await openPanel(controlOwner, single.relicUrl);
       await clickPrivateControl(
         controlOwner.browser,
-        `button[data-action="revoke"][aria-label="Revoke ${controlEnv.reader}"]`
+        `button[data-action="revoke"][aria-label="Remove ${controlEnv.reader}"]`
       );
       await controlOwner.browser.waitForSelector('#revoke-dialog[open]', 25000);
       await click(controlOwner.browser, '[data-action="confirm-revoke"]');
@@ -273,7 +273,7 @@ if (!chromePath) {
     await openPanel(owner, first.relicUrl);
     await clickPrivateControl(
       owner.browser,
-      `button[data-action="revoke"][aria-label="Revoke ${env.reader}"]`
+      `button[data-action="revoke"][aria-label="Remove ${env.reader}"]`
     );
     await owner.browser.waitForSelector('#revoke-dialog[open]', 25000);
     await click(owner.browser, '[data-action="confirm-revoke"]');

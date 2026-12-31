@@ -3,12 +3,13 @@
  * stores: who may do what, what revoking cuts off, and what never expires.
  */
 
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   encryptedSize,
   encryptRelic,
   generateRelicId,
+  linkUrl,
   type RequestOptionsJSON,
 } from '@relic/format';
 import { SERVER_ROUTES } from '@relic/format/error-report';
@@ -29,6 +30,8 @@ import {
   type IdentityKeys,
   editPublishBodySha256,
   identityIdOf,
+  inviteFragment,
+  inviteIdOf,
   kemKeyIdOf,
   keyCommitment,
   LINK_PROOF_HEADER,
@@ -42,6 +45,7 @@ import {
 import { createApp, type RelicApp } from '../src/app.ts';
 import { DEFAULT_CONFIG } from '../src/config.ts';
 import { memoryKeyWrapper } from '../src/key-wrap.ts';
+import type { OutboundMail } from '../src/mail.ts';
 import { MemoryStorage } from '../src/storage.ts';
 import { MemoryStore, type RelicStore } from '../src/store.ts';
 import { fakeAuthenticator } from './fake-authenticator.ts';
@@ -69,6 +73,13 @@ const now = NOW;
 let app: RelicApp;
 let store: RelicStore;
 let storage: MemoryStorage;
+let mailed: { to: string; mail: OutboundMail }[];
+/** Addresses the mail provider refuses. */
+let refused: Set<string>;
+/** Seconds the service's clock runs ahead of `now`. */
+let ahead = 0;
+/** Runs once the provider has taken a message, before the next one is built. */
+let afterMail: (() => Promise<unknown>) | undefined;
 
 interface Person {
   readonly email: string;
@@ -81,6 +92,8 @@ interface Person {
 interface Auth {
   readonly cookie?: string | undefined;
   readonly proof?: string | undefined;
+  /** The page the request comes from, when not the service's own. */
+  readonly origin?: string;
 }
 
 async function send(
@@ -91,7 +104,7 @@ async function send(
 ): Promise<{ status: number; body: Body; text: string }> {
   const headers = new Headers({
     'x-forwarded-for': '198.51.100.30, 130.211.0.1',
-    origin: ORIGIN,
+    origin: auth.origin ?? ORIGIN,
   });
   if (body !== undefined) headers.set('content-type', 'application/json');
   if (auth.cookie !== undefined) headers.set('cookie', auth.cookie);
@@ -385,6 +398,7 @@ async function publishSealed(
 
 interface Link {
   readonly id: string;
+  readonly secret: Uint8Array;
   readonly proof: string;
   readonly keys: IdentityKeys;
 }
@@ -417,6 +431,7 @@ async function linkRequest(
   return {
     link: {
       id: secrets.linkId,
+      secret,
       proof: encodeLinkProof(secrets.linkId, secrets.linkAuth),
       keys,
     },
@@ -587,6 +602,56 @@ async function sealVersionTwo(
     });
   }
 }
+
+/** An open invitation as a grant leaves it, with the key its link carries. */
+async function openInvite(
+  owner: Person,
+  invitedEmail: string,
+  expiresAt = now + DAY
+): Promise<{ id: string; d: Uint8Array }> {
+  const pair = await generateInviteKeyPair();
+  const id = await inviteIdOf(pair.publicKey);
+  await store.putInvite({
+    relicId: RELIC_ID,
+    inviteId: id,
+    ownerIdentityId: owner.identityId as string,
+    invitedEmail,
+    invitePublicKey: encodeBase64url(pair.publicKey),
+    versions: [1],
+    expiresAt,
+    createdAt: now,
+    status: 'open',
+    wraps: [],
+    claimWraps: [],
+    attestation: attestation(),
+  });
+  return { id, d: pair.d };
+}
+
+const mailLink = (
+  who: Auth,
+  id: string,
+  secret: Uint8Array | string,
+  to: unknown = ['lin@example.com']
+) =>
+  send(
+    'POST',
+    `/api/relics/${RELIC_ID}/links/${id}/send`,
+    {
+      secret: typeof secret === 'string' ? secret : encodeBase64url(secret),
+      to,
+    },
+    who
+  );
+
+const mailInvite = (who: Auth, id: string, d: Uint8Array) =>
+  send(
+    'POST',
+    `/api/relics/${RELIC_ID}/invites/${id}/send`,
+    // An address in the body is ignored: an invitation has its own.
+    { secret: encodeBase64url(d), to: ['mallory@example.com'] },
+    who
+  );
 
 /** A claimed invitation and its index, as an atomic claim leaves them. */
 async function claimInvite(
@@ -789,6 +854,7 @@ const NEVER_BY_LINK: Readonly<Record<string, RouteCall>> = Object.fromEntries(
       ['POST', '/links', {}],
       ['POST', '/links/list', {}],
       ['POST', '/links/:linkId/revoke', {}],
+      ['POST', '/links/:linkId/send', {}],
       ['POST', '/levels', {}],
       ['POST', '/grants', {}],
       ['POST', '/grants/lookup', {}],
@@ -798,6 +864,7 @@ const NEVER_BY_LINK: Readonly<Record<string, RouteCall>> = Object.fromEntries(
       ['POST', '/requests/:requestId/decline', {}],
       ['GET', '/invites'],
       ['POST', '/invites/:inviteId/revoke', {}],
+      ['POST', '/invites/:inviteId/send', {}],
       ['POST', '/delete', {}],
       ['DELETE', ''],
       ['POST', '/public-copies', {}],
@@ -1030,31 +1097,329 @@ const complete = (who: Person, body: unknown, proof?: string) =>
 
 const backends: readonly {
   readonly name: string;
-  readonly make: () => RelicStore;
+  /** A store, and everything it holds as text. */
+  readonly make: () => { store: RelicStore; held: () => string };
 }[] = [
-  { name: 'MemoryStore', make: () => new MemoryStore() },
-  { name: 'gcsStore over the fake bucket', make: () => storeOn(fakeGcs(), 8) },
+  {
+    name: 'MemoryStore',
+    make: () => {
+      const made = new MemoryStore();
+      return {
+        store: made,
+        held: () => Bun.inspect(made, { depth: 20 }),
+      };
+    },
+  },
+  {
+    name: 'gcsStore over the fake bucket',
+    make: () => {
+      const gcs = fakeGcs();
+      return {
+        store: storeOn(gcs, 8),
+        held: () =>
+          [...gcs.objects]
+            .map(([name, object]) => `${name} ${object.body}`)
+            .join('\n'),
+      };
+    },
+  },
 ];
 
 for (const backend of backends) {
   describe(`sharing links on ${backend.name}`, () => {
     let owner: Person;
+    let held: () => string;
 
     beforeEach(async () => {
-      store = backend.make();
+      ({ store, held } = backend.make());
+      ahead = 0;
+      afterMail = undefined;
       storage = new MemoryStorage();
       app = createApp({
         store,
         storage,
-        now: () => now,
+        now: () => now + ahead * 1000,
         keyWrapper: memoryKeyWrapper(),
+        mailer: {
+          send: async () => {},
+          sendMail: async (to, mail) => {
+            if (refused.has(to)) throw new Error(`refused: ${mail.text}`);
+            mailed.push({ to, mail });
+            await afterMail?.();
+          },
+        },
         config: {
           ...DEFAULT_CONFIG,
           sharingLinks: 'all',
           publicCopies: 'all',
+          linkMailRateLimit: { limit: 5, windowSeconds: 3600 },
         },
       });
+      mailed = [];
+      refused = new Set();
       owner = await register('owner@example.com');
+    });
+
+    test('Send mails a working link, one message to each address', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'comment');
+      const url = linkUrl(ORIGIN, RELIC_ID, link.secret);
+      const sent = await mailLink(owner, link.id, link.secret, [
+        'Lin@example.com',
+        'lin@example.com',
+        'sam@example.com',
+      ]);
+      expect(sent).toMatchObject({
+        status: 200,
+        body: { sent: ['lin@example.com', 'sam@example.com'], not_sent: [] },
+      });
+      expect(mailed.map((m) => m.to)).toEqual([
+        'lin@example.com',
+        'sam@example.com',
+      ]);
+      for (const { to, mail } of mailed) {
+        expect(mail.text).toContain(`Open it: ${url}\n`);
+        expect(mail.html).toContain(`href="${url}"`);
+        expect(mail.text).toContain('You can read it and comment.');
+        const other = mailed.find((m) => m.to !== to)!.to;
+        expect(mail.text).not.toContain(other);
+      }
+    });
+
+    test('Send refuses every secret but the named link\u2019s own', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'view');
+      const other = await makeLink(owner, published, 'view');
+      // The same secret on another relik names another link there.
+      const elsewhere = await deriveLinkSecrets(link.secret, generateRelicId());
+      expect(elsewhere.linkId).not.toBe(link.id);
+      for (const secret of [
+        other.secret,
+        generateLinkSecret(),
+        randomBytes(32),
+        new Uint8Array(),
+        'https://evil.example/#s1',
+      ]) {
+        expect(await mailLink(owner, link.id, secret)).toMatchObject({
+          status: 400,
+          body: { code: 'invalid_statement', statement_check: 'secret' },
+        });
+      }
+      expect(
+        (await mailLink(owner, elsewhere.linkId, link.secret)).status
+      ).toBe(404);
+      expect(mailed).toEqual([]);
+    });
+
+    test('only the signed-in owner can send, and only a live link', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'edit');
+      const reader = await register('reader@example.com');
+      await grantTo(owner, reader, published.versionKey);
+      mailed = [];
+      const code = async (who: Auth, id = link.id) =>
+        (await mailLink(who, id, link.secret)).body['code'];
+      expect(await code({})).toBe('sign_in_required');
+      expect(await code({ proof: link.proof })).toBe('sign_in_required');
+      expect(await code(reader)).toBe('owner_required');
+      // Another site's page carries the cookie but not this origin.
+      const elsewhere = { ...owner, origin: 'https://evil.example' };
+      expect(await code(elsewhere)).toBe('invalid_statement');
+      expect(
+        (await mailLink(owner, link.id, link.secret, ['nobody'])).body['code']
+      ).toBe('invalid_identity');
+      expect(
+        (await mailLink(owner, link.id, link.secret, [])).body['code']
+      ).toBe('invalid_identity');
+      await store.updateLink(RELIC_ID, link.id, (row) => ({
+        ...row,
+        expiresAt: now,
+      }));
+      expect(await code(owner)).toBe('link_expired');
+      await store.updateLink(RELIC_ID, link.id, (row) => ({
+        ...row,
+        revokedAt: now,
+      }));
+      expect(await code(owner)).toBe('link_revoked');
+      expect(mailed).toEqual([]);
+    });
+
+    test('Send skips an address that stopped emails about the relik', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'view');
+      await store.putOptOut({
+        relicId: RELIC_ID,
+        addressHash: sha256('sam@example.com'),
+        at: now,
+      });
+      const stopped = { email: 'sam@example.com', reason: 'stopped' };
+      expect(
+        (
+          await mailLink(owner, link.id, link.secret, [
+            'Sam@example.com',
+            'lin@example.com',
+          ])
+        ).body
+      ).toEqual({ sent: ['lin@example.com'], not_sent: [stopped] });
+      expect(
+        await mailLink(owner, link.id, link.secret, ['sam@example.com'])
+      ).toMatchObject({ status: 200, body: { sent: [], not_sent: [stopped] } });
+      expect(mailed.map((m) => m.to)).toEqual(['lin@example.com']);
+    });
+
+    for (const [how, end] of [
+      [
+        'turned off',
+        (id: string) =>
+          store.updateLink(RELIC_ID, id, (row) => ({ ...row, revokedAt: now })),
+      ],
+      [
+        'expired',
+        async (id: string) => {
+          await store.updateLink(RELIC_ID, id, (row) => ({
+            ...row,
+            expiresAt: now + 5000,
+          }));
+          ahead = 5;
+        },
+      ],
+    ] as const) {
+      test(`a link ${how} during a batch goes to nobody after that`, async () => {
+        const published = await publishSealed(owner);
+        const link = await makeLink(owner, published, 'view');
+        afterMail = () => end(link.id);
+        expect(
+          (
+            await mailLink(owner, link.id, link.secret, [
+              'lin@example.com',
+              'sam@example.com',
+            ])
+          ).body
+        ).toEqual({
+          sent: ['lin@example.com'],
+          not_sent: [{ email: 'sam@example.com', reason: 'link_ended' }],
+        });
+        expect(mailed.map((m) => m.to)).toEqual(['lin@example.com']);
+      });
+    }
+
+    test('Send spends the owner\u2019s budget by address', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'view');
+      const invite = await openInvite(owner, 'ada@example.com');
+      const to = (count: number) =>
+        Array.from({ length: count }, (_, i) => `p${i}@example.com`);
+      expect((await mailLink(owner, link.id, link.secret, to(4))).status).toBe(
+        200
+      );
+      // Two more would pass the limit of five, so neither is sent.
+      expect(
+        (await mailLink(owner, link.id, link.secret, to(2))).body
+      ).toMatchObject({ code: 'private_rate_limited' });
+      expect((await mailInvite(owner, invite.id, invite.d)).status).toBe(200);
+      expect((await mailInvite(owner, invite.id, invite.d)).body).toMatchObject(
+        {
+          code: 'private_rate_limited',
+        }
+      );
+      expect(mailed).toHaveLength(5);
+      ahead = 3601;
+      expect((await mailLink(owner, link.id, link.secret)).status).toBe(200);
+    });
+
+    test('no link, invitation or secret reaches the log, the store or a refusal', async () => {
+      const published = await publishSealed(owner);
+      const link = await makeLink(owner, published, 'view');
+      const other = await makeLink(owner, published, 'view');
+      const invite = await openInvite(owner, 'ada@example.com');
+      const secrets = [link.secret, other.secret, invite.d].flatMap((bytes) => [
+        encodeBase64url(bytes),
+        hex(bytes),
+      ]);
+      const before = await store.getLink(RELIC_ID, link.id);
+      const said: string[] = [];
+      const spies = (['log', 'info', 'warn', 'error'] as const).map((level) =>
+        spyOn(console, level).mockImplementation((...args: unknown[]) => {
+          said.push(args.map((arg) => Bun.inspect(arg)).join(' '));
+        })
+      );
+      try {
+        refused.add('gone@example.com');
+        const some = await mailLink(owner, link.id, link.secret, [
+          'gone@example.com',
+          'lin@example.com',
+        ]);
+        expect(some.body).toEqual({
+          sent: ['lin@example.com'],
+          not_sent: [{ email: 'gone@example.com', reason: 'mail_failed' }],
+        });
+        const none = await mailLink(owner, link.id, link.secret, [
+          'gone@example.com',
+        ]);
+        expect(none).toMatchObject({
+          status: 503,
+          body: { code: 'mail_failed' },
+        });
+        const wrong = await mailLink(owner, link.id, other.secret);
+        expect(wrong.status).toBe(400);
+        const invited = await mailInvite(owner, invite.id, invite.d);
+        expect(invited.status).toBe(200);
+        said.push(some.text, none.text, wrong.text, invited.text);
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+      const log = said.join('\n');
+      const rows = held();
+      // Both searches reach real content before they are trusted to find none.
+      expect(log).toContain('link mail failed');
+      expect(rows).toContain(link.id);
+      expect(rows).toContain(invite.id);
+      for (const secret of secrets) {
+        expect(log).not.toContain(secret);
+        expect(rows).not.toContain(secret);
+      }
+      expect(await store.getLink(RELIC_ID, link.id)).toEqual(before!);
+    });
+
+    test('Send mails an open invitation to its own address and nobody else', async () => {
+      await publishSealed(owner);
+      const invite = await openInvite(owner, 'ada@example.com');
+      const other = await openInvite(owner, 'grace@example.com');
+      expect((await mailInvite(owner, invite.id, other.d)).body).toMatchObject({
+        code: 'invalid_statement',
+        statement_check: 'secret',
+      });
+      const reader = await register('reader@example.com');
+      expect((await mailInvite(reader, invite.id, invite.d)).body['code']).toBe(
+        'owner_required'
+      );
+      expect((await mailInvite({}, invite.id, invite.d)).body['code']).toBe(
+        'sign_in_required'
+      );
+      const elsewhere = { ...owner, origin: 'https://evil.example' };
+      expect(
+        (await mailInvite(elsewhere, invite.id, invite.d)).body['code']
+      ).toBe('invalid_statement');
+      expect(mailed).toEqual([]);
+      expect((await mailInvite(owner, invite.id, invite.d)).body).toEqual({
+        sent: ['ada@example.com'],
+        not_sent: [],
+      });
+      expect(mailed.map((m) => m.to)).toEqual(['ada@example.com']);
+      expect(mailed[0]!.mail.text).toContain(
+        `${ORIGIN}/${RELIC_ID}?invite=${invite.id}#${inviteFragment(invite.d)}\n`
+      );
+      await store.updateInvite(RELIC_ID, invite.id, (row) => ({
+        ...row,
+        status: 'revoked',
+      }));
+      expect((await mailInvite(owner, invite.id, invite.d)).body['code']).toBe(
+        'invite_revoked'
+      );
+      const past = await openInvite(owner, 'late@example.com', now);
+      expect((await mailInvite(owner, past.id, past.d)).body['code']).toBe(
+        'invite_expired'
+      );
     });
 
     test('a link reaches its level and no higher, on every route', async () => {

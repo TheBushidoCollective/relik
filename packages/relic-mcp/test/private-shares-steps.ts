@@ -1689,7 +1689,7 @@ async function stepEight(
   await openPanel(owner, relicUrl);
   await clickPrivateControl(
     owner.browser,
-    `button[data-action="revoke"][aria-label="Revoke ${env.reader}"]`
+    `button[data-action="revoke"][aria-label="Remove ${env.reader}"]`
   );
   await owner.browser.waitForSelector('#revoke-dialog[open]', 25000);
   await assertPrivateConfirmation(
@@ -2132,7 +2132,7 @@ export async function runPrivateFolderRekey(
     await openPanel(owner, first.relicUrl);
     await clickPrivateControl(
       owner.browser,
-      `button[data-action="revoke"][aria-label="Revoke ${env.reader}"]`
+      `button[data-action="revoke"][aria-label="Remove ${env.reader}"]`
     );
     await owner.browser.waitForSelector('#revoke-dialog[open]', 25000);
     await click(owner.browser, '[data-action="confirm-revoke"]');

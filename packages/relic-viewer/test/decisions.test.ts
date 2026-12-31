@@ -694,6 +694,19 @@ describe('the band control', () => {
     expect(order.indexOf('decisions')).toBeLessThan(order.indexOf('share'));
   });
 
+  test('leaves Copy link to Access for the owner of a private relik only', () => {
+    const offered = (overrides: Partial<ReadyView>) =>
+      withAttr(
+        buildBar(view(overrides), RELIC_ID) as unknown as ElementStub,
+        'data-action'
+      ).filter((node) => node.getAttribute('data-action') === 'copy-link')
+        .length;
+    expect(offered({ access: 'private', manage: true })).toBe(0);
+    expect(offered({ access: 'private', manage: false })).toBe(1);
+    expect(offered({ manage: true })).toBe(1);
+    expect(offered({})).toBe(1);
+  });
+
   test('is not drawn while loading or when the author did not ask for decisions', () => {
     for (const tally of [undefined, null] as const) {
       const bar = buildBar(view(), RELIC_ID, {

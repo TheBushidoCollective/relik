@@ -457,17 +457,17 @@ async function setUpIdentity(
   return identityOf(env, actor);
 }
 
-/** The Share panel's rows, read from the page. */
+/** The add form's rows, read from the page. */
 async function rowsOf(actor: Actor): Promise<RowView[]> {
   return actor.browser.evaluate<RowView[]>(`(() =>
-    Array.from(document.querySelectorAll('[data-share-row]')).map((row) => ({
+    Array.from(document.querySelectorAll('[data-share-rows] [data-share-row]')).map((row) => ({
       state: row.getAttribute('data-share-state') ?? '',
       email: row.querySelector('strong')?.textContent ?? '',
       fingerprint: row.querySelector('[data-fingerprint="recipient"]')?.textContent ?? null,
     })))()`);
 }
 
-/** Types addresses into the Share panel and waits until `count` rows show. */
+/** Types addresses into the add form and waits until `count` rows show. */
 async function addToPanel(
   actor: Actor,
   emails: readonly string[],
@@ -585,7 +585,7 @@ async function linksShown(actor: Actor): Promise<InviteLinkView[]> {
     }))()`);
 }
 
-/** Opens the owner's Share section with no rows, so each batch starts clean. */
+/** Opens Access with an empty add form, so each batch starts clean. */
 async function freshSharePanel(actor: Actor, relicUrl: string): Promise<void> {
   await goto(actor.browser, 'about:blank');
   await goto(actor.browser, `${relicUrl}?access=share`);
@@ -1352,7 +1352,7 @@ async function run(): Promise<void> {
     await openPanel(owner, relicUrl);
     await clickPrivateControl(
       owner.browser,
-      `button[data-action="revoke"][aria-label="Revoke ${env.third}"]`
+      `button[data-action="revoke"][aria-label="Remove ${env.third}"]`
     );
     await owner.browser.waitForSelector('#revoke-dialog[open]', 25000);
     await click(owner.browser, '[data-action="confirm-revoke"]');
@@ -1580,36 +1580,30 @@ async function run(): Promise<void> {
     }
     const keyOne = fragmentKeyOf(linkOne.url);
     const keyTwo = fragmentKeyOf(linkTwo.url);
-    const keyInRequest = requestBodies.some(
-      (body) => body.includes(keyOne) || body.includes(keyTwo)
-    );
     const inviteSubject = `${env.owner} invited you to a relik`;
-    await mailbox.await(
-      INVITEE,
-      mailB1,
-      (m) => m.subject === inviteSubject,
-      'invitation notice'
-    );
-    await mailbox.await(
-      INVITEE_TWO,
-      mailB1,
-      (m) => m.subject === inviteSubject,
-      'second invitation notice'
-    );
-    const notices = mailbox
-      .all()
-      .slice(mailB1)
-      .filter((m) => m.subject === inviteSubject);
-    const noticeNamesOwner = notices.every((m) => m.text.includes(env.owner));
-    const noticeLink = notices.some((m) =>
-      /https?:|#k=|\?invite=/.test(m.text)
-    );
-    const noticeKey = notices.some(
-      (m) => m.text.includes(keyOne) || m.text.includes(keyTwo)
-    );
+    const invitesMailed = () =>
+      mailbox
+        .all()
+        .slice(mailB1)
+        .filter((m) => m.subject === inviteSubject);
+    // Inviting mails each link to the address it names, with no other step.
+    for (const link of [linkOne, linkTwo]) {
+      const mail = await mailbox.await(
+        link.email,
+        mailB1,
+        (m) => m.subject === inviteSubject,
+        'invitation mail'
+      );
+      assert.ok(mail.text.includes(env.owner), 'the mail names no owner');
+      assert.ok(mail.text.includes(link.url), 'the mail carries another link');
+    }
+    // Each key leaves the page once, in the request that mails it.
+    const sentKeys = requestBodies.filter(
+      (body) => body.includes(keyOne) || body.includes(keyTwo)
+    ).length;
     emit(
       101,
-      `INVITE_STEP_1_CREATE batch=grant:1,invite:2 owner_sign_count_delta=${signB1} invite_rows=${openRows.length} wraps_open_under_invite_key=${opensUnderKey} d_in_any_request=${keyInRequest} notice_mails=${notices.length} notice_names_owner=${noticeNamesOwner} notice_link=${noticeLink ? 'present' : 'absent'} notice_key=${noticeKey ? 'present' : 'absent'} links_shown=${shownB1.length}`
+      `INVITE_STEP_1_CREATE batch=grant:1,invite:2 owner_sign_count_delta=${signB1} invite_rows=${openRows.length} wraps_open_under_invite_key=${opensUnderKey} sent_mails=${invitesMailed().length} requests_with_key=${sentKeys} links_shown=${shownB1.length}`
     );
     assert.equal(signB1, 1, 'the batch used more than one passkey assertion');
     assert.equal(
@@ -1622,11 +1616,16 @@ async function run(): Promise<void> {
       true,
       'a wrap does not open under its invite key'
     );
-    assert.equal(keyInRequest, false, 'an invite key reached a request body');
-    assert.equal(notices.length, 2, 'each invitee did not get one notice');
-    assert.equal(noticeNamesOwner, true, 'a notice does not name the owner');
-    assert.equal(noticeLink, false, 'a notice carries a link');
-    assert.equal(noticeKey, false, 'a notice carries a key');
+    assert.equal(
+      invitesMailed().length,
+      2,
+      'inviting did not mail each invitee once'
+    );
+    assert.equal(
+      sentKeys,
+      2,
+      'an invite key went out in more than the request that mails it'
+    );
     const recipientsBeforeClaim = await api(
       env,
       'POST',
@@ -1702,6 +1701,7 @@ async function run(): Promise<void> {
 
     // INVITE_STEP_3. The invitee signs in with a code from the link and reads the file.
     const receiptsBeforeOpen = (await store.listReceipts(relicId)).length;
+    const bodiesBeforeOpen = requestBodies.length;
     // Establish the session before navigation so the invitation document is
     // eligible for the browser's back-forward cache.
     await invitee.browser.cdp.send(
@@ -1800,9 +1800,9 @@ async function run(): Promise<void> {
     const receiptsOpenDelta =
       (await store.listReceipts(relicId)).length - receiptsBeforeOpen;
     // The invitation key lives only in the link's fragment: no body the service received may carry it.
-    const keyInBody = requestBodies.some(
-      (body) => body.includes(keyOne) || body.includes(keyTwo)
-    );
+    const keyInBody = requestBodies
+      .slice(bodiesBeforeOpen)
+      .some((body) => body.includes(keyOne) || body.includes(keyTwo));
     emit(
       103,
       `INVITE_STEP_3_OPEN_WITH_CODE sign_in=code state=invite-ready listed=opened unlisted_key=${unlistedKey.status} comments=${commentsPresent ? 'present' : 'absent'} signing=${signingPresent ? 'present' : 'absent'} fragment_after_open=${hashAfterOpen === '' ? 'absent' : 'present'} log=${wrapFetchByInvitee ? 'wrap_fetch:address' : 'absent'} receipts=${receiptsOpenDelta} key_in_body=${keyInBody ? 'present' : 'absent'}`
@@ -2280,7 +2280,7 @@ async function run(): Promise<void> {
     await openPanel(owner, relicUrl);
     await clickPrivateControl(
       owner.browser,
-      `button[data-action="revoke"][aria-label="Revoke ${SIXTH}"]`
+      `button[data-action="revoke"][aria-label="Remove ${SIXTH}"]`
     );
     await owner.browser.waitForSelector('#revoke-dialog[open]', 25000);
     await click(owner.browser, '[data-action="confirm-revoke"]');

@@ -461,6 +461,32 @@ export interface LinkAnswerJSON {
   readonly link: LinkJSON;
 }
 
+/**
+ * `POST /api/relics/{id}/links/{linkId}/send` and
+ * `.../invites/{inviteId}/send`. The secret is the link's or the invitation's,
+ * base64url. An invitation goes to its own address and takes no `to`.
+ */
+export interface SendLinkRequestJSON {
+  readonly secret: string;
+  readonly to?: readonly string[];
+}
+
+/** Which addresses the mail provider took, and why any other got nothing. */
+export interface SentLinkJSON {
+  readonly sent: readonly string[];
+  readonly not_sent: readonly NotSentJSON[];
+}
+
+export interface NotSentJSON {
+  readonly email: string;
+  /**
+   * `mail_failed`: the provider refused it. `stopped`: that address stopped
+   * emails about this relik. `link_ended`: the link was turned off or expired
+   * before its turn.
+   */
+  readonly reason: 'mail_failed' | 'stopped' | 'link_ended';
+}
+
 /** `POST /api/relics/{id}/links/list` */
 export interface ListLinksRequestJSON {
   readonly device_auth?: DeviceAuthJSON;

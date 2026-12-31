@@ -1442,3 +1442,13 @@ Authorized by Jason Waldrip on 2026-12-30. The build plan is `docs/plans/sharing
 - **Limits.** Turning a link off refuses its next request; it cannot recall what was already read, and a download URL already issued works for up to 15 minutes. Levels are enforced by the server, since every reader holds the content key. Making a link is not proof a person asked for it: machine-made links are labelled with the machine.
 - **Editing.** A person with `edit` access, by the owner's level on them or by joining an edit link, signs in, sets up a passkey and uploads a new version from the browser; the owner has the same button. Editors see who has access, since their browser wraps the new key to everyone. Agents do not publish as editors. A machine-made link never becomes an edit link.
 - **Proof.** `packages/relic-mcp/test/link-sharing-path.ts` runs the reader, level, revocation, republish, editor upload, old-link and outdated-client cases against the real server, the built relic-mcp and a headless browser.
+
+## 2026-12-30: Relik emails links from Access
+
+Jason Waldrip asked for one place to manage a private relik's access, and for Access to send the emails itself: "access should send emails, no reason why we need to paste it into our own systems". He chose to have Relik send the link over drafting it in the owner's own mail.
+
+- **Decided.** Access is the only place a private relik is shared from. The band loses Share on every private relik, and Copy link for the owner. Public copies move there from Settings. Link reliks have no Access panel, so they keep Share, Copy link and public copies where they were.
+- **Reversed: Relik mail never carries a key.** The 2026-11-25 entry said Relik cannot send an invitation link and that its mail never carries a key. Relik emails a share link when the owner presses Send, and an invitation as soon as the owner makes it. Relik and its mail provider see the link while sending. Relik keeps neither the secret nor the message. An owner who does not want that makes a share link and copies it: inviting always emails.
+- **Removed: the invitation notice.** Inviting used to email the invitee that a link would come separately. One email now carries the invitation and its link, and inviting sends it in the same action.
+- **Bounds.** Owner's session only, 60 addresses an hour per owner, a fixed message, and a secret that must open the named live link. The request has no URL field, so the route cannot send anything else.
+- **Cost.** A compromised service could read a link while sending it. A copied share link never gives it that chance. `/policy` and `docs/spec/service.md` 10.11 say so.

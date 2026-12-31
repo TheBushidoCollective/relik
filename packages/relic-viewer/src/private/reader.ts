@@ -120,7 +120,7 @@ export interface PrivateReaderMount {
     relicId: string,
     usercontentOrigin: string,
     deps: ViewerDeps,
-    afterRender: (page: HTMLElement) => void
+    afterRender: (page: HTMLElement, view: ReadyView) => void
   ) => void;
   readonly renderDead: (
     dead: DeadView,
@@ -2205,7 +2205,8 @@ class PrivateReader {
 
   private mountReady(
     view: ReadyView,
-    decorate: (page: HTMLElement) => void = (page) => this.decorateReady(page),
+    decorate: (page: HTMLElement, view: ReadyView) => void = (page, shown) =>
+      this.decorateReady(page, shown),
     deps: ViewerDeps = this.mount.deps
   ): void {
     this.host.remove();
@@ -2224,7 +2225,7 @@ class PrivateReader {
    * the owner the Access control on it. The viewer calls this after every
    * render of the view, so a version switch or a comparison keeps both.
    */
-  private decorateReady(page: HTMLElement): void {
+  private decorateReady(page: HTMLElement, view: ReadyView): void {
     const bar = page.querySelector<HTMLElement>('.bar');
     const strip = this.strip(pinnedOwnerFor(this.mount.relicId));
     if (bar === null) {
@@ -2232,7 +2233,7 @@ class PrivateReader {
     } else {
       bar.after(strip);
     }
-    void this.attachOwnerControls(page);
+    void this.attachOwnerControls(page, view);
     if (
       this.access?.edits === true &&
       (this.access.role === 'owner' || this.access.level === 'edit')
@@ -2315,7 +2316,10 @@ class PrivateReader {
   }
 
   /** The owner's Access control on the relic's taskbar, with the pending count. */
-  private async attachOwnerControls(page: HTMLElement): Promise<void> {
+  private async attachOwnerControls(
+    page: HTMLElement,
+    view: ReadyView
+  ): Promise<void> {
     if (this.access?.role !== 'owner') return;
     const bar = page.querySelector<HTMLElement>('.bar');
     if (bar === null) return;
@@ -2337,7 +2341,7 @@ class PrivateReader {
     // The glyph keeps the control visible when narrow widths drop its label.
     button.append(icon('users'), label, count);
     button.addEventListener('click', () => {
-      void this.openOwnerPanel();
+      void this.openOwnerPanel(view);
     });
     bar.append(button);
     await this.refreshRequestCount();
@@ -2379,7 +2383,7 @@ class PrivateReader {
   }
 
   /** Opens the access panel, loaded fresh from the service. A failed load leaves the page as it was. */
-  private async openOwnerPanel(): Promise<void> {
+  private async openOwnerPanel(view?: ReadyView): Promise<void> {
     const { deps, relicId } = this.mount;
     try {
       const access = await privateApi<PrivateAccessJSON>(
@@ -2393,6 +2397,7 @@ class PrivateReader {
         relicId,
         access,
         deps,
+        view,
         prefill: this.sharePrefill,
         ...(focus === null ? {} : { focusRequester: focus }),
         onChanged: () => {

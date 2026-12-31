@@ -1,6 +1,7 @@
 /**
- * The public-copy surfaces of the Settings panel (mock
- * `docs/plans/public-copy`): the list on an original, the make-a-copy dialog
+ * The public-copy surfaces (mock `docs/plans/public-copy`): the list on an
+ * original (in Access on a private relik, in Settings on a link relik, which has
+ * no Access panel), the make-a-copy dialog
  * with its progress and result, the owner's controls on a copy, and the
  * indexing and revoke confirmations.
  */
@@ -727,7 +728,7 @@ function makeCopyDialog(options: {
       h(
         'p',
         { class: 'sheet-fine' },
-        `${lifeText(options.expiresAt)} Revoke it any time in Settings.`
+        `${lifeText(options.expiresAt)} Revoke it any time in ${options.link ? 'Settings' : 'Access'}.`
       ),
       h(
         'div',
@@ -840,26 +841,32 @@ function makeCopyDialog(options: {
 
 // ---------------------------------------------------------------- on an original
 
-/** The "Public copies" section of an original's Settings panel. */
+/** The "Public copies" section of an original. Nothing loads until `refresh`. */
 export function publicCopiesSection(options: {
   readonly relicId: string;
-  readonly view: ReadyView;
+  /** Absent while the relik is locked: copies are listed, none can be made. */
+  readonly view: ReadyView | undefined;
   readonly deps: ViewerDeps;
   /** True for a link relik, false for a private one. */
   readonly link: boolean;
   expiresAt(): string | null;
-  /** The live copies changed. */
+  /** The live copies were read or changed. */
   onCopies(count: number): void;
-}): HTMLElement {
+}): { readonly element: HTMLElement; refresh(): void } {
   const { relicId, view, deps } = options;
-  // Empty until the service says this owner has the section at all.
-  const host = h('div', {});
+  // Hidden until the service says this owner has the section at all.
+  const host = h('section', {
+    class: 'panel-section',
+    'aria-labelledby': 'pc-title',
+    'data-public-copies': true,
+    hidden: true,
+  });
   const outcome = outcomeLine();
   let access: OriginalAccess | undefined;
   let copies: PublicCopyEntry[] = [];
   let all = false;
 
-  async function refresh(): Promise<void> {
+  async function reload(): Promise<void> {
     copies = await listPublicCopies(deps, relicId);
     options.onCopies(copies.length);
     render();
@@ -887,7 +894,7 @@ export function publicCopiesSection(options: {
           'aria-label': `Copy link to the public copy of version ${copy.version}`,
           onclick: () => copyLink(copy.url, outcome.say),
         },
-        'Copy link'
+        'Copy'
       ),
       h('a', { class: 'pc-link', href: copy.url }, linkText(copy.url)),
       indexSwitch({
@@ -939,6 +946,13 @@ export function publicCopiesSection(options: {
         'Public copies aren\u2019t available for your account yet.'
       );
     }
+    if (view === undefined) {
+      return h(
+        'p',
+        { class: 'panel-empty' },
+        'Open the relik to make a public copy.'
+      );
+    }
     if (copies.length >= PUBLIC_COPY_LIMIT) {
       return h(
         'p',
@@ -962,7 +976,7 @@ export function publicCopiesSection(options: {
             storedCover: access?.cover ?? null,
             onChanged() {
               outcome.say('');
-              void refresh().catch((error: unknown) =>
+              void reload().catch((error: unknown) =>
                 outcome.say(copyProblem(error), true)
               );
             },
@@ -976,50 +990,43 @@ export function publicCopiesSection(options: {
   function render(): void {
     const count = copies.length;
     const shown = all || count <= 5 ? copies : copies.slice(0, SHOWN);
+    host.hidden = false;
     setChildren(
       host,
       h(
-        'div',
-        { class: 'panel-body' },
-        h(
-          'section',
-          { class: 'panel-section', 'aria-labelledby': 'pc-title' },
-          h(
-            'h3',
-            { id: 'pc-title' },
-            'Public copies',
-            count > 0 ? h('span', { class: 'pc-count' }, ` ${count}`) : null
-          ),
-          h(
-            'p',
-            { class: 'panel-lead' },
-            options.link
-              ? 'A public copy opens for anyone with its link, with no key in it. This relik and its link stay as they are.'
-              : 'A public copy opens for anyone with its link, with no key or sign-in. This relik stays private.'
-          ),
-          offer(),
-          outcome.element,
-          count > 0 ? h('ul', { class: 'row-list' }, ...shown.map(item)) : null,
-          shown.length < count
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'btn is-small',
-                  onclick: () => {
-                    all = true;
-                    render();
-                  },
-                },
-                `Show all ${count}`
-              )
-            : null
-        )
-      )
+        'h3',
+        { id: 'pc-title' },
+        'Public copies',
+        count > 0 ? h('span', { class: 'pc-count' }, ` ${count}`) : null
+      ),
+      h(
+        'p',
+        { class: 'panel-lead' },
+        options.link
+          ? 'A public copy opens for anyone with its link, with no key in it. This relik and its link stay as they are.'
+          : 'A public copy opens for anyone with its link, with no key or sign-in. This relik stays private.'
+      ),
+      offer(),
+      outcome.element,
+      count > 0 ? h('ul', { class: 'row-list' }, ...shown.map(item)) : null,
+      shown.length < count
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn is-small',
+              onclick: () => {
+                all = true;
+                render();
+              },
+            },
+            `Show all ${count}`
+          )
+        : null
     );
   }
 
-  void (async () => {
+  async function load(): Promise<void> {
     const answer = await privateApi<OriginalAccess>(
       deps,
       'GET',
@@ -1028,11 +1035,17 @@ export function publicCopiesSection(options: {
     // Only an owner's answer says whether a copy can be made.
     if (typeof answer.can_make_public_copy !== 'boolean') return;
     access = answer;
-    await refresh();
-  })().catch((error: unknown) => {
-    console.error('relik: public copies could not be listed:', error);
-  });
-  return host;
+    await reload();
+  }
+
+  return {
+    element: host,
+    refresh() {
+      void load().catch((error: unknown) => {
+        console.error('relik: public copies could not be listed:', error);
+      });
+    },
+  };
 }
 
 // ---------------------------------------------------------------- on a copy
