@@ -31,6 +31,7 @@ import {
 import { machineAuthorityMail } from '../mail.ts';
 import { ProblemError } from '../problems.ts';
 import type {
+  BrowserRecord,
   DeviceEnrollmentRow,
   DeviceRecord,
   IdentityRecord,
@@ -53,7 +54,9 @@ import {
   authorizerWords,
   browsersAllowed,
   liveBrowser,
+  removalCascade,
   removeCascade,
+  requireDeviceRevocations,
   sendAccessNotice,
 } from './browsers.ts';
 import { type SharingJSON, sharingJson } from './access.ts';
@@ -301,7 +304,11 @@ export async function approveDevice(
   return deviceJson(record);
 }
 
-function deviceRow(record: DeviceRecord): DeviceListRowJSON {
+function deviceRow(
+  record: DeviceRecord,
+  browsers: readonly BrowserRecord[],
+  devices: readonly DeviceRecord[]
+): DeviceListRowJSON {
   return {
     ...deviceJson(record),
     authorizes_browsers:
@@ -317,13 +324,14 @@ export async function listOwnerDevices(
 ): Promise<DeviceListRowJSON[]> {
   const owner = await currentIdentity(env, email);
   if (owner === undefined) return [];
-  return (await env.store.listDevicesForOwner(owner.identityId)).map(deviceRow);
+  const devices = await env.store.listDevicesForOwner(owner.identityId);
+  const browsers = await env.store.listBrowsersForOwner(owner.identityId);
+  return devices.map((record) => deviceRow(record, browsers, devices));
 }
 
 /**
  * Marks a device revoked, ends its browser authority and takes its wraps
- * away. The revocation statement is kept when the owner signed one; a device
- * removed with the browser that approved it has none. Safe to repeat.
+ * away. It keeps the first signed revocation it is given. Safe to repeat.
  */
 export async function fenceDevice(
   env: PrivateEnv,
@@ -337,13 +345,13 @@ export async function fenceDevice(
   // moves the epoch, so a retry after a failed step still fences.
   const device = await env.store.updateDevice(deviceId, (current) => {
     const { browserAuthority: _ended, ...rest } = current;
-    return current.revokedAt === undefined
-      ? {
-          ...rest,
-          revokedAt: env.now,
-          ...(revocation === undefined ? {} : { revocation }),
-        }
-      : rest;
+    return {
+      ...rest,
+      revokedAt: current.revokedAt ?? env.now,
+      ...(current.revocation === undefined && revocation !== undefined
+        ? { revocation }
+        : {}),
+    };
   });
   if (device === undefined) throw new ProblemError('device_not_found');
   await env.store.updateIdentity(owner.identityId, (current) => ({
@@ -399,13 +407,21 @@ export async function revokeDevice(
   ) {
     invalidDevice('statement');
   }
+  const from = { deviceId: device.deviceId };
+  await requireDeviceRevocations(
+    env,
+    owner,
+    from,
+    verified.statements.slice(1),
+    () => invalidDevice('statement')
+  );
   const revoked = await fenceDevice(
     env,
     owner,
     device.deviceId,
     verified.attestation
   );
-  await removeCascade(env, owner, { deviceId: device.deviceId });
+  await removeCascade(env, owner, from, verified.attestation);
   return deviceJson(revoked);
 }
 
@@ -476,7 +492,12 @@ export async function setBrowserAuthority(
     };
   });
   if (updated === undefined) throw new ProblemError('device_not_found');
-  if (sealed === null) return deviceRow(updated);
+  const answer = async () => {
+    const devices = await env.store.listDevicesForOwner(owner.identityId);
+    const browsers = await env.store.listBrowsersForOwner(owner.identityId);
+    return deviceRow(updated, browsers, devices);
+  };
+  if (sealed === null) return answer();
 
   // A removal of the granting browser that listed before this write has
   // marked that browser by now, and the grant goes with it.
@@ -506,7 +527,7 @@ export async function setBrowserAuthority(
       dashboardUrl: `${originOf(env.config)}/dashboard#browsers`,
     })
   );
-  return deviceRow(updated);
+  return answer();
 }
 
 /** A machine with browser authority reads the identity sealed to it. */

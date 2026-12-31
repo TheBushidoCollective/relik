@@ -153,6 +153,7 @@ export type ProblemCode =
   | 'invalid_browser'
   | 'browser_authority_required'
   | 'browser_limit_reached'
+  | 'device_revocations_required'
   // Sharing links (`docs/plans/sharing-links` D6).
   | SharingProblemCode
   // Public copies (`docs/plans/public-copy` 3.3).
@@ -283,6 +284,7 @@ const STATUS: Readonly<Record<ProblemCode, number>> = {
   invalid_browser: 400,
   browser_authority_required: 403,
   browser_limit_reached: 409,
+  device_revocations_required: 409,
   ...SHARING_PROBLEM_STATUS,
   public_copies_disabled: 403,
   invalid_public_copy: 400,
@@ -508,6 +510,8 @@ export interface ProblemExtensions {
   readonly seal_check?: string;
   readonly device_check?: string;
   readonly browser_check?: string;
+  /** The machines whose `device_revocation` a removal is missing. */
+  readonly device_ids?: readonly string[];
   readonly access_epoch?: number;
   readonly owner_epoch?: number;
   readonly copy_check?:

@@ -191,11 +191,16 @@ export interface SignedStatementJSON {
   readonly identity_signature: string;
 }
 
-/** The first statement of a stored attestation, or null when there is none. */
+/**
+ * The first statement of a stored attestation that `of` accepts, or null when
+ * there is none.
+ */
 export function signedStatementJson(
-  attestation: StoredAttestation | undefined
+  attestation: StoredAttestation | undefined,
+  of: (statement: StoredAttestation['statements'][number]) => boolean = () =>
+    true
 ): SignedStatementJSON | null {
-  const first = attestation?.statements[0];
+  const first = attestation?.statements.find(of);
   if (first === undefined) return null;
   return {
     statement: first.statement,
@@ -230,7 +235,13 @@ export function deviceJson(record: DeviceRecord): DevicePublicJSON {
       statement: cert.statement,
       identity_signature: cert.identitySignature,
     },
-    revocation: signedStatementJson(record.revocation),
+    // One removal signs several machines' revocations together.
+    revocation: signedStatementJson(
+      record.revocation,
+      (s) =>
+        s.kind === 'device_revocation' &&
+        s.statement['device_id'] === record.deviceId
+    ),
   };
 }
 

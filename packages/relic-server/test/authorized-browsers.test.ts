@@ -41,6 +41,9 @@ import {
   type IdentityKeys,
   type SignatureStatement,
   type SigningRequestStatement,
+  verifyLinkGrant,
+  type BrowserListRowJSON,
+  type DeviceListRowJSON,
 } from '@relic/format/private';
 import {
   layoutCiphertextSha256,
@@ -504,10 +507,68 @@ async function removeBrowser(owner: Person, id: string): Promise<Answer> {
             owner_identity_id: owner.identityId,
           },
         },
+        ...revoked.map((deviceId) => deviceRevocation(owner, deviceId)),
       ]),
     },
     owner.cookie
   );
+}
+
+async function revokeMachine(
+  owner: Person,
+  id: string,
+  also: readonly string[] = []
+): Promise<Answer> {
+  return send(
+    `/api/devices/${id}/revoke`,
+    {
+      attestation: await passkeyBundle(owner, 'device_revoke', [
+        deviceRevocation(owner, id),
+        ...also.map((deviceId) => deviceRevocation(owner, deviceId)),
+      ]),
+    },
+    owner.cookie
+  );
+}
+
+/** A comment link signed by a machine, checked against the owner's rows. */
+async function machineLink(owner: Person, machine: Machine, at: number) {
+  const link = await generateIdentityKeys();
+  const statement = {
+    at,
+    expires_at: null,
+    kem_public_key: encodeBase64url(link.kemPublicKey),
+    level: 'comment' as const,
+    link_id: 'a'.repeat(64),
+    owner_identity_id: owner.identityId,
+    relic_id: RELIC_ID,
+    sig_public_key: encodeBase64url(link.sigPublicKey),
+    signer_id: machine.id,
+    versions: [1],
+  };
+  const signature = await signStatement(
+    signer(machine.keys),
+    statementBytes('link_grant', statement)
+  );
+  return async () =>
+    verifyLinkGrant({
+      owner: {
+        identityId: owner.identityId,
+        kemPublicKey: owner.keys.kemPublicKey,
+        sigPublicKey: owner.keys.sigPublicKey,
+      },
+      relicId: RELIC_ID,
+      linkId: statement.link_id,
+      now,
+      grant: {
+        statement,
+        signature,
+        signer: {
+          kind: 'device',
+          device: await deviceRowOf(owner, machine.id),
+        },
+      },
+    });
 }
 
 interface Machine {
@@ -1488,7 +1549,35 @@ describe('removal', () => {
     );
     const viaGrant = await authorizeByMachine(owner, kept, 'via-grant');
 
+    const row = await browserRow(owner, bad.id);
+    expect([...(row?.removal_cascade.browser_ids ?? [])].sort()).toEqual(
+      [child, grandchild, viaOwn, viaViaOwn, viaGrant]
+        .map((gone) => gone.id)
+        .sort()
+    );
+    expect([...(row?.removal_cascade.device_ids ?? [])].sort()).toEqual(
+      [own.id, deeper.id].sort()
+    );
+    expect((await browserRow(owner, viaGrant.id))?.authority_granted_by).toBe(
+      bad.id
+    );
+    expect(await deviceRowOf(owner, kept.id)).toMatchObject({
+      authority_granted_by_browser: bad.id,
+      browser_authority_granted_at: new Date(now).toISOString(),
+      removal_cascade: { browser_ids: [viaGrant.id], device_ids: [] },
+    });
+    const madeByOwn = await machineLink(owner, own, now);
+    const madeByDeeper = await machineLink(owner, deeper, now);
+
+    now += 1000;
     expect(outcome(await removeBrowser(owner, bad.id))).toEqual(ok());
+
+    // What the revoked machines signed before the removal still verifies.
+    for (const made of [madeByOwn, madeByDeeper]) {
+      expect((await made()).level).toBe('comment');
+    }
+    const after = await machineLink(owner, deeper, now);
+    await expect(after()).rejects.toMatchObject({ check: 'device_revoked' });
 
     for (const gone of [bad, child, grandchild, viaOwn, viaViaOwn, viaGrant]) {
       const record = await store.getBrowser(gone.id);
@@ -1528,23 +1617,28 @@ describe('removal', () => {
     expect(outcome(await setAuthority(owner, machine.id, true))).toEqual(ok());
     const first = await authorizeByMachine(owner, machine, 'first');
     const second = await authorize(owner, 'second', first);
-    const revoked = await send(
-      `/api/devices/${machine.id}/revoke`,
-      {
-        attestation: await passkeyBundle(owner, 'device_revoke', [
-          {
-            kind: 'device_revocation',
-            statement: {
-              at: now,
-              device_id: machine.id,
-              owner_identity_id: owner.identityId,
-            },
-          },
-        ]),
+    // A machine one of those browsers approved goes too, with its revocation.
+    const onward = (await certifyDevice(owner, second)).machine;
+    expect((await deviceRowOf(owner, machine.id)).removal_cascade).toEqual({
+      browser_ids: expect.arrayContaining([first.id, second.id]),
+      device_ids: [onward.id],
+    });
+    const made = await machineLink(owner, onward, now);
+
+    now += 1000;
+    expect(await revokeMachine(owner, machine.id)).toMatchObject({
+      status: 409,
+      body: {
+        code: 'device_revocations_required',
+        device_ids: [onward.id],
       },
-      owner.cookie
-    );
-    expect(outcome(revoked)).toEqual(ok());
+    });
+    expect((await store.getDevice(machine.id))?.revokedAt).toBeUndefined();
+
+    expect(
+      outcome(await revokeMachine(owner, machine.id, [onward.id]))
+    ).toEqual(ok());
+    expect((await made()).level).toBe('comment');
     for (const gone of [first, second]) {
       expect((await store.getBrowser(gone.id))?.revokedAt).toBe(now);
     }

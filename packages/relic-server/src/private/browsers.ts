@@ -22,6 +22,7 @@ import {
   type BrowserEnrollmentJSON,
   type BrowserJSON,
   type BrowserListJSON,
+  type RemovalCascadeJSON,
   type BrowserSignInOptionsJSON,
   type SignedStatementBody,
   type StatementKind,
@@ -38,8 +39,9 @@ import type {
   IdentityRecord,
   PasskeyRecord,
   StoredAttestation,
+  DeviceRecord,
 } from '../store.ts';
-import { verifyAttestation } from './attest.ts';
+import { verifyAttestation, type VerifiedStatement } from './attest.ts';
 import {
   iso,
   newEnrollmentId,
@@ -617,6 +619,7 @@ export function browserJson(record: BrowserRecord): BrowserJSON {
       record.lastSignInAt === undefined ? null : iso(record.lastSignInAt),
     revoked_at: record.revokedAt === undefined ? null : iso(record.revokedAt),
     revoked_with: record.revokedWith ?? null,
+    authority_granted_by: record.authorityGrantedBy ?? null,
     cert: record.cert,
     revocation: signedStatementJson(record.revocation),
   };
@@ -627,13 +630,15 @@ export async function listBrowsers(
   email: string
 ): Promise<BrowserListJSON> {
   const owner = await currentIdentity(env, email);
+  if (owner === undefined) return { browsers: [] };
+  const { browsers, devices } = await ownerRecords(env, owner.identityId);
   return {
-    browsers:
-      owner === undefined
-        ? []
-        : (await env.store.listBrowsersForOwner(owner.identityId)).map(
-            browserJson
-          ),
+    browsers: browsers.map((record) => ({
+      ...browserJson(record),
+      removal_cascade: removalCascade(browsers, devices, {
+        browserId: record.browserId,
+      }),
+    })),
   };
 }
 
@@ -661,68 +666,180 @@ export async function removeAllBrowsers(
   }
 }
 
+/** What was just removed, or is about to be. */
+interface Removed {
+  readonly browserId?: string | undefined;
+  readonly deviceId?: string | undefined;
+}
+
+async function ownerRecords(
+  env: PrivateEnv,
+  ownerIdentityId: string
+): Promise<{
+  browsers: readonly BrowserRecord[];
+  devices: readonly DeviceRecord[];
+}> {
+  const [browsers, devices] = await Promise.all([
+    env.store.listBrowsersForOwner(ownerIdentityId),
+    env.store.listDevicesForOwner(ownerIdentityId),
+  ]);
+  return { browsers, devices };
+}
+
 /**
- * Removes everything that came from what was just removed, to the end of the
- * chain: browsers a removed browser or machine authorized, machines a removed
- * browser approved, the browser authority it granted, and whatever was
- * authorized under that authority. The caller has already marked `from`.
+ * Everything that came from `from`, to the end of the chain, itself included:
+ * browsers a reached browser or machine authorized, or that were authorized
+ * under authority a reached browser granted, and machines a reached browser
+ * approved. Each browser maps to the reached browser that authorized it.
+ */
+function reachOf(
+  browsers: readonly BrowserRecord[],
+  devices: readonly DeviceRecord[],
+  from: Removed
+): {
+  browsers: ReadonlyMap<string, string | undefined>;
+  devices: ReadonlySet<string>;
+} {
+  const reached = new Map<string, string | undefined>();
+  if (from.browserId !== undefined) reached.set(from.browserId, undefined);
+  const machines = new Set<string>();
+  if (from.deviceId !== undefined) machines.add(from.deviceId);
+  for (let size = -1; size !== reached.size + machines.size; ) {
+    size = reached.size + machines.size;
+    for (const record of browsers) {
+      if (reached.has(record.browserId)) continue;
+      const by = record.authorizedBy;
+      const parent =
+        by.kind === 'browser' && reached.has(by.browserId)
+          ? by.browserId
+          : undefined;
+      if (
+        parent !== undefined ||
+        (by.kind === 'device' && machines.has(by.deviceId)) ||
+        (record.authorityGrantedBy !== undefined &&
+          reached.has(record.authorityGrantedBy))
+      ) {
+        reached.set(record.browserId, parent);
+      }
+    }
+    for (const device of devices) {
+      const approver = device.cert.browser?.assertion.browser_id;
+      if (approver !== undefined && reached.has(approver)) {
+        machines.add(device.deviceId);
+      }
+    }
+  }
+  return { browsers: reached, devices: machines };
+}
+
+/** What removing `from` would also remove, as the dashboard names it. */
+export function removalCascade(
+  browsers: readonly BrowserRecord[],
+  devices: readonly DeviceRecord[],
+  from: Removed
+): RemovalCascadeJSON {
+  const reach = reachOf(browsers, devices, from);
+  return {
+    browser_ids: browsers
+      .filter(
+        (record) =>
+          record.browserId !== from.browserId &&
+          record.revokedAt === undefined &&
+          reach.browsers.has(record.browserId)
+      )
+      .map((record) => record.browserId),
+    device_ids: devices
+      .filter(
+        (device) =>
+          device.deviceId !== from.deviceId &&
+          device.revocation === undefined &&
+          reach.devices.has(device.deviceId)
+      )
+      .map((device) => device.deviceId),
+  };
+}
+
+/**
+ * A removal carries the owner's `device_revocation` for every other machine
+ * it revokes: a revocation nobody can date voids everything the machine ever
+ * signed. Refuses before anything is marked.
+ */
+export async function requireDeviceRevocations(
+  env: PrivateEnv,
+  owner: IdentityRecord,
+  from: Removed,
+  signed: readonly VerifiedStatement[],
+  invalid: () => never
+): Promise<void> {
+  const { browsers, devices } = await ownerRecords(env, owner.identityId);
+  const reached = reachOf(browsers, devices, from).devices;
+  const covered = new Set<string>();
+  for (const { statement } of signed) {
+    const deviceId = String(statement['device_id']);
+    if (
+      statement['owner_identity_id'] !== owner.identityId ||
+      deviceId === from.deviceId ||
+      !reached.has(deviceId) ||
+      covered.has(deviceId)
+    ) {
+      invalid();
+    }
+    covered.add(deviceId);
+  }
+  const missing = removalCascade(browsers, devices, from).device_ids.filter(
+    (deviceId) => !covered.has(deviceId)
+  );
+  if (missing.length > 0) {
+    throw new ProblemError('device_revocations_required', {
+      device_ids: missing,
+    });
+  }
+}
+
+/**
+ * Removes everything that came from what was just removed, and clears the
+ * browser authority a removed browser granted. The caller has already marked
+ * `from`, and passes the attestation that signed the machines' revocations.
  * Every round lists after the round before has marked, so an approval that
  * read its approver alive is already listed. Safe to repeat.
  */
 export async function removeCascade(
   env: PrivateEnv,
   owner: IdentityRecord,
-  from: {
-    readonly browserId?: string | undefined;
-    readonly deviceId?: string | undefined;
-  }
+  from: Removed,
+  revocation: StoredAttestation
 ): Promise<void> {
-  const browsers = new Set(
-    from.browserId === undefined ? [] : [from.browserId]
+  const signed = new Set(
+    revocation.statements
+      .filter((s) => s.kind === 'device_revocation')
+      .map((s) => s.statement['device_id'])
   );
-  const devices = new Set(from.deviceId === undefined ? [] : [from.deviceId]);
+  const removed = new Set<string>();
+  const fenced = new Set<string>();
   for (let grew = true; grew; ) {
     grew = false;
-    for (const record of await env.store.listBrowsersForOwner(
-      owner.identityId
-    )) {
-      if (browsers.has(record.browserId)) continue;
-      const by = record.authorizedBy;
-      const parent =
-        by.kind === 'browser' && browsers.has(by.browserId)
-          ? by.browserId
-          : undefined;
-      if (
-        parent === undefined &&
-        !(by.kind === 'device' && devices.has(by.deviceId)) &&
-        !(
-          record.authorityGrantedBy !== undefined &&
-          browsers.has(record.authorityGrantedBy)
-        )
-      ) {
-        continue;
-      }
+    const { browsers, devices } = await ownerRecords(env, owner.identityId);
+    const reach = reachOf(browsers, devices, from);
+    for (const [browserId, parent] of reach.browsers) {
+      if (browserId === from.browserId || removed.has(browserId)) continue;
       await removeBrowser(
         env,
-        record.browserId,
+        browserId,
         parent === undefined ? {} : { revokedWith: parent }
       );
-      browsers.add(record.browserId);
+      removed.add(browserId);
       grew = true;
     }
-    for (const device of await env.store.listDevicesForOwner(
-      owner.identityId
-    )) {
-      if (devices.has(device.deviceId)) continue;
-      const approver = device.cert.browser?.assertion.browser_id;
+    for (const { deviceId, browserAuthority } of devices) {
+      if (deviceId === from.deviceId || fenced.has(deviceId)) continue;
       const granter =
         device.browserAuthority?.attestation.browser?.assertion.browser_id;
       if (approver !== undefined && browsers.has(approver)) {
         await fenceDevice(env, owner, device.deviceId);
         devices.add(device.deviceId);
         grew = true;
-      } else if (granter !== undefined && browsers.has(granter)) {
-        await env.store.updateDevice(device.deviceId, (current) => {
+      } else if (granter !== undefined && reach.browsers.has(granter)) {
+        await env.store.updateDevice(deviceId, (current) => {
           const { browserAuthority: _cleared, ...rest } = current;
           return rest;
         });
@@ -762,11 +879,19 @@ export async function revokeBrowser(
   ) {
     invalidBrowser('statement');
   }
+  const from = { browserId: record.browserId };
+  await requireDeviceRevocations(
+    env,
+    owner,
+    from,
+    verified.statements.slice(1),
+    () => invalidBrowser('statement')
+  );
   const removed = await removeBrowser(env, record.browserId, {
     revocation: verified.attestation,
   });
   if (removed === undefined) throw new ProblemError('browser_not_found');
-  await removeCascade(env, owner, { browserId: record.browserId });
+  await removeCascade(env, owner, from, verified.attestation);
   return browserJson(removed);
 }
 

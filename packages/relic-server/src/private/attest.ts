@@ -96,6 +96,15 @@ const PURPOSE_OPTIONAL: Partial<Record<AttestPurpose, StatementKind>> = {
   revoke: 'editor_block',
 };
 
+/**
+ * A kind a fixed bundle may repeat after its own: the revocations of the
+ * other machines a removal takes with it.
+ */
+const PURPOSE_TRAILING: Partial<Record<AttestPurpose, StatementKind>> = {
+  device_revoke: 'device_revocation',
+  browser_revoke: 'device_revocation',
+};
+
 /** A statement as it was verified: its kind, its parsed fields and its signature. */
 export interface VerifiedStatement {
   readonly kind: StatementKind;
@@ -422,9 +431,11 @@ export async function verifyAttestation(
       optional !== undefined && bundle.statements.length > fixed.length
         ? [...fixed, optional]
         : fixed;
+    const trailing = PURPOSE_TRAILING[input.purpose];
     if (
-      bundle.statements.length !== expected.length ||
-      bundle.statements.some((s, i) => s.kind !== expected[i])
+      bundle.statements.length < expected.length ||
+      (trailing === undefined && bundle.statements.length > expected.length) ||
+      bundle.statements.some((s, i) => s.kind !== (expected[i] ?? trailing))
     ) {
       refuseStatement('kinds');
     }

@@ -41,7 +41,7 @@ export type AttestPurpose =
   | 'access_level'
   /** One `browser_cert`. */
   | 'browser_approve'
-  /** One `browser_revocation`. */
+  /** One `browser_revocation`, then one `device_revocation` per cascaded machine. */
   | 'browser_revoke'
   | 'device_authority';
 
@@ -175,12 +175,30 @@ export interface DevicePublicJSON {
   readonly revocation?: SignedStatementBody | null;
 }
 
+/** What removing a browser or revoking a machine also takes with it. */
+export interface RemovalCascadeJSON {
+  /** Other live browsers that are removed. */
+  readonly browser_ids: readonly string[];
+  /**
+   * Other machines that are revoked and have no revocation yet. The removal
+   * signs a `device_revocation` for each, so what they signed before still
+   * verifies.
+   */
+  readonly device_ids: readonly string[];
+}
+
 /** A row of `GET /api/devices`. No other answer carries these. */
 export interface DeviceListRowJSON extends DevicePublicJSON {
   /** Absent on answers from a service that predates authorized browsers. */
   readonly authorizes_browsers?: boolean;
   /** The authorized browser that approved this machine, or null. */
   readonly approved_by_browser?: string | null;
+  /** The browser that granted this machine its browser authority, or null. */
+  readonly authority_granted_by_browser?: string | null;
+  /** When the owner gave this machine its browser authority, or null. */
+  readonly browser_authority_granted_at?: string | null;
+  /** What revoking this machine also removes. */
+  readonly removal_cascade?: RemovalCascadeJSON;
 }
 
 // ---------------------------------------------------------------------------
@@ -251,13 +269,23 @@ export interface BrowserJSON {
   readonly revoked_at: string | null;
   /** The browser whose removal took this one with it, or null. */
   readonly revoked_with: string | null;
+  /**
+   * The browser that had granted the approving machine its authority, or
+   * null: removing it removes this one.
+   */
+  readonly authority_granted_by: string | null;
   readonly cert: SignedStatementBody;
   readonly revocation: SignedStatementBody | null;
 }
 
 /** `GET /api/browsers` */
 export interface BrowserListJSON {
-  readonly browsers: readonly BrowserJSON[];
+  readonly browsers: readonly BrowserListRowJSON[];
+}
+
+export interface BrowserListRowJSON extends BrowserJSON {
+  /** What removing this browser also removes. */
+  readonly removal_cascade: RemovalCascadeJSON;
 }
 
 /** `POST /api/browsers/{id}/revoke` */
