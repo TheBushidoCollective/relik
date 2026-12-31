@@ -20,6 +20,9 @@ export function isDecisionVerdict(value: unknown): value is DecisionVerdict {
   return value === 'approve' || value === 'reject';
 }
 
+/** What confirmed a decision: a passkey, or a browser its owner authorized. */
+export type DecisionConfirmation = 'passkey' | 'authorized_browser';
+
 /**
  * An individual decision record.
  */
@@ -30,6 +33,8 @@ export interface DecisionRecord {
   readonly author: string;
   readonly created_at: string;
   readonly version_digest: string;
+  /** Absent on answers from a service that predates authorized browsers. */
+  readonly confirmed_by?: DecisionConfirmation;
 }
 
 /**

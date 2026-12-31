@@ -9,7 +9,12 @@
 
 import type { AuthenticationResponseJSON } from './passkey.ts';
 import type { SigningSummaryJSON } from './signing.ts';
-import type { SignedStatementBody, StatementKind } from './private.ts';
+import type {
+  BrowserAssertionStatement,
+  BrowserEnrollStatement,
+  SignedStatementBody,
+  StatementKind,
+} from './private.ts';
 
 export type AttestPurpose =
   | 'identity_register'
@@ -33,7 +38,22 @@ export type AttestPurpose =
   /** One `link_grant` for an edit link. */
   | 'link_edit'
   /** 1 to 20 `access_level` statements. */
-  | 'access_level';
+  | 'access_level'
+  /** One `browser_cert`. */
+  | 'browser_approve'
+  /** One `browser_revocation`. */
+  | 'browser_revoke'
+  | 'device_authority';
+
+/** What a browser assertion is for: an attestation, a stamp or a sign-in. */
+export type BrowserAssertionPurpose = AttestPurpose | 'decide' | 'sign_in';
+
+/** An authorized browser's signature, sent where a passkey assertion would be. */
+export interface BrowserAssertionJSON {
+  readonly browser_id: string;
+  readonly statement: BrowserAssertionStatement;
+  readonly signature: string;
+}
 
 export interface SignedStatementJSON {
   readonly kind: StatementKind;
@@ -41,11 +61,19 @@ export interface SignedStatementJSON {
   readonly identity_signature: string;
 }
 
-export interface AttestationBundleJSON {
+export type AttestationBundleJSON = {
   readonly nonce: string;
   readonly statements: readonly SignedStatementJSON[];
-  readonly credential: AuthenticationResponseJSON;
-}
+} & (
+  | {
+      readonly credential: AuthenticationResponseJSON;
+      readonly browser?: never;
+    }
+  | {
+      readonly browser: BrowserAssertionJSON;
+      readonly credential?: never;
+    }
+);
 
 export interface DeviceAuthJSON {
   readonly device_id: string;
@@ -79,7 +107,18 @@ export interface RedactedPartyJSON {
 /** The owner as a key or access answer names them. `email` is null for a link caller. */
 export type OwnerPartyJSON = PartyJSON | RedactedPartyJSON;
 
+/** The calling browser's own sealed identity and certificate. */
+export interface IdentityBrowserJSON {
+  readonly browser_id: string;
+  readonly sealed_bundle: string;
+  readonly cert: SignedStatementBody;
+}
+
 export interface IdentityStateJSON {
+  /** Whether authorized browsers are on for this account. Absent on answers from a service that predates them. */
+  readonly browser_auth?: boolean;
+  /** Set only for a session of an authorized browser, and only its own. */
+  readonly browser?: IdentityBrowserJSON | null;
   readonly identity:
     | (IdentityPublicJSON & {
         readonly credentials: readonly {
@@ -134,6 +173,140 @@ export interface DevicePublicJSON {
   };
   /** The owner's signed revocation of this device, or null. Absent on answers from a service that predates it. */
   readonly revocation?: SignedStatementBody | null;
+}
+
+/** A row of `GET /api/devices`. No other answer carries these. */
+export interface DeviceListRowJSON extends DevicePublicJSON {
+  /** Absent on answers from a service that predates authorized browsers. */
+  readonly authorizes_browsers?: boolean;
+  /** The authorized browser that approved this machine, or null. */
+  readonly approved_by_browser?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Authorized browsers (`docs/plans/authorized-browsers` 3.3 and 3.4).
+// ---------------------------------------------------------------------------
+
+/** `POST /api/browsers/enrollments`: the new browser proves the keys it enrolls. */
+export interface BrowserEnrollRequestJSON {
+  readonly kem_public_key: string;
+  readonly sig_public_key: string;
+  readonly label: string;
+  readonly proof: {
+    readonly statement: BrowserEnrollStatement;
+    readonly signature: string;
+  };
+}
+
+export interface BrowserEnrollCreatedJSON {
+  readonly enrollment_id: string;
+  readonly browser_id: string;
+  readonly expires_at: string;
+}
+
+/** `GET /api/browsers/enrollments/{id}`. An approved answer never names the owner. */
+export type BrowserEnrollmentJSON =
+  | {
+      readonly status: 'pending';
+      readonly kem_public_key: string;
+      readonly sig_public_key: string;
+      readonly label: string;
+      readonly created_at: string;
+      readonly expires_at: string;
+    }
+  | { readonly status: 'approved'; readonly browser_id: string };
+
+/**
+ * `POST /api/browsers/enrollments/{id}/approve`: an owner session attests the
+ * `browser_cert`, or a machine with browser authority sends it device-signed.
+ */
+export type BrowserApproveRequestJSON =
+  | {
+      readonly sealed_bundle: string;
+      readonly attestation: AttestationBundleJSON;
+    }
+  | {
+      readonly sealed_bundle: string;
+      readonly cert: SignedStatementBody;
+      readonly device_id: string;
+      readonly device_auth: DeviceAuthJSON;
+    };
+
+/** What allowed a browser to be authorized. */
+export type BrowserAuthorizerJSON =
+  | { readonly kind: 'passkey'; readonly credential_id: string }
+  | { readonly kind: 'browser'; readonly browser_id: string }
+  | { readonly kind: 'device'; readonly device_id: string };
+
+/** One authorized browser as its owner reads it. It never carries the sealed bundle. */
+export interface BrowserJSON {
+  readonly browser_id: string;
+  readonly owner_identity_id: string;
+  readonly kem_public_key: string;
+  readonly sig_public_key: string;
+  readonly label: string;
+  readonly authorized_at: string;
+  readonly authorized_by: BrowserAuthorizerJSON;
+  readonly last_sign_in_at: string | null;
+  readonly revoked_at: string | null;
+  /** The browser whose removal took this one with it, or null. */
+  readonly revoked_with: string | null;
+  readonly cert: SignedStatementBody;
+  readonly revocation: SignedStatementBody | null;
+}
+
+/** `GET /api/browsers` */
+export interface BrowserListJSON {
+  readonly browsers: readonly BrowserJSON[];
+}
+
+/** `POST /api/browsers/{id}/revoke` */
+export interface BrowserRevokeRequestJSON {
+  readonly attestation: AttestationBundleJSON;
+}
+
+/** `POST /api/auth/browser/options` */
+export interface BrowserSignInOptionsRequestJSON {
+  readonly browser_id: string;
+}
+
+export interface BrowserSignInOptionsJSON {
+  readonly challenge: string;
+  readonly expires_at: string;
+}
+
+/** `POST /api/auth/browser` */
+export interface BrowserSignInRequestJSON {
+  readonly assertion: BrowserAssertionJSON;
+}
+
+export interface BrowserSignInJSON {
+  readonly email: string;
+}
+
+/**
+ * In a browser session, what `/api/attest/nonce` and the decision options carry
+ * beside `public_key: null`. `challenge` is set where the server picks it.
+ */
+export interface BrowserChallengeJSON {
+  readonly browser_id: string;
+  readonly challenge?: string;
+}
+
+/** `POST /api/devices/{id}/browser-authority`. A null bundle takes the authority away. */
+export interface BrowserAuthorityRequestJSON {
+  readonly attestation: AttestationBundleJSON;
+  readonly sealed_bundle: string | null;
+}
+
+/** `POST /api/devices/{id}/browser-authority/open` */
+export interface BrowserAuthorityOpenRequestJSON {
+  readonly device_auth: DeviceAuthJSON;
+}
+
+export interface BrowserAuthorityOpenJSON {
+  readonly identity_id: string;
+  readonly sealed_bundle: string;
 }
 
 export interface WrapJSON {

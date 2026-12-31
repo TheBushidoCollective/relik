@@ -111,6 +111,8 @@ describe('the three validation checks', () => {
     expect(table).toContain('ap1');
     expect(table).toContain('hea1th');
     expect(table).toContain('dashb0ard');
+    expect(RESERVED_SEGMENTS).toContain('authorize-browser');
+    expect(RESERVED_SEGMENTS).toContain('auth0r1ze-br0wser');
   });
 });
 

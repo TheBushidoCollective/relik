@@ -140,7 +140,23 @@ const STATEMENT_SHA256: { readonly [K in StatementKind]: string } = {
     '2a82d8911dcbab27886265f36cef525f2527c9d79e99e983aba11ac79bdeb119',
   editor_block:
     '92e4a86322884f4b0bb290818232f5f72a3f0946a7137847b507fef93e4c3d2c',
+  browser_enroll:
+    '92109155131b6f0966e371d42520e6c8729fa6daf6e58d787f11692dc44abf73',
+  browser_cert:
+    '8467e53147f1d555bec960e7417365e019babc96965a16aa84db88e345ba86a9',
+  browser_revocation:
+    '82d4c5daf5c51b2b8458a2bb93a9b891e23a50ca6762a96d8362287a3de65815',
+  browser_assertion:
+    '0d0e5a9e5babbf9196960c6d3c772a9c302ee35c30d3379130b465d940cf91ec',
+  device_authority:
+    'fb53a6bee89c8d87c8aa7b54b9ef277c01cd36d328f6d70c0c2453aefb89acfc',
 };
+
+/** From the same Python implementation as the rest. */
+const KAT_BROWSER = {
+  id: 'ff0ba8056c16db027775b23a21659d2053e9c818e315f0e2f10e33fd0faa2a11',
+  fingerprint: '7vv4sv2kemtffmhjh6s3cea08cjqsxnn',
+} as const;
 
 const H = KAT.identityId;
 const LINK = '0a9941cac00ca47d4256af6cec5fedea00b4a6284f6dcb4aaa84e60af08a84ee';
@@ -408,6 +424,39 @@ const SAMPLES: { readonly [K in StatementKind]: StatementMap[K] } = {
     owner_identity_id: H,
     relic_id: RELIC,
   },
+  browser_enroll: {
+    at: 1767225600028,
+    browser_id: KAT_BROWSER.id,
+    label: 'Tern',
+  },
+  browser_cert: {
+    at: 1767225600029,
+    browser_fingerprint: KAT_BROWSER.fingerprint,
+    browser_id: KAT_BROWSER.id,
+    kem_public_key: PK_KEM,
+    label: 'Tern',
+    owner_identity_id: H,
+    sig_public_key: PK_SIG,
+  },
+  browser_revocation: {
+    at: 1767225600030,
+    browser_id: KAT_BROWSER.id,
+    owner_identity_id: H,
+  },
+  browser_assertion: {
+    at: 1767225600031,
+    browser_id: KAT_BROWSER.id,
+    challenge: NONCE_B64,
+    identity_id: H,
+    origin: 'https://relik.link',
+    purpose: 'sign_in',
+  },
+  device_authority: {
+    at: 1767225600032,
+    authorize_browsers: true,
+    device_id: DEV,
+    owner_identity_id: H,
+  },
 };
 
 const sha256Hex = async (bytes: Uint8Array): Promise<string> =>
@@ -512,7 +561,7 @@ describe('statementBytes', () => {
   test('covers every statement kind in the contract', () => {
     const expected: string[] = Object.keys(STATEMENT_SHA256).sort();
     expect([...STATEMENT_KINDS].map(String).sort()).toEqual(expected);
-    expect(STATEMENT_KINDS.length).toBe(32);
+    expect(STATEMENT_KINDS.length).toBe(37);
   });
 });
 
