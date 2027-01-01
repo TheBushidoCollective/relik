@@ -155,6 +155,26 @@ export async function callMcp(
  * Launch an isolated headless Chrome instance over a CDP pipe,
  * attest its launch parameters, and attach a virtual CTAP2 WebAuthn authenticator.
  */
+/** The longest a proof waits for any one reply before it says which. */
+export const REPLY_TIMEOUT_MS = 60_000;
+
+/** `work`, or an error naming what never answered. */
+export async function within<T>(
+  label: string,
+  work: Promise<T>,
+  timeoutMs = REPLY_TIMEOUT_MS
+): Promise<T> {
+  const { promise, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    reject(new Error(`no reply in ${timeoutMs} ms: ${label}`));
+  }, timeoutMs);
+  try {
+    return await Promise.race([work, promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function launchProofBrowser(
   chromeExecutable: string,
   serviceOrigin: string,
@@ -235,7 +255,17 @@ export async function launchProofBrowser(
     'Chrome fd 4 did not expose a readable debug pipe'
   );
 
-  const cdp = connectPipe(toChrome, fromChrome);
+  // Chrome blocks once an unread stderr pipe fills.
+  child.stderr?.resume();
+
+  const pipe = connectPipe(toChrome, fromChrome);
+  // A CDP command has no deadline of its own, and a poll cannot reach its
+  // deadline while one is outstanding.
+  const cdp: CdpConnection = {
+    ...pipe,
+    send: (method, params, sessionId) =>
+      within(`CDP ${method}`, pipe.send(method, params, sessionId)),
+  };
   await attestBrowserHeadless(cdp, launch);
 
   const created = (await cdp.send('Target.createTarget', {
